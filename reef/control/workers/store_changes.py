@@ -65,7 +65,7 @@ class ScenarioWork(StoreChanges):
     They must share a registry, so ``access.registry is local_workers.registry``.
     The deployment's WorkQueue (queue) carries sample selections and, when data_store is a DataStore
     instead of None, artifact copies. Store notifications only wake workers for loaded scenarios.
-    Failed loads append their instance to copy_retries. Only the store watcher drains it.
+    Failed copies append the scenario name to copy_retries. Only the store watcher drains it.
     Stored settings own the pending step across restarts.
     """
 
@@ -82,27 +82,29 @@ class ScenarioWork(StoreChanges):
         self.queue = queue
         self.local_workers = local_workers
         self.data_store = data_store
-        self.copy_retries: deque[Scenario] = deque()
+        self.copy_retries: deque[str] = deque()
 
     def copy_on_load(self, current: Scenario) -> None:
         """Request artifact items under the scenario lock. A queue outage must not prevent loading."""
         try:
             self.copy_loaded_owner(current.name, self.access.registry.storage.read_settings(current.name))
         except Exception:
-            self.copy_retries.append(current)
+            self.copy_retries.append(current.name)
             logger.exception("scenario %r: will retry the artifact copy on the next store check", current.name)
 
     def retry_owner_copies(self) -> None:
-        """Try each failed load once per round, skipping replaced instances and deferring busy scenarios."""
+        """Retry by name so a reload inherits the work. An unloaded scenario retries on its next load."""
         registry = self.access.registry
-        for _ in range(len(self.copy_retries)):
-            current = self.copy_retries.popleft()
-            if registry.get_loaded(current.name) is not current:
+        pending = {self.copy_retries.popleft() for _ in range(len(self.copy_retries))}
+        for name in pending:
+            if registry.get_loaded(name) is None:
                 continue
-            with registry.lock_for(current.name, blocking=False) as acquired:
+            with registry.lock_for(name, blocking=False) as acquired:
                 if not acquired:
-                    self.copy_retries.append(current)
-                elif registry.get_loaded(current.name) is current:
+                    self.copy_retries.append(name)
+                    continue
+                current = registry.get_loaded(name)
+                if current is not None:
                     self.copy_on_load(current)
 
     def copy_loaded_owner(self, scenario: str, settings: ScenarioSettings) -> None:

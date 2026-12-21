@@ -419,5 +419,6 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
         failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
         with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as second:
             second.registry.get_or_create("s")
+            second.registry.reload("s")
             failure.undo()
             wait_until(lambda: second.data_store.read("acme", item_id) is not None, timeout_seconds=3)
