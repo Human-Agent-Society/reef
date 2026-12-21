@@ -26,10 +26,17 @@ def reef(tmp_path: Path):
 
 
 def accept_step(
-    reef: ServedReef, step: int, *, leave_out: int = 0, grid: dict = GRID, last_version: str = "v1"
+    reef: ServedReef,
+    step: int,
+    *,
+    leave_out: int = 0,
+    grid: dict = GRID,
+    last_version: str = "v1",
+    last_score: object = 0.5,
 ) -> None:
     """The reports of ``step`` on the grid ``grid``, but the last ``leave_out`` ones; the version v1 sampled each, but
-    the last, which ``last_version`` sampled. Group 0's scores differ; group 1's are all 0.5."""
+    the last, which ``last_version`` sampled. Group 0's scores differ; group 1's are 0.5, but the last report's,
+    ``last_score``."""
     places = [
         (group, rollout) for group in range(grid["groups_per_step"]) for rollout in range(grid["rollouts_per_group"])
     ]
@@ -38,9 +45,10 @@ def accept_step(
         name = f"{step}-{group}-{rollout}-{grid['groups_per_step']}"
         messages = [{"role": "user", "content": "Improve the bound."}]
         called = inference(f"i{name}", scenario="s", messages=messages, response=REPLY)
+        last = (group, rollout) == places[-1]
         reef.dispatcher.records.accept_record(replace(called, artifact_id=version))
         metadata = {"step": step, "group": group, "rollout": rollout, **grid}
-        score = rollout / 10 if group == 0 else 0.5
+        score = rollout / 10 if group == 0 else last_score if last else 0.5
         reef.dispatcher.records.accept_record(
             report(f"r{name}", f"i{name}", scenario="s", score=score, metadata=metadata)
         )
@@ -95,4 +103,23 @@ def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: Serv
     resume = current_resume(reef, run_id)
     assert resume is not None
     assert (resume.new_records, resume.after_sequence, resume.request_type) == (2, last, "report")
+    assert not reef.batches
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("gap", ["no score", "no call"])
+def test_a_step_with_a_rollout_without_a_score_or_a_call_does_not_train(
+    reef: ServedReef, tmp_path: Path, gap: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    accept_step(reef, 0, last_score=None if gap == "no score" else 0.5)
+    if gap == "no call":
+        # Retention removed the last rollout's call, and kept its report.
+        records = reef.dispatcher.registry.require("s").records
+        kept = records.read_for_audit
+        monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i0-1-2-2" else kept(s, r))
+    run_id = run_round(tmp_path, reef, "tttd", GRID)
+
+    # A comparison set of a part of its rollouts does not train: the round waits for more reports.
+    resume = current_resume(reef, run_id)
+    assert resume is not None and resume.new_records is not None
     assert not reef.batches

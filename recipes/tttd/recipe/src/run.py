@@ -20,6 +20,9 @@ is kept in the script's state the first time, so an attempt repeats the same cal
 answers each repeat with what the first call did.
 """
 
+import math
+
+from reef_client import ReefClientError
 from reef_client.recipe import Reef
 
 #: Reef's built-in samples class that makes each rollout one sample, with the report's score as its reward.
@@ -50,10 +53,25 @@ def coordinate(value: object) -> int | None:
     return int(value)
 
 
+def kept_record(record_id: str) -> dict | None:
+    """The record ``record_id`` with its payload, or None when the scenario no longer keeps it."""
+    try:
+        return reef.record(record_id)
+    except ReefClientError as exc:
+        if exc.status == 404:
+            return None
+        raise
+
+
 def one_artifact(reports: list[dict]) -> bool:
-    """Whether one artifact sampled the calls of ``reports``: the scores of rollouts of several versions do not
-    compare."""
-    artifacts = {reef.record(report["references"][0]).get("artifact_id") for report in reports}
+    """Whether one artifact sampled the calls of ``reports``, and the scenario keeps each: the scores of rollouts of
+    several versions do not compare, and a rollout whose call is gone does not train."""
+    artifacts = set()
+    for report in reports:
+        called = kept_record(report["references"][0])
+        if called is None:
+            return False
+        artifacts.add(called.get("artifact_id"))
     return len(artifacts - {None}) <= 1
 
 
@@ -80,13 +98,20 @@ def make_plan() -> dict:
     # The report at each place of each step's grid, by step, then by (group, rollout); the first report of a place
     # counts.
     steps: dict[int, dict[tuple[int, int], dict]] = {}
-    # The complete steps that several versions sampled: they never train.
+    # The complete steps that several versions sampled, or one of whose calls is gone: they never train.
     mixed: set[int] = set()
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
         plan["read"] = report["sequence"]
-        metadata = reef.record(report["agent_record_id"])["payload"].get("metadata") or {}
+        score = report.get("score")
+        if not isinstance(score, int | float) or isinstance(score, bool) or not math.isfinite(score):
+            # A rollout without a finite score has no reward to compare.
+            continue
+        detail = kept_record(report["agent_record_id"])
+        if detail is None:
+            continue
+        metadata = detail["payload"].get("metadata") or {}
         step, group, rollout = (coordinate(metadata.get(name)) for name in ("step", "group", "rollout"))
         announced = {name: coordinate(metadata.get(name)) for name in grid}
         if step is None or group is None or rollout is None or announced != grid or len(report["references"]) != 1:
@@ -101,7 +126,7 @@ def make_plan() -> dict:
         if len(places) < groups_per_step * rollouts_per_group:
             continue
         if not one_artifact(list(places.values())):
-            # A step of several versions never trains.
+            # A step of several versions, or one of whose calls is gone, never trains.
             mixed.add(step)
             continue
         plan["train"] = [
@@ -135,9 +160,9 @@ if made is None:
     # The next round opens once a report came after the last one read for each place that the most complete step is
     # missing, and reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
-elif made.trajectory_count == 0:
-    # Reef made no sample of the step, such as of reports that retention removed (made.skipped). The cursor moves
-    # past them all the same.
+elif made.trajectory_count != len(plan["train"]):
+    # Reef made no sample of some of the step's reports, such as of reports that retention removed (made.skipped):
+    # a comparison set of a part of its rollouts does not train. The cursor moves past the step all the same.
     reef.state.update(training=None, through=plan["through"])
     reef.resume_when(
         new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
