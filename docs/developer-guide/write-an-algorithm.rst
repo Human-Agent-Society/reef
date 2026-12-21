@@ -37,9 +37,10 @@ Start with ``ImportanceSamplingLoss``. You can reuse its loss and override only 
 
    import pytest
 
-   from reef.plugins.samples import ReportSamples, WeightTrainingRecipe
+   from reef.control.recipe.base import WeightTrainingRecipe
    from reef.core.trajectory.atif import trajectory_reward
    from reef.protocol.training import JobData, trajectories
+   from reef.samples.reports import ReportSamples
    from reef.testing import OfflinePipeline
    from reef.train.objectives import TrainingSignal
    from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
