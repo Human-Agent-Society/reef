@@ -182,7 +182,7 @@ def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[s
         automatic_job_samples=lambda queries: list(auto_ids or []),
         status=dict,
     )
-    pipeline.job_data = PipelineJobData(pipeline, "s", pipeline.facts, pipeline.held, pipeline.trained_sample_ids)
+    pipeline.job_data = PipelineJobData(pipeline)
     pipeline.sample_reads = PipelineReads(pipeline)
     pipeline.decisions = PipelineDecisions(pipeline)
     pipeline.queries = PipelineQueries(pipeline)
@@ -487,7 +487,6 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
         builds_job_data_in_batches=batches,
         reads_requests=False,
     )
-    pipeline.job_data = PipelineJobData(pipeline, "s", pipeline.facts, pipeline.held, pipeline.trained_sample_ids)
     pipeline.recipe = SimpleNamespace(
         trains_upload=lambda sample_id, sample: True,
         automatic_job_samples=lambda queries: [],

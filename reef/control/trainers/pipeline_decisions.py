@@ -16,9 +16,7 @@ from reef.control.recipe.interface import (
     MarkStale,
     ProcessTrajectories,
     PutState,
-    RecipeAlgorithm,
     RecipeDecision,
-    RecipeEvent,
     RequestSamples,
     RequestTraining,
     SaveTaskResults,
@@ -29,7 +27,7 @@ from reef.control.recipe.interface import (
     WriteTaskDocuments,
 )
 from reef.control.trainers.pipeline_job_data import PipelineStores
-from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
+from reef.control.trainers.pipeline_queries import PipelineReads
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import Sample
@@ -57,9 +55,7 @@ class PipelineDecisionsHost(ABC):
 
     scenario: str
     context: PipelineContext
-    recipe: RecipeAlgorithm
     sample_reads: PipelineReads
-    queries: PipelineQueries
     memory_state: dict[str, JsonValue]
     sample_sets: QueuedSampleSets | None
     refused_jobs: list[str]
@@ -105,14 +101,14 @@ class PipelineDecisionsHost(ABC):
 
 
 class PipelineDecisions:
-    """Recipe event handling, decision execution, and state persistence for ``TrainingPipeline``.
+    """Decision execution and state persistence for ``TrainingPipeline``.
 
     Values: ``pipeline`` is the owning pipeline (``PipelineDecisionsHost``). ``pending_tasks`` is empty
     until a task document write fails with an I/O error. It then holds that decision and its
     unfinished task operations in order. ``refresh_pending`` records that samples were written but
     the pipeline has yet to read them. The next event finishes both before the recipe reads the store.
 
-    Purpose: ``TrainingPipeline`` owns one as ``decisions`` to pass events to the recipe and carry out decisions.
+    Purpose: ``TrainingPipeline`` owns one as ``decisions`` to carry out the recipe's decisions.
     """
 
     def __init__(self, pipeline: PipelineDecisionsHost) -> None:
@@ -124,15 +120,6 @@ class PipelineDecisions:
         """Finish interrupted task writes before the trainer takes or acknowledges another event."""
         if self.pending_tasks or self.refresh_pending:
             self.carry_out(tuple(self.pending_tasks))
-
-    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
-        """Give ``event`` to the recipe, carry out its decisions about samples and records (``carry_out``), and return
-        every decision, so that the caller carries out the ``StartJob`` among them."""
-        self.retry_task_writes()
-        self.pipeline.queries.forget()
-        decisions = self.pipeline.recipe.handle(event, self.pipeline.queries)
-        self.carry_out(decisions)
-        return decisions
 
     def carry_out(self, decisions: Sequence[RecipeDecision]) -> None:
         """Carry out the recipe's decisions, in order; ``StartJob`` is the caller's.
