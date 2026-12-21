@@ -238,7 +238,7 @@ def call_assemble_service_workers(context: AssemblyContext) -> AssembledWorkers:
         work_retention_seconds=60.0,
         training_manager=context.training_manager,
         data_store=context.data_store,
-        recipes=None,
+        stage_environ={},
         store_changes=context.target,
         item_sync=context.target,
         managed_training=context.target,
@@ -355,7 +355,7 @@ def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
         assert not dispatcher.local_workers.cycles_run()
 
 
-def test_failed_assembly_releases_control_before_retry() -> None:
+def test_recipe_environment_is_loaded_before_reserving_control() -> None:
     class BrokenRecipes(RecipeLoader):
         """A recipe loader whose stage environment is unavailable during assembly."""
 
@@ -363,6 +363,8 @@ def test_failed_assembly_releases_control_before_retry() -> None:
             raise ValueError("no mounted recipe")
 
         def stage_environ(self):
+            assert coordination.control_lease.acquire("other") is not None
+            assert coordination.control_lease.release("other")
             raise ValueError("missing stage environment")
 
     coordination = memory_coordination()

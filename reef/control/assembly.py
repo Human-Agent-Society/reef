@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
@@ -183,7 +184,7 @@ def assemble_service_workers(
     work_retention_seconds: float,
     training_manager: TrainingManager | None,
     data_store: DataStore | None,
-    recipes: RecipeLoader | None,
+    stage_environ: Mapping[str, str],
     store_changes: StoreChanges,
     item_sync: ItemSync,
     managed_training: ManagedTraining,
@@ -248,7 +249,6 @@ def assemble_service_workers(
     if services.runs_control or services.runs_samples:
         # Control runs the record selections with its loaded scenarios and wakes their trainers. The samples
         # service makes the samples of the record sets that control queued.
-        stage_environ = {} if recipes is None else recipes.stage_environ()
         # Where recipes run out of control's process, their samples classes run out of this one too.
         host = live.recipe_host
         sample_workers = HostedSampleWorkers(host) if services.runs_samples and isinstance(host, ProcessHost) else None
@@ -380,6 +380,11 @@ def assemble_dispatcher(
     local_workers = lifecycle.local_workers
     work = lifecycle.work
 
+    # Recipe loaders can block. Lease renewal starts only when the dispatcher starts.
+    stage_environ: Mapping[str, str] = {}
+    if recipes is not None and (services.runs_control or services.runs_samples):
+        stage_environ = recipes.stage_environ()
+
     publisher = assemble_control_publisher(
         workers,
         services=services,
@@ -413,7 +418,7 @@ def assemble_dispatcher(
             work_retention_seconds=work_retention_seconds,
             training_manager=training_manager,
             data_store=data_store,
-            recipes=recipes,
+            stage_environ=stage_environ,
             store_changes=work,
             item_sync=settings,
             managed_training=manager,
