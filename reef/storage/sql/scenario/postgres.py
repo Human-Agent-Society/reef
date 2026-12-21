@@ -145,25 +145,25 @@ class PostgresRecordDatabase:
             raise ValueError("record store name must be a non-empty string")
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
-            active = connection.execute(select(self._stores.c.storage_id).where(self._stores.c.active_key == key))
-            if active.first() is None:
-                # A name whose generation was archived is a deleted scenario: its ID is never used again.
-                archived = connection.execute(
-                    select(self._stores.c.storage_id)
-                    .where(self._stores.c.name == name, self._stores.c.active_key.is_(None))
-                    .limit(1)
-                ).first()
-                if archived is not None:
-                    raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
-            connection.execute(
-                insert(self._stores)
-                .values(storage_id=uuid.uuid4().hex, active_key=key, name=name)
-                .on_conflict_do_nothing(index_elements=[self._stores.c.active_key])
+            # Serialize the absent-row case with other creators and archivers.
+            connection.execute(select(func.pg_advisory_xact_lock(int(key[:15], 16))))
+            active = (
+                connection.execute(select(self._stores).where(self._stores.c.active_key == key).with_for_update())
+                .mappings()
+                .one_or_none()
             )
-            row = connection.execute(select(self._stores).where(self._stores.c.active_key == key)).mappings().one()
-            if row["name"] != name:
-                raise ReefError("record store name hash collision")
-            return str(row["storage_id"])
+            if active is not None:
+                if active["name"] != name:
+                    raise ReefError("record store name hash collision")
+                return str(active["storage_id"])
+            archived = connection.execute(
+                select(self._stores.c.storage_id).where(self._stores.c.name == name).limit(1)
+            ).first()
+            if archived is not None:
+                raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
+            storage_id = uuid.uuid4().hex
+            connection.execute(self._stores.insert().values(storage_id=storage_id, active_key=key, name=name))
+            return storage_id
 
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:
@@ -189,6 +189,7 @@ class PostgresRecordDatabase:
         """Retire a generation while preserving its records and retry receipts."""
         key = hashlib.sha256(name.encode("utf-8")).hexdigest()
         with self.transaction() as connection:
+            connection.execute(select(func.pg_advisory_xact_lock(int(key[:15], 16))))
             storage_id = connection.execute(
                 select(self._stores.c.storage_id).where(self._stores.c.active_key == key).with_for_update()
             ).scalar_one_or_none()

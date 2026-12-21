@@ -197,3 +197,29 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
                 scenario.records.append(record())
         finally:
             dispatcher.close()
+
+
+def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config):
+    from time import monotonic, sleep
+
+    from sqlalchemy import func, select, text
+
+    url, schema = postgres_config
+    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        storage_id = database.storage_id("math")
+        with database.transaction() as connection:
+            stores = database.settings_table.metadata.tables[f"{schema}.record_store"]
+            connection.execute(stores.update().where(stores.c.storage_id == storage_id).values(active_key=None))
+            blocker = connection.scalar(select(func.pg_backend_pid()))
+            opening = pool.submit(database.storage_id, "math")
+            deadline = monotonic() + 5
+            while not connection.scalar(
+                text("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"),
+                {"pid": blocker},
+            ):
+                connection.execute(select(func.pg_stat_clear_snapshot()))
+                assert monotonic() < deadline, "opening did not wait for the archive transaction"
+                sleep(0.01)
+        with pytest.raises(ScenarioDeletedError):
+            opening.result(timeout=5)
+        assert database.active_storage_id("math") is None
