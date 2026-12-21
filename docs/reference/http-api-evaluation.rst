@@ -72,9 +72,11 @@ Starts an evaluation.
        ACP project. Declare only ``services``, with 1 to 8 services. Each takes an image pinned by digest,
        an optional literal command array and an optional map of literal environment strings. Reserve
        ``main`` for Harbor. Services run read-only as UID 65534 on the trial's internal Docker network.
-       Agents should wait for their dependencies to become ready. Use a single-container task without
-       Compose and set ``[verifier].environment_mode = "separate"``. Preinstall Python 3.12 for ACP
-       or tmux and asciinema for Terminus in the task image. Packages cannot initialize runtimes.
+       Agents should wait for their dependencies to become ready. Use a task without Compose unless
+       the deployment opts into task services below. Set ``[verifier].environment_mode = "separate"``.
+       Preinstall Python 3.12 for ACP or tmux and asciinema for Terminus in the task image.
+       Packages cannot initialize runtimes. Task artifacts and verifier collection hooks cannot
+       refer to application services.
 
        The deployment selects package sources in ``REEF_HARBOR_PACKAGE_SOURCES`` on control and workers.
        This JSON object maps task environment names to ``catalog`` or ``workspace``. The default is
@@ -94,6 +96,14 @@ Starts an evaluation.
        For a workspace source, the configured source reader must implement ``open_harbor_package(uri, owner)``.
        Check the workspace, storage prefix and size limits before reading any bytes. Return a bounded
        source or reject the request. The built-in readers reject it.
+
+       An environment may opt into combined services with a class method
+       ``supports_harbor_task_services()`` that returns ``True``. It must run the checked overlay as
+       the entire agent-side project with the task image as ``main``. It must never merge the raw task file
+       a second time. The task's ``environment/docker-compose.yaml`` must meet the same restrictions as
+       package services. The names must be distinct across both sets, with at most eight in total.
+       The separate verifier gets no application overlay. Keep this option off until all workers
+       understand the combined project. A Compose-capable provider has no implicit grant.
 
        Harbor loads the same environment class for package checks and trials. An optional class method
        ``validate_harbor_package(*, compose: bool)`` can reject unsupported configurations with ``ValueError``.
@@ -207,7 +217,12 @@ Says whether the store supports ``start_id``.
 
 **Request:** no body.
 
-**Response:** 200 with ``{evaluation_start_id}``.
+**Response:** 200 with ``{evaluation_start_id}``. Add ``?harbor_packages=1`` to request a
+``harbor_packages`` object for the default task environment. Its ``source`` is ``disabled``,
+``catalog`` or ``workspace``. The booleans ``standalone``, ``services`` and ``task_services``
+give the deployment policy for an agent alone, application services and a task with services.
+A missing object means unknown. This read creates no sandbox and cannot check a worker's
+version or capacity. Each attempt checks its grant, actual files and verifier again.
 
 List evaluations
 ----------------

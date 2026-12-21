@@ -68,6 +68,7 @@ from reef.core.work.evaluation import (
 )
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import DEFERRED_ATTEMPTS, NewWork, WorkItem
+from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStartConflictError,
@@ -171,6 +172,13 @@ class ArtifactEvaluations:
         """Return whether the scenario store can reserve evaluation start IDs."""
         with self.dispatcher.locked_scenario(scenario) as current:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
+
+    def capabilities(self, scenario: str, *, harbor_packages: bool) -> dict[str, object]:
+        """The store's start support and, on request, the default sandbox's package policy."""
+        result: dict[str, object] = {"evaluation_start_id": self.supports_keyed_start(scenario)}
+        if harbor_packages:
+            result["harbor_packages"] = package_capabilities(self.admission.task_sandbox_provider)
+        return result
 
     def start(
         self,

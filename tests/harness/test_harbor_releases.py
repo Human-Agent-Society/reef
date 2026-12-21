@@ -288,3 +288,89 @@ def test_standalone_acp_requires_offline_execution() -> None:
     environment.set_network_policy.side_effect = ValueError("no network isolation")
     with pytest.raises(ValueError, match="no network isolation"):
         asyncio.run(ReleaseAgent.require_offline(environment))
+
+
+def test_only_an_opted_in_environment_gets_a_combined_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"catalog"}')
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "agent.json").write_text('{"name":"terminus-2"}')
+    (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
+    shutil.copytree(root, tmp_path / scope_of("owner") / directory_checksum(root)[7:])
+    agent = package_agent(DirectoryFiles(root), "owner", "docker")
+    (tmp_path / "task.toml").write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
+    project = tmp_path / "environment" / "docker-compose.yaml"
+    project.parent.mkdir()
+    original = json.dumps({"services": {"dictionary": {"image": IMAGE}}})
+    project.write_text(original)
+    with pytest.raises(ValueError, match="task services"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    monkeypatch.setattr(DockerEnvironment, "supports_harbor_task_services", staticmethod(lambda: True), raising=False)
+    _, combined = resolve_package(agent, "owner", "docker", tmp_path)
+    assert combined and set(combined["services"]) == {"index", "dictionary"}
+    assert combined["networks"] == {"default": {"internal": True}}
+    assert all(service["read_only"] for service in combined["services"].values())
+    assert project.read_text() == original
+    task = tmp_path / "task.toml"
+    config = task.read_text()
+    task.write_text(config + '\n[[verifier.collect]]\nservice = "index"\ncommand = "true"')
+    with pytest.raises(ValueError, match="collect evidence"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    project.unlink()
+    with pytest.raises(ValueError, match="collect evidence"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    task.write_text(config)
+    for names in (["index"], ["main"], [f"search-{i}" for i in range(8)]):
+        project.write_text(json.dumps({"services": {name: {"image": IMAGE} for name in names}}))
+        with pytest.raises(ValueError):
+            resolve_package(agent, "owner", "docker", tmp_path)
+    project.write_text(json.dumps({"services": {"dictionary": {"image": IMAGE, "build": "."}}}))
+    with pytest.raises(ValueError, match="image"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    project.write_text(f"services:\n  one: {{image: {IMAGE}}}\n  one: {{image: {IMAGE}}}")
+    with pytest.raises(ValueError, match="duplicate key"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    project.rename(project.with_name("compose.yml"))
+    with pytest.raises(ValueError, match=r"docker-compose\.yaml"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+
+
+def test_an_acp_package_needs_no_service_of_its_own_for_a_task_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+
+    from reef.execution.sandbox.task_environment import package_capabilities
+
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"catalog"}')
+    monkeypatch.setattr(DockerEnvironment, "supports_harbor_task_services", staticmethod(lambda: True), raising=False)
+    assert package_capabilities("docker")["task_services"] is True
+    (tmp_path / "runner").mkdir()
+    app = tmp_path / "app"
+    app.mkdir()
+    manifest = {
+        "schema_version": 1,
+        "id": "reader",
+        "version": "1",
+        "protocol": "acp",
+        "runtime": {"kind": "python-uv", "python": "3.12", "entrypoint": ["reader"]},
+    }
+    (app / "harbor-agent.json").write_text(json.dumps(manifest))
+    (app / "pyproject.toml").touch()
+    (app / "uv.lock").touch()
+    shutil.copytree(app, tmp_path / scope_of("owner") / directory_checksum(app)[7:])
+    package = package_agent(DirectoryFiles(app), "owner", "docker")
+    (tmp_path / "task.toml").write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
+    environment = tmp_path / "environment"
+    environment.mkdir()
+    (environment / "docker-compose.yaml").write_text(json.dumps({"services": {"dictionary": {"image": IMAGE}}}))
+    agent, project = resolve_package(package, "owner", "docker", tmp_path)
+    assert agent["import_path"] == RELEASE_AGENT
+    assert project and set(project["services"]) == {"dictionary"}
+    monkeypatch.setattr(DockerEnvironment, "supports_harbor_task_services", staticmethod(lambda: False))
+    with pytest.raises(ValueError, match="task services"):
+        resolve_package(package, "owner", "docker", tmp_path)

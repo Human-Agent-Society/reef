@@ -197,6 +197,16 @@ def release_root(scope: str, digest: str, *, isolated: bool = False) -> Path:
     return path
 
 
+class _ServiceLoader(yaml.SafeLoader):
+    """Reject ambiguous service definitions before PyYAML discards the first value of a repeated key."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        result = super().construct_mapping(node, deep=deep)
+        if len(result) != len(node.value):
+            raise ValueError("duplicate key in Harbor services")
+        return result
+
+
 def overlay(root: Path) -> dict[str, Any]:
     """Build a private network and bounded read-only services. Never forward a raw Compose document."""
     paths = [root / name for name in COMPOSE if (root / name).is_file()]
@@ -209,7 +219,7 @@ def overlay(root: Path) -> dict[str, Any]:
         content = paths[0].read_bytes()
         if any(isinstance(token, yaml.tokens.AliasToken) for token in yaml.scan(content)):
             raise ValueError("a Harbor Compose document cannot contain aliases")
-        document = yaml.safe_load(content)
+        document = yaml.load(content, Loader=_ServiceLoader)
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError("invalid Harbor Compose document") from exc
     if not isinstance(document, dict) or document.keys() != {"services"}:
@@ -247,6 +257,20 @@ def overlay(root: Path) -> dict[str, Any]:
             "pids_limit": 128,
         }
     return result
+
+
+def combined_overlay(environment: Path, application: dict[str, Any]) -> dict[str, Any]:
+    """One agent-only project. Both inputs must meet the same service policy. Leave the task files intact."""
+    if not (environment / "docker-compose.yaml").is_file():
+        raise ValueError("a task with a Harbor package must declare its services in docker-compose.yaml")
+    project = overlay(environment)
+    services = project["services"]
+    if services.keys() & application["services"].keys():
+        raise ValueError("a Harbor package cannot replace a task service")
+    if len(services) + len(application["services"]) > 8:
+        raise ValueError("a task and a Harbor package can have at most 8 services in total")
+    services.update(application["services"])
+    return project
 
 
 def check_layout(root: Path) -> dict[str, Any]:

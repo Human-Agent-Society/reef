@@ -202,8 +202,13 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
     """The start, the cancel, the retry and the resume of an evaluation, which control accepts."""
 
     async def capabilities(request: web.Request) -> web.Response:
-        supported = await asyncio.to_thread(evaluations.supports_keyed_start, request.match_info["scenario"])
-        return web.json_response({"evaluation_start_id": supported}, headers={"Cache-Control": "no-store"})
+        packages = request.query.get("harbor_packages", "0")
+        if packages not in ("0", "1"):
+            raise ValueError("harbor_packages must be 0 or 1")
+        result = await asyncio.to_thread(
+            evaluations.capabilities, request.match_info["scenario"], harbor_packages=packages == "1"
+        )
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def start(request: web.Request) -> web.Response:
         body = await read_object(request)
