@@ -72,7 +72,7 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
             assert result is not None
             scenario.commit(result)
         assert scenario.current_snapshot() != root
-        scenario.activate(scenario.repository.resolve(root).artifact_id)
+        scenario.activate(scenario.repository.materialize(root).artifact_id)
         assert scenario.current_snapshot() == root
         assert runtime.activated == []
 

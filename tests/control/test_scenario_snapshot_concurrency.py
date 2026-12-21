@@ -202,7 +202,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
 
     def write():
         writer_started.set()
-        return scenario.activate(scenario.repository.resolve(initial_ref).artifact_id)
+        return scenario.activate(scenario.repository.materialize(initial_ref).artifact_id)
 
     with ThreadPoolExecutor(max_workers=7) as executor:
         training = executor.submit(scenario.next_commit)
@@ -281,7 +281,7 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
         writer = (
             executor.submit(scenario.commit, result)
             if operation == "commit"
-            else executor.submit(scenario.activate, scenario.repository.resolve(initial_ref).artifact_id)
+            else executor.submit(scenario.activate, scenario.repository.materialize(initial_ref).artifact_id)
         )
         try:
             assert publication_started.wait(2), "publication did not start"
@@ -309,7 +309,9 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
     assert active["operation"] == ("training" if operation == "commit" else "creation")
     assert (active.get("metrics") or {}).get("score") == (3.0 if operation == "commit" else None)
     assert selection == scenario.artifact_selection(current_ref)
-    assert _model_text(scenario.repository.resolve(current_ref)) == ("step 3" if operation == "commit" else "initial")
+    assert _model_text(scenario.repository.materialize(current_ref)) == (
+        "step 3" if operation == "commit" else "initial"
+    )
     assert next(row for row in catalog if row["snapshot"] == previous_ref)["metrics"]["score"] == 2.0
     assert version.ref == previous_ref
 
@@ -385,8 +387,8 @@ def test_pointer_conflict_preserves_the_commit_and_activation_leaves_the_backend
     assert backend.current() == unrelated
     # An activation writes to the commit history only: the conflicted backend head stays as it is.
     assert (
-        scenario.activate(scenario.repository.resolve(initial).artifact_id).artifact_id
-        == scenario.repository.resolve(initial).artifact_id
+        scenario.activate(scenario.repository.materialize(initial).artifact_id).artifact_id
+        == scenario.repository.materialize(initial).artifact_id
     )
     assert scenario.current_snapshot() == initial
     assert scenario.commit_number == 3
@@ -407,8 +409,8 @@ def test_activation_does_no_storage_io(local_scenario, monkeypatch):
     with monkeypatch.context() as patch:
         for method in ("commit_snapshot", "publish", "register"):
             patch.setattr(backend, method, unavailable)
-        activated = scenario.activate(scenario.repository.resolve(initial).artifact_id)
-    assert activated.artifact_id == scenario.repository.resolve(initial).artifact_id
+        activated = scenario.activate(scenario.repository.materialize(initial).artifact_id)
+    assert activated.artifact_id == scenario.repository.materialize(initial).artifact_id
     assert scenario.commit_number == 3
     assert scenario.store.history()[-1].operation == "activate"
     assert scenario.current_snapshot() == initial

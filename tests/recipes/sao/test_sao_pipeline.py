@@ -388,7 +388,7 @@ def test_sao_train_step_swaps_the_served_artifact(tmp_path) -> None:
         assert head.revision != pre_head.revision
         # The runtime loaded the checkpoint once, and the scenario serves its artifact.
         assert inference.activated == [pre_head.revision, "w1"]
-        assert pre_served != scenario.serving_artifact_id() == scenario.repository.resolve(head).artifact_id
+        assert pre_served != scenario.serving_artifact_id() == scenario.repository.materialize(head).artifact_id
     finally:
         dispatcher.close()
 

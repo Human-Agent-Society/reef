@@ -231,7 +231,7 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
 
         assert scenario.commit_number == 2 and len(chat.prompts) == 1
         assert scenario.current_snapshot() == committed.snapshot
-        assert scenario.repository.resolve(committed.snapshot).local_path.is_dir()
+        assert scenario.repository.materialize(committed.snapshot).local_path.is_dir()
         assert len(scenario.store.history()) == 2
     finally:
         dispatcher.close()
