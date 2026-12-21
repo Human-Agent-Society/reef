@@ -62,8 +62,18 @@ from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
+from reef.core.work.inference import (
+    SERVE_KIND_CONTRACT,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    ServePayload,
+    ServeRequest,
+    ServeResult,
+)
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
 from reef.core.work.training import JOBS_QUEUE
@@ -410,23 +420,21 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 
 
 class Changes(StoreChanges):
+    """Record scenario names in notification order for one watcher.
+
+    Both lists start empty. ``records_added`` appends the loaded scenario's name to ``records``.
+    ``wake_training`` appends the name of each requested wake to ``woken``.
+    """
+
     def __init__(self) -> None:
         self.records: list[str] = []
-        self.samples: list[str] = []
-        self.jobs: list[str] = []
-        self.training_requests: list[str] = []
+        self.woken: list[str] = []
 
     def records_added(self, current) -> None:
         self.records.append(current.name)
 
-    def samples_added(self, scenario: str) -> None:
-        self.samples.append(scenario)
-
-    def job_changed(self, scenario: str) -> None:
-        self.jobs.append(scenario)
-
-    def requests_added(self, scenario: str) -> None:
-        self.training_requests.append(scenario)
+    def wake_training(self, scenario: str) -> None:
+        self.woken.append(scenario)
 
 
 @pytest.mark.unit
@@ -441,32 +449,44 @@ def test_control_learns_of_records_samples_and_jobs_that_other_processes_add(ini
 
     watcher.run_round()
     first_records = [] if initial_sequence == 0 else ["math"]
-    assert changes.records == first_records and changes.samples == []
+    assert changes.records == first_records and changes.woken == []
     sequence["math"] = 5
     request_selection(queue, "math", "weights", trigger="records")
     item = queue.take(SAMPLES_QUEUE, "samples-1", [RECORD_SELECTION_KIND])
     queue.finish(SAMPLES_QUEUE, item.id, "samples-1", {"changed": True, "background": False})
     watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
+    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
     watcher.run_round()
-    assert changes.records == [*first_records, "math"] and changes.samples == ["math"]
+    assert changes.records == [*first_records, "math"] and changes.woken == ["math"]
+    changes.woken.clear()
     # A training request that another process queued wakes control once.
     TrainingRequestQueue(queue).of("math").file(TrainingRequest("train", "", "", id="one"))
     watcher.run_round()
     watcher.run_round()
-    assert changes.training_requests == ["math"]
+    assert changes.woken == ["math"]
+    changes.woken.clear()
 
     # A job that a worker takes changes nothing to commit; its checkpoint and its end each wake control.
     queue.append(NewWork(JOBS_QUEUE, "job-1", "math", "job:stub"))
     job = queue.take(JOBS_QUEUE, "training-1", ["job:stub"])
     watcher.run_round()
-    assert changes.jobs == []
+    assert changes.woken == []
     queue.append_progress(JOBS_QUEUE, job.id, "training-1", {"step": 0}, number=0)
     watcher.run_round()
-    assert changes.jobs == ["math"]
+    assert changes.woken == ["math"]
     queue.finish(JOBS_QUEUE, job.id, "training-1", {"state": "finished", "metrics": {}})
     watcher.run_round()
-    assert changes.jobs == ["math", "math"]
+    assert changes.woken == ["math", "math"]
+    changes.woken.clear()
+
+    # Only a serving request that published routes wakes training.
+    payload = ServePayload(ServeRequest("a", ArtifactSelection({"weights": "a"}), (), {}, {}))
+    for name, routes in (("superseded", {}), ("published", {"active": ServedArtifact("a", "http://engine", "m")})):
+        queue.append(SERVE_KIND_CONTRACT.new_work(SERVING_QUEUE, name, "math", SERVING_KIND, payload))
+        serving = queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+        queue.finish(SERVING_QUEUE, serving.id, "inference", ServeResult(routes).to_json())
+        watcher.run_round()
+        assert changes.woken == (["math"] if routes else [])
 
 
 @pytest.mark.unit

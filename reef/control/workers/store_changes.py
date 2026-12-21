@@ -27,7 +27,9 @@ from reef.storage.coordination.work_queue import WorkQueue
 class StoreChanges(ABC):
     """What control does when the shared store changes.
 
-    Purpose: the dispatcher implements it; ``StoreChangesWatcher`` calls it.
+    The dispatcher implements these two operations for one control instance. The watcher
+    reports records on a loaded scenario for selection. Changes to samples, training requests,
+    jobs and serving routes wake training by name only if the scenario is still loaded.
     """
 
     @abstractmethod
@@ -35,16 +37,8 @@ class StoreChanges(ABC):
         """``current``'s record store holds records that this process did not accept."""
 
     @abstractmethod
-    def samples_added(self, scenario: str) -> None:
-        """A record selection of ``scenario`` finished and stored samples."""
-
-    @abstractmethod
-    def job_changed(self, scenario: str) -> None:
-        """A training job changed, or inference finished startup for ``scenario``."""
-
-    @abstractmethod
-    def requests_added(self, scenario: str) -> None:
-        """A process queued a training request of ``scenario``."""
+    def wake_training(self, scenario: str) -> None:
+        """Wake the local workers of a loaded scenario to handle new input, job progress or published routes."""
 
 
 class StoreChangesWatcher(IntervalWorker):
@@ -78,7 +72,7 @@ class StoreChangesWatcher(IntervalWorker):
 
     def run_round(self) -> None:
         """One round: report the scenarios with new records, then those with new samples, then those whose jobs
-        saved a checkpoint or ended, then those with new training requests.
+        saved a checkpoint or ended, then those with new training requests or published routes.
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
@@ -105,15 +99,15 @@ class StoreChangesWatcher(IntervalWorker):
                 }
             )
             for scenario in finished:
-                self.changes.samples_added(scenario)
+                self.changes.wake_training(scenario)
             self.queue_sequence = changed[-1].changed_sequence
         while changed := self.queue.read_changes(JOBS_QUEUE, self.jobs_sequence):
             for scenario in sorted({item.scenario for item in changed if item.final or item.progress}):
-                self.changes.job_changed(scenario)
+                self.changes.wake_training(scenario)
             self.jobs_sequence = changed[-1].changed_sequence
         while changed := self.queue.read_changes(TRAINING_REQUESTS_QUEUE, self.request_sequence):
             for scenario in sorted({item.scenario for item in changed if item.state == "queued"}):
-                self.changes.requests_added(scenario)
+                self.changes.wake_training(scenario)
             self.request_sequence = changed[-1].changed_sequence
         while changed := self.queue.read_changes(SERVING_QUEUE, self.serving_sequence):
             # A finished serve item that published routes changed what the scenario serves.
@@ -127,7 +121,7 @@ class StoreChangesWatcher(IntervalWorker):
                     and served.routes
                 }
             ):
-                self.changes.job_changed(scenario)
+                self.changes.wake_training(scenario)
             self.serving_sequence = changed[-1].changed_sequence
 
 

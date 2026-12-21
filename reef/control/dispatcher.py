@@ -511,21 +511,11 @@ class Dispatcher(
         """Another process appended records to ``current``: ask for their samples."""
         self.request_samples(current, "records")
 
-    def samples_added(self, scenario: str) -> None:
-        """A record selection stored samples of ``scenario``: its local workers build the next job from them."""
+    def wake_training(self, scenario: str) -> None:
+        """Wake local training workers for a store change without loading an idle scenario."""
         current = self.registry.get_loaded(scenario)
         if current is not None:
             self.local_workers.wake(current)
-
-    def job_changed(self, scenario: str) -> None:
-        """A training job of ``scenario`` saved a checkpoint or ended: its local workers commit it now."""
-        current = self.registry.get_loaded(scenario)
-        if current is not None:
-            self.local_workers.wake(current)
-
-    def requests_added(self, scenario: str) -> None:
-        """Another process queued a training request of ``scenario``: its local workers run it."""
-        self.samples_added(scenario)
 
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of
