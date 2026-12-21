@@ -6,7 +6,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from reef.protocol.training.job_data import JobData
+from reef.samples.generated_tasks.training import task_sample_prefix
 from reef.storage.scenario.commits import CommitRecord
+from reef.storage.scenario.samples import consumed_sample_id
 from reef.train.types import PreparedCommit, TrainingCommit
 
 
@@ -92,7 +94,9 @@ class CommittedJob:
 
     Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
     automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
-    published, or None while the job published none.
+    published, or None while the job published none. ``generated_tasks`` contains the non-empty task names
+    of the generated samples the submission consumed, without their pool use indices. It is empty for
+    other samples or when no submission is available.
 
     Purpose: ``committed_jobs`` reads them from a trainer's commit records, and the trainer gives the recipe the
     values of a job with the job's end (``JobEnded``).
@@ -100,6 +104,16 @@ class CommittedJob:
 
     request_id: str | None = None
     artifact_id: str | None = None
+    generated_tasks: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        for value in (self.request_id, self.artifact_id):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError("job request and artifact IDs must be non-empty strings or None")
+        if not isinstance(self.generated_tasks, frozenset) or any(
+            not isinstance(name, str) or not name for name in self.generated_tasks
+        ):
+            raise ValueError("generated tasks must be a frozenset of non-empty names")
 
 
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
@@ -118,9 +132,16 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         artifact_id = None
         if artifact_ids:
             artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+        tasks = known.generated_tasks
+        if record.consumed_ids and not tasks:
+            prefix = consumed_sample_id(task_sample_prefix(record.scenario, record.component or ""))
+            tasks = frozenset(
+                item.removeprefix(prefix).partition("@")[0] for item in record.consumed_ids if item.startswith(prefix)
+            )
         jobs[job_id] = CommittedJob(
             request_id if isinstance(request_id, str) and request_id else known.request_id,
             artifact_id or known.artifact_id,
+            tasks,
         )
     return jobs
 

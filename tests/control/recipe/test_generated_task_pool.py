@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -22,7 +23,10 @@ from tests.control.recipe.support import (
 )
 
 from reef.control.recipe.interface import SaveTaskResults, WriteTaskDocuments
+from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.trainer import Trainer
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.plugins import PluginConfigError
 from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generator import RolledOutTask
@@ -228,6 +232,33 @@ def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> No
     stages.job_ended(finished_job("valid", {TASK_A: (1.0,), TASK_B: (0.0,)}))
     assert rollout_results(task_store(stages))[TASK_A].rollout_rewards == (1.0,)
     stages.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capacity: int) -> None:
+    session, _ = scenario_session(tmp_path)
+    reads = FailingTaskReads(session.tasks)
+    reads.failing[0] = False
+    stages = pool_pipeline(
+        tmp_path, ScriptedGenerator([generated(0, 0, 1)]), job_samples=1, pool_capacity=capacity, task_reads=reads
+    )
+    assert submit(stages) == [TASK_A]
+    assert submit(stages) == [TASK_B]
+    trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
+    first, second = session.history()
+    jobs = committed_jobs([replace(first, training_job_id="a"), replace(second, training_job_id="b")])
+    trainer.data.read_commits([], jobs)
+    failed = JobOutcome("a", "tinker", "failed", error="sampler stopped")
+    reads.failing[0] = True
+    trainer.data.read_job_end(JobLoopState("base", (), 1, failed))
+    reads.failing[0] = False
+    stages.advance()
+    assert set(rollout_results(task_store(stages))) == {TASK_A}
+    trainer.data.read_job_end(JobLoopState("base", (), 2, finished_job("b", {TASK_B: (1.0,)})))
+    assert rollout_results(task_store(stages))[TASK_B].rollout_rewards == (1.0,)
+    stages.close()
+    session.close()
 
 
 @pytest.mark.unit

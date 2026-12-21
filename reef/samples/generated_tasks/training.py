@@ -164,6 +164,11 @@ def sample_name(task: TaskSample) -> str:
     return name if use_index == 0 else f"{name}@{use_index}"
 
 
+def task_sample_prefix(scenario: str, trainer: str) -> str:
+    """The prefix of generated sample IDs in a trainer's listing and submission records."""
+    return stage_item_id(scenario, f"{trainer}:{TASK_STORE_NAME}/" if trainer else f"{TASK_STORE_NAME}/")
+
+
 def task_items(listing: SampleListing, scenario: str, trainer: str) -> dict[str, tuple[TaskItem, ...]]:
     """The generated tasks that the scenario's items hold for ``trainer``, by task name: the samples of each task that
     its stage made, in use order, read from ``listing`` without content. Without a training pool, each task has
@@ -173,7 +178,7 @@ def task_items(listing: SampleListing, scenario: str, trainer: str) -> dict[str,
     trainer of a scenario with several, as item ``stage_item_id(scenario, ...)``; the listing gives the task and the
     use back from that ID.
     """
-    head = stage_item_id(scenario, f"{trainer}:{TASK_STORE_NAME}/" if trainer else f"{TASK_STORE_NAME}/")
+    head = task_sample_prefix(scenario, trainer)
     found: dict[str, list[TaskItem]] = {}
     after_sequence = 0
     while page := listing.listing(after_sequence=after_sequence, limit=1000, kind="task"):
@@ -398,5 +403,6 @@ __all__ = [
     "sample_name",
     "task_item",
     "task_items",
+    "task_sample_prefix",
     "train_task_names",
 ]

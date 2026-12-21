@@ -6,6 +6,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from threading import Lock
 from typing import Any
 
@@ -209,7 +210,12 @@ class TrainerData:
             self.trainer._pipeline.decisions.retry_task_writes()
             self.trainer.job_ends_read = state.finished_jobs
             job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
-            self.trainer._pipeline.job_ended(state.last_job, job.request_id, job.artifact_id)
+            outcome = state.last_job
+            # A job can fail before the sampler reports rewards. Its submission still identifies its tasks.
+            if job.generated_tasks and not outcome.metrics.get("rollout_rewards"):
+                rewards: dict[str, list[float]] = {name: [] for name in sorted(job.generated_tasks)}
+                outcome = replace(outcome, metrics={**outcome.metrics, "rollout_rewards": rewards})
+            self.trainer._pipeline.job_ended(outcome, job.request_id, job.artifact_id)
 
     def read_new_records(self) -> None:
         """Move the record cursor of a trainer that trains nothing past the new records, which its pipeline ends. The
