@@ -16,13 +16,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs_workspace import (
-    FETCH_BATCH_COMMITS,
-    LFS_ATTRIBUTES,
-    GitWorkspace,
-    LocalLFSObjects,
-    write_fresh,
-)
+from reef.artifact.git_lfs_workspace import FETCH_BATCH_COMMITS, LFS_ATTRIBUTES, GitWorkspace, LocalLFSObjects
 from reef.core.snapshot import SnapshotRef
 
 #: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
@@ -92,54 +86,24 @@ def materialized_metadata(checkout: Path) -> Mapping[str, object]:
         raise ArtifactMaterializationError(f"invalid artifact metadata in {checkout}") from exc
 
 
-class ArtifactManifest:
-    """Read and write the reef-artifact.json manifest inside a git work tree."""
+def read_manifest(workspace: GitWorkspace, commit: str) -> Mapping[str, object]:
+    """Read the manifest from a commit already present in the workspace."""
+    raw = workspace.client.git("show", f"{commit}:{MANIFEST_FILE}")
+    try:
+        manifest = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ArtifactSourceError(f"invalid artifact manifest at {commit}") from exc
+    if not isinstance(manifest, Mapping):
+        raise ArtifactSourceError(f"invalid artifact manifest at {commit}")
+    return manifest
 
-    def __init__(self, workspace: GitWorkspace) -> None:
-        self._workspace = workspace
 
-    text = staticmethod(manifest_text)
-
-    def write(
-        self,
-        *,
-        parent_revision: str | None,
-        source: Mapping[str, object],
-        metadata: Mapping[str, object],
-    ) -> None:
-        write_fresh(
-            self._workspace.clone_dir / MANIFEST_FILE,
-            self.text(parent_revision=parent_revision, source=source, metadata=metadata),
-        )
-
-    def read(self, version: str, *, local: bool = False) -> Mapping[str, object]:
-        raw = (
-            self._workspace.client.git("show", f"{version}:{MANIFEST_FILE}")
-            if local
-            else self._workspace.show_file(version, MANIFEST_FILE)
-        )
-        try:
-            manifest = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}") from exc
-        if not isinstance(manifest, Mapping):
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}")
-        return manifest
-
-    def snapshot(self, version: str, *, local: bool = False) -> SnapshotRef:
-        manifest = self.read(version, local=local)
-        try:
-            parent_revision = manifest_parent(manifest)
-            return SnapshotRef(
-                revision=(
-                    self._workspace.client.git("rev-parse", version)
-                    if local
-                    else self._workspace.fetch_version(version)
-                ),
-                parent_revision=parent_revision,
-            )
-        except (KeyError, TypeError) as exc:
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}") from exc
+def manifest_snapshot(commit: str, manifest: Mapping[str, object]) -> SnapshotRef:
+    """Pair the commit ID with the parent recorded in its manifest."""
+    try:
+        return SnapshotRef(revision=commit, parent_revision=manifest_parent(manifest))
+    except TypeError as exc:
+        raise ArtifactSourceError(f"invalid artifact manifest at {commit}") from exc
 
 
 class GitLFSContents(StoredContents):

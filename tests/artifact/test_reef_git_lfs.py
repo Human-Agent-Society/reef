@@ -351,6 +351,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     first.publish(candidate, expected_parent=root)
     second = GitLFSRepositoryBackend("scenario", remote, work_dir=work / ".", cache_dir=tmp_path / "cache")
     fetched, release, attempted, second_fetch = Event(), Event(), Event(), Event()
+    snapshot_fetches = []
     fetch_version = first._workspace.fetch_version
     git = second._workspace.client.git
 
@@ -362,6 +363,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
 
     def observe_other_fetch(*args: str) -> str:
         if args[0] == "fetch":
+            snapshot_fetches.append(args)
             second_fetch.set()
         return git(*args)
 
@@ -382,6 +384,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
             release.set()
         assert metadata.result(timeout=5) == {"generation": "new"}
         assert resolved.result(timeout=5) == root
+        assert len(snapshot_fetches) == 1
 
 
 @pytest.mark.integration
