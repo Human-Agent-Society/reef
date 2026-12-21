@@ -41,23 +41,15 @@ class RoutingReadinessTimeoutError(RoutingDeploymentError):
     """
 
 
-class PolicyCloseGate(ABC):
-    """Boundary that closes admission for a policy update until admitted routes are bound.
-
-    Purpose: lets ``DeploymentPolicy`` close routing admission through the lifecycle
-    collaborator without a circular module import.
-    """
-
-    @abstractmethod
-    def close_for_policy(self) -> int | None:
-        """Return the policy close revision when admitted routes are bound, or None to abort."""
-
-
 class DeploymentPolicyHost(ABC):
     """Host attributes and hooks that ``DeploymentPolicy`` reads and updates.
 
-    Purpose: decouples in-place policy updates, verification, and rollback from
-    ``RoutingDeploymentController`` without a mixin or ``TYPE_CHECKING`` import cycle.
+    The controller supplies the routing and service settings, working directory, policy store
+    and management client for one deployment. The client is absent before preparation.
+    ``snapshot_version`` starts empty and tracks the selected snapshot. ``policy_count`` counts
+    staged policy directories from zero. ``ready_deadline`` is a monotonic deadline in seconds,
+    initially zero. Stop and reload requests are flags. The controller that closes admission
+    also checks readiness before reopening it at the returned revision.
     """
 
     policy: RoutingDeploymentSettings
@@ -70,6 +62,10 @@ class DeploymentPolicyHost(ABC):
     policy_store: PolicyStateStore
     management: RouterManagementClient | None
     policy_count: int
+
+    @abstractmethod
+    def close_for_policy(self) -> int | None:
+        """Return the policy close revision when admitted routes are bound, or None to abort."""
 
     @abstractmethod
     def event(self, state: str, **details: str | int | float | bool) -> None:
@@ -101,13 +97,13 @@ class DeploymentPolicyHost(ABC):
 class DeploymentPolicy:
     """Policy verification, staged rendering, atomic replacement, and rollback.
 
-    Purpose: applies routing policy updates in place and restores the committed policy
-    when an update fails or times out.
+    The controller supplies one host for the lifetime of the deployment. It closes
+    admission and reports the revision that the update must use to reopen routing.
+    If an update fails or times out, the policy handler restores the committed policy.
     """
 
-    def __init__(self, host: DeploymentPolicyHost, close_gate: PolicyCloseGate) -> None:
+    def __init__(self, host: DeploymentPolicyHost) -> None:
         self._host = host
-        self._close_gate = close_gate
 
     def check_router_policy(self, deadline: float | None = None) -> str:
         """Confirm the router runs the committed policy, and return its verified runtime hash.
@@ -229,7 +225,7 @@ class DeploymentPolicy:
             # Stop came during the check: nothing has closed or changed, and shutdown drains as usual.
             return
         self._host.event("policy_updating", snapshot_version=candidate.version)
-        policy_close_revision = self._close_gate.close_for_policy()
+        policy_close_revision = self._host.close_for_policy()
         if policy_close_revision is None or self._host.stop_requested:
             return
         pending = PendingPolicy(
