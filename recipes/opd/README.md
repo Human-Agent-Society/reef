@@ -20,8 +20,9 @@ at `dfe4d77e8e8c`; Reef runs it on Slime.
 
 ## Run the recipe directory
 
-The deployment needs a teacher (`teacher` section), Docker on the host of Reef for the rounds, and the two keys that
-run recipe directories:
+The deployment needs a teacher: a teacher engine (the `teacher` section), or a teacher checkpoint (the algorithm
+option `teacher-checkpoint` in `job_parameters.algorithm_options` of the run's config). It also needs Docker on the
+host of Reef for the rounds, and the two keys that run recipe directories:
 
 ```yaml
 reef:
@@ -103,7 +104,8 @@ To learn from demonstrations, use [SDFT](../sdft/README.md).
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
 - `job_samples`: the reports of one job (256). Set Slime's `global-batch-size` to the same number, so that one job is
-  one optimizer step.
+  one optimizer step. A job of more than 1000 reports registers several sets, as `register_set` takes at most 1000
+  records.
 - `max_teacher_tokens`: the longest student sequence that trains (0, no limit).
 - `job_parameters`: the parameters of each job. `options` holds Slime's training hyperparameters, and
   `algorithm_options` the options of the `opd` algorithm, as below. Without `algorithm_options`, the algorithm's

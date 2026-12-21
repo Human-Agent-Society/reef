@@ -75,7 +75,7 @@ def registered(tmp_path: Path, records, config) -> dict:
             reports = [record.agent_record_id for record in records if record.request_type.value == "report"]
             # What src/run.py sends.
             body = {
-                "key": "round-0-reports",
+                "key": "round-0-reports-0",
                 "records": reports,
                 "samples": {
                     "class": "reef.plugins.samples:StudentSequenceSamples",

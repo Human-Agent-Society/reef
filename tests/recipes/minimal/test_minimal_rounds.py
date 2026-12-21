@@ -10,20 +10,17 @@ such setup. The recipe image installs ``reef-client`` from the submodule, so the
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
-import socket
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 import pytest
-from aiohttp import web
 from tests.support.records import inference, report
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.served_app import Served
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
@@ -56,34 +53,6 @@ class SavingComponent(UploadComponent):
     def train(self, job: TrainingJob):
         super().train(job)
         return StubTrainingComponent.train(self, job)
-
-
-class Served:
-    """Reef's app on all interfaces of this host, in a thread of its own, so that a container reaches it."""
-
-    def __init__(self, app: web.Application) -> None:
-        with socket.socket() as probe:
-            probe.bind(("0.0.0.0", 0))
-            self.port = probe.getsockname()[1]
-        self.loop = asyncio.new_event_loop()
-        self.runner = web.AppRunner(app)
-        started = threading.Event()
-
-        def serve() -> None:
-            asyncio.set_event_loop(self.loop)
-            self.loop.run_until_complete(self.runner.setup())
-            self.loop.run_until_complete(web.TCPSite(self.runner, "0.0.0.0", self.port).start())
-            started.set()
-            self.loop.run_forever()
-
-        self.thread = threading.Thread(target=serve, daemon=True)
-        self.thread.start()
-        assert started.wait(30)
-
-    def close(self) -> None:
-        asyncio.run_coroutine_threadsafe(self.runner.cleanup(), self.loop).result(30)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(30)
 
 
 def recipe_with_local_client(tmp_path: Path) -> Path:
