@@ -116,15 +116,22 @@ Starts an evaluation.
        Modal service projects require a VM with an isolated network and cannot request GPUs.
        Keep application services and host secrets out of grading.
 
-       Before checking for duplicate keys in package Compose files, pause new package evaluations,
-       retries and resumes. Keep them paused until control and all workers have upgraded. This applies
-       to catalog and workspace packages even when combined services are disabled. Check queued and
-       running evaluations, including pending retries. Let affected attempts finish on old workers
-       or cancel them before upgrading. New workers reject duplicate keys.
+       Before upgrading or rolling back, pause new package evaluations, retries and resumes. Keep
+       them paused until control and every worker run the target version. Let in-flight start requests
+       settle. Check both catalog and workspace evaluations. Control can queue waiting rollouts as
+       running ones end. Let each affected evaluation finish on the current version or cancel the
+       entire evaluation. Confirm that it has ended and no waiting, queued, running or retrying
+       rollouts remain before changing any worker.
 
-       Retry and resume keep the original digest. Leave affected evaluations stopped after the upgrade.
-       To use a corrected package, upload it or approve its new catalog digest and start a new evaluation.
-       Completed scores remain in the original evaluation.
+       * **Upgrade.** Check for duplicate keys in package Compose files and task collection from
+         application services. New workers reject both, even with combined services disabled.
+         Retry and resume keep the original digest. Leave incompatible evaluations stopped.
+         Correct the task or package, upload or approve any new release and start a new evaluation.
+         Completed scores remain in the original evaluation.
+       * **Rollback.** Follow the same procedure for every evaluation that combines task services
+         with a package. After they end, disable combined services before replacing any worker.
+         Older workers reject these trials. Keep their starts, retries and resumes paused until
+         the deployment supports combined services again.
 
        To upgrade a workspace deployment, update its environment to accept Harbor's overlay files in place
        of the former application keyword. Configure the source map on every process. Roll out the workers
