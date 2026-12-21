@@ -1236,3 +1236,25 @@ def test_the_agent_copies_the_skills_of_the_task_into_its_skills_directory_befor
     copied = next(index for index, event in enumerate(events) if copy in event)
     assert copied < events.index(f"upload {CONTAINER_ROOT}")
     assert not any("cp -R" in event for event in run_events(tmp_path / "without"))
+
+
+def test_merge_mcp_servers_keeps_task_order_and_refuses_shadowing() -> None:
+    from reef.plugins.harness import merge_mcp_servers
+
+    task = [{"name": "catalog", "transport": "stdio", "command": "catalog"}]
+    extra = {"name": "notes", "transport": "http", "url": "https://example.org/mcp"}
+    merged = merge_mcp_servers(task, [[extra], [{"name": "agenda", "url": "https://example.org/sse"}]])
+    assert [row["name"] for row in merged] == ["catalog", "notes", "agenda"]
+    assert [row["transport"] for row in merged] == ["stdio", "streamable-http", "sse"]
+    assert len(task) == 1 and extra["transport"] == "http"
+    for bundles in (
+        [task],
+        [[extra], [extra]],
+        [[]],
+        [[{"name": "bad", "transport": "stdio"}]],
+        [[{**extra, "name": " "}]],
+        [[{**extra, "headers": {"X-Client": "example"}}]],
+        [[{**extra, "unknown": True}]],
+    ):
+        with pytest.raises(ValueError):
+            merge_mcp_servers(task, bundles)
