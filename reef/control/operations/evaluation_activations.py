@@ -25,7 +25,8 @@ class EvaluationActivations:
 
     Values:
     - The ScenarioAccess in access locks and lists scenarios. The ScenarioServing in serving activates
-      the selected artifact. EvaluationResults supplies both from one dispatcher.
+      the selected artifact. EvaluationResults supplies both from one dispatcher. Construction requires
+      ``access.registry is serving.registry`` so the lock covers the scenario that serving changes.
     - ``due_settles_lock``: ``threading.Lock`` shared with ``EvaluationResults``; guards all five mutable fields below.
     - ``due_activations``: dict (may be empty) mapping ``(scenario, component, artifact_id)`` to
       ``(request, tries, due_at, order, commit_number)`` where ``request.component == component``,
@@ -60,6 +61,8 @@ class EvaluationActivations:
     """
 
     def __init__(self, access: ScenarioAccess, serving: ScenarioServing, lock: threading.Lock) -> None:
+        if access.registry is not serving.registry:
+            raise ValueError("activation and serving must use the same scenario registry")
         self.access = access
         self.serving = serving
         self.due_settles_lock = lock

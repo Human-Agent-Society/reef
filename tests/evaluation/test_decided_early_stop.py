@@ -170,14 +170,15 @@ class FakeEvalStore:
 
 def evaluation_control(queue: Any, scenario: SimpleNamespace) -> SimpleNamespace:
     """Use one stored evaluation and a real work queue for settlement and retries."""
+    registry = {scenario.name: scenario}
     return SimpleNamespace(
         queue=queue,
         work_retention_seconds=3600,
-        access=SimpleNamespace(locked=lambda name: nullcontext(scenario)),
+        access=SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name])),
         live=SimpleNamespace(training_facts=None),
         settings=None,
         candidates=None,
-        serving=None,
+        serving=SimpleNamespace(registry=registry),
         data_store=None,
     )
 
@@ -210,6 +211,7 @@ def make_harness_eval(
     eval_store = FakeEvalStore(stored=stored)
     coordination = memory_coordination()
     scenario = SimpleNamespace(
+        name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
         store=SimpleNamespace(evaluations=eval_store),
     )
@@ -333,6 +335,7 @@ def test_resume_bypasses_decided_stop() -> None:
     assert eval_store.stored.stop_reason == "decided_stop"
 
     scenario = SimpleNamespace(
+        name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=0.75),
         store=SimpleNamespace(evaluations=eval_store),
     )

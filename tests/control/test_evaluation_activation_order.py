@@ -141,7 +141,7 @@ class ActivationScenario:
     The tests give EvaluationActivations and EvaluationResults one FakeScenario (scenario).
     The access namespace exposes locked and registry.list. For the scenario's name, access.locked
     yields that same instance. The registry lists only {"scenario": scenario.name}.
-    The serving namespace binds activate to record_activation on this double.
+    The serving namespace shares access.registry and binds activate to record_activation on this double.
 
     The activated list records every (scenario name, artifact ID, optional component) in call order.
     The pending_on set holds artifact IDs whose next activation removes the ID and raises
@@ -153,7 +153,7 @@ class ActivationScenario:
         self.access = SimpleNamespace(locked=self.locked, registry=SimpleNamespace(list=self.list))
         self.activated: list[tuple[str, str, str | None]] = []
         self.pending_on: set[str] = set()
-        self.serving = SimpleNamespace(activate=self.record_activation)
+        self.serving = SimpleNamespace(registry=self.access.registry, activate=self.record_activation)
 
     def results(self) -> EvaluationResults:
         """Settle evaluations with the same scenario and serving operations used for activation."""
