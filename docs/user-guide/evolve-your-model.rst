@@ -133,15 +133,15 @@ settings. ``train`` starts a job of the ``sdft`` objective on the set, with the 
        # No job: fewer than job_samples reports came, or Reef made no sample of them, such as of reports whose
        # teacher_context is no text (made.skipped).
        reef.state.update(training=None, through=plan["through"])
-       # Each run of the client is a model call and a report.
-       reef.resume_when(new_records=2 * job_samples)
+       # The next round opens once job_samples reports came after the cursor: the reports of this round count.
+       reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
    else:
        reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
        reef.state.update(training=f"round-{number}-job", through=plan["through"])
        reef.resume_when(done=f"round-{number}-job")
 
-The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when the
-records of ``job_samples`` more client runs came. A round that fails runs again, and repeats the same calls with the
+The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when
+``job_samples`` reports came after the last report that the round used, the ones that it read included. A round that fails runs again, and repeats the same calls with the
 same keys, as in ``minimal``.
 
 The report: the demonstration

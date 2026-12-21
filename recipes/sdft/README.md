@@ -72,8 +72,8 @@ Each round of `recipe/src/run.py` does two things:
    the model's own answer, and a teacher request that is the student's request with the demonstration block. Then
    it trains the built-in `sdft` algorithm on the set.
 
-The next round opens when the job ends. Without a job, it opens when `job_samples` more client runs (a model call
-and a report each) came. A round that fails runs again, and repeats the same calls with the same keys.
+The next round opens when the job ends. Without a job, it opens when `job_samples` reports came after the last
+report that it used, the ones that it read included. A round that fails runs again, and repeats the same calls with the same keys.
 
 The served model that reads the demonstration in its prompt is the teacher. The same model without it is the
 student. The `sdft` loss is the forward KL over the whole vocabulary along the student's response. Scores do not

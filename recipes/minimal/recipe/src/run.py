@@ -39,6 +39,10 @@ def make_plan() -> dict:
     if len(passed) >= job_samples:
         plan["train"] = passed
         plan["through"] = reports[-1]["sequence"]
+    else:
+        # The fewest reports after the cursor that can hold job_samples runs that passed: the ones read, and one
+        # more for each run that is missing.
+        plan["needed"] = len(reports) + job_samples - len(passed)
     return plan
 
 
@@ -54,8 +58,8 @@ if plan["propose"] is not None:
     reef.propose(plan["propose"])
 if plan["train"] is None:
     reef.state.update(training=None, through=plan["through"])
-    # Each run of the client is a model call and a report: wait for the records of job_samples more runs.
-    reef.resume_when(new_records=2 * job_samples)
+    # The next round opens once enough reports came after the cursor to hold job_samples runs that passed.
+    reef.resume_when(new_records=plan["needed"], after_sequence=plan["through"], request_type="report")
 else:
     made = reef.register_set(plan["train"], key=f"round-{number}-runs")
     reef.train(key=f"round-{number}-job", sets=[made], objective="sft", parameters=job_parameters)

@@ -319,8 +319,29 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
                         "r1",
                         "samples.report",
                     ),
-                    ({"class": "reef.plugins.samples:DemonstrationSamples"}, "i1", "is no report"),
-                    ({"class": "reef.plugins.samples:SFTSamples", "config": {"nope": 1}}, "r1", "samples.config"),
+                    ({"class": "reef.plugins.samples:ScoredRolloutSamples"}, "i1", "is no report"),
+                    (
+                        {"class": "reef.plugins.samples:DemonstrationSamples"},
+                        "r1",
+                        "of DemonstrationSamples is one of",
+                    ),
+                    (
+                        {
+                            "class": "reef.plugins.samples:DemonstrationSamples",
+                            "report": "reef.plugins.samples:ScoredRolloutReport",
+                        },
+                        "r1",
+                        "of DemonstrationSamples is one of",
+                    ),
+                    (
+                        {
+                            "class": "reef.plugins.samples:SFTSamples",
+                            "report": "reef.plugins.samples:TeacherContextReport",
+                            "config": {"nope": 1},
+                        },
+                        "r1",
+                        "samples.config",
+                    ),
                 )
             ):
                 body = {"key": f"bad-{number}", "records": [record], "samples": samples}
@@ -423,6 +444,49 @@ def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> Non
             assert made.status == 200, await made.text()
             result = await made.json()
             assert (result["trajectory_count"], result["skipped"]) == (1, ["r1"])
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2?"))
+            refused = {"teacher_context": ["not", "text"]}
+            dispatcher.records.accept_record(report("r1", "i1", scenario="s", metadata=refused))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            samples = {
+                "class": "reef.plugins.samples:DemonstrationSamples",
+                "report": "reef.plugins.samples:TeacherContextReport",
+            }
+            body = {"key": "k", "records": ["r1"], "samples": samples}
+            sets = dispatcher.data_store.stored_sets
+            create = sets.create
+
+            def stopped(*args, **kwargs):
+                raise ConnectionError("control stopped")
+
+            # The plan, of no item, is kept; the set is not made.
+            monkeypatch.setattr(sets, "create", stopped)
+            assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
+            monkeypatch.setattr(sets, "create", create)
+            records = dispatcher.registry.require("s").records
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+            finished = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert finished.status == 200, await finished.text()
+            result = await finished.json()
+            assert (result["trajectory_count"], result["skipped"]) == (0, ["r1"])
 
     try:
         asyncio.run(run())

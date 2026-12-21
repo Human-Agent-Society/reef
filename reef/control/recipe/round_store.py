@@ -50,24 +50,28 @@ class RoundResume:
 
     Values: exactly one of three conditions.
 
-    - ``new_records`` is an integer from 1 and ``after_sequence`` an integer from 0, the append sequence of the
-      scenario's newest record when the script asked: the next round opens once at least ``new_records`` records
-      came after it. ``retained_before`` and ``lost_before`` are integers from 0: the records that the scenario kept,
-      and the count of its records that retention had removed (``RecordLoss.record_count``), when the script asked.
-      Retention removes the oldest records first, so of the records that it removes after the call, the first
-      ``retained_before`` are older ones, and the others came after the call: they count too.
+    - ``new_records`` is an integer from 1 and ``after_sequence`` an integer from 0, an append sequence of the
+      scenario's records: the script's own cursor, or the sequence of the newest record when the script asked. The
+      next round opens once at least ``new_records`` records come after it. ``request_type`` is None, or a record type,
+      such as ``report``: only the records of that type count, and only those that the scenario keeps.
+      ``retained_before`` and ``lost_before`` are integers from 0 exactly when ``request_type`` is None: the records
+      that the scenario kept up to ``after_sequence``, and the count of its records that retention had removed
+      (``RecordLoss.record_count``), when the script asked. Retention removes the oldest records first, so of the
+      records that it removes after the call, the first ``retained_before`` are older ones, and the others came after
+      ``after_sequence``: they count too.
     - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
     - ``done`` is the key of a ``train`` action of the run: the next round opens once that training ended, in
       success or failure.
 
-    ``after_sequence``, ``retained_before`` and ``lost_before`` are None exactly when ``new_records`` is. Purpose: the resume route makes it; the round loop
-    reads it before it opens the next round.
+    ``after_sequence`` and ``request_type`` are None when ``new_records`` is. Purpose: the resume route makes it; the
+    round loop reads it before it opens the next round.
     """
 
     new_records: int | None = None
     after_sequence: int | None = None
     retained_before: int | None = None
     lost_before: int | None = None
+    request_type: str | None = None
     at: float | None = None
     done: str | None = None
 
@@ -76,9 +80,14 @@ class RoundResume:
             raise ValueError("resume_when takes exactly one of new_records, at and done")
         if self.new_records is not None and not is_whole(self.new_records, 1):
             raise ValueError("new_records is an integer from 1")
+        if (self.after_sequence is None) != (self.new_records is None):
+            raise RoundStoreError("after_sequence comes with new_records alone")
+        if self.request_type is not None and (self.new_records is None or not isinstance(self.request_type, str)):
+            raise RoundStoreError("request_type is the name of a record type, beside new_records")
+        corrected = self.new_records is not None and self.request_type is None
+        if (self.retained_before is not None) != corrected or (self.lost_before is not None) != corrected:
+            raise RoundStoreError("retained_before and lost_before come with new_records of every record type")
         counts = (self.after_sequence, self.retained_before, self.lost_before)
-        if any((count is None) != (self.new_records is None) for count in counts):
-            raise RoundStoreError("after_sequence, retained_before and lost_before come with new_records alone")
         if not all(count is None or is_whole(count, 0) for count in counts):
             raise RoundStoreError("after_sequence, retained_before and lost_before are integers from 0")
         if self.at is not None and (
@@ -94,12 +103,12 @@ class RoundResume:
         """The condition as the JSON object that the store keeps and the round route answers: its one condition,
         with the three counts beside ``new_records``."""
         if self.new_records is not None:
-            return {
-                "new_records": self.new_records,
-                "after_sequence": self.after_sequence,
-                "retained_before": self.retained_before,
-                "lost_before": self.lost_before,
-            }
+            document: dict[str, JsonValue] = {"new_records": self.new_records, "after_sequence": self.after_sequence}
+            if self.request_type is not None:
+                document["request_type"] = self.request_type
+            else:
+                document.update(retained_before=self.retained_before, lost_before=self.lost_before)
+            return document
         if self.at is not None:
             return {"at": self.at}
         return {"done": self.done}
@@ -119,6 +128,7 @@ class RoundResume:
             after_sequence=after_sequence,
             retained_before=retained_before,
             lost_before=lost_before,
+            request_type=optional_text(document.get("request_type")),
             at=None if at is None else float(require_number(at)),
             done=optional_text(done),
         )

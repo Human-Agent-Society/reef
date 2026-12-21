@@ -152,7 +152,7 @@ def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("sdft",)
     assert manifest.config["job_parameters"] == {"algorithm_options": {"divergence": "forward"}}
-    assert 'reef-client>=0.8"' in (RECIPE / "environment" / "Dockerfile").read_text()
+    assert 'reef-client>=0.9"' in (RECIPE / "environment" / "Dockerfile").read_text()
 
 
 @pytest.mark.unit

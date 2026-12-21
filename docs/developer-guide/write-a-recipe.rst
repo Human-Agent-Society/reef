@@ -121,7 +121,7 @@ for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the sc
 .. code:: dockerfile
 
    FROM python:3.12-slim
-   RUN pip install --no-cache-dir "reef-client>=0.7"
+   RUN pip install --no-cache-dir "reef-client>=0.9"
 
 Install every package of the script in the image. While a round runs, the container reaches only Reef's round API,
 the model gateway and the hosts of ``src.egress``.
@@ -166,11 +166,17 @@ finished gives its artifact to propose. The reports since the last job give the 
        if len(passed) >= job_samples:
            plan["train"] = passed
            plan["through"] = reports[-1]["sequence"]
+       else:
+           # The fewest reports after the cursor that can hold job_samples runs that passed: the ones read, and one
+           # more for each run that is missing.
+           plan["needed"] = len(reports) + job_samples - len(passed)
        return plan
 
 Then the round carries out the plan. It proposes the finished job's artifact. With enough runs that passed, it
 registers them as a trajectory set and trains ``sft`` on it. Last, it sets when the next round opens: when the job
-ends, or when the records of ``job_samples`` more runs came:
+ends, or when enough reports came after its cursor, ``through``, to hold ``job_samples`` runs that passed. The
+cursor makes the condition exact: the reports that this round read count, so a round never waits for runs that
+already came:
 
 .. code:: python
 
@@ -178,8 +184,8 @@ ends, or when the records of ``job_samples`` more runs came:
        reef.propose(plan["propose"])
    if plan["train"] is None:
        reef.state.update(training=None, through=plan["through"])
-       # Each run of the client is a model call and a report: wait for the records of job_samples more runs.
-       reef.resume_when(new_records=2 * job_samples)
+       # The next round opens once enough reports came after the cursor to hold job_samples runs that passed.
+       reef.resume_when(new_records=plan["needed"], after_sequence=plan["through"], request_type="report")
    else:
        made = reef.register_set(plan["train"], key=f"round-{number}-runs")
        reef.train(key=f"round-{number}-job", sets=[made], objective="sft", parameters=job_parameters)

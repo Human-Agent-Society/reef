@@ -73,8 +73,8 @@ if made is None or made.trajectory_count == 0:
     # No job: fewer than job_samples reports came, or Reef made no sample of them, such as of reports whose
     # teacher_context is no text (made.skipped).
     reef.state.update(training=None, through=plan["through"])
-    # Each run of the client is a model call and a report.
-    reef.resume_when(new_records=2 * job_samples)
+    # The next round opens once job_samples reports came after the cursor: the reports of this round count.
+    reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
 else:
     reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
     reef.state.update(training=f"round-{number}-job", through=plan["through"])

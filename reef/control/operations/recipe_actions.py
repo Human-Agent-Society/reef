@@ -78,6 +78,11 @@ BUILT_IN_SAMPLES: dict[str, type[ReportSamples]] = {
     declared.__name__: declared
     for declared in (ReportSamples, SFTSamples, DemonstrationSamples, StudentSequenceSamples, ScoredRolloutSamples)
 }
+#: The report type that a built-in samples class needs, by the class's name: each report is parsed with it or a
+#: subclass. A class that is not listed reads only a report's score, and takes any report type or none.
+REQUIRED_REPORTS: dict[str, type[Report]] = {
+    declared.__name__: TeacherContextReport for declared in (SFTSamples, DemonstrationSamples, StudentSequenceSamples)
+}
 #: The report types that a built-in samples class may parse its reports with, by name.
 BUILT_IN_REPORTS: dict[str, type[Report]] = {
     declared.__name__: declared for declared in (TeacherContextReport, ScoredRolloutReport, GridRolloutReport)
@@ -167,6 +172,13 @@ class BuiltInSamples:
         samples_class = catalog_class(value["class"], BUILT_IN_SAMPLES, "samples.class")
         report = value.get("report")
         report_type = None if report is None else catalog_class(report, BUILT_IN_REPORTS, "samples.report")
+        # A class and a report type that do not go together refuse the request before any record is read: a report
+        # that they cannot parse is then a fault of the report alone, which ``register_set`` skips.
+        needed = REQUIRED_REPORTS.get(samples_class.__name__)
+        if needed is not None and (report_type is None or not issubclass(report_type, needed)):
+            names = sorted(name for name, declared in BUILT_IN_REPORTS.items() if issubclass(declared, needed))
+            choices = ", ".join(f"{CATALOG_MODULE}:{name}" for name in names)
+            raise ValueError(f"samples.report of {samples_class.__name__} is one of {choices}")
         return cls(samples_class, report_type, config)
 
     def document(self) -> dict[str, JsonValue]:
@@ -310,7 +322,10 @@ def register_set(
         # The set is made last: its items and the plan are there.
         return plan.result()
     # The items are written in one transaction: either all of a plan's items are in its set, or none is.
-    written = plan is not None and bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
+    # A plan of no item is written as soon as it is kept.
+    written = plan is not None and (
+        plan.trajectory_count == 0 or bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
+    )
     if plan is None or not written:
         trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in)
         if plan is None:
@@ -477,29 +492,19 @@ def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> d
 def resume_when(
     dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
 ) -> dict[str, JsonValue]:
-    """Set when the next round opens: ``{new_records}``, ``{at}`` or ``{done}`` (``RoundResume``). ``new_records``
-    counts the records after the scenario's newest record now; ``done`` names a ``train`` action of the run. Answer
-    the round."""
-    if len(body) != 1 or not set(body) <= {"new_records", "at", "done"}:
+    """Set when the next round opens: ``{new_records, after_sequence?, request_type?}``, ``{at}`` or ``{done}``
+    (``RoundResume``). ``new_records`` counts the records after ``after_sequence``, the script's cursor, or after the
+    scenario's newest record now; with ``request_type``, only the kept records of that type count. ``done`` names a
+    ``train`` action of the run. Answer the round."""
+    conditions = set(body) & {"new_records", "at", "done"}
+    if len(conditions) != 1 or not set(body) <= {"new_records", "at", "done", "after_sequence", "request_type"}:
         raise ValueError("resume_when takes exactly one of new_records, at and done")
+    if "new_records" not in body and set(body) & {"after_sequence", "request_type"}:
+        raise ValueError("after_sequence and request_type go with new_records")
     with dispatcher.registry.lock_for(credential.scenario):
         rounds, record = open_round(dispatcher, credential)
         if "new_records" in body:
-            new_records = body["new_records"]
-            if isinstance(new_records, bool) or not isinstance(new_records, int):
-                raise ValueError("new_records is an integer from 1")
-            records, scenario = dispatcher.registry.require(credential.scenario).records, credential.scenario
-            # Read in this order, a record that comes or goes between two reads makes the loop count fewer new
-            # records, never more: the next round can open late by one record, never early.
-            after_sequence = records.last_sequence(scenario)
-            retained_before = records.count(scenario)
-            lost_before = records.loss(scenario).record_count
-            resume = RoundResume(
-                new_records=new_records,
-                after_sequence=after_sequence,
-                retained_before=retained_before,
-                lost_before=lost_before,
-            )
+            resume = new_records_condition(dispatcher, credential.scenario, body)
         elif "at" in body:
             at = body["at"]
             if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -512,6 +517,32 @@ def resume_when(
                 raise ValueError(f"the run took no train action with the key {done!r}")
             resume = RoundResume(done=done)
         return rounds.resume_when(record, resume).document()
+
+
+def new_records_condition(dispatcher: Dispatcher, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
+    """The ``new_records`` condition of ``body``, with the counts of the scenario's records that it needs now. The
+    caller holds the scenario's lock."""
+    new_records, cursor, kind = body["new_records"], body.get("after_sequence"), body.get("request_type")
+    if isinstance(new_records, bool) or not isinstance(new_records, int):
+        raise ValueError("new_records is an integer from 1")
+    if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("after_sequence is a record sequence, an integer from 0")
+    request_type = None if kind is None else RequestType(require_text(kind, "request_type"))
+    records = dispatcher.registry.require(scenario).records
+    after_sequence = records.last_sequence(scenario) if cursor is None else cursor
+    if request_type is not None:
+        return RoundResume(new_records=new_records, after_sequence=after_sequence, request_type=request_type.value)
+    # Read in this order, a record that comes or goes between two reads makes the loop count fewer new records,
+    # never more: the next round can open late by one record, never early.
+    kept_after = records.count(scenario, after_sequence=after_sequence)
+    retained_before = records.count(scenario) - kept_after
+    lost_before = records.loss(scenario).record_count
+    return RoundResume(
+        new_records=new_records,
+        after_sequence=after_sequence,
+        retained_before=max(0, retained_before),
+        lost_before=lost_before,
+    )
 
 
 def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

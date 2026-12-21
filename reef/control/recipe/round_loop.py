@@ -53,6 +53,7 @@ from reef.core.work.recipe_rounds import (
 )
 from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
+from reef.protocol.records import RequestType
 from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -209,19 +210,18 @@ class RoundLoop(IntervalWorker):
         """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
         if resume.at is not None:
             return time.time() >= resume.at
-        if (
-            resume.new_records is not None
-            and resume.after_sequence is not None
-            and resume.retained_before is not None
-            and resume.lost_before is not None
-        ):
+        if resume.new_records is not None and resume.after_sequence is not None:
             records = current.records
-            # Retention removes the oldest records first: of those it removed since the call, the ones beyond the
-            # records kept then came after the call. The loss is read before the count, so a record that retention
-            # removes between the two reads counts in neither, never in both.
-            removed = records.loss(current.name).record_count - resume.lost_before
-            kept = records.count(current.name, after_sequence=resume.after_sequence)
-            return kept + max(0, removed - resume.retained_before) >= resume.new_records
+            kind = None if resume.request_type is None else RequestType(resume.request_type)
+            removed_after = 0
+            if resume.retained_before is not None and resume.lost_before is not None:
+                # Retention removes the oldest records first: of those it removed since the call, the ones beyond the
+                # records kept up to the cursor then came after it. The loss is read before the count, so a record
+                # that retention removes between the two reads counts in neither, never in both.
+                removed = records.loss(current.name).record_count - resume.lost_before
+                removed_after = max(0, removed - resume.retained_before)
+            kept = records.count(current.name, request_type=kind, after_sequence=resume.after_sequence)
+            return kept + removed_after >= resume.new_records
         progress = train_action_progress(current, self.queue, rounds.run_id, str(resume.done))
         # The resume route checked the key, so a missing action holds back no round.
         return progress is None or progress.ended

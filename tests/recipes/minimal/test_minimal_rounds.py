@@ -99,10 +99,10 @@ def recipe_with_local_client(tmp_path: Path) -> Path:
     (wheel,) = environment.glob("reef_client-*.whl")
     dockerfile = environment / "Dockerfile"
     original = dockerfile.read_text()
-    assert 'RUN pip install --no-cache-dir "reef-client>=0.7"' in original
+    assert 'RUN pip install --no-cache-dir "reef-client>=0.9"' in original
     dockerfile.write_text(
         original.replace(
-            'RUN pip install --no-cache-dir "reef-client>=0.7"',
+            'RUN pip install --no-cache-dir "reef-client>=0.9"',
             f"COPY {wheel.name} /tmp/\nRUN pip install --no-cache-dir /tmp/{wheel.name}",
         )
     )
