@@ -1845,9 +1845,13 @@ def test_a_weights_start_cancels_the_running_job_and_moves_the_next_jobs_start(
     # The harness trainer's start is its own: it does not move.
     assert scenario.store.history()[-1].component == WEIGHTS
     state = JobLoopState.from_dict(scenario.trainer_for(WEIGHTS).state)
-    assert state.jobs == () and SnapshotStart.from_text(state.start) == SnapshotStart(
-        scenario.repository.start_artifact.revision
-    )
+    # The cancelled job stays until the trainer commits its end as failed; it continues no start.
+    assert [(job.job_id, job.cancelled) for job in state.jobs] == [(running.job_id, True)]
+    assert state.continuing_job is None
+    assert SnapshotStart.from_text(state.start) == SnapshotStart(scenario.repository.start_artifact.revision)
+    settle_weights_job(scenario)
+    ended = scenario.store.history()[-1].metrics["training_job"]
+    assert (ended["job_id"], ended["event"]) == (running.job_id, "failed") and "start changed" in ended["error"]
     _append_records(scenario, 3)
     assert append_commit(scenario, WEIGHTS) == [("i3", "r3")]
     assert submitted_jobs(training, 3)[-1].start == str(training.imported[-1])

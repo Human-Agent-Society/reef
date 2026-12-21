@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from reef.protocol.training.job_data import JobData
 from reef.storage.scenario.commits import CommitRecord
@@ -92,20 +93,27 @@ class CommittedJob:
 
     Values: ``request_id`` is the non-empty ID of the training request whose data the job trained, or None for an
     automatic job. ``artifact_id`` is the non-empty ID of the artifact that the job's newest committed checkpoint
-    published, or None while the job published none.
+    published, or None while the job published none. ``outcome`` is ``finished`` or ``failed`` once control
+    committed the job's end, and None before: control commits each checkpoint of a job before its end, so a job with
+    an outcome has its newest checkpoint committed. ``error`` is the non-empty error of a failed job, and None
+    otherwise.
 
-    Purpose: ``committed_jobs`` reads them from a trainer's commit records, and the trainer gives the recipe the
-    values of a job with the job's end (``JobEnded``).
+    Purpose: ``committed_jobs`` reads them from a trainer's commit records; the trainer gives the recipe the values of
+    a job with the job's end (``JobEnded``), and a recipe round reads where its training stands
+    (``reef.control.recipe.round_training``).
     """
 
     request_id: str | None = None
     artifact_id: str | None = None
+    outcome: Literal["finished", "failed"] | None = None
+    error: str | None = None
 
 
 def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
     """The ``CommittedJob`` of each job that ``records`` name, by job ID. ``records`` are the training commits of one
-    trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, and a
-    commit that saved a checkpoint names the artifact of its trainer's component."""
+    trainer in commit number order. A commit names its job's request in ``metrics["training_request"]``, a
+    commit that saved a checkpoint names the artifact of its trainer's component, and the commit of a job's end
+    names its outcome in ``metrics["training_job"]["event"]``."""
     jobs: dict[str, CommittedJob] = {}
     for record in records:
         job_id = record.training_job_id
@@ -118,9 +126,22 @@ def committed_jobs(records: Iterable[CommitRecord]) -> dict[str, CommittedJob]:
         artifact_id = None
         if artifact_ids:
             artifact_id = artifact_ids[record.component] if record.component else next(iter(artifact_ids.values()))
+        # The commit of a job's end names its outcome (``JobLoop.end``); the others name ``submitted`` or
+        # ``checkpoint``.
+        event = (record.metrics or {}).get("training_job")
+        ended = event.get("event") if isinstance(event, Mapping) else None
+        outcome: Literal["finished", "failed"] | None = known.outcome
+        error = known.error
+        if ended == "finished":
+            outcome, error = "finished", None
+        elif ended == "failed":
+            failure = event.get("error") if isinstance(event, Mapping) else None
+            outcome, error = "failed", str(failure) if failure else "the job failed"
         jobs[job_id] = CommittedJob(
             request_id if isinstance(request_id, str) and request_id else known.request_id,
             artifact_id or known.artifact_id,
+            outcome,
+            error,
         )
     return jobs
 
