@@ -563,26 +563,21 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
             assert restarted.end("s", "s", "run-1") == result
 
-            # A reused run ID must still refer to a finished evaluation in the current scenario.
-            with pytest.raises(ValueError, match="has no evaluation"):
-                processor.start("s", "s", "run-1", dict(request, evaluation_id="missing"))
-
-            # A retry includes a late subagent call without duplicating the first conversation.
+            # A late subagent call belongs to a new run. Retrying the completed run must not rewrite it.
             summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
             question = {"messages": [{"role": "user", "content": "check the sum"}]}
             reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
             call = EvaluationCall(summary, question, reply)
             dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
             await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
-            result = processor.end("s", "s", "run-1")
-            assert result["trajectory_count"] == 2
+            assert processor.end("s", "s", "run-1") == result
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "other", "run-1")
             store = dispatcher.data_store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
-            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
@@ -605,6 +600,15 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                     processor.start("s", "s", "run-3", refused)
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "s", "run-3")
+
+            # An archive ends the generation. A reused run ID must validate and write a separate set.
+            store.delete_scenario("s", "s")
+            with pytest.raises(ReefError, match="ran in this process"):
+                processor.end("s", "s", "run-1")
+            with pytest.raises(ValueError, match="has no evaluation"):
+                processor.start("s", "s", "run-1", dict(request, evaluation_id="missing"))
+            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            assert processor.end("s", "s", "run-1")["set"] != result["set"]
 
     asyncio.run(run())
 

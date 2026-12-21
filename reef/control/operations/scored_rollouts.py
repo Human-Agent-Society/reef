@@ -36,13 +36,14 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     """Writes the scored rollouts of an evaluation, with a score of at least ``min_score``, into a trajectory set.
 
     Values: ``reads`` reads evaluations and their trajectories. ``store`` is the destination data store, or
-    None when the deployment has none. ``results`` maps each completed (scenario, owner, run ID) to the
-    set name and the counts of rollouts read, rollouts kept and trajectories written.
+    None when the deployment has none. ``results`` maps each completed (scenario, owner, run ID) to
+    its scenario generation and result. The result contains the set name and the counts of
+    rollouts read, rollouts kept and trajectories written.
 
-    Operations: ``start`` finishes the run before returning. Each attempt validates the evaluation and reads its
-    current rollouts. Retries and restarts reuse the owner's set
-    with source key ``recipe-run:<scenario>:<run_id>`` and the item IDs derived from that set and rollout.
-    ``end`` returns the completed result or raises ``ReefError`` for a run absent from this process.
+    Operations: ``start`` finishes the run before returning. A repeat in the same scenario generation
+    returns without rewriting completed conversations. After restart, the same run reuses its set.
+    A recreated scenario gets a separate set when its run ID was used before. ``end`` returns the
+    result or raises ``ReefError`` for a run absent from the current generation in this process.
 
     Purpose: the recipe call runner uses this processor to build trajectory sets from scored rollouts.
     """
@@ -50,9 +51,17 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     def __init__(self, store: DataStore | None, reads: EvaluationCallReads) -> None:
         self.store = store
         self.reads = reads
-        self.results: dict[tuple[str, str, str], Mapping[str, JsonValue]] = {}
+        self.results: dict[tuple[str, str, str], tuple[str, Mapping[str, JsonValue]]] = {}
 
     def start(self, scenario: str, owner: str, run_id: str, request: Mapping[str, JsonValue]) -> None:
+        store = self.store
+        if store is None:
+            raise ValueError("this deployment has no data store to write a trajectory set to")
+        generation = store.scenario_generation(owner, scenario)
+        key = (scenario, owner, run_id)
+        cached = self.results.get(key)
+        if cached is not None and cached[0] == generation:
+            return
         if not set(request) <= REQUEST_KEYS:
             raise ValueError("a trajectory processing request is {evaluation_id, name, min_score?}")
         evaluation_id, name, min_score = request.get("evaluation_id"), request.get("name"), request.get("min_score")
@@ -62,21 +71,26 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             raise ValueError("name is the non-empty title of the set that the run writes")
         if min_score is not None and (isinstance(min_score, bool) or not isinstance(min_score, (int, float))):
             raise ValueError("min_score is a number")
-        store = self.store
-        if store is None:
-            raise ValueError("this deployment has no data store to write a trajectory set to")
         evaluation = self.reads.get(scenario, evaluation_id)
         if evaluation is None:
             raise ValueError(f"scenario {scenario!r} has no evaluation {evaluation_id!r}")
         if evaluation.finished_at is None:
             raise ValueError(f"evaluation {evaluation_id!r} is {evaluation.state}")
         source = {"kind": "recipe_run", "scenario": scenario, "evaluation_id": evaluation_id}
-        written, _ = store.stored_sets.create(
-            owner,
-            TRAJECTORY_SET,
-            source_key=f"recipe-run:{scenario}:{run_id}",
-            attributes={"title": name, "source": source},
-        )
+        # Older sets identify the evaluation but omit the generation. Keep their source key on replay.
+        attributes = {"title": name, "source": source, "generation": generation}
+        source_key = f"recipe-run:{scenario}:{run_id}"
+        written, _ = store.stored_sets.create(owner, TRAJECTORY_SET, source_key=source_key, attributes=attributes)
+        if (
+            written.attributes.get("generation", generation) != generation
+            or written.attributes.get("source") != source
+        ):
+            written, _ = store.stored_sets.create(
+                owner,
+                TRAJECTORY_SET,
+                source_key=f"recipe-generation:{generation}:{scenario}:{run_id}",
+                attributes=attributes,
+            )
         read = kept = trajectory_count = 0
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
@@ -104,7 +118,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 ],
             )
             trajectory_count += len(scored)
-        self.results[(scenario, owner, run_id)] = {
+        self.results[key] = generation, {
             "set": written.name,
             "read": read,
             "kept": kept,
@@ -112,7 +126,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         }
 
     def end(self, scenario: str, owner: str, run_id: str) -> Mapping[str, JsonValue] | None:
-        result = self.results.get((scenario, owner, run_id))
-        if result is None:
+        cached = self.results.get((scenario, owner, run_id))
+        if cached is None or self.store is None or cached[0] != self.store.scenario_generation(owner, scenario):
             raise ReefError(f"no trajectory processing run {run_id!r} of scenario {scenario!r} ran in this process")
-        return result
+        return cached[1]
