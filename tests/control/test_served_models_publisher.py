@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from threading import Thread
 from types import SimpleNamespace
 
 import pytest
@@ -357,3 +358,24 @@ def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_s
     assert store.control_lease.current().expires_at <= time.time()
     with pytest.raises(RuntimeError, match="released the control lease"):
         publisher.start()
+
+
+@pytest.mark.unit
+def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
+    store = coordination()
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()), store, Instance(), instance_id="first", stop_delay_seconds=60
+    )
+
+    def unavailable(thread):
+        raise RuntimeError("cannot start renewal thread")
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(Thread, "start", unavailable)
+            with pytest.raises(RuntimeError, match="cannot start renewal thread"):
+                publisher.start()
+        assert store.control_lease.acquire("replacement") is not None
+        publisher.stop()
+    finally:
+        store.close()

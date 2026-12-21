@@ -173,7 +173,9 @@ class IntervalWorker(ServiceWorker):
         self.stopped.set()
         self.woken.set()
         if self.thread is not None:
-            self.thread.join()
+            # Thread.start can fail before the operating system assigns an identifier.
+            if self.thread.ident is not None:
+                self.thread.join()
             self.thread = None
 
     def run(self) -> None:

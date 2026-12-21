@@ -144,7 +144,11 @@ class ServedModelsPublisher(IntervalWorker):
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""
         self.acquire()
-        super().start()
+        try:
+            super().start()
+        except BaseException:
+            self.stop()
+            raise
 
     def begin_stop(self) -> None:
         """Do nothing: the publisher renews the control lease until ``stop``, while the other workers of the
