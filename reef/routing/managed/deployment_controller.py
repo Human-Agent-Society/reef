@@ -119,6 +119,15 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     ``policy_updates`` uses this controller and its registry's ``policy_store`` for changes.
     ``policy_count`` counts staging attempts. ``cleanup_complete`` starts false and becomes
     true only after container removal succeeds during shutdown.
+
+    Once prepared, ``drain`` closes admission and returns only after the child reports idle.
+    It cancels outstanding work on force or timeout and refuses recovery if finalization expires.
+    ``close_for_policy`` waits only for pending selections, without cancelling provider work.
+    It returns the unchanged control revision when all routes are bound, or None on a stop
+    or a selection timeout. A superseded revision or invalid child status fails the operation.
+    ``recover`` drains before each bounded restart. ``shutdown`` joins startup, attempts each
+    cleanup step once and releases the registry lock. The owner calls ``release_control_directory``
+    after the child exits.
     """
 
     def __init__(
@@ -623,7 +632,13 @@ class RoutingDeploymentController(DeploymentPolicyHost):
             return None
 
     def drain(self, *, recovery: bool) -> None:
-        """Close REEF admission and wait for its work; cancel what remains after the drain deadline."""
+        """Close admission and wait for idle. ``recovery`` labels the drain and finalization events.
+
+        On force or expiry of the drain timeout, cancel active requests and wait for finalization.
+        An invalid status or a child still busy at the final deadline raises ``RoutingDeploymentError``.
+        A failed lifecycle request propagates its control error. Neither failure permits removal
+        during recovery. Shutdown records the failure and continues cleanup.
+        """
         _, control = self.require_clients()
         control.request("close")
         self.event("draining", recovery=recovery)
@@ -653,8 +668,9 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     def close_for_policy(self) -> int | None:
         """Return the policy close revision once all admitted routes are bound. Never cancel provider work.
 
-        On a selection timeout no SR mutation has begun. Verify the unchanged pair and reopen it, then
-        return None. A stop also returns None and leaves admission closed for shutdown.
+        On a selection timeout, verify and reopen the unchanged policy before returning None.
+        A stop returns None and leaves admission closed for shutdown. A superseding close or
+        invalid status raises ``RoutingDeploymentError``. Control and readiness errors propagate.
         """
         _, control = self.require_clients()
         status = control.request("close_policy")

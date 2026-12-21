@@ -47,8 +47,8 @@ class DeploymentPolicyHost(ABC):
     The controller supplies the routing and service settings, working directory, policy store
     and management client for one deployment. The client is absent before preparation.
     ``snapshot_version`` starts empty and tracks the selected snapshot. ``policy_count`` counts
-    staging attempts from zero, including failures before directory creation. ``ready_deadline`` is a monotonic deadline in seconds,
-    initially zero. Stop and reload requests are flags. The controller that closes admission
+    staging attempts from zero, including failures before directory creation. ``ready_deadline``
+    is a monotonic deadline in seconds, initially zero. Stop and reload requests are flags. The controller that closes admission
     also checks readiness before reopening it at the returned revision.
     """
 
@@ -186,10 +186,14 @@ class DeploymentPolicy:
         return directory, candidate
 
     def update_policy(self) -> None:
-        """Apply the source manifest's targets, rules and defaults in place, or leave the serving policy unchanged.
+        """Consume a reload request and apply the manifest's targets, rules and defaults in place.
 
-        Before anything closes or changes, the child checks the candidate's providers with its own credentials;
-        a refused or failed check, or one that times out, rejects the update and the old policy keeps serving.
+        Before closing admission, reject an invalid candidate or a failed provider check and keep
+        serving the old policy. After closing, attempt rollback if activation fails. On success,
+        persist the active candidate before publishing it to the child and reopening admission.
+        Publication or persistence errors raise ``RoutingDeploymentError`` and leave admission closed.
+        The journal may already name the candidate as committed. A stop can interrupt the update
+        before reopening, leaving recovery to the next startup.
         """
         self._host.reload_requested = False
         _, control = self._host.require_clients()
