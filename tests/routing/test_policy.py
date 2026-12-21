@@ -413,7 +413,7 @@ def test_reload_waits_for_selection_but_publishes_with_active_requests_and_write
 ) -> None:
     write_source(case.source, keyword="escalate")
     case.control.active_requests, case.control.pending_selections, case.control.pending_writes = 2, 1, 1
-    original = case.controller.lifecycle.status_before
+    original = case.controller.status_before
     selections = []
 
     def finish_selection(control: FakeControl, deadline: float) -> LifecycleStatus | None:
@@ -424,7 +424,7 @@ def test_reload_waits_for_selection_but_publishes_with_active_requests_and_write
             control.pending_selections = 0
         return original(control, deadline)
 
-    monkeypatch.setattr(case.controller.lifecycle, "status_before", finish_selection)
+    monkeypatch.setattr(case.controller, "status_before", finish_selection)
     reload(case)
     assert selections == [1] and len(case.router.puts) == 1
     assert case.control.accepting and case.control.snapshot_version != case.startup_version
@@ -463,7 +463,7 @@ def test_stop_during_selection_wait_leaves_the_policy_closed_before_put(
         case.controller.request_stop()
         return control.status()
 
-    monkeypatch.setattr(case.controller.lifecycle, "status_before", request_stop)
+    monkeypatch.setattr(case.controller, "status_before", request_stop)
     reload(case)
     assert not case.control.accepting and not case.router.puts and "pending" not in case.state()
     assert "control:open" not in case.actions and "control:abort_policy" not in case.actions
@@ -937,7 +937,7 @@ def test_rollback_journal_failures_stay_closed_and_keep_recovery(
     state = case.state()
     # The committed snapshot and its manifest copy remain the recovery authority.
     assert state["committed"] == committed and "pending" in state
-    assert RoutingSnapshot.load(case.controller.lifecycle.startup_source()).version == case.startup_version
+    assert RoutingSnapshot.load(case.controller.startup_source()).version == case.startup_version
     assert state["pending"]["phase"] == ("replacing" if failing_write == 2 else "restoring")
 
 
@@ -952,9 +952,34 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
     assert case.state()["pending"]["snapshot_version"] != case.startup_version
 
 
-def test_publication_failure_stays_closed_with_the_activated_pair_committed(case: PolicyCase) -> None:
+@pytest.mark.parametrize("failure", ["before_activation", "after_activation", "final_write"])
+def test_publication_failure_stays_closed_with_the_activated_pair_committed(
+    case: PolicyCase, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     write_source(case.source, keyword="escalate")
-    case.control.activation_error = RoutingControlError("REEF lifecycle returned HTTP 409", status_code=409)
+    original = case.control.request
+
+    def request(action: str | None = None, **kwargs) -> LifecycleStatus:
+        if action == "activate" and failure != "final_write":
+            if failure == "after_activation":
+                original(action, **kwargs)
+            raise RoutingControlTimeoutError("activation reply lost")
+        if action is None and "control:close" in case.actions:
+            case.control.active_requests = 0
+            case.actions.append("request finished")
+        return original(action, **kwargs)
+
+    if failure == "final_write":
+        write = PolicyStateStore.write
+
+        def fail_after_activation(store: PolicyStateStore, state: PolicyState) -> None:
+            if state.pending is None:
+                raise OSError("disk full")
+            write(store, state)
+
+        monkeypatch.setattr(PolicyStateStore, "write", fail_after_activation)
+    monkeypatch.setattr(case.control, "request", request)
+    case.control.active_requests = 1
     with pytest.raises(RoutingDeploymentError, match="publication or persistence"):
         reload(case)
     assert "control:open" not in case.actions
@@ -963,10 +988,11 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(case
     assert state["pending"]["phase"] == "publishing"
     assert state["committed"]["router_etag"] == etag(case.router.document)
     assert state["committed"]["snapshot_version"] == state["pending"]["snapshot_version"]
-    assert (
-        RoutingSnapshot.load(case.controller.lifecycle.startup_source()).version
-        == state["committed"]["snapshot_version"]
-    )
+    assert RoutingSnapshot.load(case.controller.startup_source()).version == state["committed"]["snapshot_version"]
+    case.controller.shutdown()
+    assert case.actions.index("control:close") < case.actions.index("request finished") < case.actions.index("remove")
+    assert case.control.forced_requests == 0 and not case.controller.failed
+    assert case.controller.snapshot_version == case.control.snapshot_version
 
 
 @pytest.mark.parametrize("failing_write", [1, 2, 3])
@@ -997,6 +1023,11 @@ def test_journal_write_failures_never_reopen(
         assert "control:activate" not in case.actions
     else:
         assert state["pending"]["phase"] == "publishing" and "control:activate" in case.actions
+        assert case.controller.snapshot_version == case.control.snapshot_version != case.startup_version
+        case.control.active_requests = 1
+        case.controller.drain(recovery=False)
+        assert "control:close" in case.actions
+        assert case.control.active_requests == 0 and case.control.forced_requests == 1
 
 
 def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) -> None:
@@ -1046,7 +1077,7 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
         json.dumps({"committed": {**committed, "generation": "old-generation"}, "pending": {"to_etag": '"b"'}})
     )
 
-    recovered = case.controller.lifecycle.startup_source()
+    recovered = case.controller.startup_source()
     assert RoutingSnapshot.load(recovered).version == case.startup_version
     assert case.controller.validate_candidate() == case.startup_version
     # Not retired before this generation's router runs the committed policy.
@@ -1072,11 +1103,11 @@ def test_interrupted_update_without_a_committed_copy_stays_closed(
     path.write_text(json.dumps({"committed": committed, **journal}))
     Path(committed["source"]).unlink()
     with pytest.raises(RoutingDeploymentError, match="recover the deployment explicitly"):
-        case.controller.lifecycle.startup_source()
+        case.controller.startup_source()
     # A pending update whose committed pair is gone is the same interrupted update, not a schema error.
     path.write_text(json.dumps(journal))
     with pytest.raises(RoutingDeploymentError, match="recover the deployment explicitly"):
-        case.controller.lifecycle.startup_source()
+        case.controller.startup_source()
 
 
 @pytest.mark.parametrize("fault", ["pending_runtime", "not_ready", "other_document"])

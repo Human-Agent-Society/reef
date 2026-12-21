@@ -41,23 +41,15 @@ class RoutingReadinessTimeoutError(RoutingDeploymentError):
     """
 
 
-class PolicyCloseGate(ABC):
-    """Boundary that closes admission for a policy update until admitted routes are bound.
-
-    Purpose: lets ``DeploymentPolicy`` close routing admission through the lifecycle
-    collaborator without a circular module import.
-    """
-
-    @abstractmethod
-    def close_for_policy(self) -> int | None:
-        """Return the policy close revision when admitted routes are bound, or None to abort."""
-
-
 class DeploymentPolicyHost(ABC):
     """Host attributes and hooks that ``DeploymentPolicy`` reads and updates.
 
-    Purpose: decouples in-place policy updates, verification, and rollback from
-    ``RoutingDeploymentController`` without a mixin or ``TYPE_CHECKING`` import cycle.
+    The controller supplies the routing and service settings, working directory, policy store
+    and management client for one deployment. The client is absent before preparation.
+    ``snapshot_version`` starts empty and tracks the selected snapshot. ``policy_count`` counts
+    staging attempts from zero, including failures before directory creation. ``ready_deadline``
+    is a monotonic deadline in seconds, initially zero. Stop and reload requests are flags. The controller that closes admission
+    also checks readiness before reopening it at the returned revision.
     """
 
     policy: RoutingDeploymentSettings
@@ -70,6 +62,10 @@ class DeploymentPolicyHost(ABC):
     policy_store: PolicyStateStore
     management: RouterManagementClient | None
     policy_count: int
+
+    @abstractmethod
+    def close_for_policy(self) -> int | None:
+        """Return the policy close revision when admitted routes are bound, or None to abort."""
 
     @abstractmethod
     def event(self, state: str, **details: str | int | float | bool) -> None:
@@ -101,13 +97,19 @@ class DeploymentPolicyHost(ABC):
 class DeploymentPolicy:
     """Policy verification, staged rendering, atomic replacement, and rollback.
 
-    Purpose: applies routing policy updates in place and restores the committed policy
-    when an update fails or times out.
+    The controller supplies one host for the lifetime of the deployment. It closes
+    admission and reports the revision that the update must use to reopen routing.
+    If the router rejects or fails to activate a candidate before the deadline, the handler
+    attempts to restore the committed policy. A publication or persistence error raises
+    ``RoutingDeploymentError`` and leaves admission closed. A stop interrupts the update
+    and leaves any pending journal entry for the next startup. ``pending_activation`` is None
+    except while the outcome of a child activation request is unknown. It names the candidate
+    until the child confirms activation or its close response identifies the active snapshot.
     """
 
-    def __init__(self, host: DeploymentPolicyHost, close_gate: PolicyCloseGate) -> None:
+    def __init__(self, host: DeploymentPolicyHost) -> None:
         self._host = host
-        self._close_gate = close_gate
+        self.pending_activation: str | None = None
 
     def check_router_policy(self, deadline: float | None = None) -> str:
         """Confirm the router runs the committed policy, and return its verified runtime hash.
@@ -187,10 +189,14 @@ class DeploymentPolicy:
         return directory, candidate
 
     def update_policy(self) -> None:
-        """Apply the source manifest's targets, rules and defaults in place, or leave the serving policy unchanged.
+        """Consume a reload request and apply the manifest's targets, rules and defaults in place.
 
-        Before anything closes or changes, the child checks the candidate's providers with its own credentials;
-        a refused or failed check, or one that times out, rejects the update and the old policy keeps serving.
+        Before closing admission, reject an invalid candidate or a failed provider check and keep
+        serving the old policy. After closing, attempt rollback if activation fails. On success,
+        persist the active candidate before publishing it to the child and reopening admission.
+        Publication or persistence errors raise ``RoutingDeploymentError`` and leave admission closed.
+        The journal may already name the candidate as committed. A stop can interrupt the update
+        before reopening, leaving recovery to the next startup.
         """
         self._host.reload_requested = False
         _, control = self._host.require_clients()
@@ -229,7 +235,7 @@ class DeploymentPolicy:
             # Stop came during the check: nothing has closed or changed, and shutdown drains as usual.
             return
         self._host.event("policy_updating", snapshot_version=candidate.version)
-        policy_close_revision = self._close_gate.close_for_policy()
+        policy_close_revision = self._host.close_for_policy()
         if policy_close_revision is None or self._host.stop_requested:
             return
         pending = PendingPolicy(
@@ -264,6 +270,7 @@ class DeploymentPolicy:
                 self._host.policy_store.write(PolicyState(activated, replace(pending, phase="publishing")))
                 if self._host.stop_requested:
                     raise InterruptedError("routing stop arrived before policy publication")
+                self.pending_activation = candidate.version
                 control.request(
                     "activate",
                     publication={
@@ -274,8 +281,10 @@ class DeploymentPolicy:
                     },
                     policy_close_revision=policy_close_revision,
                 )
-                self._host.policy_store.write(PolicyState(activated))
+                # Shutdown must drain the active child even if clearing the pending journal entry fails.
                 self._host.snapshot_version = candidate.version
+                self.pending_activation = None
+                self._host.policy_store.write(PolicyState(activated))
                 # Opening checks each enabled target, so the committed catalog sets how long an open may take.
                 # A rollback keeps the committed policy, and with it this allowance.
                 control.open_timeout_seconds = self._host.open_timeout_seconds(candidate)
