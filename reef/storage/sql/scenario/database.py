@@ -7,6 +7,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
+from copy import deepcopy
 
 from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
@@ -73,8 +74,9 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     """Rewrite each stored mount of the ``recipe`` rows of the settings ``table`` that a Reef before the removal of
     the built-in recipes wrote, so that it loads with the same values.
 
-    - A string value, at any depth, that starts with ``reef.recipe.`` starts with ``reef.control.recipe.`` instead.
-    - Class references in implementation, report and plugin settings use the current module.
+    - Move class references in the mount, its pipeline stages and its evolution method, scorer and GEPA
+      feedback. Keep plugin configuration opaque outside those selections. Older references starting with
+      ``reef.recipe.`` use ``reef.control.recipe.`` instead.
     - A mount, or a component of a composite mount (``config.components.<name>``), whose ``implementation`` is a key
       of ``OLDER_BUILTIN_RECIPES`` names ``WEIGHT_TRAINING_RECIPE`` instead, with the class's values. A component
       holds its ``pipeline`` and ``algorithm`` sections in its ``config``. A value that
@@ -88,22 +90,37 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     next record schema version.
     """
 
-    def moved(value: JsonValue, key: str = "") -> JsonValue:
+    def move_class(section: JsonValue, key: str) -> None:
+        """Update one class setting, either a direct reference or the module of a plugin setting."""
+        if not isinstance(section, dict):
+            return
+        value = section.get(key)
+        if isinstance(value, dict):
+            section, key = value, "module"
+            value = section.get(key)
         if isinstance(value, str):
             if value.startswith(OLDER_RECIPE_MODULE_PREFIX):
                 value = RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
-            if key in ("implementation", "report", "module", "method", "feedback", "scorer", "samples", "jobs"):
-                return OLDER_RECIPE_CLASSES.get(value, value)
-            return value
-        if isinstance(value, list):
-            return [moved(item) for item in value]
-        if isinstance(value, dict):
-            return {name: moved(item, name) for name, item in value.items()}
-        return value
+            section[key] = OLDER_RECIPE_CLASSES.get(value, value)
 
     def expanded(mount: dict[str, JsonValue], component: bool) -> dict[str, JsonValue]:
         config = mount.get("config")
         config = dict(config) if isinstance(config, dict) else {}
+        move_class(mount, "implementation")
+        move_class(mount, "report")
+        stages = (config if component else mount).get("pipeline")
+        move_class(stages, "samples")
+        move_class(stages, "jobs")
+        evolution = config.get("evolution")
+        if isinstance(evolution, dict):
+            move_class(evolution, "method")
+            move_class(evolution.get("evaluation"), "scorer")
+            method = evolution.get("method")
+            if isinstance(method, dict) and method.get("module") in (
+                "gepa",
+                "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
+            ):
+                move_class(method.get("config"), "feedback")
         components = config.get("components")
         if isinstance(components, dict):
             config["components"] = {
@@ -151,9 +168,9 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     rows = connection.execute(select(table).where(table.c.name == "recipe")).mappings().all()
     for row in rows:
         stored = json.loads(row["value_json"])
-        mount = moved(stored)
-        if isinstance(mount, dict):
-            mount = expanded(mount, False)
+        if not isinstance(stored, dict):
+            continue
+        mount = expanded(deepcopy(stored), False)
         if mount == stored:
             continue
         key = [column == row[column.name] for column in table.primary_key.columns]

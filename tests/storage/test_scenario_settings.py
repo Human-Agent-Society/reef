@@ -224,13 +224,30 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         },
     }
 
+    custom_settings = {"feedback": "reef.samples:NoSamples", "module": "reef.train.jobs:NoJobData"}
     previous = {
         "implementation": "reef.control.recipe:WeightTrainingRecipe",
         "report": "reef.core.reports:TeacherContextReport",
         "config": {"note": "reef.samples:NoSamples"},
-        "pipeline": {"samples": {"module": "reef.samples:NoSamples"}},
+        "pipeline": {
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": "custom:Jobs", "config": custom_settings},
+        },
+    }
+    harness = {
+        "implementation": "reef.plugins.recipe_host:HarnessEvolutionRecipe",
+        "config": {
+            "evolution": {
+                "method": {
+                    "module": "gepa",
+                    "config": {"feedback": "reef.train.harness_backend.methods.gepa:ScoreFeedback"},
+                },
+                "evaluation": {"scorer": "reef.evaluation.harness:VerifierRewardScorer"},
+            }
+        },
     }
     with closing(open_storage()) as storage:
+        storage.write_settings("harness", ScenarioSettings(recipe=harness))
         storage.write_settings("previous", ScenarioSettings(recipe=previous))
         storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
@@ -242,11 +259,20 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
             assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset
+            evolution = storage.read_settings("harness").recipe["config"]["evolution"]
+            assert (
+                evolution["method"]["config"]["feedback"]
+                == "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback"
+            )
+            assert evolution["evaluation"]["scorer"] == "reef.plugins.evaluation:VerifierRewardScorer"
             assert storage.read_settings("previous").recipe == {
                 "implementation": "reef.plugins.samples:WeightTrainingRecipe",
                 "report": "reef.plugins.samples:TeacherContextReport",
                 "config": {"note": "reef.samples:NoSamples"},
-                "pipeline": {"samples": {"module": "reef.plugins.samples:NoSamples"}},
+                "pipeline": {
+                    "samples": {"module": "reef.plugins.samples:NoSamples"},
+                    "jobs": {"module": "custom:Jobs", "config": custom_settings},
+                },
             }
 
 
