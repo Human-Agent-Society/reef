@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import replace
+from threading import Lock
 
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
@@ -65,7 +65,7 @@ class ScenarioWork(StoreChanges):
     They must share a registry, so ``access.registry is local_workers.registry``.
     The deployment's WorkQueue (queue) carries sample selections and, when data_store is a DataStore
     instead of None, artifact copies. Store notifications only wake workers for loaded scenarios.
-    Failed copies append the scenario name to copy_retries. Only the store watcher drains it.
+    copy_retries holds scenario names until a copy is queued or the scenario unloads. retry_lock protects the set.
     Stored settings own the pending step across restarts.
     """
 
@@ -82,32 +82,33 @@ class ScenarioWork(StoreChanges):
         self.queue = queue
         self.local_workers = local_workers
         self.data_store = data_store
-        self.copy_retries: deque[str] = deque()
+        self.copy_retries: set[str] = set()
+        self.retry_lock = Lock()
 
     def copy_for_owner(self, scenario: str, *, just_loaded: bool) -> None:
         """Request artifact items under the scenario lock. A queue outage must not prevent loading."""
         try:
-            settings = self.access.registry.storage.read_settings(scenario)
-            self.finish_owner_copy(scenario, settings, just_loaded=just_loaded)
+            self.finish_owner_copy(scenario, just_loaded=just_loaded)
         except Exception:
-            self.copy_retries.append(scenario)
             logger.exception("scenario %r: will retry the artifact copy on the next store check", scenario)
 
     def retry_owner_copies(self) -> None:
         """Retry by name so a reload inherits the work. An unloaded scenario retries on its next load."""
         registry = self.access.registry
-        pending = {self.copy_retries.popleft() for _ in range(len(self.copy_retries))}
+        with self.retry_lock:
+            pending = self.copy_retries.copy()
         for name in pending:
-            if registry.get_loaded(name) is None:
-                continue
             with registry.lock_for(name, blocking=False) as acquired:
                 if not acquired:
-                    self.copy_retries.append(name)
                     continue
+                with self.retry_lock:
+                    if name not in self.copy_retries:
+                        continue
+                    self.copy_retries.remove(name)
                 if registry.get_loaded(name) is not None:
                     self.copy_for_owner(name, just_loaded=False)
 
-    def finish_owner_copy(self, scenario: str, settings: ScenarioSettings, *, just_loaded: bool) -> None:
+    def finish_owner_copy(self, scenario: str, *, just_loaded: bool, settings: ScenarioSettings | None = None) -> None:
         """Under the scenario lock, request a copy for the loaded owner and retire its pending step.
 
         Only a fresh load is known to use the stored owner. A queued retry may refer to an older instance
@@ -116,6 +117,11 @@ class ScenarioWork(StoreChanges):
         """
         registry = self.access.registry
         storage = registry.storage
+        # The caller holds the scenario lock. The watcher can retry only after this attempt returns.
+        with self.retry_lock:
+            self.copy_retries.add(scenario)
+        if settings is None:
+            settings = storage.read_settings(scenario)
         if settings.owner_change_step == "reload" and not just_loaded:
             registry.reload(scenario)
             settings = storage.read_settings(scenario)
@@ -125,6 +131,8 @@ class ScenarioWork(StoreChanges):
         self.request_artifact_copy(scenario)
         if settings.owner_change_step == "copy":
             storage.write_settings(scenario, replace(settings, owner_change_step=None))
+        with self.retry_lock:
+            self.copy_retries.discard(scenario)
 
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
         """Ask the data service to copy artifacts of ``scenario`` to artifact items, when there is a data store."""

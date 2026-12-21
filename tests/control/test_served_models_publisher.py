@@ -111,15 +111,14 @@ def fail_current_request(store: Coordination, *, now: float) -> str:
 def test_control_queues_the_selected_artifact_without_publishing_a_ready_route() -> None:
     runtime = Runtime()
     store = coordination()
-    lease = store.control_lease.acquire("control-1", now=99.0)
     publisher = ServedModelsPublisher(
         Registry(runtime),
         store,
         Instance(),
-        lease,
         instance_id="control-1",
         stop_delay_seconds=CACHE_SECONDS + 10,
     )
+    publisher.acquire(now=99.0)
     assert publisher.run_once(now=100.0)
     first = store.serving_requests.current_request("math")
     assert first.state == "queued" and first.started_at is None
@@ -153,8 +152,8 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
         )
     }
     store = coordination()
-    lease = store.control_lease.acquire("control", now=0)
-    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0)
     publisher.run_once(now=1)
     request = store.serving_requests.current_request("math")
     assert request.payload["beside"] == {
@@ -177,14 +176,14 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
         registry,
         store,
         first,
-        store.control_lease.acquire("control-1", now=100.0),
         instance_id="control-1",
         stop_delay_seconds=60,
     )
+    active.acquire(now=100.0)
     assert active.run_once(now=100.0)
     assert store.control_lease.acquire("control-2", now=110.0) is None
-    taken = store.control_lease.acquire("control-2", now=131.0)
-    standby = ServedModelsPublisher(registry, store, second, taken, instance_id="control-2", stop_delay_seconds=60)
+    standby = ServedModelsPublisher(registry, store, second, instance_id="control-2", stop_delay_seconds=60)
+    standby.acquire(now=131.0)
     assert standby.run_once(now=131.0)
     assert store.control_lease.current().instance_id == "control-2"
     assert not active.run_once(now=132.0)
@@ -194,10 +193,10 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
 @pytest.mark.unit
 def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() -> None:
     store = coordination()
-    lease = wait_for_control_lease(store.control_lease, "control-1", poll_seconds=0.01)
     active = ServedModelsPublisher(
-        Registry(Runtime()), store, Instance(), lease, instance_id="control-1", stop_delay_seconds=60
+        Registry(Runtime()), store, Instance(), instance_id="control-1", stop_delay_seconds=60
     )
+    active.acquire()
     assert active.run_once()
     active.stop()
     state = wait_for_control_lease(store.control_lease, "control-2", poll_seconds=0.01)
@@ -208,12 +207,11 @@ def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() 
 def test_an_instance_whose_lease_expired_while_it_started_stops_at_its_first_round() -> None:
     store = coordination()
     instance = Instance()
-    lease = store.control_lease.acquire("control-1", now=100.0)
-    # A slow start-up: a standby takes the expired lease before the first round.
-    assert store.control_lease.acquire("control-2", now=131.0) is not None
     publisher = ServedModelsPublisher(
-        Registry(Runtime()), store, instance, lease, instance_id="control-1", stop_delay_seconds=60
+        Registry(Runtime()), store, instance, instance_id="control-1", stop_delay_seconds=60
     )
+    publisher.acquire(now=100.0)
+    assert store.control_lease.acquire("control-2", now=131.0) is not None
     assert not publisher.run_once(now=132.0)
     assert instance.lost == 1
 
@@ -222,13 +220,14 @@ def test_an_instance_whose_lease_expired_while_it_started_stops_at_its_first_rou
 def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> None:
     store = coordination()
     instance = Instance()
-    lease = store.control_lease.acquire("control", now=100.0)
     publisher = ServedModelsPublisher(
-        Registry(Runtime()), store, instance, lease, instance_id="control", stop_delay_seconds=60
+        Registry(Runtime()), store, instance, instance_id="control", stop_delay_seconds=60
     )
+    publisher.acquire(now=100.0)
+    first_number = publisher.lease_number
     assert not publisher.run_once(now=131.0)
     assert instance.lost == 1
-    assert store.control_lease.acquire("next", now=131.0).number == lease.number + 1
+    assert store.control_lease.acquire("next", now=131.0).number == first_number + 1
 
 
 @pytest.mark.unit
@@ -238,15 +237,14 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
     old = ServedArtifact("artifact-0", runtime.base_url, "math-artifact-0")
     former = store.control_lease.acquire("control-1", now=100.0)
     store.served_models.schedule_stop(ScheduledStop(old, 110.0), control_lease_number=former.number)
-    lease = store.control_lease.acquire("control-2", now=131.0)
     publisher = ServedModelsPublisher(
         EmptyRegistry(runtime),
         store,
         Instance(),
-        lease,
         instance_id="control-2",
         stop_delay_seconds=60,
     )
+    publisher.acquire(now=131.0)
     assert publisher.run_once(now=131.0)
     assert runtime.stopped == []
     assert store.served_models.due_stops(131.0) == (ScheduledStop(old, 110.0),)
@@ -256,10 +254,10 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
 def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_hour() -> None:
     runtime = Runtime()
     store = coordination(lease_seconds=4000)
-    lease = store.control_lease.acquire("control", now=0.0)
     publisher = ServedModelsPublisher(
-        Registry(runtime), store, Instance(), lease, instance_id="control", stop_delay_seconds=60
+        Registry(runtime), store, Instance(), instance_id="control", stop_delay_seconds=60
     )
+    publisher.acquire(now=0.0)
     publisher.run_once(now=0.0)
     delays = [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0]
     assert [retry_delay_seconds(retries) for retries in range(len(delays))] == delays
@@ -287,8 +285,8 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
 def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
     store = coordination(lease_seconds=4000)
     registry = Registry(Runtime())
-    lease = store.control_lease.acquire("control", now=0.0)
-    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
     publisher.run_once(now=0.0)
     fail_current_request(store, now=0.0)
     publisher.run_once(now=60.0)
@@ -318,8 +316,8 @@ def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> No
 
     store = coordination()
     registry = UnloadingRegistry(Runtime())
-    lease = store.control_lease.acquire("control", now=0.0)
-    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
     assert publisher.run_once(now=0.0)
     published = store.serving_requests.current_request("math")
     assert published is not None and published.payload["artifact_id"] == "artifact-1"
@@ -339,12 +337,10 @@ def renewed_after(store: Coordination, expires_at: float):
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
     store = coordination()
-    lease = store.control_lease.acquire("control-1")
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
         Instance(),
-        lease,
         instance_id="control-1",
         stop_delay_seconds=CACHE_SECONDS + 10,
         interval_seconds=0.05,

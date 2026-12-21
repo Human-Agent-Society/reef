@@ -67,7 +67,9 @@ def test_dispatcher_assembly_starts_no_threads_or_workers(tmp_path: Path) -> Non
         assert dispatcher.background_threads.metrics_thread is None
         assert dispatcher.background_threads.idle_unload_thread is None
 
+        assert dispatcher.coordination.control_lease.current() is None
         returned = dispatcher.start()
+        assert dispatcher.coordination.control_lease.current() is not None
         assert returned is dispatcher
         assert dispatcher.started is True
         assert dispatcher.workers.started is True

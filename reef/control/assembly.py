@@ -28,12 +28,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker, ItemSync
 from reef.control.workers.samples import LocalSampleProducers
 from reef.control.workers.scenario_deletes import DeletedScenarioCleanup, DeletedScenarioFollower
-from reef.control.workers.served_models import (
-    ControlInstance,
-    ServedModelsPublisher,
-    take_control_lease,
-    wait_for_control_lease,
-)
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
 from reef.control.workers.store_changes import StoreChanges, StoreChangesWatcher
 from reef.control.workers.training import LocalTrainingWorkers
@@ -144,33 +139,24 @@ def assemble_control_publisher(
     wait_for_control: bool,
     control_instance: ControlInstance,
 ) -> ServedModelsPublisher | None:
-    """Take the control lease and register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
+    """Register ``ServedModelsPublisher`` when ``services.runs_control`` is true.
 
-    Register it without starting renewal. Dispatcher.start renews before reading registrations.
+    Dispatcher.start acquires the lease and starts renewal before reading registrations.
     Return None when control is disabled.
     """
     if not services.runs_control:
         return None
     runtime = live.runtime
     request_timeout_seconds = 300.0 if runtime is None else runtime.inference_timeout_s
-    control_id = instance_id("control")
-    if wait_for_control:
-        lease = wait_for_control_lease(coordination.control_lease, control_id)
-    else:
-        lease = take_control_lease(coordination.control_lease, control_id)
-    try:
-        publisher = ServedModelsPublisher(
-            registry,
-            coordination,
-            control_instance,
-            lease,
-            instance_id=lease.instance_id,
-            stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
-        )
-        workers.add(publisher)
-    except BaseException:
-        coordination.control_lease.release(control_id)
-        raise
+    publisher = ServedModelsPublisher(
+        registry,
+        coordination,
+        control_instance,
+        instance_id=instance_id("control"),
+        wait_for_control=wait_for_control,
+        stop_delay_seconds=CACHE_SECONDS + request_timeout_seconds,
+    )
+    workers.add(publisher)
     return publisher
 
 
@@ -313,11 +299,11 @@ def assemble_dispatcher(
     training_manager: TrainingManager | None = None,
     recipes: RecipeLoader | None = None,
 ) -> Dispatcher:
-    """Build an idle dispatcher. Start or close it promptly because control takes its lease here.
+    """Build an idle dispatcher. No lease is held and no service worker starts until start().
 
     The caller supplies the scenario and coordination stores. An omitted backend stores artifacts in memory.
     A standby sets wait_for_control to wait for the active instance. Otherwise a busy lease raises ReefError.
-    Control renews its lease only after start. The dispatcher closes the supplied resources on shutdown.
+    The dispatcher closes the supplied resources on shutdown.
     """
     if backend_factory is None:
         backend_factory = InMemoryRepositoryBackend.factory()
@@ -403,62 +389,56 @@ def assemble_dispatcher(
         wait_for_control=wait_for_control,
         control_instance=lifecycle,
     )
-    try:
-        lifecycle.publisher = publisher
-        serving = ScenarioServing(registry, coordination.served_models, publisher)
-        records = DispatcherRecords(work, record_access, refuses_images=refuses_images(trainer_live))
-        artifacts = ArtifactOperations(work)
-        manager = DispatcherManager(records, artifacts)
-        settings = DispatcherSettings(work, serving)
-        assembled = assemble_service_workers(
-            workers,
-            services=services,
-            coordination=coordination,
-            queue=queue,
-            live=trainer_live,
-            registry=registry,
-            access=access,
-            backend_factory=backend_factory,
-            record_storage=record_storage,
-            record_retention_lock=lifecycle.record_retention_lock,
-            local_workers=local_workers,
-            local_artifact_dir=local_artifact_dir,
-            publisher=publisher,
-            work_retention_seconds=work_retention_seconds,
-            training_manager=training_manager,
-            data_store=data_store,
-            stage_environ=stage_environ,
-            store_changes=work,
-            item_sync=settings,
-            managed_training=manager,
-            round_activation=serving,
-        )
-        lifecycle.sweeper = assembled.sweeper
-        lifecycle.round_loop = assembled.round_loop
-        return Dispatcher(
-            backend_factory=backend_factory,
-            services=services,
-            coordination=coordination,
-            workers=workers,
-            storage=scenario_storage,
-            record_storage=record_storage,
-            job_directory_store=job_directory_store,
-            job_components=job_components,
-            live=trainer_live,
-            experiment_tracker=experiment_tracker,
-            lifecycle=lifecycle,
-            stage_environ=stage_environ,
-            serving=serving,
-            records=records,
-            artifacts=artifacts,
-            manager=manager,
-            settings=settings,
-            sample_workers=assembled.sample_workers,
-            work_retention_seconds=work_retention_seconds,
-            scenario_idle_unload_seconds=scenario_idle_unload_seconds,
-        )
-    except BaseException:
-        # The caller cannot close a dispatcher that assembly never returned.
-        if publisher is not None:
-            publisher.stop()
-        raise
+    lifecycle.publisher = publisher
+    serving = ScenarioServing(registry, coordination.served_models, publisher)
+    records = DispatcherRecords(work, record_access, refuses_images=refuses_images(trainer_live))
+    artifacts = ArtifactOperations(work)
+    manager = DispatcherManager(records, artifacts)
+    settings = DispatcherSettings(work, serving)
+    assembled = assemble_service_workers(
+        workers,
+        services=services,
+        coordination=coordination,
+        queue=queue,
+        live=trainer_live,
+        registry=registry,
+        access=access,
+        backend_factory=backend_factory,
+        record_storage=record_storage,
+        record_retention_lock=lifecycle.record_retention_lock,
+        local_workers=local_workers,
+        local_artifact_dir=local_artifact_dir,
+        publisher=publisher,
+        work_retention_seconds=work_retention_seconds,
+        training_manager=training_manager,
+        data_store=data_store,
+        stage_environ=stage_environ,
+        store_changes=work,
+        item_sync=settings,
+        managed_training=manager,
+        round_activation=serving,
+    )
+    lifecycle.sweeper = assembled.sweeper
+    lifecycle.round_loop = assembled.round_loop
+    return Dispatcher(
+        backend_factory=backend_factory,
+        services=services,
+        coordination=coordination,
+        workers=workers,
+        storage=scenario_storage,
+        record_storage=record_storage,
+        job_directory_store=job_directory_store,
+        job_components=job_components,
+        live=trainer_live,
+        experiment_tracker=experiment_tracker,
+        lifecycle=lifecycle,
+        stage_environ=stage_environ,
+        serving=serving,
+        records=records,
+        artifacts=artifacts,
+        manager=manager,
+        settings=settings,
+        sample_workers=assembled.sample_workers,
+        work_retention_seconds=work_retention_seconds,
+        scenario_idle_unload_seconds=scenario_idle_unload_seconds,
+    )

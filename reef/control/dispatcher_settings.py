@@ -88,7 +88,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 settings = replace(settings, owner=owner, owner_change_step="reload")
                 access.registry.storage.write_settings(scenario, settings)
             if settings.owner_change_step is not None:
-                self.work.finish_owner_copy(scenario, settings, just_loaded=False)
+                self.work.finish_owner_copy(scenario, settings=settings, just_loaded=False)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""

@@ -759,15 +759,16 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
 def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, swept_by_the_test) -> None:
     value = durable_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts"))
     assert value.registry.get_or_create("delivery") is not None
-    value.lifecycle.publisher.held = False
+    value.lifecycle.publisher.stop()
     value.lifecycle.delete_scenario("delivery")
     value.lifecycle.sweeper.sweep()
     ((state, _),) = cleanup_items(value, "delivery")
     assert state == "failed" and "control lease" in value.queue.items(DELETES_QUEUE)[0].error
-    value.lifecycle.publisher.held = True
-    value.lifecycle.sweeper.sweep()
-    assert cleanup_items(value, "delivery")[-1][0] == "finished"
+    backend = value.backend_factory
     value.close()
+    with durable_dispatcher(tmp_path, backend) as replacement:
+        replacement.lifecycle.sweeper.sweep()
+        assert cleanup_items(replacement, "delivery")[-1][0] == "finished"
 
 
 def test_public_request_decoders_preserve_receipts_and_item_names():

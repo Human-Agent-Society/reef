@@ -334,9 +334,9 @@ def test_owner_retry_finishes_the_change_once(
 
         if interrupted == "copy":
             monkeypatch.setattr(dispatcher.registry, "reload", unavailable)
-        dispatcher.settings.set_scenario_owner("s", "acme")
+        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=5)
         assert dispatcher.registry.require("s") is not current
-        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=3)
+        assert dispatcher.registry.storage.read_settings("s").owner_change_step is None
         # A completed change must not enqueue another copy or replace the loaded instance.
         monkeypatch.setattr(dispatcher.registry, "reload", unavailable)
         monkeypatch.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)

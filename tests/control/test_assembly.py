@@ -387,7 +387,7 @@ def test_recipe_environment_is_loaded_before_reserving_control(wait_for_control)
         coordination.close()
 
 
-def test_invalid_publisher_interval_releases_the_standby_lease():
+def test_invalid_publisher_interval_never_acquires_the_standby_lease() -> None:
     coordination = memory_coordination()
     coordination.control_lease.lease_seconds = 0.5
     storage = SQLiteScenarioStorage()
