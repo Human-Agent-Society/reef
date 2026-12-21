@@ -4,7 +4,7 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
@@ -19,6 +19,7 @@ from reef.core.snapshot import SnapshotRef
 from reef.deploy.server.startup import build_dispatcher
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.scenario.postgres import PostgresRecordDatabase, PostgresScenarioStorage
@@ -271,3 +272,39 @@ def test_open_can_read_the_active_generation_during_a_record_write(postgres_conf
         with database.transaction() as connection:
             database.check_store(connection, storage_id, write=True)
             assert pool.submit(database.storage_id, "math").result(timeout=5) == storage_id
+
+
+def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_config, tmp_path):
+    class TaskFiles(LocalTaskFileStore):
+        """Count every close of the temporary task directory owned by this factory."""
+
+        close_count = 0
+
+        def close(self) -> None:
+            self.close_count += 1
+            super().close()
+
+    files = TaskFiles()
+    url, schema = postgres_config
+    started = Event()
+
+    def read_settings():
+        started.set()
+        return factory.read_settings("math")
+
+    with (
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema, task_files=files)) as factory,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        with factory.operation("math"):
+            waiting = pool.submit(read_settings)
+            assert started.wait(timeout=5)
+            shutdown = pool.submit(factory.close)
+            with pytest.raises(RuntimeError, match="scenario storage is closed"):
+                waiting.result(timeout=5)
+            with pytest.raises(RuntimeError, match="scenario storage is closed"):
+                factory.open("science")
+            assert not shutdown.done()
+            assert files.close_count == 0
+        shutdown.result(timeout=5)
+    assert files.close_count == 1
