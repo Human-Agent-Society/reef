@@ -18,18 +18,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.harness_jobs import TreeArtifacts, objects_of
-from tests.support.harness_service import job_backend, seed_root
-from tests.support.records import memory_records
+from tests.support.harness_jobs import objects_of
+from tests.support.harness_service import job_backend
 from tests.support.serving import wait_for_serving
-from tests.support.trainers import recipe_trainer
 
 from reef.core.evaluation import PolicyHarness, RolloutRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree import HarnessTree
-from reef.train.harness_backend.job_values import ComponentArtifacts
 
 
 def run_requests(evaluator, *pairings):
@@ -69,11 +66,6 @@ def read_in_place(monkeypatch, driver, files) -> None:
     """Make the driver read ``files``, configs by file name, in place of the example's files of those names."""
     read = driver.load_config
     monkeypatch.setattr(driver, "load_config", lambda path: files[path.name] if path.name in files else read(path))
-
-
-def artifacts_of(recipe) -> ComponentArtifacts:
-    """A commit history whose head is the recipe's seed, as a new scenario's root snapshot is."""
-    return ComponentArtifacts(TreeArtifacts(recipe.seed), "harness")
 
 
 @pytest.fixture
@@ -159,7 +151,7 @@ def test_the_example_config_loads_the_built_in_gepa_method(load):
     assert recipe.publication_policy() is None
 
 
-def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
+def test_driver_preserves_executor_profiles(load, monkeypatch):
     driver = load("run")
     config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     config["executors"] = {"cpu-pool": {"backend": "mp", "workers": 2}}
@@ -172,7 +164,7 @@ def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
     assert (settings.seed, settings.trainset_size) == (0, 45)
 
 
-def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tmp_path):
+def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch):
 
     driver = load("run")
     driver.aime.register([{"input": "problem", "answer": "### 17"}])
@@ -182,10 +174,10 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
     read_in_place(monkeypatch, driver, {"serve.yaml": config})
     monkeypatch.setattr("reef.evaluation.harness.runner.run_task", lambda *args, **kwargs: pi_run("### 17"))
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
-    records = memory_records("test")
-    trainer = recipe_trainer(recipe, live, "test", records, artifacts=artifacts_of(recipe), root=seed_root(recipe))
+    component = driver.harness_component(live)
     try:
-        evaluator = job_backend(trainer).evaluator
+        objects = component.job_objects(recipe.job_settings())
+        evaluator = component.backend_for("test", "harness", objects).evaluator
         assert evaluator.worker_pool.selection.settings.backend == "uni"
         rows = evaluator.run_rollouts(run_requests(evaluator, ({}, "problem"), ({}, "problem")))
         assert [row.score.value for row in rows] == [1.0, 1.0]
@@ -193,7 +185,7 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
         driver.aime.register([{"input": "problem", "answer": "### 18"}])
         assert evaluator.run_rollouts(run_requests(evaluator, ({}, "problem")))[0].score.value == 1.0
     finally:
-        trainer.close()
+        component.close()
 
 
 @pytest.mark.parametrize(
@@ -232,22 +224,20 @@ def test_driver_evaluates_with_isolated_workers(load, monkeypatch, tmp_path, exe
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     # Validation workers use the runtime's upstream, not the loopback service
     # used by the driver's minibatch and held-out passes.
-    assert driver.harness_component(live).models.served().base_url == driver.aime.OPENAI_BASE_URL
+    component = driver.harness_component(live)
+    assert component.models.served().base_url == driver.aime.OPENAI_BASE_URL
     driver.aime.ANSWERS.clear()
-    records = memory_records("test")
     with driver.worker_runtime(recipe, live):
-        trainer = recipe_trainer(
-            recipe, live, "isolated", records, artifacts=artifacts_of(recipe), root=seed_root(recipe)
-        )
         try:
-            evaluator = job_backend(trainer).evaluator
+            objects = component.job_objects(recipe.job_settings())
+            evaluator = component.backend_for("isolated", "harness", objects).evaluator
             assert evaluator.worker_pool.selection.settings.backend == ("mp" if executor == "auto" else executor)
             rows = evaluator.run_rollouts(run_requests(evaluator, ({}, "problem"), ({}, "problem")))
             assert [row.score.value for row in rows] == [1.0, 1.0]
             with pytest.raises(Exception, match="no AIME answer is registered"):
                 evaluator.run_rollouts(run_requests(evaluator, ({}, "unknown")))
         finally:
-            trainer.close()
+            component.close()
 
 
 def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(load, monkeypatch):

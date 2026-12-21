@@ -164,7 +164,7 @@ def test_saved_e2b_trial_paths_and_executor_imports() -> None:
 
     assert import_class(HARBOR_E2B_ENVIRONMENT) is trial.E2BTrialEnvironment
     # A trial config that Reef saved before the class got its own name still loads it.
-    assert import_class("reef.execution.sandbox.e2b:E2BTrialEnvironment") is trial.E2BTrialEnvironment
+    assert import_class("reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment") is trial.E2BTrialEnvironment
     assert (e2b.E2BExecutor, e2b.SANDBOX_MAX_TIMEOUT_S) == (executor.E2BExecutor, 3600)
 
 
