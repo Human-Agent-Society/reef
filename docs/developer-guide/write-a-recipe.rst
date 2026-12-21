@@ -121,7 +121,7 @@ for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the sc
 .. code:: dockerfile
 
    FROM python:3.12-slim
-   RUN pip install --no-cache-dir "reef-client>=0.7"
+   RUN pip install --no-cache-dir "reef-client>=0.9"
 
 Install every package of the script in the image. While a round runs, the container reaches only Reef's round API,
 the model gateway and the hosts of ``src.egress``.
@@ -145,13 +145,15 @@ variables. ``Reef.from_env()`` of ``reef_client.recipe`` reads them. ``reef.conf
    number = reef.round.round
 
 The script keeps its state from one round to the next in ``reef.state``: here the key of the last training job,
-and the sequence number of the last report that it trained. ``make_plan`` decides what the round does. A job that
-finished gives its artifact to propose. The reports since the last job give the runs that passed:
+and a cursor, ``through``, the sequence number of the last report that a job took. It keeps no record ID: retention
+may remove records, and each round reads what the scenario still keeps. ``make_plan`` decides what the round does. A
+job that finished gives its artifact to propose. The reports after the cursor give the runs that passed:
 
 .. code:: python
 
    def make_plan() -> dict:
-       """What this round does, from the state that the rounds before left."""
+       """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
+       ``through``, the sequence of the last report that a job took."""
        plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
        training_key = reef.state.get("training")
        if training_key is not None:
@@ -163,25 +165,37 @@ finished gives its artifact to propose. The reports since the last job give the 
                plan["propose"] = training.artifact_id
        reports = list(reef.records(after_sequence=plan["through"], request_type="report"))
        passed = [report["agent_record_id"] for report in reports if (report.get("score") or 0) >= min_score]
+       # The last report read: a round without a job waits for reports after it.
+       plan["read"] = reports[-1]["sequence"] if reports else plan["through"]
        if len(passed) >= job_samples:
-           plan["train"] = passed
-           plan["through"] = reports[-1]["sequence"]
+           plan["train"], plan["through"] = passed, plan["read"]
+       else:
+           plan["missing"] = job_samples - len(passed)
        return plan
 
 Then the round carries out the plan. It proposes the finished job's artifact. With enough runs that passed, it
-registers them as a trajectory set and trains ``sft`` on it. Last, it sets when the next round opens: when the job
-ends, or when the records of ``job_samples`` more runs came:
+registers them as a trajectory set, trains ``sft`` on it, and moves the cursor past the reports read. Last, it sets
+when the next round opens: when the job ends, or when a report came after the last one read for each run that is
+missing. That round reads again from the cursor. ``register_set`` skips a record that the scenario no longer keeps
+(``made.skipped``), so a set may have no trajectory:
 
 .. code:: python
 
    if plan["propose"] is not None:
        reef.propose(plan["propose"])
-   if plan["train"] is None:
-       reef.state.update(training=None, through=plan["through"])
-       # Each run of the client is a model call and a report: wait for the records of job_samples more runs.
-       reef.resume_when(new_records=2 * job_samples)
-   else:
+   made = None
+   if plan["train"] is not None:
        made = reef.register_set(plan["train"], key=f"round-{number}-runs")
+   if made is None:
+       reef.state.update(training=None, through=plan["through"])
+       # The next round opens once a report came after the last one read for each run that is missing, and reads again
+       # from the cursor.
+       reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
+   elif made.trajectory_count == 0:
+       # Retention removed the runs since this round read them: the cursor moves past them all the same.
+       reef.state.update(training=None, through=plan["through"])
+       reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
+   else:
        reef.train(key=f"round-{number}-job", sets=[made], objective="sft", parameters=job_parameters)
        reef.state.update(training=f"round-{number}-job", through=plan["through"])
        reef.resume_when(done=f"round-{number}-job")

@@ -294,7 +294,7 @@ production:
 
 1. [Use Reef](docs/user-guide/use-reef.rst): one workload through the whole loop, from a model call to a trained version that serves.
 2. [Write a recipe](docs/developer-guide/write-a-recipe.rst): define your own recipe directory: its manifest, its image and the script of its rounds; and the classes of a recipe class.
-3. [Evolve a model](docs/user-guide/evolve-your-model.rst): the classes that a weight recipe file names, with the SDFT algorithm.
+3. [Evolve a model](docs/user-guide/evolve-your-model.rst): a weight recipe directory, with the SDFT recipe: its rounds, the samples that Reef makes of a demonstration, and the `sdft` loss.
 4. [Evolve a harness](docs/user-guide/evolve-your-harness.rst): the classes that a harness recipe file names, with the GEPA method.
 5. [Connect an agent](docs/user-guide/connect-an-agent.rst): any OpenAI-compatible client, the Python client, or a coding agent such as Claude Code, Codex, OpenCode or pi.
 6. [Run Reef in production](docs/user-guide/production.rst): PostgreSQL, your GPUs or Tinker, sandboxes on E2B or Modal, and the interfaces that you can replace.

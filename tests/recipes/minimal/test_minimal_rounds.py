@@ -99,10 +99,10 @@ def recipe_with_local_client(tmp_path: Path) -> Path:
     (wheel,) = environment.glob("reef_client-*.whl")
     dockerfile = environment / "Dockerfile"
     original = dockerfile.read_text()
-    assert 'RUN pip install --no-cache-dir "reef-client>=0.7"' in original
+    assert 'RUN pip install --no-cache-dir "reef-client>=0.9"' in original
     dockerfile.write_text(
         original.replace(
-            'RUN pip install --no-cache-dir "reef-client>=0.7"',
+            'RUN pip install --no-cache-dir "reef-client>=0.9"',
             f"COPY {wheel.name} /tmp/\nRUN pip install --no-cache-dir /tmp/{wheel.name}",
         )
     )
@@ -157,6 +157,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         for number in range(5):
             dispatcher.records.accept_record(call(f"i{number}", f"{number} + 2?"))
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=float(number < 4)))
+        # Round 0 reads all five reports: its cursor is the last one.
+        cursor = dispatcher.registry.require("s").records.last_sequence("s")
         target = next(row["component"] for row in current.artifacts() if row["active"])
         with dispatcher.registry.lock_for("s"):
             run = scenario_runs(dispatcher, "s").start(
@@ -193,9 +195,11 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         assert decided.round == 1 and summary.outcome == "served" and summary.served_artifact is not None
         assert summary.served_artifact != first
         assert dispatcher.get_or_create_scenario("s").serving_artifact_id() == summary.served_artifact
-        # Round 2 waits for the records of four more runs.
+        # Round 2 waits for four more reports after the last that round 0 read.
         with dispatcher.registry.lock_for("s"):
-            assert decided.resume is not None and decided.resume.new_records == 8
+            assert decided.resume is not None
+            resume = decided.resume
+            assert (resume.new_records, resume.after_sequence, resume.request_type) == (4, cursor, "report")
     finally:
         served.close()
         dispatcher.close()

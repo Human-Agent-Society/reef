@@ -68,8 +68,8 @@ Each round of `recipe/src/run.py` does two things:
    it registers them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply
    of the served model in its runs, with cross-entropy.
 
-The next round opens when the job ends. Without a job, it opens when the records of `job_samples` more runs came.
-A round that fails runs again, and repeats the same calls with the same keys.
+The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
+each run that is missing, and reads again the reports since the last job. A round that fails runs again, and repeats the same calls with the same keys.
 
 ## When to use it
 

@@ -37,13 +37,14 @@ GUIDES = (
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness-memory.rst",
 )
-# The files whose lines the YAML blocks of the guides show: the deployment files, the recipe files and recipe.yml.
+# The files whose lines the YAML blocks of the guides show: the deployment files, the recipe files and the manifests
+# of the recipe directories.
 DEPLOYMENT_FILES = (
     EXAMPLE,
     SLIME_EXAMPLE,
     RECIPE / "recipe.yml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
-    REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "recipe.yaml",
+    REPO_ROOT / "recipes" / "sdft" / "recipe" / "recipe.yml",
     REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
     REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "recipe.yaml",
     REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",

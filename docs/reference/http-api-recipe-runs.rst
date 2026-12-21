@@ -276,11 +276,18 @@ Control runs no other class. Each trajectory is in the scenario's train split, w
 one.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
-new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and the reports of which the samples
-class made no sample (empty without ``samples``). The set gets all its trajectories at once or none of them, so a
-call that stopped leaves no half-written set: the same request then finishes it, also when retention removed its
-records since. A record that the scenario does not keep, a record that is no report when ``samples`` is given,
-and a class or config that is not one of the above return 400.
+new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give
+no trajectory:
+
+- a record that the scenario no longer keeps, or a record one of whose calls it no longer keeps. Retention removes
+  the oldest records, so a record that a script read may be gone when it registers the set. A record gives a whole
+  trajectory or none.
+- with ``samples``, a report that the report type refuses.
+
+A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
+leaves no half-written set: the same request then finishes it, also when retention removed its records since. A
+record that is no report when ``samples`` is given, and a class or config that is not one of the above, return
+400.
 
 Train
 -----
@@ -333,8 +340,14 @@ Set when the next round opens
 
 **Request:** exactly one of:
 
-- ``{"new_records": N}``: the next round opens once at least ``N`` (from 1) records came after the scenario's newest
-  record now. Records that retention removed since then count too.
+- ``{"new_records": N, "after_sequence": S, "request_type": "..."}``: the next round opens once at least ``N`` (from
+  1) records came after the record sequence ``S``. ``after_sequence`` is optional: the script's own cursor, such as
+  the sequence of the last report that it used, or, without it, the sequence of the scenario's newest record now. A
+  cursor makes the condition exact: records that the round read count, so a round never waits for records that
+  already came. ``request_type`` is optional, such as ``report``: only the records of that type count. With a cursor
+  or a type, only the records that the scenario keeps count: retention removes the oldest records first, so the
+  records after a recent cursor are the last that it removes. Without both, every record that comes after the call
+  counts, also one that retention removes since.
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
 - ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
   failure.

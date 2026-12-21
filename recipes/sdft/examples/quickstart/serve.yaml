@@ -1,11 +1,19 @@
 # SDFT on two GPUs: Qwen2.5-1.5B-Instruct, one GPU trains and one GPU serves. See client.py beside this file.
-# Start it, then mount the recipe file beside it on the client's scenario:
+# Start it, then run the recipe directory on the client's scenario, with the Slime job options of config.json:
 #   reef serve -c recipes/sdft/examples/quickstart/serve.yaml
-#   reef scenario mount sdft-quickstart recipes/sdft/examples/quickstart/recipe.yaml
+#   reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
+#     --config @recipes/sdft/examples/quickstart/config.json
 reef:
   host: 127.0.0.1
   port: 8900
   token: ${REEF_TOKEN}
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: work/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: work/stack
   ready-timeout: 3600
 inference:

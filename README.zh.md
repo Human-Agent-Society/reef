@@ -274,7 +274,7 @@ dry run 检查 pi 的版本和固定的 AIME 数据划分，不调用模型。[�
 
 1. [使用 Reef](docs/user-guide/use-reef.rst)：一个工作负载走完整个循环，从一次模型调用到训练出并上线的新版本。
 2. [编写 recipe](docs/developer-guide/write-a-recipe.rst)：定义你自己的 recipe 目录：它的 manifest、镜像和每轮运行的脚本；以及 recipe 类的各个类。
-3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT 算法为例，讲权重 recipe 文件选择的各个类。
+3. [进化模型](docs/user-guide/evolve-your-model.rst)：以 SDFT recipe 为例，讲权重 recipe 目录：它的每一轮、Reef 从示范生成的样本，以及 `sdft` 损失。
 4. [进化 harness](docs/user-guide/evolve-your-harness.rst)：以 GEPA 方法为例，讲 harness recipe 文件选择的各个类。
 5. [接入 agent](docs/user-guide/connect-an-agent.rst)：任意 OpenAI 兼容客户端、Python 客户端，或 Claude Code、Codex、OpenCode、pi 等 coding agent。
 6. [在生产环境运行 Reef](docs/user-guide/production.rst)：PostgreSQL、自己的 GPU 或 Tinker、E2B 或 Modal 上的沙箱，以及可以替换的接口。

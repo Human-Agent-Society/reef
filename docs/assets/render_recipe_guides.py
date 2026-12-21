@@ -5,9 +5,8 @@ Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
 - recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
-- example-sdft-*.svg, example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  examples of the algorithm sdft and the harness methods gepa and reasoning_bank ("Evolve a model" and the two
-  "Evolve a harness" pages);
+- example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
+  examples of the harness methods gepa and reasoning_bank (the two "Evolve a harness" pages);
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -81,19 +80,6 @@ RECIPE_CARDS = [
 ]
 # The arrow from step 6 to step 8 is the default: AlwaysActivate reads no scores, so nothing runs at step 7.
 RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (8, 10), (10, 11), (11, 2)]
-# SDFT's ideas at the steps of the loop: the cards of "Example: SDFT".
-SDFT_CARDS = [
-    (0, 0, None, "Calls the model", ["through Reef"]),
-    (0, 1, None, "Reports the call", ["with a", "demonstration"]),
-    (0, 6, None, "Calls again", ["gets the", "new version"]),
-    (1, 0, 1, "The student", ["answers without", "the demonstration"]),
-    (2, 1, 2, "Demonstration", ["`teacher_context", "of the report"]),
-    (3, 2, 3, "Teacher's request", ["`distill.py", "adds the block"]),
-    (2, 3, 4, "A job", ["the samples", "as they come"]),
-    (4, 4, 5, "Self-teacher, KL", ["`sdft/worker.py", "teacher's pass, loss"]),
-    (2, 5, 6, "Commits a version", ["nothing to write"]),
-    (1, 6, 7, "Serves it", ["nothing to write"]),
-]
 # The arrows between the cards, as (from card index, to card index).
 LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
 
@@ -337,22 +323,6 @@ def recipe_by_service(theme: str, fonts) -> str:
         "The four parts of a recipe",
         "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
         RECIPE_LAYOUT,
-    )
-
-
-def example_sdft(theme: str, fonts) -> str:
-    return loop_figure(
-        theme,
-        fonts,
-        SDFT_CARDS,
-        "The ideas of SDFT at the steps of the loop, from top to bottom. Inference: the student answers the call "
-        "without the demonstration. Control: the report holds the demonstration as its teacher_context. Samples: "
-        "DemonstrationSamples in distill.py makes the teacher's request, the student's request with the "
-        "demonstration. Control: a job holds the samples as they come. Training: the sdft algorithm's worker.py "
-        "runs the self-teacher's pass and the KL loss. "
-        "Control commits a version, and inference serves it: nothing to write.",
-        "SDFT on Reef",
-        "The method's three ideas are at the steps 2, 3 and 5. Reef does the other steps.",
     )
 
 
@@ -705,7 +675,6 @@ def production_interfaces(theme: str, fonts) -> str:
 FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
-    "example-sdft": example_sdft,
     "example-gepa": example_gepa,
     "example-reasoning-bank": example_reasoning_bank,
     "production-choices": production_choices,

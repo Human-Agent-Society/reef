@@ -56,7 +56,7 @@ from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.samples import SetToMake
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import AgentRecord, RequestType
-from reef.protocol.reports import Report
+from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
@@ -77,6 +77,11 @@ CATALOG_MODULE = "reef.plugins.samples"
 BUILT_IN_SAMPLES: dict[str, type[ReportSamples]] = {
     declared.__name__: declared
     for declared in (ReportSamples, SFTSamples, DemonstrationSamples, StudentSequenceSamples, ScoredRolloutSamples)
+}
+#: The report type that a built-in samples class needs, by the class's name: each report is parsed with it or a
+#: subclass. A class that is not listed reads only a report's score, and takes any report type or none.
+REQUIRED_REPORTS: dict[str, type[Report]] = {
+    declared.__name__: TeacherContextReport for declared in (SFTSamples, DemonstrationSamples, StudentSequenceSamples)
 }
 #: The report types that a built-in samples class may parse its reports with, by name.
 BUILT_IN_REPORTS: dict[str, type[Report]] = {
@@ -167,6 +172,13 @@ class BuiltInSamples:
         samples_class = catalog_class(value["class"], BUILT_IN_SAMPLES, "samples.class")
         report = value.get("report")
         report_type = None if report is None else catalog_class(report, BUILT_IN_REPORTS, "samples.report")
+        # A class and a report type that do not go together refuse the request before any record is read: a report
+        # that they cannot parse is then a fault of the report alone, which ``register_set`` skips.
+        needed = REQUIRED_REPORTS.get(samples_class.__name__)
+        if needed is not None and (report_type is None or not issubclass(report_type, needed)):
+            names = sorted(name for name, declared in BUILT_IN_REPORTS.items() if issubclass(declared, needed))
+            choices = ", ".join(f"{CATALOG_MODULE}:{name}" for name in names)
+            raise ValueError(f"samples.report of {samples_class.__name__} is one of {choices}")
         return cls(samples_class, report_type, config)
 
     def document(self) -> dict[str, JsonValue]:
@@ -206,7 +218,9 @@ def report_samples(
 ) -> tuple[TrajectorySample, ...]:
     """The samples that ``made`` makes of ``report``, a report of ``scenario``: its set holds the calls of the
     trajectories that it references, in reference order and each once, then the report. ``ValueError`` for a record
-    that is no report, a call that the scenario no longer keeps, or a sample that is no trajectory."""
+    that is no report, or a sample that is no trajectory. A report of which the scenario no longer keeps every call,
+    and a report that the report type refuses (``ReportValidationError``), make no sample: ``register_set`` lists
+    them in ``skipped``."""
     if report.request_type is not RequestType.REPORT:
         raise ValueError(
             f"record {report.agent_record_id!r} is no report: a samples class makes the samples of reports"
@@ -215,18 +229,26 @@ def report_samples(
     for reference in report.references:
         trajectory = records.trajectory(scenario, reference)
         if not trajectory:
-            raise ValueError(
-                f"scenario {scenario!r} keeps no record {reference!r}, which report {report.agent_record_id!r} references"
+            logger.info(
+                "register_set skips report %s of %r: its call %s is gone", report.agent_record_id, scenario, reference
             )
+            return ()
         calls.update(dict.fromkeys(trajectory))
     read = records.read_many(scenario, list(calls))
     if len(read) != len(calls):
-        raise ValueError(f"scenario {scenario!r} no longer keeps every call of report {report.agent_record_id!r}")
+        logger.info("register_set skips report %s of %r: some of its calls are gone", report.agent_record_id, scenario)
+        return ()
     ids = (*calls, report.agent_record_id)
-    candidate = built_set(
-        SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
-    )
-    samples = made.make_samples(candidate).samples
+    try:
+        candidate = built_set(
+            SetToMake(report.agent_record_id, "report", ids), [*(read[c] for c in calls), report], None, report_type
+        )
+        samples = made.make_samples(candidate).samples
+    except ReportValidationError as exc:
+        # The scenario stored a report that the report type refuses: it trains nothing, as RFC #2370 has a script
+        # skip a report that its checks refuse. The request itself stays good.
+        logger.info("register_set skips report %s of %r: %s", report.agent_record_id, scenario, exc)
+        return ()
     if not all(isinstance(sample, TrajectorySample) for sample in samples):
         raise ValueError(f"{type(made).__name__} makes task samples: register_set keeps trajectories")
     return tuple(sample for sample in samples if isinstance(sample, TrajectorySample))
@@ -245,7 +267,8 @@ def register_set(
     for a recipe class: the report's set holds the calls of the trajectories that it references, in reference order,
     then the report. Each trajectory is in the scenario's train split, with the sample's group when it has one. The
     result is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the
-    reports of which the samples class made no sample (empty without ``samples``).
+    records that give no trajectory: a record or a call that the scenario no longer keeps, as retention removes the
+    oldest records, and, with ``samples``, a report that the report type refuses. A set may have no trajectory.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``, whose ``source.request``
     is the fingerprint of the request (``fingerprint_of``). A request goes through three writes, each safe to send
@@ -303,7 +326,10 @@ def register_set(
         # The set is made last: its items and the plan are there.
         return plan.result()
     # The items are written in one transaction: either all of a plan's items are in its set, or none is.
-    written = plan is not None and bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
+    # A plan of no item is written as soon as it is kept.
+    written = plan is not None and (
+        plan.trajectory_count == 0 or bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
+    )
     if plan is None or not written:
         trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, built_in)
         if plan is None:
@@ -355,8 +381,8 @@ def set_trajectories(
     dispatcher: Dispatcher, scenario: str, record_ids: list[str], built_in: BuiltInSamples | None
 ) -> tuple[list[tuple[str, Mapping[str, Any], str | None]], list[str]]:
     """The trajectories of a ``register_set`` request, each with the name of its item in the set,
-    ``<record>.<index>``, and its group; and the reports of which the samples class made no sample. It reads every
-    record and writes nothing, so a refusal (``ValueError``) leaves no trace."""
+    ``<record>.<index>``, and its group; and the records that give none (``register_set``'s ``skipped``). It reads
+    every record and writes nothing, so a refusal (``ValueError``) leaves no trace."""
     records = dispatcher.registry.require(scenario).records
     made = None if built_in is None else built_in.build(scenario, dispatcher.stage_environ())
     trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
@@ -364,7 +390,9 @@ def set_trajectories(
     for record_id in record_ids:
         stored = records.read_for_audit(scenario, record_id)
         if stored is None:
-            raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
+            # Retention removed it, or it never was: a script's records may be older than what the scenario keeps.
+            skipped.append(record_id)
+            continue
         record = stored.item
         if made is not None and built_in is not None:
             samples = report_samples(records, scenario, record, made, built_in.report_type)
@@ -377,12 +405,14 @@ def set_trajectories(
         score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
         reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
         ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
-        for index, end in enumerate(ends):
-            calls = records.trajectory(scenario, end)
-            if not calls:
-                raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
-            read = records.read_many(scenario, calls)
-            trajectory = make_trajectory((read[call] for call in calls if call in read), reward).trajectory
+        ended = [records.trajectory(scenario, end) for end in ends]
+        read = records.read_many(scenario, [call for calls in ended for call in calls])
+        if not all(calls and all(call in read for call in calls) for calls in ended):
+            # A call of the record is gone: the record gives no trajectory rather than a part of one.
+            skipped.append(record_id)
+            continue
+        for index, calls in enumerate(ended):
+            trajectory = make_trajectory((read[call] for call in calls), reward).trajectory
             trajectories.append((f"{record_id}.{index}", trajectory, None))
     return trajectories, skipped
 
@@ -470,29 +500,20 @@ def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> d
 def resume_when(
     dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
 ) -> dict[str, JsonValue]:
-    """Set when the next round opens: ``{new_records}``, ``{at}`` or ``{done}`` (``RoundResume``). ``new_records``
-    counts the records after the scenario's newest record now; ``done`` names a ``train`` action of the run. Answer
-    the round."""
-    if len(body) != 1 or not set(body) <= {"new_records", "at", "done"}:
+    """Set when the next round opens: ``{new_records, after_sequence?, request_type?}``, ``{at}`` or ``{done}``
+    (``RoundResume``). ``new_records`` counts the records after ``after_sequence``, the script's cursor, or after the
+    scenario's newest record now; with ``request_type``, only the records of that type count. With a cursor or a type,
+    only the records that the scenario keeps count; without both, also those that retention removes after the call. ``done`` names a
+    ``train`` action of the run. Answer the round."""
+    conditions = set(body) & {"new_records", "at", "done"}
+    if len(conditions) != 1 or not set(body) <= {"new_records", "at", "done", "after_sequence", "request_type"}:
         raise ValueError("resume_when takes exactly one of new_records, at and done")
+    if "new_records" not in body and set(body) & {"after_sequence", "request_type"}:
+        raise ValueError("after_sequence and request_type go with new_records")
     with dispatcher.registry.lock_for(credential.scenario):
         rounds, record = open_round(dispatcher, credential)
         if "new_records" in body:
-            new_records = body["new_records"]
-            if isinstance(new_records, bool) or not isinstance(new_records, int):
-                raise ValueError("new_records is an integer from 1")
-            records, scenario = dispatcher.registry.require(credential.scenario).records, credential.scenario
-            # Read in this order, a record that comes or goes between two reads makes the loop count fewer new
-            # records, never more: the next round can open late by one record, never early.
-            after_sequence = records.last_sequence(scenario)
-            retained_before = records.count(scenario)
-            lost_before = records.loss(scenario).record_count
-            resume = RoundResume(
-                new_records=new_records,
-                after_sequence=after_sequence,
-                retained_before=retained_before,
-                lost_before=lost_before,
-            )
+            resume = new_records_condition(dispatcher, credential.scenario, body)
         elif "at" in body:
             at = body["at"]
             if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -505,6 +526,36 @@ def resume_when(
                 raise ValueError(f"the run took no train action with the key {done!r}")
             resume = RoundResume(done=done)
         return rounds.resume_when(record, resume).document()
+
+
+def new_records_condition(dispatcher: Dispatcher, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
+    """The ``new_records`` condition of ``body``, with the counts of the scenario's records that it needs now. The
+    caller holds the scenario's lock."""
+    new_records, cursor, kind = body["new_records"], body.get("after_sequence"), body.get("request_type")
+    if isinstance(new_records, bool) or not isinstance(new_records, int):
+        raise ValueError("new_records is an integer from 1")
+    if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("after_sequence is a record sequence, an integer from 0")
+    request_type = None if kind is None else RequestType(require_text(kind, "request_type"))
+    records = dispatcher.registry.require(scenario).records
+    if cursor is not None or request_type is not None:
+        # The script's cursor or a record type: the records that the scenario keeps count. Retention removes the
+        # oldest records first, so the records after a recent cursor are the last that it removes.
+        after_sequence = records.last_sequence(scenario) if cursor is None else cursor
+        kind_name = None if request_type is None else request_type.value
+        return RoundResume(new_records=new_records, after_sequence=after_sequence, request_type=kind_name)
+    # Every record from now: those that retention removes after the call count too. Read in this order, a record that
+    # comes or goes between two reads makes the loop count fewer new records, never more: the next round can open
+    # late by one record, never early.
+    after_sequence = records.last_sequence(scenario)
+    retained_before = records.count(scenario)
+    lost_before = records.loss(scenario).record_count
+    return RoundResume(
+        new_records=new_records,
+        after_sequence=after_sequence,
+        retained_before=retained_before,
+        lost_before=lost_before,
+    )
 
 
 def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

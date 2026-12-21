@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from tests.support.recipe_sources import tar_gz
-from tests.support.records import inference
+from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
@@ -405,6 +405,31 @@ def test_records_that_retention_removed_after_the_call_count_as_new(tmp_path: Pa
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 0
         monkeypatch.setattr(records, "loss", lambda scenario: RecordLoss(record_count=3))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 1
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_next_round_waits_for_reports_after_the_cursor_of_the_script(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        dispatcher.records.accept_record(inference("i0", scenario="s", messages=[]))
+        cursor = dispatcher.registry.require("s").records.last_sequence("s")
+        # A report came after the cursor and before the round asks: it counts.
+        dispatcher.records.accept_record(report("r1", "i0", scenario="s"))
+        loop.step_scenario("s")
+        body = {"new_records": 2, "after_sequence": cursor, "request_type": "report"}
+        condition = recipe_actions.resume_when(dispatcher, src_credential(run), body)["resume"]
+        assert condition == {"new_records": 2, "after_sequence": cursor, "request_type": "report"}
+        finish_trial(dispatcher, RoundTrialResult(None))
+        loop.step_scenario("s")
+        # Another call is no report: it does not count.
+        dispatcher.records.accept_record(inference("i1", scenario="s", messages=[]))
+        loop.step_scenario("s")
+        assert rounds_of(dispatcher, run).current().round == 0
+        dispatcher.records.accept_record(report("r2", "i1", scenario="s"))
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 1
     finally:
