@@ -40,6 +40,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.data import DataAccess
 from reef.control.operations.evaluation_progress import (
     CANCELLED_ERROR,
     FAILURES_ERROR,
@@ -60,6 +61,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.sandbox.task_environment import HARBOR_MODAL_ENVIRONMENT
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.sql.scenario.evaluations import SQLEvaluationStore
 
@@ -537,6 +539,53 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
         assert "Call {model} once." in rendered, "the runner fills no placeholder in the tree's own text"
         assert "http://127.0.0.1:" in rendered, "the rendered binding names the address of the capture proxy"
         assert "127.0.0.1" not in json.dumps(evaluation["harness"]["plugin"]), "the result keeps no endpoint"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_an_uploaded_harbor_item_uses_the_existing_agent_rollout(tmp_path: Path) -> None:
+    """Keep the item in the request and snapshot its bound config in the rollout, without a tree."""
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    root = tmp_path / "agent"
+    root.mkdir()
+    profile = root / "agent.json"
+    profile.write_text('{"name":"terminus-2","kwargs":{"max_turns":7}}')
+
+    async def run() -> None:
+        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0}))
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            item = NewItem(
+                "upload-agent",
+                {"source_uri": root.as_uri() + "/", "kind": "harness", "component": None},
+                {"kind": "artifact", "name": "Short run", "adapter": "harbor"},
+            )
+            DataAccess.of(dispatcher).require_store().create("s", [item])
+            route = "/reef/scenarios/s/evaluations"
+            body = {"artifact_id": artifact_id, "harness": {"item": "upload-agent"}}
+            for extra in ({"env": {"X": "y"}}, {"config": {"primary": {"k": 1}}}):
+                refused = await client.post(
+                    route, headers=AUTH, json={**body, "harness": {**body["harness"], **extra}}
+                )
+                assert refused.status == 400 and "overrides" in await refused.text()
+            other = root / "other"
+            other.touch()
+            refused = await client.post(route, headers=AUTH, json=body)
+            assert refused.status == 400 and "exactly one" in await refused.text()
+            other.unlink()
+            response = await client.post(route, headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            profile.unlink()
+            answer = await finished(client, (await response.json())["evaluation_id"])
+            assert answer["state"] == "finished", answer
+            assert answer["request"]["harness"] == body["harness"]
+            assert answer["policy_evaluation"]["harness"]["base"] == "terminus-2"
+            assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
+            [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
+            assert row.payload.get("tree") is None
+            assert row.payload["agent"]["kwargs"]["max_turns"] == 7
+            assert row.payload["agent"]["kwargs"]["api_base"] == "{base_url}/v1"
 
     asyncio.run(run())
 

@@ -35,9 +35,18 @@ Starts an evaluation.
 
    ``harness`` : object : required
        The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
-       ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>", "env", "config"}``, a
-       ``harness`` item of the owner with a source and an adapter that installs with npm, uv or git and fits the
-       runtime's dialect. For an item, ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,
+       ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
+       the owner with a source and an adapter.
+
+       With ``metadata.adapter`` set to ``harbor``, the source holds only ``agent.json`` (up to 16 KiB).
+       Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
+       The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` accept ``max_turns``
+       (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
+       model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
+       Uploaded code, imports, credentials and service definitions are unsupported.
+
+       For a tree item, the adapter installs with npm, uv or git and fits the runtime's dialect. Optional
+       ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,
        ``REEF_MAX_OUTPUT_TOKENS`` and
        ``REEF_AGENT_TIMEOUT_SECONDS`` set limits), and ``config`` merges into ``config/<target>.json`` but for
        model-binding keys. The adapter must support the task's skills and each MCP transport the task uses.
