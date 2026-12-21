@@ -75,7 +75,7 @@ The manifest
   algorithm (`The algorithm: the self-teacher and the KL loss`_). A deployment adds Slime's ``options`` with
   ``--config`` (`Run it`_).
 
-The image, ``environment/Dockerfile``, is the same as ``minimal``'s: Python and ``reef-client`` 0.8 or later.
+The image, ``environment/Dockerfile``, is the same as ``minimal``'s: Python and ``reef-client`` 0.9 or later.
 
 The script
 ----------
@@ -98,19 +98,23 @@ The script reads its config like ``minimal``'s. It also names Reef's built-in sa
    job_parameters = dict(config.get("job_parameters", {}))
    number = reef.round.round
 
-``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose.
-Then SDFT takes the next ``job_samples`` reports, oldest first. It skips no report: every report trains by itself.
+``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
+and the state keeps a cursor, ``through``, and ``pending``, the reports that wait for a job. Then SDFT takes the next
+``job_samples`` reports, oldest first: those that wait, then the ones after the cursor. It skips no report: every
+report trains by itself.
 
 .. code:: python
 
-   reports = []
+   pending = list(plan["pending"])
    for report in reef.records(after_sequence=plan["through"], request_type="report"):
-       reports.append(report)
-       if len(reports) == job_samples:
+       if len(pending) >= job_samples:
            break
-   if len(reports) == job_samples:
-       plan["train"] = [report["agent_record_id"] for report in reports]
-       plan["through"] = reports[-1]["sequence"]
+       # The cursor moves past every report read: the ones that the job of this round does not take wait.
+       pending.append(report["agent_record_id"])
+       plan["through"] = report["sequence"]
+   if len(pending) >= job_samples:
+       plan["train"], pending = pending[:job_samples], pending[job_samples:]
+   plan["pending"] = pending
    return plan
 
 Then the round registers the reports and trains. ``register_set`` with ``samples`` asks Reef to run the built-in
@@ -132,17 +136,19 @@ settings. ``train`` starts a job of the ``sdft`` objective on the set, with the 
    if made is None or made.trajectory_count == 0:
        # No job: fewer than job_samples reports came, or Reef made no sample of them, such as of reports whose
        # teacher_context is no text (made.skipped).
-       reef.state.update(training=None, through=plan["through"])
-       # The next round opens once job_samples reports came after the cursor: the reports of this round count.
-       reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
+       reef.state.update(training=None, through=plan["through"], pending=plan["pending"])
+       # The next round opens once a report came after the cursor for each one that the next job is missing. Retention
+       # removes the oldest records first, so these reports are the last that it removes.
+       missing = job_samples - len(plan["pending"])
+       reef.resume_when(new_records=max(1, missing), after_sequence=plan["through"], request_type="report")
    else:
        reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
-       reef.state.update(training=f"round-{number}-job", through=plan["through"])
+       reef.state.update(training=f"round-{number}-job", through=plan["through"], pending=plan["pending"])
        reef.resume_when(done=f"round-{number}-job")
 
-The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when
-``job_samples`` reports came after the last report that the round used, the ones that it read included. A round that fails runs again, and repeats the same calls with the
-same keys, as in ``minimal``.
+The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
+came after the cursor for each report that the next job is missing. A round that fails runs again, and repeats the
+same calls with the same keys, as in ``minimal``.
 
 The report: the demonstration
 -----------------------------

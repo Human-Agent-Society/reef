@@ -337,8 +337,10 @@ Set when the next round opens
   1) records came after the record sequence ``S``. ``after_sequence`` is optional: the script's own cursor, such as
   the sequence of the last report that it used, or, without it, the sequence of the scenario's newest record now. A
   cursor makes the condition exact: records that the round read count, so a round never waits for records that
-  already came. ``request_type`` is optional, such as ``report``: only the records of that type that the scenario
-  keeps count. Without it, every record counts, and so do those that retention removed after ``S``.
+  already came. ``request_type`` is optional, such as ``report``: only the records of that type count. With a cursor
+  or a type, only the records that the scenario keeps count: retention removes the oldest records first, so the
+  records after a recent cursor are the last that it removes. Without both, every record that comes after the call
+  counts, also one that retention removes since.
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
 - ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
   failure.

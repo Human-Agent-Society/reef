@@ -145,14 +145,21 @@ variables. ``Reef.from_env()`` of ``reef_client.recipe`` reads them. ``reef.conf
    number = reef.round.round
 
 The script keeps its state from one round to the next in ``reef.state``: here the key of the last training job,
-and the sequence number of the last report that it trained. ``make_plan`` decides what the round does. A job that
-finished gives its artifact to propose. The reports since the last job give the runs that passed:
+a cursor, ``through``, the sequence number of the last report that a round read, and ``pending``, the runs that passed
+and wait for a job. ``make_plan`` decides what the round does. A job that finished gives its artifact to propose. The
+reports after the cursor give the runs that passed, and the cursor moves past each report read:
 
 .. code:: python
 
    def make_plan() -> dict:
-       """What this round does, from the state that the rounds before left."""
-       plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
+       """What this round does, from the state that the rounds before left: the cursor, ``through``, the sequence of the
+       last report that a round read, and ``pending``, the reports that passed and wait for a job."""
+       plan: dict = {
+           "propose": None,
+           "train": None,
+           "through": reef.state.get("through", 0),
+           "pending": reef.state.get("pending", []),
+       }
        training_key = reef.state.get("training")
        if training_key is not None:
            training = reef.training(training_key)
@@ -162,34 +169,37 @@ finished gives its artifact to propose. The reports since the last job give the 
            if training.state == "finished" and training.artifact_id is not None:
                plan["propose"] = training.artifact_id
        reports = list(reef.records(after_sequence=plan["through"], request_type="report"))
-       passed = [report["agent_record_id"] for report in reports if (report.get("score") or 0) >= min_score]
-       if len(passed) >= job_samples:
-           plan["train"] = passed
+       passed = plan["pending"] + [
+           report["agent_record_id"] for report in reports if (report.get("score") or 0) >= min_score
+       ]
+       if reports:
+           # The cursor moves past every report read: the ones that passed wait in ``pending``.
            plan["through"] = reports[-1]["sequence"]
+       if len(passed) >= job_samples:
+           plan["train"], plan["pending"] = passed, []
        else:
-           # The fewest reports after the cursor that can hold job_samples runs that passed: the ones read, and one
-           # more for each run that is missing.
-           plan["needed"] = len(reports) + job_samples - len(passed)
+           plan["pending"] = passed
        return plan
 
 Then the round carries out the plan. It proposes the finished job's artifact. With enough runs that passed, it
 registers them as a trajectory set and trains ``sft`` on it. Last, it sets when the next round opens: when the job
-ends, or when enough reports came after its cursor, ``through``, to hold ``job_samples`` runs that passed. The
-cursor makes the condition exact: the reports that this round read count, so a round never waits for runs that
-already came:
+ends, or when a report came after the cursor for each run that the next job is missing. Only reports after the cursor
+count, so a round never waits for reports that a round already read:
 
 .. code:: python
 
    if plan["propose"] is not None:
        reef.propose(plan["propose"])
    if plan["train"] is None:
-       reef.state.update(training=None, through=plan["through"])
-       # The next round opens once enough reports came after the cursor to hold job_samples runs that passed.
-       reef.resume_when(new_records=plan["needed"], after_sequence=plan["through"], request_type="report")
+       reef.state.update(training=None, through=plan["through"], pending=plan["pending"])
+       # The next round opens once a report came after the cursor for each run that is missing. Retention removes the
+       # oldest records first, so these reports are the last that it removes.
+       missing = job_samples - len(plan["pending"])
+       reef.resume_when(new_records=missing, after_sequence=plan["through"], request_type="report")
    else:
        made = reef.register_set(plan["train"], key=f"round-{number}-runs")
        reef.train(key=f"round-{number}-job", sets=[made], objective="sft", parameters=job_parameters)
-       reef.state.update(training=f"round-{number}-job", through=plan["through"])
+       reef.state.update(training=f"round-{number}-job", through=plan["through"], pending=[])
        reef.resume_when(done=f"round-{number}-job")
 
 A round that fails runs again as its next attempt, up to three attempts. So each action that writes takes a ``key``:

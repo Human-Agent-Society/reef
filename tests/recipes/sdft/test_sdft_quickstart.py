@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -65,11 +64,11 @@ def question_of(trajectory) -> str:
     return trajectory["steps"][0]["message"]
 
 
-def registered(records, manifest, run_config) -> list[dict]:
+def registered(tmp_path: Path, records, manifest, run_config) -> list[dict]:
     """The trajectories that a round of the recipe registers of ``records``, through the round routes, as its script
     calls ``register_set``."""
     config = {**manifest.config, **run_config}
-    dispatcher = dispatcher_for(Path(tempfile.mkdtemp()), Recipe())
+    dispatcher = dispatcher_for(tmp_path, Recipe())
     dispatcher.round_loop.stop()
 
     async def run() -> list[dict]:
@@ -113,7 +112,7 @@ def registered(records, manifest, run_config) -> list[dict]:
 
 
 @pytest.mark.integration
-def test_a_round_makes_the_samples_and_the_job_that_the_built_in_recipe_file_makes(reference) -> None:
+def test_a_round_makes_the_samples_and_the_job_that_the_built_in_recipe_file_makes(reference, tmp_path: Path) -> None:
     questions = [(f"What is {index} + 30?", f"It is {index + 30}.", f"Answer: {index + 30}") for index in range(4)]
     for question in questions:
         reported_call(reference, *question)
@@ -124,7 +123,7 @@ def test_a_round_makes_the_samples_and_the_job_that_the_built_in_recipe_file_mak
 
     manifest = read_recipe_manifest(RECIPE)
     run_config = json.loads((QUICKSTART / "config.json").read_text())
-    made = sorted(registered(records, manifest, run_config), key=question_of)
+    made = sorted(registered(tmp_path, records, manifest, run_config), key=question_of)
     # The same student calls, and the same teacher requests with the demonstration block.
     assert [trajectory["steps"] for trajectory in made] == [trajectory["steps"] for trajectory in expected]
     assert [trajectory["extra"]["reef"]["teacher"] for trajectory in made] == [

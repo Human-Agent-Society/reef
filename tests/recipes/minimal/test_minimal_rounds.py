@@ -193,9 +193,10 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         assert decided.round == 1 and summary.outcome == "served" and summary.served_artifact is not None
         assert summary.served_artifact != first
         assert dispatcher.get_or_create_scenario("s").serving_artifact_id() == summary.served_artifact
-        # Round 2 waits for the records of four more runs.
+        # Round 2 waits for four more reports after the last that round 0 read.
         with dispatcher.registry.lock_for("s"):
-            assert decided.resume is not None and decided.resume.new_records == 8
+            assert decided.resume is not None
+            assert (decided.resume.new_records, decided.resume.request_type) == (4, "report")
     finally:
         served.close()
         dispatcher.close()

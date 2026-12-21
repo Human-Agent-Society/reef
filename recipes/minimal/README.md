@@ -64,13 +64,12 @@ Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
-2. It reads the reports that came since the last job. When at least `job_samples` runs scored `min_score` or more,
-   it registers them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply
+2. It reads the reports that came since the last round read. When at least `job_samples` runs scored `min_score` or
+   more, with those that passed before and wait, it registers them as a trajectory set and trains the built-in `sft` objective on it. Each job trains every reply
    of the served model in its runs, with cross-entropy.
 
-The next round opens when the job ends. Without a job, it opens when enough reports came after the last one that it
-used to hold `job_samples` runs that passed.
-A round that fails runs again, and repeats the same calls with the same keys.
+The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
+each run that the next job is missing. A round that fails runs again, and repeats the same calls with the same keys.
 
 ## When to use it
 

@@ -5,10 +5,11 @@ Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
    serves the last candidate of a round, so each new version serves.
-2. Take the next ``job_samples`` reports, oldest first. Each report references the model's answer and carries the
-   client's demonstration (``metadata.teacher_context``). Reef's built-in ``DemonstrationSamples`` makes one sample of
-   each: the model's own answer, whose teacher reads the question with the demonstration added. Train the built-in
-   ``sdft`` objective on them. The next round opens when the job ends; without a job, it opens when more reports came.
+2. Take the next ``job_samples`` reports, oldest first: those that wait from earlier rounds, then new ones. Each
+   report references the model's answer and carries the client's demonstration (``metadata.teacher_context``). Reef's
+   built-in ``DemonstrationSamples`` makes one sample of each: the model's own answer, whose teacher reads the
+   question with the demonstration added. Train the built-in ``sdft`` objective on them. The next round opens when
+   the job ends; without a job, it opens when a report came for each one that the next job is missing.
 
 A round that fails runs again as its next attempt. The round's plan is kept in the script's state the first time,
 so an attempt repeats the same calls with the same keys, and Reef answers each repeat with what the first call did.
@@ -29,8 +30,14 @@ number = reef.round.round
 
 
 def make_plan() -> dict:
-    """What this round does, from the state that the rounds before left."""
-    plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
+    """What this round does, from the state that the rounds before left: the cursor, ``through``, the sequence of the
+    last report that a round read, and ``pending``, the reports that wait for a job, oldest first."""
+    plan: dict = {
+        "propose": None,
+        "train": None,
+        "through": reef.state.get("through", 0),
+        "pending": reef.state.get("pending", []),
+    }
     training_key = reef.state.get("training")
     if training_key is not None:
         training = reef.training(training_key)
@@ -39,14 +46,16 @@ def make_plan() -> dict:
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
             plan["propose"] = training.artifact_id
-    reports = []
+    pending = list(plan["pending"])
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
-        reports.append(report)
-        if len(reports) == job_samples:
+        if len(pending) >= job_samples:
             break
-    if len(reports) == job_samples:
-        plan["train"] = [report["agent_record_id"] for report in reports]
-        plan["through"] = reports[-1]["sequence"]
+        # The cursor moves past every report read: the ones that the job of this round does not take wait.
+        pending.append(report["agent_record_id"])
+        plan["through"] = report["sequence"]
+    if len(pending) >= job_samples:
+        plan["train"], pending = pending[:job_samples], pending[job_samples:]
+    plan["pending"] = pending
     return plan
 
 
@@ -72,10 +81,12 @@ if plan["train"] is not None:
 if made is None or made.trajectory_count == 0:
     # No job: fewer than job_samples reports came, or Reef made no sample of them, such as of reports whose
     # teacher_context is no text (made.skipped).
-    reef.state.update(training=None, through=plan["through"])
-    # The next round opens once job_samples reports came after the cursor: the reports of this round count.
-    reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
+    reef.state.update(training=None, through=plan["through"], pending=plan["pending"])
+    # The next round opens once a report came after the cursor for each one that the next job is missing. Retention
+    # removes the oldest records first, so these reports are the last that it removes.
+    missing = job_samples - len(plan["pending"])
+    reef.resume_when(new_records=max(1, missing), after_sequence=plan["through"], request_type="report")
 else:
     reef.train(key=f"round-{number}-job", sets=[made], objective="sdft", parameters=job_parameters)
-    reef.state.update(training=f"round-{number}-job", through=plan["through"])
+    reef.state.update(training=f"round-{number}-job", through=plan["through"], pending=plan["pending"])
     reef.resume_when(done=f"round-{number}-job")

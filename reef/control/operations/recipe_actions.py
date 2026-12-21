@@ -494,7 +494,8 @@ def resume_when(
 ) -> dict[str, JsonValue]:
     """Set when the next round opens: ``{new_records, after_sequence?, request_type?}``, ``{at}`` or ``{done}``
     (``RoundResume``). ``new_records`` counts the records after ``after_sequence``, the script's cursor, or after the
-    scenario's newest record now; with ``request_type``, only the kept records of that type count. ``done`` names a
+    scenario's newest record now; with ``request_type``, only the records of that type count. With a cursor or a type,
+    only the records that the scenario keeps count; without both, also those that retention removes after the call. ``done`` names a
     ``train`` action of the run. Answer the round."""
     conditions = set(body) & {"new_records", "at", "done"}
     if len(conditions) != 1 or not set(body) <= {"new_records", "at", "done", "after_sequence", "request_type"}:
@@ -529,18 +530,22 @@ def new_records_condition(dispatcher: Dispatcher, scenario: str, body: Mapping[s
         raise ValueError("after_sequence is a record sequence, an integer from 0")
     request_type = None if kind is None else RequestType(require_text(kind, "request_type"))
     records = dispatcher.registry.require(scenario).records
-    after_sequence = records.last_sequence(scenario) if cursor is None else cursor
-    if request_type is not None:
-        return RoundResume(new_records=new_records, after_sequence=after_sequence, request_type=request_type.value)
-    # Read in this order, a record that comes or goes between two reads makes the loop count fewer new records,
-    # never more: the next round can open late by one record, never early.
-    kept_after = records.count(scenario, after_sequence=after_sequence)
-    retained_before = records.count(scenario) - kept_after
+    if cursor is not None or request_type is not None:
+        # The script's cursor or a record type: the records that the scenario keeps count. Retention removes the
+        # oldest records first, so the records after a recent cursor are the last that it removes.
+        after_sequence = records.last_sequence(scenario) if cursor is None else cursor
+        kind_name = None if request_type is None else request_type.value
+        return RoundResume(new_records=new_records, after_sequence=after_sequence, request_type=kind_name)
+    # Every record from now: those that retention removes after the call count too. Read in this order, a record that
+    # comes or goes between two reads makes the loop count fewer new records, never more: the next round can open
+    # late by one record, never early.
+    after_sequence = records.last_sequence(scenario)
+    retained_before = records.count(scenario)
     lost_before = records.loss(scenario).record_count
     return RoundResume(
         new_records=new_records,
         after_sequence=after_sequence,
-        retained_before=max(0, retained_before),
+        retained_before=retained_before,
         lost_before=lost_before,
     )
 
