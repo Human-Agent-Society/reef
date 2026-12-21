@@ -21,7 +21,8 @@ import pytest
 import torch
 from tests.support.distill_cpu import FakeActor, student_and_teacher_rows
 
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, teacher
+from reef.train.slime_backend.objectives.distill import teacher
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings
 from reef.train.slime_backend.vocab_parallel import native_topk_ids
 
 RESPONSE_LENGTHS = [3, 2]

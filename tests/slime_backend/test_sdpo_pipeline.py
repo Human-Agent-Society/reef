@@ -35,7 +35,7 @@ from reef.samples.context import PipelineContext
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.distill.algorithm import settings_from_args
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm, SdpoSettings
+from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm, SdpoSettings
 from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 

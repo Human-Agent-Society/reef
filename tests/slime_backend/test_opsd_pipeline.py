@@ -19,7 +19,7 @@ from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.slime_backend.objectives.opsd import OpsdAlgorithm, OpsdSettings
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
 from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 

@@ -27,7 +27,8 @@ from tests.support.distill_worker_cpu import (
     two_step_teacher_passes,
 )
 
-from reef.train.slime_backend.objectives.distill import TEACHER_BATCH_KEYS, objective
+from reef.train.slime_backend.objectives.distill import objective
+from reef.train.slime_backend.objectives.distill.algorithm import TEACHER_BATCH_KEYS
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_objective_paths
 from reef.train.slime_backend.objectives.opsd import worker
 from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings

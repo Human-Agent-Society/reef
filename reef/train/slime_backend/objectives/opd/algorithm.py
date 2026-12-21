@@ -30,7 +30,7 @@ from typing import Any
 
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.objectives import TrainingSignal
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings
+from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithm, DistillAlgorithmSettings
 
 
 @dataclass(frozen=True)

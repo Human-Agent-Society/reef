@@ -35,14 +35,13 @@ from reef.train.slime_backend.arguments import (
 from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.component import (
     ARCHIVED_SCENARIO_ROOTS,
-    DRIVER_FILE,
-    DRIVER_RESULT_FILE,
     SCENARIO_FILE,
     SCENARIO_ROOTS,
     SERVING_LOG,
     SlimeTrainingComponent,
     scenario_save_root,
 )
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 

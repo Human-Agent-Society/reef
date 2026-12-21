@@ -23,11 +23,11 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
 )
 from reef.train.slime_backend.objectives.native import SlimeNativeAlgorithm
-from reef.train.slime_backend.objectives.opd import OpdAlgorithm
-from reef.train.slime_backend.objectives.opsd import OpsdAlgorithm
+from reef.train.slime_backend.objectives.opd.algorithm import OpdAlgorithm
+from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm
 from reef.train.slime_backend.objectives.sao.algorithm import SaoAlgorithm
-from reef.train.slime_backend.objectives.sdft import SdftAlgorithm
-from reef.train.slime_backend.objectives.sdpo import SdpoAlgorithm
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
+from reef.train.slime_backend.objectives.sdpo.algorithm import SdpoAlgorithm
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.slime_backend.preparation import prepare_slime_job

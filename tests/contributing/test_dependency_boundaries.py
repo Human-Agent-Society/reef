@@ -551,7 +551,7 @@ def test_scenario_factory_imports_without_a_cycle() -> None:
 def test_checkpoint_storage_import_does_not_require_ray() -> None:
     _assert_isolated_import(
         "import sys; sys.modules['ray'] = None; "
-        "from reef.train.slime_backend.reef_adapters import RetentionSettings; "
+        "from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings; "
         "from reef.inference.engines import recovery; "
         "from reef.train.slime_backend.reef_adapters.training_job import storage"
     )
@@ -672,8 +672,9 @@ def test_slime_training_component_import_does_not_load_megatron_stack() -> None:
         "ray = types.ModuleType('ray'); "
         "ray.remote = lambda **kwargs: lambda actor: actor; "
         "sys.modules['ray'] = ray; "
-        "from reef.train.slime_backend.component import SlimeTrainingComponent; "
         "from reef.train.slime_backend.runner import SlimeJobRunner; "
+        "assert 'reef.train.slime_backend.component' not in sys.modules; "
+        "from reef.train.slime_backend.component import SlimeTrainingComponent; "
         "assert SlimeJobRunner and SlimeTrainingComponent; "
         "assert not [name for name in sys.modules if name.startswith(('megatron', 'torch', 'slime.ray'))]"
     )

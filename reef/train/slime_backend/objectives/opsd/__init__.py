@@ -15,7 +15,3 @@ so the model keeps what it could do already.
 A job selects it with the ``objective`` parameter ``opsd``. A sample with a hint comes with the request that its
 teacher reads (``extra.reef.teacher``); the algorithm makes no hint.
 """
-
-from reef.train.slime_backend.objectives.opsd.algorithm import OpsdAlgorithm, OpsdSettings
-
-__all__ = ["OpsdAlgorithm", "OpsdSettings"]

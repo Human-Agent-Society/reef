@@ -12,7 +12,7 @@ from tests.support.distill_cpu import install_cpu_batch_adapters
 
 from reef.train.slime_backend.objectives.distill.objective import distill_loss
 from reef.train.slime_backend.objectives.score_centering import TOPK_INDICES_KEY, TOPK_LOG_PROBS_KEY
-from reef.train.slime_backend.objectives.sdft import SdftAlgorithm, SdftSettings
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm, SdftSettings
 
 
 @pytest.fixture
