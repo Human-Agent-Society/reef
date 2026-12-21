@@ -240,8 +240,8 @@ class InferenceArtifact:
     on the weights that the name selects. ``serving_config`` maps string field
     names to JSON values: the override that ``InferenceHandler.request_payload``
     received for the same call (RFC #1097), so that a handler can apply a
-    scenario's field to the answer too. It is empty for a call that has no
-    scenario override, such as a call of ``ArtifactEndpoint``. This value
+    scenario's field to the answer too. During evaluation this is the snapshot
+    admitted for the candidate. Without an override it is empty. This value
     contains no storage locator. Serving and evaluation construct it; handlers
     read its fields without I/O.
     """
@@ -706,6 +706,14 @@ class InferenceRuntime(ABC):
         load, and 1 for a runtime that serves only the artifact it has loaded.
         """
         return None if self.serves_any_artifact else 1
+
+    def evaluation_model(self, artifact: Artifact, *, serving_config: Mapping[str, JsonValue]) -> PolicyModel:
+        """The model identity for the harness, resolved from the same snapshot as the evaluation engine.
+
+        Control calls this before queueing work. It holds no live engine. Runtimes whose identity depends
+        only on the artifact use the existing artifact lookup.
+        """
+        return self.artifact_model(artifact)
 
     def artifact_model(self, artifact: Artifact) -> PolicyModel:
         """The model that an evaluation rollout names to sample ``artifact`` on request, without a load.

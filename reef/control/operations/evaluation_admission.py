@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import Any, Literal, cast
 
-from reef.artifact.artifact import Artifact
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import evaluation_scheduling
@@ -87,10 +86,14 @@ class EvaluationAdmission:
         self.pin_task_files = pin_task_files
 
     def checked(
-        self, current: Scenario, artifact_id: str | None, settings: ArtifactEvaluationSettings
-    ) -> tuple[ArtifactEvaluationRequest, Artifact, PolicyModel, str]:
-        """The request of ``settings`` for ``artifact_id`` (None: the component's active artifact), the materialized
-        artifact, the model that the runtime serves for it, and the runtime's API dialect; ``ValueError`` or
+        self,
+        current: Scenario,
+        artifact_id: str | None,
+        settings: ArtifactEvaluationSettings,
+        override: Mapping[str, JsonValue] | None = None,
+    ) -> tuple[ArtifactEvaluationRequest, PolicyModel, str, dict[str, JsonValue]]:
+        """The request of ``settings`` for ``artifact_id`` (None: the component's active artifact), the harness
+        model, API dialect and serving settings for that request. ``ValueError`` or
         ``ReefError`` when ``current`` cannot run it."""
         kinds = {name: component.kind for name, component in current.components.components.items()}
         component = settings.component
@@ -117,7 +120,13 @@ class EvaluationAdmission:
         # The evaluated component alone is made local: the snapshot's other components stay in the store.
         selected, snapshot = current.resolve_artifact(artifact_id, component)
         artifact = current.components.component_artifact(snapshot, selected.component).materialize()
-        return request, artifact, runtime.artifact_model(artifact), runtime.api
+        fields = current.serving_config.component(component)
+        if override:
+            fields.update(ServingConfig({component: override}).component(component))
+            runtime.serving_config(fields)
+        serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
+        model = runtime.evaluation_model(artifact, serving_config=serving_config)
+        return request, model, runtime.api, serving_config
 
     def held_collection(self, scenario: str, name: str, held: frozenset[str]) -> EvaluationCollection:
         """The collection ``name`` of the owner of ``scenario``, with the tasks of each benchmark that are in
@@ -239,16 +248,7 @@ class EvaluationAdmission:
         """
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.dispatcher.locked_scenario(scenario) as current:
-            request, artifact, model, api = self.checked(current, artifact_id, settings)
-            runtime = current.runtime
-            if runtime is None:
-                raise ReefError(f"scenario {scenario!r} has no inference runtime")
-            fields = current.served_serving_config()
-            if override:
-                checked = ServingConfig({request.component: override})
-                fields.update(checked.component(request.component))
-                runtime.serving_config(fields)
-            serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
+            request, model, api, serving_config = self.checked(current, artifact_id, settings, override)
             owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
             samples = self.dispatcher.storage.sample_store(scenario, current.store)

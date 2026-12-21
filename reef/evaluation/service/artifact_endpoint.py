@@ -45,6 +45,7 @@ from reef.inference.contracts import (
     InferenceRuntime,
 )
 from reef.inference.http import upstream_limit
+from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +268,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         log_probs: bool = False,
         cooldowns: ProviderCooldowns | None = None,
         session_key: str | None = None,
+        serving_config: Mapping[str, JsonValue] | None = None,
     ) -> None:
         if not runtime.serves_any_artifact:
             raise ValueError(f"the runtime serves only its current artifact, not {artifact.ref.revision!r}")
@@ -276,6 +278,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         self.log_probs = log_probs
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.session_key = session_key
+        self.serving_config = dict(serving_config or {})
         self.closed = threading.Event()
         self.server = ArtifactEndpointServer(self)
 
@@ -476,18 +479,18 @@ class ArtifactEndpoint(ArtifactCallResponder):
         return True
 
     def route(self, payload: dict[str, Any]) -> tuple[InferenceHandler, dict[str, Any]]:
-        """The handler that answers the call ``payload``, and the payload that it sends: the runtime's own handler and
-        ``payload``, or for ``served`` the runtime's handler of that engine and ``payload`` with the deployment's
-        values and the engine's model name. Raise ``ValueError`` when the runtime has no handler of ``served``."""
+        """Apply the admitted policy once per call. Only a remote engine needs its own model address."""
         if self.served is None:
-            return self.runtime.inference_handler, payload
-        # A runtime that started the engine in another process has no handler of its own here.
-        reached = self.runtime.handler_for(self.served.url)
-        if reached is None:
-            raise ValueError(f"the runtime has no handler for {self.served.url}")
-        # The candidate samples with the deployment's values, as a client's call to a served artifact does.
-        body = reached.request_payload(payload, serving_config={})
-        return reached, reached.address_model(body, self.served.model_name)
+            handler = self.runtime.inference_handler
+        else:
+            reached = self.runtime.handler_for(self.served.url)
+            if reached is None:
+                raise ValueError(f"the runtime has no handler for {self.served.url}")
+            handler = reached
+        body = handler.request_payload(payload, serving_config=self.serving_config)
+        if self.served is not None:
+            body = handler.address_model(body, self.served.model_name)
+        return handler, body
 
     async def call_handler(
         self,
@@ -521,7 +524,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
             # The handler reads the key in this task, or in a copy of its context.
             session = REQUEST_SESSION_KEY.set(self.session_key)
             try:
-                artifact = InferenceArtifact.from_artifact(self.artifact)
+                artifact = InferenceArtifact(
+                    self.artifact.artifact_id, self.artifact.local_path, serving_config=self.serving_config
+                )
                 if not streams:
                     call = handler.inference(artifact, path, payload)
                     return await (call if bounds is None else asyncio.wait_for(call, bounds[1] - now))

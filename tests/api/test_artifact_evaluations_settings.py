@@ -49,7 +49,7 @@ from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError
-from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary
+from reef.core.evaluation import ArtifactEvaluationRequest, EvaluationCall, EvaluationCallSummary, PolicyModel
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, rollout_of
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate, activation_reference
 from reef.harness.adapters import get_adapter
@@ -638,6 +638,18 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
         return dict(fields)
 
     monkeypatch.setattr(runtime, "serving_config", check)
+
+    def evaluation_model(artifact, *, serving_config):
+        return PolicyModel(f"candidate-{serving_config['replicas']}")
+
+    received = []
+
+    def request_payload(payload, *, serving_config):
+        received.append(dict(serving_config))
+        return dict(payload)
+
+    monkeypatch.setattr(runtime, "evaluation_model", evaluation_model)
+    monkeypatch.setattr(runtime.handler, "request_payload", request_payload)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime))
 
     async def run() -> None:
@@ -664,7 +676,10 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             dispatcher.settings.set_serving_config("s", {"weights": {"replicas": 3}})
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "finished", answer
-            assert runtime.serve_configs == [override or {"replicas": 2}] * 2
+            expected = override or {"replicas": 2}
+            assert runtime.serve_configs == [expected] * 2
+            assert received == [expected] * 2
+            assert answer["policy_evaluation"]["model"]["name"] == f"candidate-{expected['replicas']}"
             assert runtime.evaluations == [("s", accepted["evaluation_id"])] * 2
             assert routes.read_scenario("s") == {}
             assert routes.read_serving_config("s") == {}

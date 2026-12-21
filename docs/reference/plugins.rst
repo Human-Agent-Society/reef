@@ -227,7 +227,7 @@ Import from ``reef.plugins.harness``.
 inference_runtime
 -----------------
 
-The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``.
+The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``. When control admits an artifact evaluation, ``InferenceRuntime.evaluation_serving_config`` selects the settings to keep with the candidate. Override ``evaluation_model`` if the harness needs a model name that depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario changes while the evaluation waits.
 
 Import from ``reef.plugins.inference_runtime``.
 
