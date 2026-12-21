@@ -116,6 +116,13 @@ Starts an evaluation.
        Modal service projects require a VM with an isolated network and cannot request GPUs.
        Keep application services and host secrets out of grading.
 
+       Before upgrading workers, check pending and running evaluations for duplicate keys in package
+       Compose files. This applies to both catalog and workspace packages, even with combined services
+       disabled. Let affected evaluations and retries finish on the old workers or cancel them before
+       the upgrade. New workers reject duplicate keys. Retry and resume keep the original digest.
+       To use a corrected package, upload it or approve its new catalog digest and start a new evaluation.
+       Completed scores remain in the original evaluation.
+
        To upgrade a workspace deployment, update its environment to accept Harbor's overlay files in place
        of the former application keyword. Configure the source map on every process. Roll out the workers
        before accepting new packages. An attempt pinned to one source cannot switch to another.
