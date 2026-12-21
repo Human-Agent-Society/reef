@@ -166,13 +166,25 @@ class PostgresRecordDatabase:
             if active is not None:
                 return active
             archived = connection.execute(
-                select(self._stores.c.storage_id).where(self._stores.c.name == name).limit(1)
+                select(self._stores.c.storage_id)
+                .where(self._stores.c.name == name, self._stores.c.active_key.is_(None))
+                .limit(1)
             ).first()
             if archived is not None:
                 raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
-            storage_id = uuid.uuid4().hex
-            connection.execute(self._stores.insert().values(storage_id=storage_id, active_key=key, name=name))
-            return storage_id
+            created = connection.scalar(
+                insert(self._stores)
+                .values(storage_id=uuid.uuid4().hex, active_key=key, name=name)
+                .on_conflict_do_nothing(index_elements=[self._stores.c.active_key])
+                .returning(self._stores.c.storage_id)
+            )
+            if created is not None:
+                return str(created)
+            # Older workers can win the insert without taking the advisory lock.
+            _, winner = self.lock_generation(connection, name)
+            if winner is None:
+                raise ScenarioDeletedError(f"scenario {name!r} was deleted, and its storage is archived")
+            return winner
 
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Connection]:

@@ -1,5 +1,6 @@
 """Real PostgreSQL coverage for the dialect and deployment lifecycle boundaries."""
 
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -239,3 +240,20 @@ def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_co
         with pytest.raises(ScenarioDeletedError):
             opening.result(timeout=5)
         assert database.active_storage_id("math") is None
+
+
+def test_first_open_reuses_generation_inserted_without_an_advisory_lock(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        with database.transaction() as connection:
+            # A worker from before the upgrade relies only on the unique active key.
+            stores = database.settings_table.metadata.tables[f"{schema}.record_store"]
+            storage_id = "a" * 32
+            connection.execute(
+                stores.insert().values(
+                    storage_id=storage_id, active_key=hashlib.sha256(b"math").hexdigest(), name="math"
+                )
+            )
+            opening = pool.submit(database.storage_id, "math")
+            wait_for_blocked_session(connection, connection.scalar(select(func.pg_backend_pid())))
+        assert opening.result(timeout=5) == storage_id
