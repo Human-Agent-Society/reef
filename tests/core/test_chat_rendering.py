@@ -166,6 +166,27 @@ def test_sampled_ids_apply_only_to_a_teacher_scoring_the_same_single_call() -> N
         assert sample.training["tokens"] == [2, 213, 9, 197, 2, 214, 9, 198]
 
 
+def test_sampled_ids_apply_to_teacher_candidates_that_all_read_the_students_own_sequence() -> None:
+    steps = (
+        step("user", "q"),
+        step("agent", "b", metrics={"prompt_token_ids": [31, 32], "completion_token_ids": [41, 42]}),
+    )
+    requested = [{"payload": {"return_token_ids": True}}]
+    anchor = {"hint": "", **TeacherRequest().as_json()}
+    hinted = {"hint": "h", **TeacherRequest([{"role": "user", "content": "qh"}]).as_json()}
+    base = TrajectorySample(trajectory(*steps)).with_metadata(records=requested)
+    anchors = base.with_metadata(teacher_candidates=[anchor])
+    mixed = base.with_metadata(teacher_candidates=[hinted, anchor])
+    data, left_out = rendered_job_data(JobData("d", (anchors, mixed)), CharTemplate())
+    assert left_out == ()
+    sampled, text = data.samples
+    # An anchor alone scores the student's own sampled tokens, as a singular own-sequence teacher does.
+    assert sampled.training["tokens"] == [31, 32, 41, 42]
+    assert sampled.training["teacher_candidates"] == [{"hint": "", "teacher_tokens": [31, 32, 41, 42]}]
+    # With a hint among them, the student renders from the template, as before.
+    assert text.training["tokens"] == [2, 213, 9, 198]
+
+
 @pytest.mark.parametrize("reason", ["abort", "content_filter", "refusal", "error"])
 def test_failed_replies_do_not_train_even_with_sampled_ids(reason: str) -> None:
     metrics = {"prompt_token_ids": [1], "completion_token_ids": [2], "extra": {"finish_reason": reason}}

@@ -572,6 +572,32 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 replies = [step for step in steps if step["source"] == "agent" and not step.get("is_copied_context")]
                 assert len(replies) == (2 if key == "whole" else 1), key
 
+            # Teacher candidates: each a hint and its request; an anchor reads the student's own sequence.
+            hinted = {"hint": "Add the units.", "messages": [{"role": "user", "content": "2+2? Add the units."}]}
+            candidates = [hinted, {"hint": "", "messages": None}]
+            made = await client.post(
+                f"{ROUND}/sets",
+                headers=src,
+                json={"key": "candidates", "records": [{"record": "i0", "teachers": candidates, "reward": 1}]},
+            )
+            assert made.status == 200, await made.text()
+            (item,) = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            assert dict(item.content)["extra"]["reef"]["teacher_candidates"] == [
+                {**hinted, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
+                {"hint": "", "messages": None, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
+            ]
+            for refused in (
+                [{"record": "i0", "teachers": []}],
+                [{"record": "i0", "teachers": [hinted] * 17}],
+                [{"record": "i0", "teachers": [{"hint": 3, "messages": None}]}],
+                [{"record": "i0", "teachers": [{}]}],
+                [{"record": "i0", "teachers": [{"hint": "Add units."}]}],
+                [{"record": "i0", "teachers": [{"hint": "", "messages": "text"}]}],
+                [{"record": "i0", "teachers": [hinted], "teacher": teacher}],
+            ):
+                answer = await client.post(f"{ROUND}/sets", headers=src, json={"key": "bad", "records": refused})
+                assert answer.status == 400, (refused, await answer.text())
+
             # A reward goes without a samples class too, which takes each reward from its report.
             body = {
                 "key": "bad",
