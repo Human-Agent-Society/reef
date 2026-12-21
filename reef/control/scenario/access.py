@@ -2,36 +2,42 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
+from threading import Lock, Thread, current_thread
 
-from reef.control.scenario.registry import CommitFollower, ScenarioRegistry
+from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.core.errors import ScenarioNotFoundError
+from reef.storage.scenario.store import recipe_sha256
+
+logger = logging.getLogger(__name__)
 
 
 class ScenarioAccess:
     """Hold one loaded scenario under its lock, loaded again when it was unloaded.
 
-    Values: ``registry`` holds the loaded scenarios and their locks. ``follower`` is the ``CommitFollower`` of
-    ``registry``, which loads a newer instance after control's commits. ``runs_control`` is True exactly in a process
-    that runs control: that process makes every commit, so its loaded instance is always at the newest commit.
-
-    Purpose: the dispatcher makes one. It and the parts of control that read or change one loaded scenario
-    (``ScenarioCandidates``, ``ScenarioServing``) call ``locked``.
+    Control always holds the newest commit. Other processes share one background load per scenario
+    when the commit or mounted recipe changes. The loads map holds the future of each active load.
+    The threads set tracks each worker until it closes the replaced instance. Closing access prevents
+    new loads and waits for those workers.
     """
 
-    def __init__(self, registry: ScenarioRegistry, follower: CommitFollower, *, runs_control: bool) -> None:
+    def __init__(self, registry: ScenarioRegistry, *, runs_control: bool) -> None:
         self.registry = registry
-        self.follower = follower
         self.runs_control = runs_control
+        self.lock = Lock()
+        self.loads: dict[str, Future[None]] = {}
+        self.threads: set[Thread] = set()
+        self.closed = False
 
     @contextmanager
     def locked(self, scenario: str, *, wait_for_newest_commit: bool = True) -> Iterator[Scenario]:
         """The loaded scenario ``scenario``, loaded again when it was unloaded, held under its lock.
 
         A process that runs control holds the newest commit. In any other process, control's commits make the
-        loaded instance fall behind, and the ``CommitFollower`` loads a new one on its own thread. With
+        loaded instance fall behind, and this process loads a new one on its own thread. With
         ``wait_for_newest_commit``, the block waits for that load without the lock and gets the new instance. Without
         it, the block gets the loaded instance at once: a read that no commit changes, such as an evaluation read,
         does not wait for a load.
@@ -41,22 +47,74 @@ class ScenarioAccess:
         unload or a newer instance closes the session.
         """
 
-        def _loaded() -> Scenario:
-            current = self.registry.get_or_create(scenario, allow_implicit_creation=False)
-            if current is None:
-                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-            return current
-
         with self.registry.lock_for(scenario):
-            current = _loaded()
-            load = None if self.runs_control else self.follower.newer(current)
+            current = self.registry.require(scenario)
+            load = None if self.runs_control else self.newer(current)
             if load is None or not wait_for_newest_commit:
                 yield current
                 return
         # Wait without the lock, so that the reads that do not wait go on meanwhile.
         load.result()
         with self.registry.lock_for(scenario):
-            yield _loaded()
+            yield self.registry.require(scenario)
+
+    def newer(self, current: Scenario) -> Future[None] | None:
+        """The load of the instance of ``current``'s scenario at its newest commit and with its stored recipe: the
+        one that runs, else one that starts now. None when ``current`` is at the newest commit and runs the stored
+        recipe (``ScenarioSettings.recipe``, which control changes without a commit), or after ``close``.
+
+        Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
+        new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
+        """
+        history = current.store.history()
+        behind = bool(history) and history[-1].commit_number > current.commit_number
+        if (
+            not behind
+            and recipe_sha256(self.registry.storage.read_settings(current.name).recipe) == current.recipe_sha256
+        ):
+            return None
+        with self.lock:
+            if self.closed:
+                return None
+            if current.name in self.loads:
+                return self.loads[current.name]
+            load: Future[None] = Future()
+            thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
+            self.loads[current.name] = load
+            self.threads.add(thread)
+            thread.start()
+            return load
+
+    def load(self, current: Scenario, load: Future[None]) -> None:
+        """Put the newer instance in place of ``current`` and end ``load``. Then close ``current`` once no request
+        holds the scenario's lock."""
+        try:
+            try:
+                replaced = self.registry.load_newer(current)
+            except BaseException as exc:
+                logger.exception("scenario %r: the load of its newest commit failed", current.name)
+                with self.lock:
+                    self.loads.pop(current.name)
+                load.set_exception(exc)
+                return
+            with self.lock:
+                self.loads.pop(current.name)
+            # End the load before the close: a request that waits for the load may hold the scenario's lock.
+            load.set_result(None)
+            if replaced:
+                with self.registry.lock_for(current.name):
+                    self.registry.lifecycle.close_replaced(current)
+        finally:
+            with self.lock:
+                self.threads.discard(current_thread())
+
+    def close(self) -> None:
+        """Start no load any more, and wait for the loads that run."""
+        with self.lock:
+            self.closed = True
+            threads = tuple(self.threads)
+        for thread in threads:
+            thread.join()
 
 
 __all__ = ["ScenarioAccess"]

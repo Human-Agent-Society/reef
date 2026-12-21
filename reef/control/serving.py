@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from reef.control.scenario.committer_artifacts import ComponentArtifact
@@ -55,6 +56,13 @@ class ScenarioServing:
             if self.publisher is not None:
                 self.publisher.publish(current, redeploy=True)
 
+    def set_serves(self, current: Scenario, serves: bool) -> None:
+        """Persist and apply the serving flag while the caller holds the scenario lock."""
+        settings = self.registry.storage.read_settings(current.name)
+        if settings.serves != serves:
+            self.registry.storage.write_settings(current.name, replace(settings, serves=serves))
+        current.set_serves(serves)
+
     def set_served(self, scenario: str, served: Mapping[str, int], component: str | None = None) -> dict[str, Any]:
         """Make ``served`` what ``scenario`` serves of ``component``, and return the mapping (RFC #1325).
 
@@ -90,7 +98,7 @@ class ScenarioServing:
                 current = self.registry.require(scenario)
                 for artifact_id in sorted(current.served_beside()):
                     current.stop_serving(artifact_id)
-                self.registry.settings.set_serves(scenario, False)
+                self.set_serves(current, False)
                 self.publisher.publish(current)
                 self.publisher.write_traffic_weights(scenario, {})
                 self.lifecycle.scenario_committed(current)
@@ -111,7 +119,7 @@ class ScenarioServing:
             for artifact_id in sorted(beside - others):
                 current.stop_serving(artifact_id)
             split = dict(served) if sum(weight > 0 for weight in served.values()) > 1 else {}
-            self.registry.settings.set_serves(scenario, True)
+            self.set_serves(current, True)
             self.publisher.publish(current, retry_failed=True)
             self.publisher.write_traffic_weights(scenario, split)
             self.lifecycle.scenario_committed(current)
@@ -155,7 +163,7 @@ class ScenarioServing:
         requests. A scenario that serves nothing (``ScenarioSettings.serves`` is false) has an empty mapping for
         each component.
         """
-        if not self.registry.settings.stored_settings(current.name).serves:
+        if not self.registry.storage.read_settings(current.name).serves:
             return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
         weights = dict(self.coordination.served_models.read_traffic_weights(current.name))
         beside = current.served_beside()

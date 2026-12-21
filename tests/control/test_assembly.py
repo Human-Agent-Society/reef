@@ -24,7 +24,7 @@ from reef.control.recipe.round_loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
-from reef.control.scenario.registry import CommitFollower, ScenarioLifecycle, ScenarioRegistry
+from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.training_errors import TrainingErrors
@@ -202,7 +202,7 @@ def build_assembly_context(
         training_requests=TrainingRequestQueue(coordination.work_queue),
         recipes=None,
     )
-    access = ScenarioAccess(registry, CommitFollower(registry), runs_control=services.runs_control)
+    access = ScenarioAccess(registry, runs_control=services.runs_control)
     local_workers = LocalTrainingWorkers(registry, TrainingErrors(), held=True, automatic_jobs=True)
     return AssemblyContext(
         workers=ServiceWorkers(),

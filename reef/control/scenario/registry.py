@@ -17,27 +17,29 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from threading import Lock, RLock, Thread, current_thread
+from threading import Lock, RLock
 from typing import Any
 
 from reef.artifact.backend import ArtifactBackend
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, harness_adapter
-from reef.control.scenario.registry_settings import ScenarioRegistrySettings, ScenarioRegistrySettingsHost
+from reef.control.scenario.live_objects import LiveObjects, check_source_recipes, harness_adapter
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_requests import TrainingRequestQueue
+from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
+from reef.core.plugins import PluginConfigError
+from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import ExperimentReportQueue
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
-from reef.storage.scenario.store import ScenarioStorage, recipe_sha256
+from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, checked_recipe, recipe_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -86,14 +88,16 @@ class InstanceState(Enum):
     REMOVED = "removed"
 
 
-class ScenarioRegistry(ScenarioRegistrySettingsHost):
+class ScenarioRegistry:
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
 
     Owns the scenario dict, per-scenario RLocks, the scenario factory, and the
     training-binding invariant (``TrainingSlot``: at most one training scenario per process, unless the training
     and the runtime share their scenarios). All table access goes through this registry; the dispatcher delegates
-    scenario resolution and uses the registry for lookups.
+    scenario resolution and uses the registry for lookups. Each loaded name maps to one instance.
+    Changes to its recipe or sample settings hold its lock through replacement. If replacement
+    fails, the registry restores the prior settings and removes any newly published instance.
     """
 
     def __init__(
@@ -113,7 +117,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
     ) -> None:
         """``recipes`` gives each scenario its recipe (``ScenarioFactory``); None loads none, so a scenario cannot
         mount a recipe and runs the record-only ``Recipe``."""
-        self._storage = scenario_storage
+        self.storage = scenario_storage
         tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
         #: Delivers the experiment events of every scenario in this registry.
         self.experiment_reports = ExperimentReportQueue(tracker)
@@ -145,7 +149,6 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
         self.last_used_at: dict[str, float] = {}
         #: The scenarios that admission let load and that are not loaded yet. Each one holds a load slot.
         self.loading: set[str] = set()
-        self.settings = ScenarioRegistrySettings(self)
 
     @property
     def training_status_scenario_names(self) -> tuple[str, ...]:
@@ -363,7 +366,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
 
     def load_newer(self, current: Scenario) -> bool:
         """Load the scenario of ``current`` again from durable state, and put the new instance in place of
-        ``current``. A process that follows the commits of another process's control calls it (``CommitFollower``).
+        ``current``. A process that follows the commits of another process's control calls it (``ScenarioAccess``).
 
         Unlike ``reload``, the load does not take the scenario's lock, so requests on ``current`` go on meanwhile;
         only the swap takes the registry's state lock. Return True when the new instance replaced ``current``: a
@@ -405,10 +408,6 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
             dropped = self._scenarios.pop(scenario, None)
             self.last_used_at.pop(scenario, None)
         return dropped
-
-    def close_replaced(self, instance: Scenario) -> None:
-        """Close a replaced or rolled-back instance once no local cycle runs on it."""
-        self.lifecycle.close_replaced(instance)
 
     def require_archivable(self) -> None:
         """Raise ``NotImplementedError`` when the repository backend cannot archive a scenario's registration, so a
@@ -454,12 +453,169 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
             self._procedure_locks.pop(scenario, None)
 
     def archive_store(self, scenario: str) -> tuple[str, ...]:
-        return self._storage.archive(scenario)
+        return self.storage.archive(scenario)
 
     def loaded_scenarios(self) -> tuple[Scenario, ...]:
         """Return the currently loaded scenario instances as a tuple."""
         with self._lock:
             return tuple(self._scenarios.values())
+
+    def rollback_settings(
+        self,
+        scenario: str,
+        settings: ScenarioSettings,
+        previous: Scenario | None,
+    ) -> None:
+        """Restore ``settings`` and unload any newly published scenario instance that replaced ``previous``.
+        Unloading keeps the scenario's training reservation."""
+        try:
+            self.storage.write_settings(scenario, settings)
+        finally:
+            # _resolve and reload publish before lifecycle hooks run; unload keeps the training binding.
+            if self.get_optional(scenario) is not previous:
+                dropped = self.unload(scenario)
+                if dropped is not None:
+                    try:
+                        # Defer close until any local cycle that saw the published instance finishes.
+                        self.lifecycle.close_replaced(dropped)
+                    except Exception:
+                        logger.exception("failed to close rolled-back scenario %r", scenario)
+
+    def set_samples_config(self, scenario: str, config: Mapping[str, Mapping[str, Any]]) -> Scenario:
+        """Store ``config`` as the ``ScenarioSettings.samples_config`` of an existing scenario, and load the
+        scenario again, so that its trainers build their samples classes with it.
+
+        The new instance recovers as a restart does: each trainer reads the records after its committed progress
+        again. ``config`` replaces the stored mapping as a whole; an empty mapping goes back to the deployment's
+        config. Raise ``ValueError`` when ``config`` names a component that has no trainer, or when a stage refuses
+        its config; then the stored setting and the loaded instance stay as they were.
+
+        A scenario whose stored config no longer loads, such as one that sets a removed key, loads with ``config``
+        in its place, so this call repairs it.
+        """
+        with self.lock_for(scenario):
+            settings = self.storage.read_settings(scenario)
+            changed = replace(settings, samples_config=config)
+            try:
+                current = self.require(scenario)
+            except (PluginConfigError, RecipeConfigError):
+                return self.replace_refused_samples_config(scenario, settings, changed)
+            trainers = {component_trainer.component for component_trainer in current.trainers}
+            unknown = sorted(set(changed.samples_config) - trainers)
+            if unknown:
+                raise ValueError(
+                    f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
+                )
+            if changed.samples_config == current.samples_config:
+                return current
+            self.storage.write_settings(scenario, changed)
+            try:
+                return self.reload(scenario)
+            except BaseException as exc:
+                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+                # storage and the registry stay consistent.
+                self.rollback_settings(scenario, settings, previous=current)
+                if isinstance(exc, RecipeConfigError):
+                    raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+                raise
+
+    def replace_refused_samples_config(
+        self, scenario: str, settings: ScenarioSettings, changed: ScenarioSettings
+    ) -> Scenario:
+        """Store ``changed`` in place of ``settings``, whose samples config the scenario refuses to load
+        with, and load the scenario with it. Restore ``settings`` and unload any published instance when
+        loading fails, keeping the scenario's training reservation. Restore ``settings`` and remove the
+        instance when ``changed`` names a component that has no trainer. Raise ``ValueError`` when the
+        scenario refuses ``changed`` or names an unknown component. The caller holds the scenario's
+        lock."""
+        self.storage.write_settings(scenario, changed)
+        try:
+            current = self.require(scenario)
+        except BaseException as exc:
+            self.rollback_settings(scenario, settings, previous=None)
+            if isinstance(exc, PluginConfigError | RecipeConfigError):
+                raise ValueError(f"scenario {scenario!r} refused samples_config: {exc}") from exc
+            raise
+        trainers = {component_trainer.component for component_trainer in current.trainers}
+        unknown = sorted(set(changed.samples_config) - trainers)
+        if unknown:
+            self.storage.write_settings(scenario, settings)
+            dropped = self.remove(scenario)
+            if dropped is not None:
+                dropped.close()
+            raise ValueError(
+                f"samples_config names {unknown}; scenario {scenario!r} has trainers for {sorted(trainers)}"
+            )
+        return current
+
+    def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
+        """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
+        (``ScenarioFactory.mounted_recipe``), and a recipe of a recipe source starts once in a recipe process
+        (``check_source_recipes``); the scenario need not exist. Raise ``ValueError`` for a recipe of another shape,
+        or one that the checks refuse."""
+        try:
+            mounted = self._scenario_factory.mounted_recipe(scenario, checked_recipe(recipe))
+            check_source_recipes(mounted, self._scenario_factory.live, scenario)
+        except RecipeConfigError as exc:
+            raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+
+    def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
+        """Store ``recipe`` as the ``ScenarioSettings.recipe`` of an existing scenario, and load the scenario again,
+        so that it runs that recipe; None unmounts the scenario's recipe, and the scenario runs the recipe of a
+        scenario that mounts none (``RecipeLoader.unmounted``).
+
+        The recipe is checked first (``check_recipe``). The new instance recovers as a restart does: a running job
+        goes on, and each trainer reads the records after its committed progress again, so the new recipe makes the
+        samples of the records that no job consumed. The training start stays. Raise ``ScenarioNotFoundError`` for an
+        unknown scenario, and ``ValueError`` for a recipe that the checks or the load refuse, such as a recipe whose
+        stages do not implement its training mode; then the stored setting and the loaded instance stay as they
+        were.
+
+        A scenario whose stored recipe no longer loads, such as after a change of the deployment, is not loaded: it
+        loads with ``recipe`` in its place, so this call repairs it.
+
+        The new instance runs the training mode of ``recipe`` (``Recipe.training_mode``), so a mount is the one way
+        to change a scenario's mode. The job data that a job holds stays valid. A switch to ``manual`` starts no job
+        from the samples that wait.
+        """
+        with self.lock_for(scenario):
+            if not self.has(scenario):
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            if recipe is not None:
+                self.check_recipe(scenario, recipe)
+            settings = self.storage.read_settings(scenario)
+            changed = replace(settings, recipe=recipe)
+            current = self.get_optional(scenario)
+            if current is not None and recipe_sha256(changed.recipe) == current.recipe_sha256:
+                return current
+            self.storage.write_settings(scenario, changed)
+            try:
+                if current is None:
+                    return self._resolve(scenario, None, True)
+                return self.reload(scenario)
+            except BaseException as exc:
+                # Keep the previous instance if reload failed before publishing; otherwise unload the new one so
+                # storage and the registry stay consistent.
+                self.rollback_settings(scenario, settings, previous=current)
+                if isinstance(exc, PluginConfigError | RecipeConfigError | NotImplementedError):
+                    # NotImplementedError: the recipe's stages do not implement its training_mode.
+                    raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+                raise
+
+    def activation_rule(self, scenario: str, settings: ScenarioSettings) -> ActivationRule:
+        """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that
+        it runs (``ScenarioFactory.scenario_recipe``, ``Recipe.activation_rule``)."""
+        recipe = self._scenario_factory.scenario_recipe(scenario, settings)
+        if settings.activation is None:
+            return recipe.activation_rule()
+        return recipe.activation_rule(scenario_activation_reference(settings.activation))
+
+    def effective_activation(self, scenario: str, settings: ScenarioSettings) -> Mapping[str, object]:
+        """The JSON form of the rule that applies to ``scenario`` with ``settings``: its own ``activation``, else the
+        ``activation`` section of the recipe that it runs (``ScenarioFactory.scenario_recipe``)."""
+        if settings.activation is not None:
+            return settings.activation
+        return activation_setting(self._scenario_factory.scenario_recipe(scenario, settings).activation)
 
     def apply_stored_settings(self, instance: Scenario) -> None:
         """Apply the stored settings and bind the procedures before publishing a newly built instance.
@@ -474,8 +630,8 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
         Any other failure closes the instance.
         """
         try:
-            settings = self._storage.read_settings(instance.name)
-            rule = self.settings.activation_rule(instance.name, settings)
+            settings = self.storage.read_settings(instance.name)
+            rule = self.activation_rule(instance.name, settings)
             instance.set_activation_rule(rule)
             instance.set_serves(settings.serves)
             try:
@@ -513,7 +669,7 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
         mounted = created and recipe is not None
         if created and recipe is not None:
             # Stored before the root, so that the root holds the recipe's default start.
-            self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=dict(recipe)))
+            self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), recipe=dict(recipe)))
         self.take_load_slot(scenario)
         try:
             try:
@@ -521,11 +677,11 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
             except BaseException:
                 if mounted:
                     # A recipe that fails the first load is not kept: the scenario loads with no recipe of its own.
-                    self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), recipe=None))
+                    self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), recipe=None))
                 raise
             if created and not serves:
                 # The setting is stored before control can see the instance, so control never asks for its engine.
-                self._storage.write_settings(scenario, replace(self._storage.read_settings(scenario), serves=False))
+                self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), serves=False))
             self.apply_stored_settings(current)
         finally:
             with self._lock:
@@ -587,82 +743,3 @@ class ScenarioRegistry(ScenarioRegistrySettingsHost):
                 )
             with self._lock:
                 self.loading.add(scenario)
-
-
-class CommitFollower:
-    """The loads of newer scenario instances in a process that does not run control, at most one per scenario.
-
-    Control commits in another process, so the instance that this process loaded falls behind the scenario's commit
-    history. ``newer`` starts a load of the newer instance on a thread of its own (``ScenarioRegistry.load_newer``),
-    so the load holds no scenario lock: a request that needs the newest commit waits for the load, and any other
-    request goes on with the loaded instance.
-
-    Values: ``registry`` holds the loaded instances. ``loads`` maps each scenario whose load runs to the load's
-    future; a load leaves it before its future ends. ``threads`` holds the thread of each load until the thread
-    ends, after the close of the replaced instance. ``closed`` is set by ``close``, after which no load starts.
-    """
-
-    def __init__(self, registry: ScenarioRegistry) -> None:
-        self.registry = registry
-        self.lock = Lock()
-        self.loads: dict[str, Future[None]] = {}
-        self.threads: set[Thread] = set()
-        self.closed = False
-
-    def newer(self, current: Scenario) -> Future[None] | None:
-        """The load of the instance of ``current``'s scenario at its newest commit and with its stored recipe: the
-        one that runs, else one that starts now. None when ``current`` is at the newest commit and runs the stored
-        recipe (``ScenarioSettings.recipe``, which control changes without a commit), or after ``close``.
-
-        Call it under the scenario's lock, so that nothing closes ``current`` meanwhile. The future ends when the
-        new instance is in the registry's table, or when ``current`` left the table, and raises the load's error.
-        """
-        history = current.store.history()
-        behind = bool(history) and history[-1].commit_number > current.commit_number
-        if (
-            not behind
-            and recipe_sha256(self.registry.settings.stored_settings(current.name).recipe) == current.recipe_sha256
-        ):
-            return None
-        with self.lock:
-            if self.closed:
-                return None
-            if current.name in self.loads:
-                return self.loads[current.name]
-            load: Future[None] = Future()
-            thread = Thread(target=self.load, args=(current, load), name=f"reef-follow-{current.name}", daemon=True)
-            self.loads[current.name] = load
-            self.threads.add(thread)
-            thread.start()
-            return load
-
-    def load(self, current: Scenario, load: Future[None]) -> None:
-        """Put the newer instance in place of ``current`` and end ``load``. Then close ``current`` once no request
-        holds the scenario's lock."""
-        try:
-            try:
-                replaced = self.registry.load_newer(current)
-            except BaseException as exc:
-                logger.exception("scenario %r: the load of its newest commit failed", current.name)
-                with self.lock:
-                    self.loads.pop(current.name)
-                load.set_exception(exc)
-                return
-            with self.lock:
-                self.loads.pop(current.name)
-            # End the load before the close: a request that waits for the load may hold the scenario's lock.
-            load.set_result(None)
-            if replaced:
-                with self.registry.lock_for(current.name):
-                    self.registry.lifecycle.close_replaced(current)
-        finally:
-            with self.lock:
-                self.threads.discard(current_thread())
-
-    def close(self) -> None:
-        """Start no load any more, and wait for the loads that run."""
-        with self.lock:
-            self.closed = True
-            threads = tuple(self.threads)
-        for thread in threads:
-            thread.join()

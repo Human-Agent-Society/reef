@@ -10,10 +10,10 @@ The modules follow these responsibilities:
   injected storage. It asks its ``admission.ScenarioAdmission`` before it
   creates or loads a scenario; the dispatcher unloads an idle scenario to free a load slot.
   It mounts a scenario's own recipe (``ScenarioSettings.recipe``) and loads the scenario again with it.
-  In a process that does not run control, its ``CommitFollower`` loads the
-  newer instance after control's commits or a change of the mounted recipe, without the scenario's lock.
 - ``access`` holds one loaded scenario under its lock at its newest commit
   (``ScenarioAccess``), for the dispatcher and the parts of control beside it.
+  Outside control, it loads a newer instance after a commit or a change of the mounted recipe.
+  The background load runs without the scenario lock.
 - ``live_objects`` holds the runtime, the training components, the data store
   and the served endpoint that one process builds for the recipe
   (``LiveObjects``), and the functions that need both a recipe and one of
