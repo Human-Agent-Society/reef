@@ -11,12 +11,14 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from reef.core.config import Settings, config_option
 from reef.core.errors import ConfigError
+from reef.core.recipe_references import move_harness_classes, move_harness_method
 from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
@@ -247,7 +249,7 @@ class HarnessJobSettings:
     (``HarnessEvolutionRecipe.evaluation``) when ``evaluation.policy`` is that class's policy name; ``None`` is the
     built-in class of ``evaluation.policy``. ``offline`` is True when the jobs roll out the imported train tasks.
     Each field is a value of the recipe's configuration; the settings hold no object that runs, and
-    ``to_json`` and ``from_json`` are inverse on them.
+    ``from_json`` restores the values written by ``to_json``, upgrading retired class references.
     Purpose: ``HarnessEvolutionRecipe.job_settings`` makes one; control puts ``to_json`` in each job's parameters
     under ``harness``, and the harness training component builds the job's method, scorer and evaluation from
     ``from_json``.
@@ -301,6 +303,8 @@ class HarnessJobSettings:
                 "parameters.harness of a harness job must be an object with method, evaluation, limits, "
                 "evaluation_class and offline"
             )
+        value = deepcopy(dict(value))
+        move_harness_classes(value)
         limits = value["limits"]
         if not isinstance(limits, Mapping):
             raise ValueError("parameters.harness.limits must be an object")
@@ -352,7 +356,9 @@ class HarnessJobSettings:
             return recipe
         if not isinstance(objective, str) or not objective:
             raise ValueError("parameters.objective of a harness job must name its method")
-        method: str | Mapping[str, Any] = objective if options is None else {"module": objective, "config": options}
+        method = move_harness_method(
+            objective if options is None else {"module": objective, "config": deepcopy(options)}
+        )
         if recipe is not None:
             return dataclasses.replace(recipe, method=method)
         return cls(method=method, evaluation=EvaluationSettings(policy="none"))

@@ -12,6 +12,7 @@ from copy import deepcopy
 from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
+from reef.core.recipe_references import move_class, move_harness_classes
 from reef.core.serving_config import ServingConfig
 from reef.protocol.base import JsonValue
 from reef.storage.scenario.commit_history import Closeable
@@ -39,35 +40,8 @@ def move_older_samples_config(connection: Connection, table: Table) -> None:
     connection.execute(delete(table).where(table.c.name == OLDER_SAMPLES_CONFIG_NAME))
 
 
-#: The module prefix of a recipe class reference before the recipe package moved into ``reef.control``, and after.
-OLDER_RECIPE_MODULE_PREFIX = "reef.recipe."
-RECIPE_MODULE_PREFIX = "reef.control.recipe."
 #: The option of a recipe's ``algorithm`` section that control reads itself; the others went to each job.
 MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
-
-
-# Stored recipe files can name a class through a package that no longer imports it.
-OLDER_RECIPE_CLASSES = {
-    "reef.control.recipe:CompositeRecipe": "reef.plugins.recipe_host:CompositeRecipe",
-    "reef.control.recipe:Recipe": "reef.control.recipe.base:Recipe",
-    "reef.control.recipe:WeightTrainingRecipe": "reef.plugins.samples:WeightTrainingRecipe",
-    "reef.core.reports:ScoredRolloutReport": "reef.plugins.samples:ScoredRolloutReport",
-    "reef.core.reports:TeacherContextReport": "reef.plugins.samples:TeacherContextReport",
-    "reef.evaluation.harness:VerifierRewardScorer": "reef.plugins.evaluation:VerifierRewardScorer",
-    "reef.samples.generated_tasks:GeneratedTaskSamples": "reef.plugins.samples:GeneratedTaskSamples",
-    "reef.samples:NoSamples": "reef.plugins.samples:NoSamples",
-    "reef.samples:ReportSamples": "reef.plugins.samples:ReportSamples",
-    "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
-    "reef.train.harness_backend.methods.ace:ACE": "reef.train.harness_backend.methods.ace.algorithm:ACE",
-    "reef.train.harness_backend.methods.gepa:GEPA": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
-    "reef.train.harness_backend.methods.gepa:ScoreFeedback": "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback",
-    "reef.train.harness_backend.methods.meta_harness:MetaHarness": "reef.train.harness_backend.methods.meta_harness.algorithm:MetaHarness",
-    "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
-    "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
-    "reef.train.harness_backend:AgentMethod": "reef.plugins.training_backend:AgentMethod",
-    "reef.train.jobs:DistillJobData": "reef.plugins.samples:DistillJobData",
-    "reef.train.jobs:NoJobData": "reef.plugins.samples:NoJobData",
-}
 
 
 def move_older_recipes(connection: Connection, table: Table) -> None:
@@ -90,19 +64,6 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     next record schema version.
     """
 
-    def move_class(section: JsonValue, key: str) -> None:
-        """Update one class setting, either a direct reference or the module of a plugin setting."""
-        if not isinstance(section, dict):
-            return
-        value = section.get(key)
-        if isinstance(value, dict):
-            section, key = value, "module"
-            value = section.get(key)
-        if isinstance(value, str):
-            if value.startswith(OLDER_RECIPE_MODULE_PREFIX):
-                value = RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
-            section[key] = OLDER_RECIPE_CLASSES.get(value, value)
-
     def expanded(mount: dict[str, JsonValue], component: bool) -> dict[str, JsonValue]:
         config = mount.get("config")
         config = dict(config) if isinstance(config, dict) else {}
@@ -113,14 +74,7 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
         move_class(stages, "jobs")
         evolution = config.get("evolution")
         if isinstance(evolution, dict):
-            move_class(evolution, "method")
-            move_class(evolution.get("evaluation"), "scorer")
-            method = evolution.get("method")
-            if isinstance(method, dict) and method.get("module") in (
-                "gepa",
-                "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
-            ):
-                move_class(method.get("config"), "feedback")
+            move_harness_classes(evolution)
         components = config.get("components")
         if isinstance(components, dict):
             config["components"] = {

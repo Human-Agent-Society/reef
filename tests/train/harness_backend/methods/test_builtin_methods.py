@@ -12,13 +12,17 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
+from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
 from reef.train.harness_backend.methods.ace.algorithm import ACE
 from reef.train.harness_backend.methods.gepa.algorithm import GEPA
+from reef.train.harness_backend.methods.gepa.feedback import ScoreFeedback
 from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
 from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
+from reef.train.harness_backend.settings import HarnessJobSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
@@ -41,6 +45,26 @@ def test_each_built_in_name_resolves_to_its_method(name: str, method_class: type
     assert (reference.plugin_class, reference.config) == (method_class, {})
     # The reference of the class is the same method.
     assert method_reference(BUILTIN_METHODS[name], setting="evolution.method").plugin_class is method_class
+
+
+def test_queued_harness_jobs_resolve_retired_references_without_changing_the_payload() -> None:
+    method = "reef.train.harness_backend.methods.gepa:GEPA"
+    feedback = "reef.train.harness_backend.methods.gepa:ScoreFeedback"
+    scorer = "reef.evaluation.harness:VerifierRewardScorer"
+    payload = HarnessJobSettings(
+        method={"module": method, "config": {"feedback": feedback}},
+        evaluation=EvaluationSettings(tasks=("math",), scorer=scorer),
+    ).to_json()
+
+    settings = HarnessJobSettings.of_parameters({"harness": payload})
+    algorithm = build_method(settings.method, setting="evolution.method")
+    assert isinstance(algorithm, GEPA) and isinstance(algorithm.feedback, ScoreFeedback)
+    assert isinstance(TaskScorer.from_setting(settings.evaluation.scorer, setting="scorer"), VerifierRewardScorer)
+    assert settings == HarnessJobSettings.of_parameters(
+        {"harness": payload, "objective": method, "algorithm_options": {"feedback": feedback}}
+    )
+    assert payload["method"] == {"module": method, "config": {"feedback": feedback}}
+    assert payload["evaluation"]["scorer"] == scorer
 
 
 def test_the_table_names_every_method_and_a_job_builds_a_method_by_its_name() -> None:
