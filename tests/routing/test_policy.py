@@ -953,9 +953,24 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
 
 
 @pytest.mark.parametrize("applied", [False, True])
-def test_publication_failure_stays_closed_with_the_activated_pair_committed(case: PolicyCase, applied: bool) -> None:
+def test_publication_failure_stays_closed_with_the_activated_pair_committed(
+    case: PolicyCase, applied: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     write_source(case.source, keyword="escalate")
-    case.control.activation_error = RoutingControlError("activation reply lost")
+    original = case.control.request
+
+    def lose_reply(action: str | None = None, **kwargs) -> LifecycleStatus:
+        if action == "activate":
+            if applied:
+                original(action, **kwargs)
+            raise RoutingControlTimeoutError("activation reply lost")
+        if action is None and "control:close" in case.actions:
+            case.control.active_requests = 0
+            case.actions.append("request finished")
+        return original(action, **kwargs)
+
+    monkeypatch.setattr(case.control, "request", lose_reply)
+    case.control.active_requests = 1
     with pytest.raises(RoutingDeploymentError, match="publication or persistence"):
         reload(case)
     assert "control:open" not in case.actions
@@ -965,10 +980,9 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(case
     assert state["committed"]["router_etag"] == etag(case.router.document)
     assert state["committed"]["snapshot_version"] == state["pending"]["snapshot_version"]
     assert RoutingSnapshot.load(case.controller.startup_source()).version == state["committed"]["snapshot_version"]
-    if applied:
-        # The child applied the request before the connection broke.
-        case.control.snapshot_version = state["pending"]["snapshot_version"]
-    case.controller.drain(recovery=False)
+    case.controller.shutdown()
+    assert case.actions.index("control:close") < case.actions.index("request finished") < case.actions.index("remove")
+    assert case.control.forced_requests == 0 and not case.controller.failed
     assert case.controller.snapshot_version == case.control.snapshot_version
 
 
