@@ -24,7 +24,6 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStoreConflictError
-from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 
@@ -51,26 +50,10 @@ def commit(step: int = 1, *, scenario: str = "math") -> CommitRecord:
     )
 
 
-@pytest.fixture(params=["memory", "durable", "postgres"])
-def store(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        factory = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        factory = SQLiteScenarioStorage(tmp_path if request.param == "durable" else None)
-    session = factory.open("math")
-    yield session
-    session.close()
-    factory.close()
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_storage(request, tmp_path):
-    """Open independent storages over one durable location."""
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path)
+@pytest.fixture
+def store(storage):
+    with closing(storage.open("math")) as session:
+        yield session
 
 
 def test_commit_is_fenced_and_preserves_readable_records(store):
@@ -307,9 +290,9 @@ def test_existing_initial_commit_number_is_fenced_without_history():
         session.append_commit(expected_commit_number=3, commit=commit(4))
 
 
-def test_conflicting_sessions_have_only_one_winner(open_storage):
-    first_factory = open_storage()
-    second_factory = open_storage()
+def test_conflicting_sessions_have_only_one_winner(open_durable_storage):
+    first_factory = open_durable_storage()
+    second_factory = open_durable_storage()
     with closing(first_factory.open("math")) as first, closing(second_factory.open("math")) as second:
         barrier = Barrier(2)
 
@@ -360,8 +343,8 @@ def test_memory_sessions_wait_for_another_sessions_transaction(write: bool) -> N
         assert first.history() == (commit(),)
 
 
-def test_session_refreshes_cached_history_after_another_writer(open_storage):
-    factory = open_storage()
+def test_session_refreshes_cached_history_after_another_writer(open_durable_storage):
+    factory = open_durable_storage()
     with closing(factory.open("math")) as first, closing(factory.open("math")) as second:
         first.append_commit(expected_commit_number=0, commit=commit())
         assert first.history() == (commit(),)
