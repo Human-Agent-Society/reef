@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,7 @@ from reef.core.work.evaluation import (
     agent_timeout_multiplier,
     agent_timeout_seconds,
 )
-from reef.execution.sandbox.task_environment import e2b_trial_environment
+from reef.execution.sandbox.task_environment import package_needs_overlay, package_source
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.releases import (
     COMPOSE,
@@ -97,41 +96,29 @@ def artifact_agent(data: bytes) -> Mapping[str, object]:
 RELEASE_AGENT = "reef.harness.harbor.release_agent:ReleaseAgent"
 
 
-def require_isolation() -> None:
-    """Require the deployment's E2B environment to explicitly support private application projects."""
-    from harbor.utils.import_path import import_class
-
-    environment = import_class(e2b_trial_environment(os.environ))
-    supports = getattr(environment, "supports_harbor_packages", None)
-    if supports is None or supports() is not True:
-        raise ValueError("this sandbox does not support isolated Harbor packages")
-
-
-def package_agent(files: ArtifactFiles, owner: str, *, item: str | None = None) -> Mapping[str, object]:
+def package_agent(files: ArtifactFiles, owner: str, sandbox: str, *, item: str | None = None) -> Mapping[str, object]:
     """Pin a workspace-approved agent in rollout work, without carrying user settings or paths."""
-    if item is not None:
-        from reef.artifact.files import directory_checksum
+    from contextlib import nullcontext
 
-        with staged_package(files) as staged:
-            check_layout(staged)
-            if (staged / "agent.json").is_file():
-                artifact_agent((staged / "agent.json").read_bytes())
-            return {
-                "name": PACKAGE,
-                "kwargs": {"scope": scope_of(owner), "release": directory_checksum(staged), "item": item},
-            }
-    scope, digest = scope_of(owner), package_digest(files)
-    root = release_root(scope, digest)
-    check_layout(root)
-    profile = root / "agent.json"
-    if profile.is_file():
-        artifact_agent(profile.read_bytes())
-    return {"name": PACKAGE, "kwargs": {"scope": scope, "release": digest}}
+    from reef.artifact.files import directory_checksum
+
+    scope = scope_of(owner)
+    digest = None if item is not None else package_digest(files)
+    release = staged_package(files) if digest is None else nullcontext(release_root(scope, digest))
+    with release as root:
+        project = check_layout(root)
+        package_needs_overlay(sandbox, compose=bool(project["services"]))
+        if (root / "agent.json").is_file():
+            artifact_agent((root / "agent.json").read_bytes())
+        kwargs = {"scope": scope, "release": digest or directory_checksum(root)}
+        if item is not None:
+            kwargs["item"] = item
+        return {"name": PACKAGE, "kwargs": kwargs}
 
 
 def resolve_package(
     agent: Mapping[str, object], owner: str | None, sandbox: str, task: Path
-) -> tuple[Mapping[str, object], dict[str, Any]]:
+) -> tuple[Mapping[str, object], dict[str, Any] | None]:
     """Recheck the workspace grant and task before starting a trial or serving the candidate."""
     from harbor.models.task.config import TaskConfig
     from harbor.models.task.verifier_mode import task_has_any_shared_verifier
@@ -140,19 +127,19 @@ def resolve_package(
     if not owner or not isinstance(params, dict) or params.get("scope") != scope_of(owner):
         raise ValueError("Harbor package does not belong to this workspace")
     digest = params.get("release")
-    if sandbox == "e2b":
-        require_isolation()
-    if not isinstance(digest, str) or sandbox not in ("docker", "e2b"):
-        raise ValueError("a Harbor release requires Docker or an isolated sandbox and a pinned digest")
-    root = release_root(scope_of(owner), digest, isolated=sandbox == "e2b")
+    workspace = package_source(sandbox) == "workspace"
+    if not isinstance(digest, str) or workspace != ("item" in params):
+        raise ValueError("the pinned Harbor package source is no longer authorized")
+    root = release_root(scope_of(owner), digest, isolated=workspace)
     compose = check_layout(root)
+    overlay = compose if package_needs_overlay(sandbox, compose=bool(compose["services"])) else None
     config = TaskConfig.model_validate_toml((task / "task.toml").read_text(encoding="utf-8"))
     if task_has_any_shared_verifier(config):
         raise ValueError("Harbor packages require a separate verifier")
     if any((task / "environment" / filename).exists() for filename in COMPOSE):
         raise ValueError("a task with its own Compose file cannot add application services")
     if (root / "agent.json").is_file():
-        return artifact_agent((root / "agent.json").read_bytes()), compose
+        return artifact_agent((root / "agent.json").read_bytes()), overlay
     if not (catalog() / "runner").is_dir():
         raise ValueError("the offline Harbor ACP runner is unavailable")
     return {
@@ -163,7 +150,7 @@ def resolve_package(
             "evaluated_model": "{model}",
             "capture_url": "{base_url}",
         },
-    }, compose
+    }, overlay
 
 
 def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:

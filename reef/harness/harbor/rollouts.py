@@ -366,7 +366,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError("agent must carry a Harbor agent name or an import_path")
         self.agent_host = agent_host
         self.application_overlay: Path | None = None
-        self.application_services: dict[str, Any] | None = None
+        self.offline_agent = False
         self.environment = environment
         self.labels = checked_labels(dict(labels or {}))
         for path in extra_instruction_paths:
@@ -497,6 +497,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             task_path,
             self.agent,
             builds_templates=self.builds_templates,
+            offline_agent=self.offline_agent,
             prepared_images=() if self.task_images is None else self.task_images.for_task(task_path),
         )
 
@@ -569,14 +570,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
             environment = self.trial_environment(task_path)
             overrides: dict[str, object] = {"environment": environment}
-            if self.application_services is not None:
-                if self.environment != "e2b":
-                    raise ValueError("an isolated project requires an E2B deployment")
-                overrides["environment"] = {
-                    **environment,
-                    "kwargs": {**environment.get("kwargs", {}), "harbor_application": self.application_services},
-                }
-            elif self.application_overlay is not None:
+            if self.application_overlay is not None:
                 overrides["environment"] = {**environment, "extra_docker_compose": [str(self.application_overlay)]}
             # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
             # when a file changes after the read.

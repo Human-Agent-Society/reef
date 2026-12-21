@@ -140,7 +140,7 @@ def test_package_staging_defers_only_capacity_failures(tmp_path, monkeypatch, co
     worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w")
     kwargs = {"scope": scope_of("owner"), "release": "sha256:" + "a" * 64, "item": "app"}
     work = replace(rollout(), owner="owner", sandbox="e2b", agent={"name": PACKAGE, "kwargs": kwargs})
-    monkeypatch.setattr("reef.evaluation.service.worker.require_isolation", lambda: None)
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", '{"e2b":"workspace"}')
     monkeypatch.setattr(endpoints, "task_owner", lambda rollout: "owner")
     files = Mock()
     monkeypatch.setattr(endpoints, "package_files", lambda owner, item: files)

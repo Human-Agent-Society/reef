@@ -171,9 +171,8 @@ class EvaluationRollout(Message):
       ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of
       variable name to text, left out when empty; missing reads as ``{}``).
     - ``log_probs`` (boolean): whether the model calls ask for log probabilities. Missing reads as false.
-    - ``owner`` (string or null): on ``e2b``, the non-empty owner that the scenario's record stored when control
-      accepted the evaluation; null when the record stored none, and on every other sandbox. Missing reads as
-      null.
+    - ``owner`` (string or null): for task templates and Harbor packages, the owner that the scenario record stored
+      at admission. Null when absent or not needed. Older package work can omit it.
     - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
       templates; true only on ``e2b``. Missing reads as false.
     - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.

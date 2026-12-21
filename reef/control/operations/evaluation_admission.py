@@ -31,18 +31,13 @@ from reef.core.evaluation import (
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
-from reef.evaluation.service.harnesses import (
-    TreeHarness,
-    artifact_agent,
-    harbor_agent,
-    package_agent,
-    require_isolation,
-)
+from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent, package_agent
+from reef.execution.sandbox.task_environment import package_source
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.harbor.agent import can_run_in_task_container
-from reef.harness.harbor.releases import catalog
+from reef.harness.harbor.releases import PACKAGE, catalog
 from reef.harness.tree import HarnessTree, validate_tree
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -178,14 +173,13 @@ class EvaluationAdmission:
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
         if "harbor_package" in item.metadata:
-            if adapter not in (None, "harbor") or env or config or api != "openai" or sandbox not in ("docker", "e2b"):
-                raise ValueError("a Harbor package requires Docker or an isolated sandbox, openai and no overrides")
-            if sandbox == "e2b":
-                require_isolation()
+            if adapter not in (None, "harbor") or env or config or api != "openai":
+                raise ValueError("a Harbor package requires openai and no overrides")
+            if package_source(sandbox) == "workspace":
                 files = self.sources.reader(uri).open_harbor_package(uri, owner)
-                return package_agent(files, owner, item=item_id)
+                return package_agent(files, owner, sandbox, item=item_id)
             catalog()
-            return package_agent(self.sources.open(uri), owner)
+            return package_agent(self.sources.open(uri), owner, sandbox)
         if not isinstance(adapter, str):
             raise ValueError(f"artifact item {item_id!r} names no adapter in its metadata")
         if adapter == "harbor":
@@ -283,6 +277,8 @@ class EvaluationAdmission:
         )
         tree = harness if isinstance(harness, TreeHarness) else None
         agent = None if isinstance(harness, TreeHarness) else harness
+        if agent is not None and agent.get("name") == PACKAGE and owner is None:
+            owner = self.dispatcher.candidates.task_owner(scenario)
         # Deferred rollouts use the task names and, when pinned, the digests recorded here.
         request = replace(
             request,

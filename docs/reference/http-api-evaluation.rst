@@ -60,7 +60,13 @@ Starts an evaluation.
        Compose and set ``[verifier].environment_mode = "separate"``. Preinstall Python 3.12 for ACP
        or tmux and asciinema for Terminus in the task image. Packages cannot initialize runtimes.
 
-       For Docker, operators enable this path by mounting a read-only ``REEF_HARBOR_RELEASES`` directory on control
+       The deployment selects package sources in ``REEF_HARBOR_PACKAGE_SOURCES`` on control and workers.
+       This JSON object maps task environment names to ``catalog`` or ``workspace``. The default is
+       ``{"docker":"catalog"}``. Setting it replaces the whole map. An omitted environment refuses packages.
+       For example, ``{"docker":"catalog","e2b":"workspace","modal":"catalog"}`` authorizes three environments.
+       Grant access only after testing the deployment's isolation, image access and network controls.
+
+       For a catalog source, mount a read-only ``REEF_HARBOR_RELEASES`` directory on control
        and workers. Each approved release is a reviewed directory at
        ``<mount>/<sha256(owner)>/<directory_checksum without sha256:>``. Use the UTF-8 workspace owner
        and ``reef.artifact.files.directory_checksum`` of the package root. Never auto-promote uploads.
@@ -69,16 +75,27 @@ Starts an evaluation.
        matching the task architecture. The project's frozen sync runs offline, so vendor dependencies.
        Reef supplies its checked uv archive. Existing profile and tree items need no release catalog.
 
-       A deployment can also authorize uploads on an isolated E2B-compatible backend. This path requires
-       two explicit capabilities. The selected trial class must return true from the class method
-       ``supports_harbor_packages()``. It must apply the validated ``harbor_application`` environment
-       keyword only to the agent sandbox, preserve the task image and private network, and keep host
-       secrets and application services out of the verifier. The configured source reader must implement
-       ``open_harbor_package(uri, owner)``. Check the workspace, storage prefix and size limits before
-       reading any bytes. Return a bounded source or reject the request. The built-in readers reject it.
+       For a workspace source, the configured source reader must implement ``open_harbor_package(uri, owner)``.
+       Check the workspace, storage prefix and size limits before reading any bytes. Return a bounded
+       source or reject the request. The built-in readers reject it.
 
-       The worker needs the same reader and offline ACP runner wheels. No per-upload catalog copy is
-       required on this path. Each attempt reads the item in the scenario owner's workspace and verifies
+       Harbor loads the same environment class for package checks and trials. An optional class method
+       ``validate_harbor_package(*, compose: bool)`` can reject unsupported configurations with ``ValueError``.
+       Reef's prepared E2B class accepts standalone ACP only. A deployment can supply a Compose-capable
+       subclass. Reef passes the validated service file through Harbor's ``extra_docker_compose`` for the
+       agent only. Harbor checks the environment's Compose capability and clears this list for a separate
+       verifier. Standalone ACP requests no network before installation and execution. Docker keeps its
+       internal network overlay even for a standalone agent. Other environments must support offline
+       execution through Harbor's network policy. Modal uses dynamic network policies for standalone ACP.
+       Modal service projects require a VM with an isolated network and cannot request GPUs.
+       Keep application services and host secrets out of grading.
+
+       To upgrade a workspace deployment, update its environment to accept Harbor's overlay files in place
+       of the former application keyword. Configure the source map on every process. Roll out the workers
+       before accepting new packages. An attempt pinned to one source cannot switch to another.
+
+       Workspace workers need the same reader and offline ACP runner wheels. They need no per-upload
+       catalog copy. Each attempt reads the item in the scenario owner's workspace and verifies
        the bytes against the digest pinned at admission. Deleting an item, changing its bytes or revoking
        the grant stops new attempts. Only the item ID, workspace scope and digest enter the agent settings.
        The worker checks the grant before opening the candidate endpoint and removes the private copy

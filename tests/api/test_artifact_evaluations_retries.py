@@ -1246,18 +1246,26 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
         dispatcher.close()
 
 
-class IsolatedTrial:
-    """A trial deployment that can run the internal network checked below."""
-
-    @classmethod
-    def supports_harbor_packages(cls) -> bool:
-        return True
-
-
 @pytest.mark.integration
-@pytest.mark.parametrize("acp", [True, False])
-@pytest.mark.parametrize("sandbox", ["docker", "e2b"])
-def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acp: bool, sandbox: str) -> None:
+@pytest.mark.parametrize("acp, compose", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "sandbox, source",
+    [
+        ("docker", "catalog"),
+        ("docker", "workspace"),
+        ("e2b", "workspace"),
+        ("modal", "catalog"),
+        ("modal", "workspace"),
+    ],
+)
+def test_harbor_package_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    acp: bool,
+    compose: bool,
+    sandbox: str,
+    source: str,
+) -> None:
     """A ZIP resolves by content, the worker binds the model, and the evaluation receives the score."""
     import shutil
     import zipfile
@@ -1270,6 +1278,13 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     from reef.evaluation.service.template_worker import TaskTemplateWorker
     from reef.harness.harbor.releases import PACKAGE, release_root, scope_of
 
+    # Source CI has no Modal SDK. Exercise Harbor's provider class without constructing a cloud sandbox.
+    if sandbox == "modal":
+        monkeypatch.setattr(
+            "reef.execution.sandbox.task_environment.HARBOR_MODAL_ENVIRONMENT",
+            "harbor.environments.modal:ModalEnvironment",
+        )
+    monkeypatch.setenv("REEF_HARBOR_PACKAGE_SOURCES", json.dumps({sandbox: source}))
     task = support.task_for("add", "record-1", 9000)
     task = replace(task, config={"verifier": {"environment_mode": "separate"}})
     monkeypatch.setattr(support, "task_for", lambda *args: task)
@@ -1294,7 +1309,8 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         (root / "pyproject.toml").touch()
     else:
         (root / "agent.json").write_text('{"name":"terminus-2"}')
-    (root / "compose.yaml").write_text("services:\n  index:\n    image: index@sha256:" + "a" * 64)
+    if compose:
+        (root / "compose.yaml").write_text("services:\n  index:\n    image: index@sha256:" + "a" * 64)
     digest = directory_checksum(root)
     upload = tmp_path / "upload"
     upload.mkdir()
@@ -1306,15 +1322,20 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         async def run(self, task_path, agent, *, key, tags, overrides):
             environment = overrides["environment"]
             if sandbox == "e2b":
-                assert "extra_docker_compose" not in environment
                 assert environment["kwargs"]["builds_templates"] is False
-                overlay = environment["kwargs"]["harbor_application"]
+            if source == "workspace":
                 assert directory_checksum(release_root(scope_of("s"), digest, isolated=True)) == digest
-            else:
+            if sandbox == "modal":
+                assert environment.get("kwargs", {}).get("offline_agent", False) is (not compose)
+            if compose or sandbox == "docker":
                 [path] = environment["extra_docker_compose"]
                 overlay = json.loads(Path(path).read_text())
-            assert overlay["networks"]["default"]["internal"]
-            assert overlay["services"]["index"]["read_only"]
+                assert overlay["networks"]["default"]["internal"]
+                if compose:
+                    assert overlay["services"]["index"]["read_only"]
+            else:
+                assert "extra_docker_compose" not in environment
+            assert "harbor_application" not in environment.get("kwargs", {})
             if acp:
                 assert agent["import_path"].endswith(":ReleaseAgent")
                 assert agent["kwargs"]["release"] == digest
@@ -1330,7 +1351,7 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         return reader.open(uri)
 
     if sandbox == "e2b":
-        monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", f"{__name__}:IsolatedTrial")
+        monkeypatch.setenv("REEF_E2B_TRIAL_ENVIRONMENT", "harbor.environments.e2b:E2BEnvironment")
         dispatcher.workers.add(
             TaskTemplateWorker(
                 dispatcher.queue,
@@ -1360,7 +1381,7 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             body = {"artifact_id": artifact_id, "harness": {"item": "upload-app"}}
             refused = await client.post(route, headers=AUTH, json=body)
             assert refused.status == 400, await refused.text()
-            if sandbox == "e2b":
+            if source == "workspace":
                 assert "does not authorize" in await refused.text()
                 monkeypatch.setattr(FileReader, "open_harbor_package", authorized)
             else:
@@ -1373,7 +1394,7 @@ def test_harbor_package_evaluation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             assert answer["policy_evaluation"]["scores"] == [{"task": "add", "scores": [1.0]}]
             [row] = evaluations.results.rollouts(answer["evaluation_id"], "s")
             expected = {"scope": scope_of("s"), "release": digest}
-            if sandbox == "e2b":
+            if source == "workspace":
                 expected["item"] = "upload-app"
                 assert reads == [(upload.as_uri() + "/", "s")] * 2
             assert row.payload["agent"] == {"name": PACKAGE, "kwargs": expected}

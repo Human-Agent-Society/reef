@@ -28,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
+from reef.core.values import strict_json_object
 from reef.core.work.images import PreparedImage, PreparedImageJson
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
@@ -326,12 +327,53 @@ class HarborEnvironmentConfig(TypedDict):
     kwargs: NotRequired[dict[str, bool | int | str | list[PreparedImageJson]]]
 
 
+def trial_import_path(environment: str) -> str | None:
+    """The trusted environment override used for both preflight and Harbor trials."""
+    if environment == "e2b":
+        return e2b_trial_environment(os.environ)
+    if environment == "modal":
+        return HARBOR_MODAL_ENVIRONMENT
+    return None
+
+
+def package_source(environment: str) -> str:
+    """Deployment grant for this environment. A missing grant disables packages, including retries."""
+    grants = strict_json_object(os.environ.get("REEF_HARBOR_PACKAGE_SOURCES", '{"docker":"catalog"}').encode())
+    source = grants.get(checked_task_environment(environment))
+    if not isinstance(source, str) or source not in ("workspace", "catalog"):
+        raise ValueError(f"this deployment does not authorize Harbor packages on {environment}")
+    return source
+
+
+def package_needs_overlay(environment: str, *, compose: bool) -> bool:
+    """Check provider restrictions before startup and return whether the agent needs a Compose file.
+
+    Harbor validates instance capabilities when it constructs the actual environment. For a standalone
+    ACP agent Docker still needs the internal network definition, since it cannot switch a public
+    container to offline mode. Other providers must enforce the offline policy through BaseEnvironment.
+    """
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.environment_type import EnvironmentType
+
+    try:
+        provider = EnvironmentFactory.get_environment_class(
+            EnvironmentType(environment), trial_import_path(environment)
+        )
+    except (ImportError, AttributeError, TypeError) as exc:
+        raise ValueError(f"the Harbor environment for {environment} is unavailable") from exc
+    check = getattr(provider, "validate_harbor_package", None)
+    if check is not None:
+        check(compose=compose)
+    return compose or environment == "docker"
+
+
 def environment_config(
     environment: str,
     task_path: Path,
     agent: Mapping[str, object] | None = None,
     *,
     builds_templates: bool = True,
+    offline_agent: bool = False,
     prepared_images: Sequence[PreparedImage] = (),
 ) -> HarborEnvironmentConfig:
     """The Harbor environment config of a trial of the task ``task_path`` in the Harbor environment type
@@ -353,6 +395,7 @@ def environment_config(
     - ``import_path`` on ``modal``: ``HARBOR_MODAL_ENVIRONMENT``, Harbor's Modal environment whose sandbox creation
       raises Reef's sandbox errors for Modal's refusals (:mod:`reef.execution.sandbox.modal.trial`). That
       class is a ``modal`` environment too.
+    - ``kwargs.offline_agent`` on ``modal`` enables network policy changes for standalone ACP.
     - ``kwargs.builds_templates`` on ``e2b``: False when ``builds_templates`` is false. Harbor gives it to the class of
       the trial's environment and of each of its separate verifier environments.
     - ``kwargs.prepared_images`` and ``kwargs.task_directory`` on ``e2b``, when ``prepared_images`` is not empty: the
@@ -406,15 +449,17 @@ def environment_config(
     task_environment = task.get("environment", {})
     config: HarborEnvironmentConfig = {"type": environment}
     kwargs: dict[str, bool | int | str | list[PreparedImageJson]] = {}
+    if path := trial_import_path(environment):
+        config["import_path"] = path
     if environment == "e2b":
-        config["import_path"] = e2b_trial_environment(os.environ)
         if not builds_templates:
             kwargs["builds_templates"] = False
         if prepared_images:
             kwargs["prepared_images"] = [image.to_json() for image in prepared_images]
             kwargs["task_directory"] = os.path.abspath(task_path)
     else:
-        config["import_path"] = HARBOR_MODAL_ENVIRONMENT
+        if offline_agent:
+            kwargs["offline_agent"] = True
         if (task_path / "environment" / "docker-compose.yaml").is_file() and task_environment.get("gpus", 0) == 0:
             kwargs["modal_vm_runtime"] = True
     # Harbor 0.30.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.
@@ -506,6 +551,8 @@ __all__ = [
     "checked_task_environment",
     "e2b_trial_environment",
     "environment_config",
+    "package_needs_overlay",
+    "package_source",
     "task_environment_probes",
     "task_images_from_environ",
 ]
