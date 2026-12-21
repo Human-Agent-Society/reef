@@ -47,7 +47,6 @@ from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.grid import GridSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
-from reef.samples.tttd import TTTDSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.methods.ace import ACESettings
 from reef.train.harness_backend.methods.gepa import GEPASettings
@@ -277,7 +276,6 @@ RECIPE_FILE_SECTIONS = (
                 own_fields_only=True,
             ),
             Table("recipe.samples", GridSettings, "The samples class ``GridSamples``."),
-            Table("recipe.samples", TTTDSettings, "The samples class ``TTTDSamples``."),
             Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
             Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
         ),

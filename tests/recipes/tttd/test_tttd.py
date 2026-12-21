@@ -6,23 +6,21 @@ import pytest
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
 
-from recipes.tttd.recipe import TTTDRecipe
+from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe, TTTDSamples, TTTDSettings
+from recipes.tttd.samples import TTTDGrouping
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
 from reef.protocol.training.job_data import trajectory_groups
 from reef.samples import NoSamples
 from reef.samples.context import PipelineContext
-from reef.samples.tttd import TTTDGrouping, TTTDSamples, TTTDSettings
 from reef.train.jobs import JobsSettings
-from reef.train.jobs.tttd import TTTDJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 
@@ -279,7 +277,7 @@ def test_tttd_accepts_one_artifact_id() -> None:
 @pytest.mark.unit
 def test_tttd_rejects_and_releases_a_step_spanning_artifact_ids(caplog) -> None:
     processor = _processor()
-    with caplog.at_level("WARNING", logger="reef.samples.tttd"):
+    with caplog.at_level("WARNING", logger="recipes.tttd.samples"):
         for group in range(2):
             for rollout in range(3):
                 version = "checkpoint-1" if (group, rollout) != (1, 2) else "checkpoint-2"

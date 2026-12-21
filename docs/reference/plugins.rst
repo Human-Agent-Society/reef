@@ -333,7 +333,7 @@ Import from ``reef.plugins.samples``.
 
 **Built-in classes to build on or to select**
 
-``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``GridSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``SiblingDemonstrationJobData``, ``StudentSequenceSamples``, ``TTTDJobData``, ``TTTDSamples``, ``TrainTaskJobData``.
+``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``GridSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``SiblingDemonstrationJobData``, ``StudentSequenceSamples``, ``TrainTaskJobData``.
 
 **Functions**
 
@@ -341,7 +341,7 @@ Import from ``reef.plugins.samples``.
 
 **Other classes and values**
 
-``ExperimentLogger``, ``GenerationState``, ``GridRolloutReport``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``ReportContext``, ``SampleListing``, ``ScoredRolloutReport``, ``SetResult``, ``Settings``, ``SkippedReport``, ``StoredTask``, ``TTTDGroupedRolloutReport``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TeacherContextReport``, ``WeightTrainingRecipe``.
+``ExperimentLogger``, ``GenerationState``, ``GridRolloutReport``, ``JobsSettings``, ``ListedSample``, ``PipelineContext``, ``Plugin``, ``PluginReference``, ``PluginSettings``, ``ReadyUnit``, ``RecordLink``, ``ReportContext``, ``SampleListing``, ``ScoredRolloutReport``, ``SetResult``, ``Settings``, ``SkippedReport``, ``StoredTask``, ``TaskCandidate``, ``TaskReads``, ``TaskStoreReads``, ``TeacherContextReport``, ``WeightTrainingRecipe``.
 
 **Errors**
 

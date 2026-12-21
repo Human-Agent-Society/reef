@@ -49,8 +49,6 @@ Samples classes, each with its stage:
   gives the teacher the student's own sequence.
 * ``GridSamples`` (``grid.py``): the reports of one complete sampling grid (``GridRolloutReport``), one sample for
   each rollout; ``reef.train.jobs.grid`` writes each teacher's request from a correct sibling.
-* ``TTTDSamples`` (``tttd.py``): TTT-Discover's reports of one complete step (``TTTDGroupedRolloutReport``), one
-  sample for each rollout; a step of more than one artifact never trains.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
   its target response.
 * ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by

@@ -882,25 +882,6 @@ Recipe selection, artifact activation and pipeline stages.
    ``recipe.samples.max-teacher-tokens`` : integer : 18432
        The longest teacher sequence the trainer scores; a longer sample does not train.
 
-**recipe.samples.** The samples class ``TTTDSamples``.
-
-.. container:: config
-
-   ``recipe.samples.accept-multi-turn-policy-samples`` : boolean : false
-       Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report trains only the last call of its trajectory.
-
-   ``recipe.samples.realign-threshold`` : integer : 1024
-       Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
-
-   ``recipe.samples.scaffold-tolerance`` : integer : 0
-       Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's scaffold; the sample keeps them, and the response after them trains.
-
-   ``recipe.samples.groups-per-step`` : integer : 8
-       The comparison groups in one step.
-
-   ``recipe.samples.rollouts-per-group`` : integer : 64
-       The number of sibling rollouts in each group. Use at least three to avoid extreme two-rollout advantages.
-
 **recipe.samples.** The samples class ``SFTSamples``.
 
 .. container:: config

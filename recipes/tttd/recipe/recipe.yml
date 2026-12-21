@@ -1,22 +1,23 @@
 # The TTT-Discover recipe: Learning to Discover at Test Time (arXiv:2601.16175). A harness searches for a better
 # solution of one problem, and the served model trains while it searches. One step of the search is a grid of
-# rollouts: groups_per_step comparison groups of rollouts_per_group sibling rollouts. Each round registers the reports
-# of the first complete step, without its constant-reward groups, and trains the built-in tttd objective on them; the
-# next round proposes the trained artifact, and a recipe without tests serves it. See ../README.md.
+# rollouts: groups_per_step comparison groups of rollouts_per_group sibling rollouts. Each round finds the first
+# complete step, leaves out its constant-reward groups, registers the rest with each group as a comparison set, and
+# trains the built-in tttd objective on them; the next round proposes the trained artifact, and a recipe without tests
+# serves it. See ../README.md.
 schema: reef.recipe/1
 name: tttd
 version: "1"
 target: weights
 src:
   entry: src/run.py
-  # A round reads the grid coordinates of each report, one call each, and waits for its job only as long as Reef
-  # keeps no other round open; the job runs on after it.
+  # A round reads the grid coordinates of each report, one call each, and the version of each call of a complete step.
+  # It waits for its job only as long as Reef keeps no other round open; the job runs on after it.
   timeout_sec: 1200
 config:
   # The grid of one step: groups_per_step comparison groups of rollouts_per_group sibling rollouts, at least three.
-  # Each report gives its step, group and rollout, and announces this grid, in its metadata. One step is one job:
-  # one optimizer step when Slime's global-batch-size is groups_per_step times rollouts_per_group, at most 1000, the
-  # records of one register_set.
+  # Each report gives its step, group and rollout, and announces this grid, in its metadata. One step is one job: one
+  # optimizer step over the groups that train. groups_per_step times rollouts_per_group is at most 1000, the records
+  # of one register_set.
   groups_per_step: 8
   rollouts_per_group: 64
   # The parameters of each training job, which the training backend checks. A deployment adds its backend's options,

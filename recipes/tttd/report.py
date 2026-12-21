@@ -6,12 +6,12 @@ parse gets 400, and the message names the field.
 One step of TTT-Discover is a grid: ``groups_per_step`` comparison groups, each of ``rollouts_per_group`` sibling
 rollouts. A report gives one rollout: its score, the step, and its group and rollout numbers in the grid. It also
 announces the size of the grid. Control checks that the coordinates fit the announced grid. The samples service
-checks that the announced grid is the grid of the scenario (``reef.samples.tttd``).
+checks that the announced grid is the grid of the scenario (``samples.py``).
 """
 
 from dataclasses import dataclass
 
-from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.reports import ScoredRolloutReport
 from reef.protocol.reports import ReportValidationError
 
 __all__ = ["TTTDGroupedRolloutReport"]
@@ -26,8 +26,8 @@ class TTTDGroupedRolloutReport(ScoredRolloutReport):
     least 2. ``group`` is from 0 to ``groups_per_step`` - 1, and ``rollout`` from 0 to ``rollouts_per_group`` - 1.
     ``algorithm`` is ``tttd`` or ``ttt-discover``. ``comparison_set`` is ``tttd-step-<step>-group-<group>``; a
     report that leaves it out gets that value. ``validate`` refuses other values.
-    Purpose: a recipe names it, and so does ``register_set`` of a round. Control parses each report with it, and
-    ``TTTDSamples`` reads the parsed value.
+    Purpose: ``TTTDRecipe.report`` names it. Control parses each report with it, and ``TTTDSamples`` reads the
+    parsed value.
     """
 
     score: float

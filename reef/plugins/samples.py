@@ -14,7 +14,6 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference, Plugin
 from reef.core.reports.grid_rollout import GridRolloutReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
-from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.core.trajectory.index import RecordLink
 from reef.observability.base import ExperimentLogger
 from reef.samples.base import NoSamples, ReadyUnit, SampleRequests, Samples, SampleStage, SetResult
@@ -28,7 +27,6 @@ from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.samples.sets import RecordSet, RecordSetUnit
 from reef.samples.sft import SFTSamples
 from reef.samples.traces import FinishedRunSamples, InferenceSamples
-from reef.samples.tttd import TTTDSamples
 from reef.storage.data.tasks import (
     GenerationState,
     StoredTask,
@@ -47,7 +45,6 @@ from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 from reef.train.jobs.grid import SiblingDemonstrationJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.jobs.traces import TrainTaskJobData
-from reef.train.jobs.tttd import TTTDJobData
 
 __all__ = [
     "DatasetJobData",
@@ -92,9 +89,6 @@ __all__ = [
     "SkippedReport",
     "StoredTask",
     "StudentSequenceSamples",
-    "TTTDGroupedRolloutReport",
-    "TTTDJobData",
-    "TTTDSamples",
     "TaskCandidate",
     "TaskConflictError",
     "TaskFilesNotFoundError",

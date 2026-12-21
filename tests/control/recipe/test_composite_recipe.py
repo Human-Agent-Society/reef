@@ -620,7 +620,7 @@ class _GridTreeRecipe(_TreeRecipe):
 
     @property
     def report_type(self) -> type[ScoredRolloutReport]:
-        from reef.core.reports.tttd import TTTDGroupedRolloutReport
+        from recipes.tttd.report import TTTDGroupedRolloutReport
 
         return TTTDGroupedRolloutReport
 
@@ -631,7 +631,7 @@ class _GridConfigRecipe(_ConfigRecipe):
 
     @property
     def report_type(self) -> type[ScoredRolloutReport]:
-        from reef.core.reports.tttd import TTTDGroupedRolloutReport
+        from recipes.tttd.report import TTTDGroupedRolloutReport
 
         return TTTDGroupedRolloutReport
 
@@ -639,7 +639,7 @@ class _GridConfigRecipe(_ConfigRecipe):
 @pytest.mark.unit
 def test_components_with_different_report_contracts_admit_what_any_of_them_accepts(tmp_path: Path) -> None:
     """A weights recipe's grid report and a harness recipe's scored report share one scenario's ingress."""
-    from reef.core.reports.tttd import TTTDGroupedRolloutReport
+    from recipes.tttd.report import TTTDGroupedRolloutReport
 
     recipe = CompositeRecipe(
         components={

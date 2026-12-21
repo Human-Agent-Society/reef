@@ -23,8 +23,6 @@ and names the class in its attribute ``jobs``; every other recipe keeps the defa
   samples classes use it.
 * ``SiblingDemonstrationJobData`` (``grid.py``): one complete sampling grid of ``reef.samples.grid`` as one job,
   with a correct sibling's reply as each teacher's demonstration.
-* ``TTTDJobData`` (``tttd.py``): one complete step of ``reef.samples.tttd`` as one job, without its constant-reward
-  groups, each group one comparison set.
 * ``TraceJobData`` (``traces.py``): harness evolution's trace samples as they
   come, in every training mode, and ``TrainTaskJobData``: offline harness
   evolution, which also trains the scenario's imported train tasks.

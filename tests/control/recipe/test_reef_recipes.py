@@ -21,7 +21,7 @@ from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import policy_trajectory
 
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
-from recipes.tttd.recipe import TTTDRecipe
+from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.config.parsing import service_config_from_mapping
 from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, load_recipe_config
 from reef.control.recipe.config import recipe_config_from_mapping
@@ -32,7 +32,6 @@ from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
 from reef.core.reports import ScoredRolloutReport
-from reef.core.reports.tttd import TTTDGroupedRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
@@ -42,7 +41,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train.component import TrainingBackendFacts
 from reef.train.jobs import DistillJobData, NoJobData
-from reef.train.jobs.tttd import TTTDJobData
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm

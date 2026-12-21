@@ -5,14 +5,14 @@ Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
    serves the last candidate of a round, so each new version serves.
-2. Read the reports after the cursor, the last report that a job took, with the grid coordinates of each: its step,
-   its group and its rollout. Once one step holds a rollout at each place of the grid, register its reports with
-   Reef's built-in ``TTTDSamples`` and ``TTTDJobData``: each rollout becomes one sample with its score as its reward,
-   each group one comparison set, and a group whose rollouts all have the same score is left out. Train the built-in
-   ``tttd`` objective on them, and move the cursor past the last report read. The reports of a step that did not
-   complete before it are left: they are of an older version. The next round opens when the job ends; without a
-   job, it opens when a report came after the last one read for each place that the most complete step is missing,
-   and reads again from the cursor.
+2. Read the reports after the cursor, the last report that a job took, with the place of each in its step's grid:
+   its step, its group and its rollout. Once one step holds a rollout at each place, and one artifact sampled all of
+   them, train the built-in ``tttd`` objective on the step: each group is one comparison set, without the groups
+   whose rollouts all have the same score, as the reference leaves them out. Reef's built-in ``ScoredRolloutSamples``
+   makes each rollout one sample with its score as its reward. Move the cursor past the last report read. The
+   reports of a step that did not complete before it are left: they are of an older version. The next round opens
+   when the job ends; without a job, it opens when a report came after the last one read for each place that the
+   most complete step is missing, and reads again from the cursor.
 
 The script keeps only the cursor from one round to the next, no record ID: retention may remove records, and the
 next round reads what the scenario still keeps. A round that fails runs again as its next attempt. The round's plan
@@ -22,10 +22,8 @@ answers each repeat with what the first call did.
 
 from reef_client.recipe import Reef
 
-#: The built-in samples class, report type and job data class of TTT-Discover, which Reef runs on a step's reports.
-SAMPLES = "reef.plugins.samples:TTTDSamples"
-REPORT = "reef.plugins.samples:TTTDGroupedRolloutReport"
-JOBS = "reef.plugins.samples:TTTDJobData"
+#: Reef's built-in samples class that makes each rollout one sample, with the report's score as its reward.
+SAMPLES = "reef.plugins.samples:ScoredRolloutSamples"
 #: The most records that one register_set takes: the largest grid.
 SET_RECORDS = 1000
 
@@ -36,8 +34,11 @@ rollouts_per_group = int(config.get("rollouts_per_group", 64))
 grid = {"groups_per_step": groups_per_step, "rollouts_per_group": rollouts_per_group}
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
+if rollouts_per_group < 3:
+    # With two different scores in a group, the winner's advantage can approach one trillion.
+    raise SystemExit("rollouts_per_group is at least 3")
 if groups_per_step * rollouts_per_group > SET_RECORDS:
-    # Reef checks a step as a whole, so one set holds the whole grid.
+    # One set holds the whole step.
     raise SystemExit(f"groups_per_step times rollouts_per_group is at most {SET_RECORDS}, the records of one set")
 
 
@@ -47,6 +48,21 @@ def coordinate(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int | float) or not float(value).is_integer():
         return None
     return int(value)
+
+
+def one_artifact(reports: list[dict]) -> bool:
+    """Whether one artifact sampled the calls of ``reports``: the scores of rollouts of several versions do not
+    compare."""
+    artifacts = {reef.record(report["references"][0]).get("artifact_id") for report in reports}
+    return len(artifacts - {None}) <= 1
+
+
+def training_groups(reports: dict[tuple[int, int], dict]) -> list[list[dict]]:
+    """The groups of a complete step that train, each its reports in rollout order: those whose rollouts do not all
+    have the same score; the first group when every group does, for a step of no gradient, as the reference does."""
+    groups = [[reports[group, rollout] for rollout in range(rollouts_per_group)] for group in range(groups_per_step)]
+    varied = [group for group in groups if len({report["score"] for report in group}) > 1]
+    return varied or groups[:1]
 
 
 def make_plan() -> dict:
@@ -63,7 +79,9 @@ def make_plan() -> dict:
             plan["propose"] = training.artifact_id
     # The report at each place of each step's grid, by step, then by (group, rollout); the first report of a place
     # counts.
-    steps: dict[int, dict[tuple[int, int], str]] = {}
+    steps: dict[int, dict[tuple[int, int], dict]] = {}
+    # The complete steps that several versions sampled: they never train.
+    mixed: set[int] = set()
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
@@ -71,19 +89,29 @@ def make_plan() -> dict:
         metadata = reef.record(report["agent_record_id"])["payload"].get("metadata") or {}
         step, group, rollout = (coordinate(metadata.get(name)) for name in ("step", "group", "rollout"))
         announced = {name: coordinate(metadata.get(name)) for name in grid}
-        if step is None or group is None or rollout is None or announced != grid:
-            # A report of another grid trains nothing here: Reef refuses it.
+        if step is None or group is None or rollout is None or announced != grid or len(report["references"]) != 1:
+            # A report of another grid, or of several calls, is not a rollout of this search.
+            continue
+        if not (0 <= group < groups_per_step and 0 <= rollout < rollouts_per_group):
+            continue
+        if step in mixed:
             continue
         places = steps.setdefault(step, {})
-        places.setdefault((group, rollout), report["agent_record_id"])
-        if len(places) == groups_per_step * rollouts_per_group:
-            # The step is complete: the job takes its reports, group by group.
-            plan["train"] = [
-                places[group, rollout] for group in range(groups_per_step) for rollout in range(rollouts_per_group)
-            ]
-            plan["through"] = plan["read"]
-            return plan
-    most = max((len(places) for places in steps.values()), default=0)
+        places.setdefault((group, rollout), report)
+        if len(places) < groups_per_step * rollouts_per_group:
+            continue
+        if not one_artifact(list(places.values())):
+            # A step of several versions never trains.
+            mixed.add(step)
+            continue
+        plan["train"] = [
+            {"agent_record_id": report["agent_record_id"], "group": f"step-{step}-group-{report_group}"}
+            for report_group, reports in enumerate(training_groups(places))
+            for report in reports
+        ]
+        plan["through"] = plan["read"]
+        return plan
+    most = max((len(places) for step, places in steps.items() if step not in mixed), default=0)
     plan["missing"] = groups_per_step * rollouts_per_group - most
     return plan
 
@@ -100,19 +128,16 @@ if plan["propose"] is not None:
     reef.propose(plan["propose"])
 made = None
 if plan["train"] is not None:
-    # One set holds the step's grid: Reef checks the step as a whole, as its samples stage does. A step whose calls
-    # name more than one artifact trains nothing.
-    made = reef.register_set(
-        plan["train"], key=f"round-{number}-grid", samples=SAMPLES, samples_config=grid, report=REPORT, jobs=JOBS
-    )
+    # Each record names its comparison set: the training job compares the rewards within each.
+    made = reef.register_set(plan["train"], key=f"round-{number}-step", samples=SAMPLES)
 if made is None:
     reef.state.update(training=None, through=plan["through"])
     # The next round opens once a report came after the last one read for each place that the most complete step is
     # missing, and reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif made.trajectory_count == 0:
-    # Reef made no sample of the step, such as of a step that failed its check or whose reports retention removed
-    # (made.skipped). The cursor moves past them all the same.
+    # Reef made no sample of the step, such as of reports that retention removed (made.skipped). The cursor moves
+    # past them all the same.
     reef.state.update(training=None, through=plan["through"])
     reef.resume_when(
         new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
