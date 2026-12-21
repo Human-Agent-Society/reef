@@ -581,6 +581,21 @@ def test_a_published_file_is_linked_into_the_snapshot_cache_not_copied(tmp_path:
     assert json.loads((cached / "reef-artifact.json").read_text())["parent_revision"] == head.revision
 
 
+@pytest.mark.integration
+def test_publish_survives_an_unavailable_cache(tmp_path: Path, fake_git_lfs: None) -> None:
+    cache = tmp_path / "cache"
+    backend = GitLFSRepositoryBackend("agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=cache)
+    head = backend.register(root_tree(tmp_path / "root"), metadata={})
+    source = tmp_path / "snapshot"
+    source.mkdir()
+    (source / "payload.txt").write_text("published")
+    cache.rename(tmp_path / "offline")
+    published = backend.publish(Artifact.local(source), expected_parent=head)
+
+    cache.mkdir()
+    assert (backend.materialize(published).local_path / "payload.txt").read_text() == "published"
+
+
 @pytest.mark.unit
 def test_same_file_names_one_inode_and_a_missing_path_names_none(tmp_path: Path) -> None:
     (tmp_path / "file").write_text("x")

@@ -496,20 +496,19 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         destination = self.cache_dir / revision
         if destination.is_dir():
             return
-        temporary = Path(tempfile.mkdtemp(prefix=f".{revision}-", dir=self.cache_dir))
-        tree = temporary / "artifact"
         try:
-            tree.mkdir()
-            for path in paths:
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                link_or_copy(str(source / path), str(tree / path))
-            for path, text in files.items():
-                (tree / path).write_text(text, encoding="utf-8")
-            tree.rename(destination)
+            with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self.cache_dir) as temporary:
+                tree = Path(temporary) / "artifact"
+                tree.mkdir()
+                for path in paths:
+                    (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(str(source / path), str(tree / path))
+                for path, text in files.items():
+                    (tree / path).write_text(text, encoding="utf-8")
+                tree.rename(destination)
         except OSError:
-            pass
-        finally:
-            shutil.rmtree(temporary, ignore_errors=True)
+            # Publication already succeeded. Materialization can fetch the snapshot later.
+            return
 
     def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
         with self._workspace.lock:
