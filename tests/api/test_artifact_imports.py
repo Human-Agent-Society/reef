@@ -122,7 +122,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     train(value, 1)
     wait_for_serving(value)
     scenario = value.registry.get_or_create("math")
-    served = scenario.current_snapshot()
+    served = scenario.repository.require_current_artifact()
     checkpoint = scenario.repository.checkpoint_artifact
     trainer_state = dict(scenario.trainer.state)
     status = value.training_status.build()["scenarios"]["math"]["artifacts"]
@@ -133,7 +133,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     )
 
     # Nothing serves, trains from or moves to the artifact: the active selection, the chain tip and the start stay.
-    assert scenario.current_snapshot() == served
+    assert scenario.repository.require_current_artifact() == served
     assert scenario.repository.checkpoint_artifact == checkpoint
     assert scenario.trainer.state == trainer_state
     assert value.training_status.build()["scenarios"]["math"]["artifacts"] == status

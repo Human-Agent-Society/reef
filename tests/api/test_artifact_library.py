@@ -299,7 +299,7 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         scenario = dispatcher.registry.get_or_create("s")
-        item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
+        item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
         wait_until(lambda: store.read("s", item_id) is not None, message="the data service did not copy the item")
@@ -335,7 +335,7 @@ def test_owner_retry_finishes_the_change_once(
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         current = dispatcher.registry.get_or_create("s")
-        item_id = f"s/{current.artifacts()[0]['artifact_id']}"
+        item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
         wait_until(lambda: store.read("s", item_id) is not None)
@@ -369,7 +369,7 @@ def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, mon
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         scenario = dispatcher.registry.get_or_create("s")
-        item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
+        item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
         dispatcher.settings.set_scenario_owner("s", "acme")
@@ -427,7 +427,7 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
 
     with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as first:
         current = first.registry.get_or_create("s")
-        item_id = f"s/{current.artifacts()[0]['artifact_id']}"
+        item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
         wait_until(lambda: first.data_store.read("s", item_id) is not None)
         with monkeypatch.context() as failure:
             failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
@@ -453,7 +453,7 @@ def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change
         with dispatcher.registry.lock_for("s"), monkeypatch.context() as failure:
             failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
             original = dispatcher.registry.get_or_create("s")
-            item_id = f"s/{original.artifacts()[0]['artifact_id']}"
+            item_id = f"s/{original.artifact_catalog.artifacts()[0]['artifact_id']}"
             failure.setattr(dispatcher.registry, "reload", unavailable)
             with pytest.raises(OSError, match="owner unavailable"):
                 dispatcher.settings.set_scenario_owner("s", "acme")

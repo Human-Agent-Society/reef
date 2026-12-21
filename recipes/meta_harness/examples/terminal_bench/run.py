@@ -164,13 +164,13 @@ def commit_job(scenario: Scenario) -> bool:
             submitted = scenario.next_commit()
         if submitted is None:
             return False
-        scenario.commit(submitted)
+        scenario.committer.commit(submitted)
     while trainer.job_running:
         result = scenario.next_commit()
         if result is None:
             time.sleep(1.0)
             continue
-        scenario.commit(result)
+        scenario.committer.commit(result)
     return True
 
 

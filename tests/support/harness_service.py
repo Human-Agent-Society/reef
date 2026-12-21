@@ -166,7 +166,7 @@ def drive_job(scenario: Scenario, *, seconds: float = 30.0) -> TrainingCommit:
         if result is None:
             time.sleep(0.02)
             continue
-        scenario.commit(result)
+        scenario.committer.commit(result)
         event = result.metrics["training_job"]["event"]
         if event == "checkpoint":
             step = result
@@ -188,7 +188,7 @@ def checkpoint_result(scenario: Scenario, *, seconds: float = 30.0) -> TrainingC
         submitted = scenario.next_commit()
     if submitted is None or submitted.metrics["training_job"]["event"] != "submitted":
         raise AssertionError(f"scenario {scenario.name!r} submitted no job")
-    scenario.commit(submitted)
+    scenario.committer.commit(submitted)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         result = scenario.next_commit()

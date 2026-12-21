@@ -31,7 +31,7 @@ class ArtifactOperations:
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
         with self.registry.lock_for(scenario):
-            return self.registry.require(scenario).train_from(artifact_id, component)
+            return self.registry.require(scenario).committer.train_from(artifact_id, component)
 
     def import_target(self, scenario: str, component: str | None) -> str:
         """The component of ``scenario`` an import into ``component`` lands in; raise as ``import_artifact`` does.
@@ -60,7 +60,7 @@ class ArtifactOperations:
         Nothing serves or trains it yet; see :meth:`ScenarioCommitter.import_artifact`.
         """
         with self.registry.lock_for(scenario):
-            imported = self.registry.require(scenario).import_artifact(
+            imported = self.registry.require(scenario).committer.import_artifact(
                 files, component, source=source, directory=directory, item=item
             )
         self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
@@ -79,7 +79,7 @@ class ArtifactOperations:
         scenario's lock, and write what the scenario serves now; see :meth:`ScenarioCommitter.sync_artifact`."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            published = current.sync_artifact(
+            published = current.committer.sync_artifact(
                 artifact, component=component, expected_selection=expected_selection, metrics=metrics
             )
             self.registry.lifecycle.scenario_committed(current)

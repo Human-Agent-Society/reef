@@ -56,7 +56,7 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
     ).start()
     try:
         scenario = dispatcher.registry.get_or_create("selected-commit")
-        head = scenario.current_snapshot()
+        head = scenario.repository.require_current_artifact()
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
         # The state after the job's submission, which the failed checkpoint commit keeps.
@@ -68,28 +68,28 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         append = journal.append
 
         def fail(record):
-            assert scenario.current_snapshot() == head
+            assert scenario.repository.require_current_artifact() == head
             assert scenario.repository.backend.current() == head
             raise RuntimeError("journal unavailable")
 
         with monkeypatch.context() as patch:
             patch.setattr(journal, "append", fail)
             with pytest.raises(RuntimeError, match="journal unavailable"):
-                scenario.commit(result)
+                scenario.committer.commit(result)
         assert scenario.trainer.state == previous
-        assert scenario.current_snapshot() == scenario.repository.backend.current() == head
+        assert scenario.repository.require_current_artifact() == scenario.repository.backend.current() == head
         assert len(scenario.store.history()) == 1
         if recovery == "retry":
 
             def durable_append(record):
-                assert scenario.current_snapshot() == scenario.repository.backend.current() == head
+                assert scenario.repository.require_current_artifact() == scenario.repository.backend.current() == head
                 return append(record)
 
             monkeypatch.setattr(journal, "append", durable_append)
-            scenario.commit(result)
+            scenario.committer.commit(result)
             assert scenario.commit_number == 2
             assert scenario.trainer.state == result.state
-            assert scenario.current_snapshot() == scenario.repository.backend.current() != head
+            assert scenario.repository.require_current_artifact() == scenario.repository.backend.current() != head
             assert len(scenario.store.history()) == 2
     finally:
         dispatcher.close()
@@ -107,7 +107,7 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         scenario = restarted.registry.get_or_create("selected-commit")
         assert scenario.trainer.state == (result.state if recovery == "retry" else previous)
         assert scenario.commit_number == (2 if recovery == "retry" else 1)
-        assert scenario.current_snapshot() == scenario.repository.backend.current()
+        assert scenario.repository.require_current_artifact() == scenario.repository.backend.current()
         assert len(chat.prompts) == 1
     finally:
         restarted.close()
@@ -125,7 +125,7 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
     ).start()
     try:
         scenario = dispatcher.registry.get_or_create("stale-artifact-head")
-        old_head = scenario.current_snapshot()
+        old_head = scenario.repository.require_current_artifact()
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
 
@@ -134,13 +134,13 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
 
         with monkeypatch.context() as patch:
             patch.setattr(scenario.repository.backend, "commit_snapshot", unavailable)
-            scenario.commit(result)
+            scenario.committer.commit(result)
         assert scenario.commit_number == 2 and scenario.trainer.state == result.state
-        committed_head = scenario.current_snapshot()
+        committed_head = scenario.repository.require_current_artifact()
         assert committed_head != old_head
         assert scenario.repository.backend.current() == old_head
         assert scenario.repository.checkpoint_artifact == committed_head
-        sync = scenario.commit_status["artifact_head_sync"]
+        sync = scenario.committer.commit_status["artifact_head_sync"]
         assert sync == {
             "state": "pending",
             "error": "backend pointer unavailable",
@@ -162,7 +162,9 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
     try:
         scenario = restarted.registry.get_or_create("stale-artifact-head")
         assert scenario.commit_number == 2 and scenario.trainer.state == result.state
-        assert scenario.current_snapshot() == scenario.repository.backend.current() == committed_head
+        assert (
+            scenario.repository.require_current_artifact() == scenario.repository.backend.current() == committed_head
+        )
         assert len(scenario.store.history()) == 2 and len(chat.prompts) == 1
     finally:
         restarted.close()
@@ -180,7 +182,7 @@ def test_without_a_journal_the_backend_publication_remains_the_commit(publicatio
     ).start()
     try:
         scenario = dispatcher.registry.get_or_create("no-journal")
-        head = scenario.current_snapshot()
+        head = scenario.repository.require_current_artifact()
 
         def unexpected(*args, **kwargs):
             pytest.fail("a non-journaled publication must commit its backend head directly")
@@ -188,13 +190,13 @@ def test_without_a_journal_the_backend_publication_remains_the_commit(publicatio
         monkeypatch.setattr(scenario.repository.backend, "commit_snapshot", unexpected)
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
-        scenario.commit(result)
+        scenario.committer.commit(result)
 
         assert not scenario.store.durable
         assert scenario.trainer.state == result.state
-        assert scenario.current_snapshot() == scenario.repository.backend.current() != head
-        assert scenario.repository.checkpoint_artifact == scenario.current_snapshot()
-        assert scenario.commit_status["artifact_head_sync"] == {
+        assert scenario.repository.require_current_artifact() == scenario.repository.backend.current() != head
+        assert scenario.repository.checkpoint_artifact == scenario.repository.require_current_artifact()
+        assert scenario.committer.commit_status["artifact_head_sync"] == {
             "state": "synchronized",
             "error": None,
         }
@@ -225,12 +227,12 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
         with monkeypatch.context() as patch:
             patch.setattr(scenario.store, "append_commit", lose_ack)
             with pytest.raises(OSError, match="acknowledgment lost"):
-                scenario.commit(result)
+                scenario.committer.commit(result)
         committed = scenario.store.history()[-1]
-        scenario.commit(result)
+        scenario.committer.commit(result)
 
         assert scenario.commit_number == 2 and len(chat.prompts) == 1
-        assert scenario.current_snapshot() == committed.snapshot
+        assert scenario.repository.require_current_artifact() == committed.snapshot
         assert scenario.repository.materialize(committed.snapshot).local_path.is_dir()
         assert len(scenario.store.history()) == 2
     finally:
@@ -271,14 +273,14 @@ def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publi
         result = checkpoint_result(scenario)
         with monkeypatch.context() as patch:
             patch.setattr(backend, "commit_snapshot", conflict_after_journal)
-            scenario.commit(result)
+            scenario.committer.commit(result)
 
         committed = scenario.store.history()[-1]
         assert scenario.commit_number == committed.commit_number == 2
         assert scenario.trainer.state == committed.algorithm_state == result.state
-        assert scenario.current_snapshot() == committed.snapshot
-        assert backend.current() == unrelated, scenario.commit_status
-        assert scenario.commit_status["artifact_head_sync"]["state"] == "conflict"
+        assert scenario.repository.require_current_artifact() == committed.snapshot
+        assert backend.current() == unrelated, scenario.committer.commit_status
+        assert scenario.committer.commit_status["artifact_head_sync"]["state"] == "conflict"
         assert scenario.repository.checkpoint_artifact == committed.snapshot
         assert unrelated not in (old_head, committed.snapshot)
         with pytest.raises(ArtifactConflictError):

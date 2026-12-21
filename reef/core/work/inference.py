@@ -73,7 +73,7 @@ class ServedBesideArtifact:
     Values: ``component`` is a component name (``validate_component_name``). ``artifact_id`` is a non-empty artifact
     ID. ``selection`` is an ``ArtifactSelection`` that maps ``component`` to ``artifact_id``.
 
-    Purpose: scenario history builds these values (``Scenario.served_beside``); control puts them in a serving request
+    Purpose: scenario history builds these values (``ScenarioArtifactCatalog.served_beside``); control puts them in a serving request
     (``ServeRequest.beside``), and the serving worker loads the selection to answer the artifact's route.
     """
 

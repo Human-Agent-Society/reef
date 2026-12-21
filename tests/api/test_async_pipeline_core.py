@@ -286,10 +286,10 @@ class SamplesHold:
 def test_report_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
     scenario = dispatcher.registry.get_or_create("math")
-    expected = scenario.current_snapshot()
+    expected = scenario.repository.require_current_artifact()
     _submit_pair(dispatcher)
     assert component.started.wait(_ASYNC_WAIT_TIMEOUT_S)
-    assert scenario.current_snapshot() == expected
+    assert scenario.repository.require_current_artifact() == expected
     component.release.set()
     _wait_for_jobs(dispatcher, 1)
     assert len(component.calls) == 1
@@ -393,7 +393,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
     scenario = dispatcher.registry.get_or_create("math")
-    first = scenario.current_snapshot()
+    first = scenario.repository.require_current_artifact()
     _submit_pair(dispatcher, "2")
     _wait_for_jobs(dispatcher, 2)
 
@@ -404,7 +404,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     # Training is linear: the second job starts from the first job's checkpoint.
     assert component.calls[0].start == component.base_start
     assert component.calls[1].start == str(component.checkpoint_root / "1")
-    assert scenario.current_snapshot().parent_revision == first.revision
+    assert scenario.repository.require_current_artifact().parent_revision == first.revision
     with pytest.raises(ReefError, match="already bound"):
         dispatcher.registry.get_or_create("other")
 
@@ -429,7 +429,7 @@ def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> N
     assert not {"selected", "selection"} & set(committed)
     # The default activation rule serves the checkpoint at its commit.
     [checkpoint] = [record for record in scenario.store.history() if record.checkpoint]
-    assert checkpoint.activated and scenario.current_snapshot() == checkpoint.snapshot
+    assert checkpoint.activated and scenario.repository.require_current_artifact() == checkpoint.snapshot
     # The last commit is the job's end.
     status = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert status["commit_number"] == 3
@@ -451,7 +451,7 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
     scenario = dispatcher.registry.get_or_create("math")
-    produced = scenario.current_snapshot()
+    produced = scenario.repository.require_current_artifact()
     committed = next(
         record.metrics
         for record in scenario.store.history()

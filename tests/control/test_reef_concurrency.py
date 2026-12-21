@@ -224,7 +224,9 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
                 candidate = tmp_path / f"candidate-{index}"
                 candidate.mkdir()
                 (candidate / "model.txt").write_text(f"v{index}")
-                dispatcher.registry.get("chat").commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+                dispatcher.registry.get("chat").committer.commit(
+                    TrainingCommit(state=None, artifact=Artifact.local(candidate))
+                )
 
         errors = run_workers(thread_count, worker)
 

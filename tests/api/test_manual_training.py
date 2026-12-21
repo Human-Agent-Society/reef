@@ -964,7 +964,7 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
 
 
 def last_committed(scenario):
-    committed = scenario.commit_status.get("last_training_commit")
+    committed = scenario.committer.commit_status.get("last_training_commit")
     return {} if committed is None else committed.get("metrics") or {}
 
 
@@ -1060,8 +1060,13 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     wait_for_serving(dispatcher, "s")
     scenario = dispatcher.registry.get_or_create("s")
     assert runtime.served == "w2"
-    assert scenario.served_artifact_id() == scenario.repository.materialize(scenario.current_snapshot()).artifact_id
-    assert (scenario.repository.materialize(scenario.current_snapshot()).local_path / "model.txt").read_text() == "w2"
+    assert (
+        scenario.served_artifact_id()
+        == scenario.repository.materialize(scenario.repository.require_current_artifact()).artifact_id
+    )
+    assert (
+        scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path / "model.txt"
+    ).read_text() == "w2"
     assert scenario.trainer.pipeline.context.training_mode == "manual"
     assert scenario.pending_requests() == 0
 
@@ -1144,7 +1149,7 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
     assert finished(1)
     checkpoint = start()
     assert checkpoint != creation
-    scenario.train_from(creation, component_name)
+    scenario.committer.train_from(creation, component_name)
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
     assert finished(2)
     third_start = start()
@@ -1375,7 +1380,7 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
 
     monkeypatch.setattr(trainer.jobs, "poll_jobs", poll)
     monkeypatch.setattr(trainer, "job_slot_free", lambda: False)
-    with scenario._committer.lock:
+    with scenario.committer.lock:
         step = threading.Thread(target=scenario.next_commit, daemon=True)
         step.start()
         step.join(10)

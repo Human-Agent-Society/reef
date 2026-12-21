@@ -205,7 +205,7 @@ def step(scenario, component: str) -> list[tuple[str, ...]] | None:
         return None
     batch = scenario.trainer_for(component).pending_job_data
     sources = [tuple(item.source_agent_record_ids) for item in batch.samples]
-    scenario.commit(result, component=component)
+    scenario.committer.commit(result, component=component)
     finish_job(scenario, component)
     return sources
 

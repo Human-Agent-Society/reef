@@ -1341,10 +1341,10 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
     try:
         scenario = dispatcher.registry.get_or_create("review")
         assert scenario is not None
-        served = scenario.current_snapshot()
+        served = scenario.repository.require_current_artifact()
         run_step(scenario, "1")
         tip = scenario.repository.require_checkpoint_artifact()
-        assert tip != served and scenario.current_snapshot() == served
+        assert tip != served and scenario.repository.require_current_artifact() == served
     finally:
         dispatcher.close()
 
@@ -1353,7 +1353,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
         recovered = reopened.registry.get_or_create("review")
         assert recovered is not None
         assert recovered.repository.require_checkpoint_artifact() == tip
-        assert recovered.current_snapshot() == served
+        assert recovered.repository.require_current_artifact() == served
     finally:
         reopened.close()
 
@@ -1372,19 +1372,21 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
     try:
         scenario = dispatcher.registry.get_or_create("review")
         assert scenario is not None
-        head_before = scenario.current_snapshot()
+        head_before = scenario.repository.require_current_artifact()
         result = run_step(scenario, "1")
         assert result.changed_kinds == {"rules"}
         record = last_made(scenario)
         assert record.operation == "training" and record.activated is False and record.checkpoint is True
-        assert scenario.current_snapshot() == head_before
-        row = scenario.artifacts()[0]
+        assert scenario.repository.require_current_artifact() == head_before
+        row = scenario.artifact_catalog.artifacts()[0]
         assert row["artifact_id"] == scenario.repository.materialize(record.snapshot).artifact_id
         assert row["active"] is False
         components = scenario.components
         held_files = components.read_files(scenario.resolve_artifact(row["artifact_id"])[1])
         assert any("marker" in text for text in held_files.values())
-        served_files = components.read_files(scenario.repository.materialize(scenario.current_snapshot()))
+        served_files = components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        )
         assert not any("marker" in text for text in served_files.values())
 
         async def activate() -> None:
@@ -1410,12 +1412,14 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
                 await client.close()
 
         asyncio.run(activate())
-        assert scenario.current_snapshot() == record.snapshot
-        served_files = components.read_files(scenario.repository.materialize(scenario.current_snapshot()))
+        assert scenario.repository.require_current_artifact() == record.snapshot
+        served_files = components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        )
         assert any("marker" in text for text in served_files.values())
         last = scenario.store.history()[-1]
         assert last.operation == "activate" and last.snapshot == record.snapshot
-        assert scenario.artifacts()[0]["active"] is True
+        assert scenario.artifact_catalog.artifacts()[0]["active"] is True
     finally:
         dispatcher.close()
 
@@ -1438,7 +1442,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
         for suffix in ("1", "2"):
             result = run_step(scenario, suffix)
             assert result.artifact is not None
-        second, first = scenario.artifacts()[:2]
+        second, first = scenario.artifact_catalog.artifacts()[:2]
         assert second["active"] and "marker r2" in rules_of(scenario, second["artifact_id"])
 
         started = dispatcher.artifacts.train_from("start", first["artifact_id"])
@@ -1498,7 +1502,11 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
             metrics={"sync": {"files": 2}},
         )
         record = scenario.store.history()[-1]
-        assert (record.operation, record.snapshot, record.component) == ("sync", scenario.current_snapshot(), None)
+        assert (record.operation, record.snapshot, record.component) == (
+            "sync",
+            scenario.repository.require_current_artifact(),
+            None,
+        )
         assert record.checkpoint and record.activates and record.metrics["sync"] == {"files": 2}
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.artifact_status()[COMPONENT] == {
@@ -1558,7 +1566,7 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         # The job's kept tree outlives the commit: the next job starts from it.
         source = Path(scenario.trainer.state["start"])
         assert source.is_dir() and (source / "rules.md").read_text() == "marker rules\n"
-        committed = scenario.repository.materialize(scenario.current_snapshot())
+        committed = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert (committed.local_path / "rules.md").read_text() == "marker rules\n"
     finally:
         dispatcher.close()

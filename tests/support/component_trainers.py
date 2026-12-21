@@ -177,7 +177,7 @@ def finish_job(
         if checkpoint_metrics is not None and result.metrics["training_job"]["event"] == "checkpoint":
             result = replace(result, metrics={**result.metrics, **checkpoint_metrics})
             trainer.pending_commit = replace(trainer.pending_commit, result=result)
-        scenario.commit(result, component=component)
+        scenario.committer.commit(result, component=component)
     if scenario.runtime is not None:
         assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
 

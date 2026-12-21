@@ -800,7 +800,10 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(dispatcher_stack,
     # After the root snapshot, the job's checkpoint is what the scenario serves.
     wait_for_serving(dispatcher)
     assert inference_runtime.activated[1:] == ["w1"]
-    assert scenario.served_artifact_id() == scenario.repository.materialize(scenario.current_snapshot()).artifact_id
+    assert (
+        scenario.served_artifact_id()
+        == scenario.repository.materialize(scenario.repository.require_current_artifact()).artifact_id
+    )
 
 
 @pytest.mark.unit

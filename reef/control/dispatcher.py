@@ -204,14 +204,14 @@ class Dispatcher:
     def list_artifacts(self, scenario: str) -> tuple[dict[str, Any], ...]:
         """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
         with self.access.locked(scenario) as current:
-            return current.artifacts()
+            return current.artifact_catalog.artifacts()
 
     def next_job(self, scenario: str, component: str | None = None) -> Mapping[str, Any]:
         """The next automatic job of the trainer of ``component`` (the only one when None): its mode and samples."""
         with self.access.locked(scenario) as current:
             if component is None and len(current.trainers) > 1:
                 raise ValueError(f"scenario {current.name!r} has several components: name one with component")
-            return current.next_job_listing(component)
+            return current.trainer_for(component).next_job_listing()
 
     def check_recipe(self, scenario: str, recipe: object) -> None:
         """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).

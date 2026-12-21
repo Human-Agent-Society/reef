@@ -61,7 +61,7 @@ def copy_scenario_artifacts(
         # An artifact from an item has that item already (RFC #1218).
         rows = [
             row
-            for row in current.artifacts()
+            for row in current.artifact_catalog.artifacts()
             if (wanted is None or row["artifact_id"] in wanted)
             and not (isinstance(row.get("source"), Mapping) and row["source"].get("item"))
         ]

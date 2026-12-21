@@ -42,7 +42,7 @@ class ScenarioArtifactCatalog:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(
-                self.committer.commit_number, self.committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifacts.component_names()
             )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
@@ -101,7 +101,7 @@ class ScenarioArtifactCatalog:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:
             parents = self.snapshot_queries.artifact_parents(
-                self.committer.commit_number, self.committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifacts.component_names()
             )
             return tuple(
                 {
@@ -173,5 +173,5 @@ class ScenarioArtifactCatalog:
         :meth:`ScenarioSnapshots.served_beside`."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.served_beside(
-                self.committer.commit_number, self.committer.artifact_ops.component_names()
+                self.committer.commit_number, self.committer.artifacts.component_names()
             )

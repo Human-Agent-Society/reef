@@ -278,7 +278,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             refused = await client.post("/reef/scenarios/math/update", json={"served": {newest["artifact_id"]: 50}})
             assert refused.status == 400
             assert table.read_traffic_weights("math") == waiting
-            assert not value.registry.get_or_create("math").served_beside()
+            assert not value.registry.get_or_create("math").artifact_catalog.served_beside()
 
             # A mapping gives an artifact without a route its weight, and starts the artifact.
             weights = {newest["artifact_id"]: 50, older["artifact_id"]: 50}
@@ -286,7 +286,9 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             assert accepted.status == 200, await accepted.text()
             assert table.read_traffic_weights("math") == weights
             assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
-            assert set(value.registry.get_or_create("math").served_beside()) == set(weights) - {min(weights)}
+            assert set(value.registry.get_or_create("math").artifact_catalog.served_beside()) == set(weights) - {
+                min(weights)
+            }
             wait_for_serving(value)
             assert await answered_by() == set(weights)
         finally:
@@ -499,7 +501,7 @@ def test_the_samples_service_learns_which_artifacts_serve_beside_from_the_commit
     try:
         serving_both(value, newest["artifact_id"], older["artifact_id"])
         scenario = value.registry.get_or_create("math")
-        assert older["artifact_id"] in scenario.served_beside()
+        assert older["artifact_id"] in scenario.artifact_catalog.served_beside()
         served = scenario.served_artifacts()
         assert served.artifact_ids[-1] == scenario.serving_artifact_id()
         assert older["artifact_id"] in served.beside_artifact_ids

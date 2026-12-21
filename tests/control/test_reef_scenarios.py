@@ -504,7 +504,7 @@ def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
             first.repository.materialize(roots[0]).artifact_id != second.repository.materialize(roots[1]).artifact_id
         )
         assert all(root.parent_revision is None for root in roots)
-        (creation,) = first.artifacts()
+        (creation,) = first.artifact_catalog.artifacts()
         assert (
             creation["operation"] == "creation"
             and creation["artifact_id"] == first.repository.materialize(roots[0]).artifact_id
@@ -525,7 +525,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
     second = weights_dispatcher(tmp_path, backend_factory, "new-model")
     try:
         old = second.registry.get_or_create("old")
-        assert old.repository.start_artifact == old.current_snapshot() == old_root
+        assert old.repository.start_artifact == old.repository.require_current_artifact() == old_root
         # The runtime serves the old scenario's own root.
         wait_for_serving(second, "old")
         assert second.live.runtime.served == "old-model"
@@ -534,7 +534,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
         old_start = SnapshotStart.from_text(JobLoopState.from_dict(old.trainer.state).start)
         assert old_start == SnapshotStart(old_root.revision, RootSource("default", inputs={"model": "old-model"}))
         assert (old.repository.materialize(old_root).local_path / "model.txt").read_text() == "old-model"
-        assert old.artifacts()[0]["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
+        assert old.artifact_catalog.artifacts()[0]["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
 
         new = second.registry.get_or_create("new")
         new_root = new.repository.materialize(new.repository.start_artifact)
@@ -665,9 +665,9 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
         scenario, created = dispatcher.create_scenario("started", item(weights))
         assert created
         root = scenario.repository.start_artifact
-        assert scenario.current_snapshot() == root and root.parent_revision is None
+        assert scenario.repository.require_current_artifact() == root and root.parent_revision is None
         assert (scenario.repository.materialize(root).local_path / "model.safetensors").read_text() == "w9"
-        (row,) = scenario.artifacts()
+        (row,) = scenario.artifact_catalog.artifacts()
         assert row["source"] == {"kind": "item", "item": "upload-1", "uri": weights.as_uri(), "version": "v1"}
     finally:
         dispatcher.close()
