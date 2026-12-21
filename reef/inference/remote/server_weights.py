@@ -109,7 +109,9 @@ class RemoteInferenceWeights:
                     if operation == "abort" or (operation == "recover" and result):
                         pins.reset()
                     if operation == "recover":
-                        group.inference_url = (await control_call(group, backend.inference_url)).rstrip("/")
+                        url = await control_call(group, backend.inference_url)
+                        self.control.check_owner(request, group)
+                        group.inference_url = url.rstrip("/")
                     if operation == "resume":
                         pins.accepting = True
             except BaseException:

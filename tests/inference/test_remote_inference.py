@@ -728,6 +728,20 @@ def test_adapter_restore_retries_every_scenario_after_a_partial_failure(
         runtime.shutdown()
 
 
+def test_owner_change_during_recovery_url_lookup_rejects_old_owner(component, server, monkeypatch):
+    backend = pinned_service(component, server)[1]
+    new_owner = RemoteControl(group_url(component[0]), CONTROL_TOKEN)
+    new_owner.owner_sequence = 2
+
+    def take_ownership(engines):
+        new_owner.call("GET", "health")
+        return engines.engine_url
+
+    monkeypatch.setattr(FakeEngines, "inference_url", take_ownership)
+    with pytest.raises(RuntimeError, match="superseded"):
+        backend.recover()
+
+
 def test_owner_change_during_drain_prevents_the_old_adapter_unload(component, server, tmp_path):
     backend = pinned_service(component, server, layout="adapter")[1]
     name = adapter_name("math", "owner:6")

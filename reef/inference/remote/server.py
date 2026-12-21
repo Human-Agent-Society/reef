@@ -34,12 +34,12 @@ MAX_REQUEST_BYTES = 64 * 1024 * 1024
 class RemoteInferenceServer:
     """Serve this host's engine groups to one Reef control plane over HTTP.
 
-    Values: ``control_token`` and ``inference_token`` are different non-empty
+    Values: ``control.token`` and ``inference_token`` are different non-empty
     strings; ``engine`` is the non-empty name of the one inference backend this
-    component may start, fixed when the component starts; ``work_dir`` holds
+    component may start, fixed when the component starts; ``weights.work_dir`` holds
     the uploaded weight files. ``num_gpus`` is None, which leaves the GPUs of the engine groups to Ray, or the
     positive number of GPUs that all engine groups hold together. ``control.groups`` maps each group name that a control
-    route named to its ``EngineGroup``. ``shared_filesystem`` is True
+    route named to its ``EngineGroup``. ``weights.shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
     a full-weight load may name a directory instead of uploading it.
     ``control.owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
@@ -51,13 +51,13 @@ class RemoteInferenceServer:
     ``open_session``, and closed when the component shuts down.
 
     The routes of a group are under its URL, ``ENGINE_GROUPS_PATH/<group>`` (``engine_group_url``). Routes under
-    ``CONTROL_PATH`` of a group or of the component need ``Authorization: Bearer <control_token>``;
+    ``CONTROL_PATH`` of a group or of the component need ``Authorization: Bearer <control.token>``;
     every other path of a group is forwarded to the group's engines and needs the inference token.
     A group's ``PUT engines`` starts ``engine`` with the input that the control plane
     sends, replacing the group's running engines, and refuses any other backend name. It answers 409 when
     ``num_gpus`` is set and the other groups leave fewer GPUs free than the start asks for. The group's
     other control routes call its engines' ``InferenceBackend``, one at a time.
-    ``PUT weights`` loads an uploaded tar, or, with ``shared_filesystem`` and
+    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem`` and
     full weights, the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
