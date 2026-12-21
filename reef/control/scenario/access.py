@@ -18,10 +18,16 @@ logger = logging.getLogger(__name__)
 class ScenarioAccess:
     """Hold one loaded scenario under its lock, loaded again when it was unloaded.
 
-    Control always holds the newest commit. Other processes share one background load per scenario
-    when the commit or mounted recipe changes. The loads map holds the future of each active load.
-    The threads set tracks each worker until it closes the replaced instance. Closing access prevents
-    new loads and waits for those workers.
+    The dispatcher creates one access manager for its ``registry``, the loaded scenarios and
+    their locks. Its services use ``locked`` to hold an instance during a read or change.
+    ``runs_control`` is true when this process owns the newest commits. Other processes check
+    for newer commits and changed recipes and share one pending load per scenario.
+
+    Under ``lock``, ``loads`` maps a scenario name to its pending future and ``threads`` tracks
+    workers through cleanup. Both start empty. A worker removes the name before completing
+    the future with success or an exception. It leaves the thread set only after any replaced
+    instance has been closed. ``closed`` starts false. Closing prevents new loads and waits
+    for all remaining workers.
     """
 
     def __init__(self, registry: ScenarioRegistry, *, runs_control: bool) -> None:
