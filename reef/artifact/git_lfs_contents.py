@@ -131,7 +131,7 @@ class ArtifactManifest:
 
     def read(self, version: str, *, local: bool = False) -> Mapping[str, object]:
         raw = (
-            self._workspace.git("show", f"{version}:{MANIFEST_FILE}")
+            self._workspace.client.git("show", f"{version}:{MANIFEST_FILE}")
             if local
             else self._workspace.show_file(version, MANIFEST_FILE)
         )
@@ -149,7 +149,9 @@ class ArtifactManifest:
             parent_revision = manifest_parent(manifest)
             return SnapshotRef(
                 revision=(
-                    self._workspace.git("rev-parse", version) if local else self._workspace.fetch_version(version)
+                    self._workspace.client.git("rev-parse", version)
+                    if local
+                    else self._workspace.fetch_version(version)
                 ),
                 parent_revision=parent_revision,
             )
@@ -169,13 +171,11 @@ class GitLFSContents(StoredContents):
         self,
         backend: RepositoryBackend,
         workspace: GitWorkspace,
-        git_client: GitClient,
         ref_prefix: str,
         cache_dir: Path,
     ) -> None:
         self.backend = backend
         self.workspace = workspace
-        self.git_client = git_client
         self.ref_prefix = ref_prefix
         self.cache_dir = cache_dir
 
@@ -266,7 +266,7 @@ class GitLFSContents(StoredContents):
                 self.workspace.push(*(f":{name}" for name in names[start : start + FETCH_BATCH_COMMITS]))
             self.mark_discarded(stored.values())
         if self.workspace.local_repository is not None:
-            LocalLFSObjects(self.workspace.local_repository).reclaim(self.git_client)
+            LocalLFSObjects(self.workspace.local_repository).reclaim(self.workspace.client)
 
     def mark_discarded(self, commits: Collection[str]) -> None:
         """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.

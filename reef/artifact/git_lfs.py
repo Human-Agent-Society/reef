@@ -91,23 +91,23 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self.cache_dir = Path(cache_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._git_client = GitClient(self.work_dir / "repository", git_config)
+        git_client = GitClient(self.work_dir / "repository", git_config)
         local_repository = repository if isinstance(repository, Path) else None
         if local_repository is not None and not local_repository.exists():
-            initialize_local_repository(local_repository, self._git_client)
+            initialize_local_repository(local_repository, git_client)
         self.repository = str(repository)
         self._workspace = GitWorkspace(
             repository=self.repository,
             work_dir=self.work_dir,
-            git_client=self._git_client,
+            git_client=git_client,
             refs=refs,
         )
         self._manifest = ArtifactManifest(self._workspace)
-        self.contents = GitLFSContents(self, self._workspace, self._git_client, refs.contents(encoded), self.cache_dir)
+        self.contents = GitLFSContents(self, self._workspace, refs.contents(encoded), self.cache_dir)
         with self._workspace.lock:
             self._workspace.open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
-        if self._workspace.git("ls-remote", "origin", *other.patterns):
+        if self._workspace.client.git("ls-remote", "origin", *other.patterns):
             raise ArtifactSourceError(
                 f"artifact repository {self.repository} keeps its refs under {other.moving} and {other.fixed}; "
                 "configure the storage.artifact_backend refs that match it"
@@ -169,7 +169,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         manifest = snapshot.components
         prefix = "" if component is None or manifest is None or manifest.single else f"{component}/"
         files: dict[str, str] = {}
-        for entry in self._workspace.git("ls-tree", "-r", "-z", commit).split("\0"):
+        for entry in self._workspace.client.git("ls-tree", "-r", "-z", commit).split("\0"):
             if not entry:
                 continue
             descriptor, path = entry.split("\t", 1)
@@ -259,7 +259,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     return self._manifest.snapshot(existing)
             paths = tuple(
                 path
-                for path in self._workspace.git("ls-files", "-z").split("\0")
+                for path in self._workspace.client.git("ls-files", "-z").split("\0")
                 if path and path != MANIFEST_FILE and path != ".gitattributes"
             )
             self.cache_snapshot(
@@ -473,14 +473,14 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         which also holds the backend's own two files."""
         if files.content is not None:
             content = self.contents.commit(files.content)
-            self._workspace.git("fetch", "origin", content)
-            holds_files = bool(self._workspace.git("ls-tree", content, CONTENT_DIRECTORY))
+            self._workspace.client.git("fetch", "origin", content)
+            holds_files = bool(self._workspace.client.git("ls-tree", content, CONTENT_DIRECTORY))
             return (f"{content}:{CONTENT_DIRECTORY}" if holds_files else None), False
         artifact_id = str(files.artifact_id)
         commit = self._workspace.ls_remote(self.artifact_ref_name(artifact_id))
         if commit is None:
             raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
-        self._workspace.git("fetch", "origin", commit)
+        self._workspace.client.git("fetch", "origin", commit)
         snapshot = self.stored_snapshot(commit)
         components = artifact_components(snapshot)
         if artifact_id not in components:
@@ -490,7 +490,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if component is None or manifest is None or manifest.single:
             return f"{commit}^{{tree}}", True
         # Git keeps no directory for a component with no file.
-        if not self._workspace.git("ls-tree", commit, component):
+        if not self._workspace.client.git("ls-tree", commit, component):
             return None, False
         return f"{commit}:{component}", False
 

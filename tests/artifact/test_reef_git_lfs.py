@@ -352,7 +352,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     second = GitLFSRepositoryBackend("scenario", remote, work_dir=work / ".", cache_dir=tmp_path / "cache")
     fetched, release, attempted, second_fetch = Event(), Event(), Event(), Event()
     fetch_version = first._workspace.fetch_version
-    git = second._git_client.git
+    git = second._workspace.client.git
 
     def hold_metadata_fetch(version: str) -> str:
         resolved = fetch_version(version)
@@ -370,7 +370,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
         return second.resolve_snapshot(root.revision)
 
     monkeypatch.setattr(first._workspace, "fetch_version", hold_metadata_fetch)
-    monkeypatch.setattr(second._git_client, "git", observe_other_fetch)
+    monkeypatch.setattr(second._workspace.client, "git", observe_other_fetch)
     with ThreadPoolExecutor(max_workers=2) as executor:
         metadata = executor.submit(first.metadata)
         try:
