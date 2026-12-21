@@ -52,6 +52,7 @@ from reef.control.scenario.live_objects import (
 )
 from reef.control.trainers import builder as trainer_builder
 from reef.core.plugins import PluginReference
+from reef.core.reports.any_component import AnyComponentReport
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.snapshot import RootSource
@@ -388,11 +389,18 @@ def test_composite_recipe_builds_from_config() -> None:
 
 
 @pytest.mark.unit
-def test_stored_composite_resolves_retired_component_classes() -> None:
+@pytest.mark.parametrize(
+    ("reference", "report"),
+    [
+        ("reef.core.reports:TeacherContextReport", TeacherContextReport),
+        ("reef.core.reports:AnyComponentReport", AnyComponentReport),
+    ],
+)
+def test_stored_composite_resolves_retired_component_classes(reference: str, report: type) -> None:
     options = {"feedback": "reef.samples:NoSamples", "module": "reef.train.jobs:NoJobData"}
     component = {
         "implementation": "reef.control.recipe:WeightTrainingRecipe",
-        "report": "reef.core.reports:TeacherContextReport",
+        "report": reference,
         "config": {"pipeline": {"samples": {"module": "reef.samples:NoSamples", "config": dict(options)}}},
     }
     config = composite_config({"implementation": TREE})
@@ -400,7 +408,7 @@ def test_stored_composite_resolves_retired_component_classes() -> None:
     recipe = build_recipe("reef.control.recipe:CompositeRecipe", {}, config=config)
     child = recipe.components["weights"]
     assert isinstance(child, WeightTrainingRecipe)
-    assert child.report_type is TeacherContextReport
+    assert child.report_type is report
     assert child.stages().samples.plugin_class is NoSamples
     assert child.stages().samples.config == options
     assert component["config"]["pipeline"]["samples"]["module"] == "reef.samples:NoSamples"

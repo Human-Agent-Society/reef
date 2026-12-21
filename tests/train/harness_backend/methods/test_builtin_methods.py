@@ -71,6 +71,11 @@ def test_queued_harness_jobs_resolve_retired_references_without_changing_the_pay
     assert payload["method"] == {"module": method, "config": {"feedback": feedback}}
     assert payload["evaluation"]["scorer"] == scorer
 
+    class CustomGEPA(GEPA):
+        """A deployment method that inherits the GEPA feedback loader."""
+
+    assert isinstance(CustomGEPA.from_config({"feedback": feedback}).feedback, ScoreFeedback)
+
 
 def test_the_table_names_every_method_and_a_job_builds_a_method_by_its_name() -> None:
     assert sorted(BUILTIN_METHODS) == ["ace", "gepa", "meta_harness", "reasoning_bank", "reefine"]

@@ -11,8 +11,15 @@ import importlib
 
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
-from reef.core.recipe_references import current_class
 from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE
+
+# Older mounts can name a recipe through its former package.
+OLDER_RECIPE_CLASSES = {
+    "reef.control.recipe:CompositeRecipe": "reef.control.recipe.composite:CompositeRecipe",
+    "reef.control.recipe:Recipe": "reef.control.recipe.base:Recipe",
+    "reef.control.recipe:WeightTrainingRecipe": "reef.control.recipe.base:WeightTrainingRecipe",
+}
+
 
 RecipeType = type[Recipe]
 
@@ -30,7 +37,6 @@ def recipe_class_for(reference: str) -> RecipeType | None:
         return Recipe
     if ":" not in reference:
         return None
-    reference = current_class(reference)
     removed = OLDER_BUILTIN_RECIPES.get(reference)
     if removed is not None:
         values = [f"pipeline.samples.module {removed.samples}", f"pipeline.jobs.module {removed.jobs}"]
@@ -41,7 +47,7 @@ def recipe_class_for(reference: str) -> RecipeType | None:
         if removed.job_parameter_kinds is not None:
             values.append(f"config.job_parameter_kinds {list(removed.job_parameter_kinds)}")
         raise RecipeConfigError(f"{reference} was removed: mount {WEIGHT_TRAINING_RECIPE} with {', '.join(values)}")
-    module_name, _, attribute = reference.partition(":")
+    module_name, _, attribute = OLDER_RECIPE_CLASSES.get(reference, reference).partition(":")
     if not module_name or not attribute:
         raise RecipeConfigError(f"dotted recipe reference {reference!r} must be 'package.module:ClassName'")
     try:

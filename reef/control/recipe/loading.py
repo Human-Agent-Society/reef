@@ -46,7 +46,6 @@ from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, import_plugin_class
-from reef.core.recipe_references import current_class
 from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_reference
 from reef.protocol.reports import Report
@@ -92,9 +91,7 @@ def load_recipe(
             if config.get("activation") is not None:
                 arguments["activation"] = activation_reference(config["activation"])
             if config.get("report") is not None:
-                arguments["configured_report"] = import_plugin_class(
-                    current_class(config["report"]), Report, setting="report"
-                )
+                arguments["configured_report"] = import_plugin_class(config["report"], Report, setting="report")
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         return recipe_class(**arguments, **field_values)

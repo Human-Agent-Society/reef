@@ -160,6 +160,26 @@ def test_control_runs_no_recipe_of_a_source_in_its_own_process() -> None:
 
 
 @pytest.mark.unit
+def test_a_recipe_process_resolves_a_stored_stage_alongside_uploaded_jobs(sources: DirectorySources) -> None:
+    stages = PipelineSettings.from_setting(
+        {
+            "source": {"sha256": DIGEST},
+            "samples": {"module": "reef.samples:NoSamples"},
+            "jobs": {"module": f"{PACKAGE}.stages:UploadedTaskJobs"},
+        },
+        spec=PipelineSpec(),
+        environ={},
+    )
+    channel = SubprocessHost(sources=sources).start(stages, PipelineContext("s"))
+    try:
+        assert channel.facts.samples_class == "reef.samples.base:NoSamples"
+        assert channel.facts.task_jobs_only
+    finally:
+        channel.close()
+    assert PACKAGE not in sys.modules
+
+
+@pytest.mark.unit
 def test_a_recipe_process_imports_the_classes_of_its_source_and_reports_their_facts(
     sources: DirectorySources,
 ) -> None:
