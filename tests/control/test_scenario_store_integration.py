@@ -11,7 +11,7 @@ from typing import Any, Self
 import pytest
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
@@ -116,6 +116,9 @@ class OpaqueStorage(ScenarioStorage):
         self.events.append(("write_settings", scenario))
         self._inner.write_settings(scenario, settings)
 
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        return self._inner.advance_owner_change(scenario, expected)
+
     def open(self, scenario: str) -> ScenarioStore:
         store = OpaqueStore(scenario, self._inner.open(scenario), self.events, fail_recovery=self._fail_recovery)
         self.sessions.append(store)
@@ -194,9 +197,11 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
     repository_factory = backend_factory(tmp_path)
     directory = tmp_path / "private-store"
     factory = OpaqueStorage(directory)
-    dispatcher = Dispatcher(repository_factory, scenario_storage=factory, coordination=memory_coordination())
+    dispatcher = assemble_dispatcher(
+        repository_factory, scenario_storage=factory, coordination=memory_coordination()
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         assert scenario is not None
         assert scenario.store is factory.sessions[0]
         assert scenario.store.durable
@@ -217,9 +222,11 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
     assert factory.close_count == 1
 
     reopened_factory = OpaqueStorage(directory)
-    reopened = Dispatcher(repository_factory, scenario_storage=reopened_factory, coordination=memory_coordination())
+    reopened = assemble_dispatcher(
+        repository_factory, scenario_storage=reopened_factory, coordination=memory_coordination()
+    ).start()
     try:
-        recovered = reopened.get_or_create_scenario("math")
+        recovered = reopened.registry.get_or_create("math")
         assert recovered is not None
         assert recovered.commit_number == 1
         assert recovered.records.read("math", "first") is not None
@@ -232,15 +239,15 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
 def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(tmp_path: Path) -> None:
     data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
     factory = OpaqueStorage(tmp_path / "private-store", data=data)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         backend_factory(tmp_path),
         live=LiveObjects(data_store=data),
         scenario_storage=factory,
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
-        math = dispatcher.get_or_create_scenario("math")
-        code = dispatcher.get_or_create_scenario("code")
+        math = dispatcher.registry.get_or_create("math")
+        code = dispatcher.registry.get_or_create("code")
         assert math is not None and code is not None
         dispatcher.serving.set_served("math", {})
         assert ("write_settings", "math") in factory.events
@@ -254,7 +261,7 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
 
         math.records.append(trace("archived"))
         dispatcher.lifecycle.delete_scenario("math")
-        dispatcher.sweeper.sweep()
+        dispatcher.lifecycle.sweeper.sweep()
         (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
         assert cleanup.result == {"deleted": True, "archived": ["archive://math"]}
         assert factory.read_settings("math") == ScenarioSettings()
@@ -262,7 +269,7 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
         assert dispatcher.lifecycle.prune_record_archives(retention) == 1
         code.records.append(trace("survivor", "code"))
         with pytest.raises(ScenarioDeletedError):
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.registry.get_or_create("math")
         assert dispatcher.records.read_record("code", "survivor") is not None
     finally:
         dispatcher.close()
@@ -273,15 +280,15 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
 @pytest.mark.parametrize("failure_point", ("recovery", "trainers"))
 def test_failed_construction_closes_injected_store(tmp_path: Path, failure_point: str) -> None:
     factory = OpaqueStorage(tmp_path / "private-store", fail_recovery=failure_point == "recovery")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         backend_factory(tmp_path),
         scenario_storage=factory,
         coordination=memory_coordination(),
         recipes=FixedRecipe(FailingStageRecipe() if failure_point == "trainers" else Recipe()),
-    )
+    ).start()
     try:
         with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.registry.get_or_create("math")
         assert dispatcher.registry.get_optional("math") is None
         assert len(factory.sessions) == 1
         assert factory.sessions[0].close_count == 1
@@ -293,7 +300,9 @@ def test_failed_construction_closes_injected_store(tmp_path: Path, failure_point
 @pytest.mark.parametrize("failure_point", ("binding", "replay"))
 def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatch, failure_point: str) -> None:
     storage = OpaqueStorage(tmp_path / "private-store")
-    dispatcher = Dispatcher(backend_factory(tmp_path), scenario_storage=storage, coordination=memory_coordination())
+    dispatcher = assemble_dispatcher(
+        backend_factory(tmp_path), scenario_storage=storage, coordination=memory_coordination()
+    ).start()
     closed_trainers: list[Trainer] = []
     original_close = Trainer.close
 
@@ -305,7 +314,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
         raise RuntimeError(f"injected {failure_point} failure")
 
     try:
-        current = dispatcher.get_or_create_scenario("math")
+        current = dispatcher.registry.get_or_create("math")
         assert current is not None
         current.commit(TrainingCommit(state={}))
         with monkeypatch.context() as patch:
@@ -316,7 +325,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
                 patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
                 dispatcher.registry.reload("math")
-        assert dispatcher.get_or_create_scenario("math") is current
+        assert dispatcher.registry.get_or_create("math") is current
         assert len(closed_trainers) == 1
         assert closed_trainers[0] is not current.trainer
         assert [session.close_count for session in storage.sessions] == [0, 1]
@@ -328,8 +337,10 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
 
 def test_trainer_teardown_failure_still_closes_store_and_storage(tmp_path: Path, monkeypatch) -> None:
     factory = OpaqueStorage(tmp_path / "private-store")
-    dispatcher = Dispatcher(backend_factory(tmp_path), scenario_storage=factory, coordination=memory_coordination())
-    scenario = dispatcher.get_or_create_scenario("math")
+    dispatcher = assemble_dispatcher(
+        backend_factory(tmp_path), scenario_storage=factory, coordination=memory_coordination()
+    ).start()
+    scenario = dispatcher.registry.get_or_create("math")
     assert scenario is not None
     original_close = scenario.trainer.close
 

@@ -194,7 +194,7 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
     second = repository.stage(2, Artifact.local(candidate), parent=checkpoint)
     repository.activate(second.ref, expected=first.ref)
 
-    first_path = repository.resolve(first.ref).local_path
+    first_path = repository.materialize(first.ref).local_path
     assert first_path.joinpath("SKILL.md").read_text() == "v1"
     assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 

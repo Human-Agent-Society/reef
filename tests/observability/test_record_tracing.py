@@ -15,7 +15,7 @@ from tests.support.sse_streams import FakeStream
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
@@ -455,16 +455,16 @@ def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_p
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
-        served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+        served = dispatcher.registry.get_or_create("math").serving_artifact_id()
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(report("r1", "i1"))

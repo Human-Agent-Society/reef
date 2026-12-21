@@ -18,7 +18,8 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.harness import register_harness_routes
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import QueuedImports
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import Route, check_routes
@@ -70,7 +71,7 @@ def page_endpoints() -> dict[tuple[str, str], list[str]]:
 
 def test_every_route_has_one_section_and_every_section_names_a_route() -> None:
     with closing(
-        build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
     ) as dispatcher:
         # One process with every service: control's routes and the data service's routes.
         routes = documented_routes(create_app(dispatcher).router.routes())
@@ -90,14 +91,16 @@ SERVED_BY = re.compile(r"^ *\*\*Served by:\*\*(.*?)(?:\n\n|\Z)", re.MULTILINE | 
 SERVICE_LINK = re.compile(r"services\.rst#(\w+)")
 
 
-def test_each_section_names_the_split_services_that_answer_its_route() -> None:
+def test_each_section_names_the_split_services_that_answer_its_route(dispatcher_stack) -> None:
     def dispatcher(service: str) -> Dispatcher:
         # Each dispatcher closes its own stores.
-        return Dispatcher(
-            InMemoryRepositoryBackend.factory(),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            components=frozenset({service}),
+        return dispatcher_stack.enter_context(
+            assemble_dispatcher(
+                InMemoryRepositoryBackend.factory(),
+                scenario_storage=SQLiteScenarioStorage(),
+                coordination=memory_coordination(),
+                components=frozenset({service}),
+            ).start()
         )
 
     with closing(dispatcher("control")) as control, closing(dispatcher("data")) as data:

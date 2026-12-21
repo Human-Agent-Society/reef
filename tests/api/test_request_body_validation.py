@@ -9,7 +9,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from reef.control.api.app import create_app
-from reef.control.dispatcher import build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.core.http.wire import ReportPayload
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -19,13 +19,15 @@ NON_OBJECTS = ([], "text", 1, True, None)
 
 
 @pytest.mark.unit
-def test_object_routes_reject_non_object_bodies_with_400() -> None:
+def test_object_routes_reject_non_object_bodies_with_400(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -72,13 +74,15 @@ def test_report_payload_keeps_finite_scores() -> None:
 
 
 @pytest.mark.unit
-def test_report_route_answers_400_for_a_non_finite_score() -> None:
+def test_report_route_answers_400_for_a_non_finite_score(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -100,15 +104,17 @@ def test_report_route_answers_400_for_a_non_finite_score() -> None:
 
 
 @pytest.mark.unit
-def test_artifact_id_routes_reject_empty_and_whitespace_bodies_with_400() -> None:
+def test_artifact_id_routes_reject_empty_and_whitespace_bodies_with_400(dispatcher_stack) -> None:
     """#228 — an empty artifact_id is a malformed request, not a missing artifact."""
 
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -135,13 +141,13 @@ def test_artifact_id_routes_reject_empty_and_whitespace_bodies_with_400() -> Non
 
 
 @pytest.mark.unit
-def test_create_and_update_refuse_the_retired_release_id_and_model_keys() -> None:
+def test_create_and_update_refuse_the_retired_release_id_and_model_keys(dispatcher_stack) -> None:
     """RFC #1062: a scenario starts from an artifact item, and it has no model setting of its own. RFC #1972: it
     names its model, a string, when it is created, and no update changes it."""
 
     async def run() -> None:
-        dispatcher = build_default_dispatcher(
-            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        dispatcher = dispatcher_stack.enter_context(
+            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
         )
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             retired = await client.post("/reef/scenarios", json={"name": "s", "release_id": "base"})
@@ -150,7 +156,7 @@ def test_create_and_update_refuse_the_retired_release_id_and_model_keys() -> Non
             assert endpoint.status == 400 and "model must be a non-empty string" in await endpoint.text()
             component_alone = await client.post("/reef/scenarios", json={"name": "s", "component": "policy"})
             assert component_alone.status == 400 and "artifact_id" in await component_alone.text()
-            assert not dispatcher.has_scenario("s")
+            assert not dispatcher.registry.has("s")
             assert (await client.post("/reef/scenarios", json={"name": "s"})).status == 201
             update = await client.post("/reef/scenarios/s/update", json={"model": None})
             assert (
@@ -164,15 +170,17 @@ def test_create_and_update_refuse_the_retired_release_id_and_model_keys() -> Non
 
 @pytest.mark.unit
 @pytest.mark.parametrize("path", ["/reef/scenarios/x/update", "/reef/scenarios/x/train-from"])
-def test_activation_routes_reject_non_object_bodies_with_400(path: str) -> None:
+def test_activation_routes_reject_non_object_bodies_with_400(dispatcher_stack, path: str) -> None:
     """#228 — update and train-from share the read_object path with the other JSON routes."""
 
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -189,10 +197,10 @@ def test_activation_routes_reject_non_object_bodies_with_400(path: str) -> None:
     asyncio.run(run())
 
 
-def test_report_route_rejects_missing_references_and_eligibility_flags() -> None:
+def test_report_route_rejects_missing_references_and_eligibility_flags(dispatcher_stack) -> None:
     async def run() -> None:
-        dispatcher = build_default_dispatcher(
-            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        dispatcher = dispatcher_stack.enter_context(
+            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
         )
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -204,7 +212,7 @@ def test_report_route_rejects_missing_references_and_eligibility_flags() -> None
                 response = await client.post("/reef/report", json=body, headers=HEADERS)
                 assert response.status == 400
                 assert message in await response.text()
-            scenario = dispatcher.get_or_create_scenario(HEADERS["x-reef-scenario"])
+            scenario = dispatcher.registry.get_or_create(HEADERS["x-reef-scenario"])
             assert scenario.records.count(scenario.name) == 0
         finally:
             await client.close()

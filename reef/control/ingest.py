@@ -318,10 +318,10 @@ def check_use(current: Scenario, trajectories: bool, train_tasks: bool) -> None:
     artifact evaluation runs its tasks.
     """
     if trajectories and not any(
-        component_trainer.trainer.pipeline.accepts_trajectories for component_trainer in current.trainers
+        component_trainer.trainer.pipeline.facts.accepts_trajectories for component_trainer in current.trainers
     ):
         raise ValueError(f"the recipe of scenario {current.name!r} does not accept uploaded trajectories")
     if train_tasks and not any(
-        component_trainer.trainer.accepts_imported_tasks for component_trainer in current.trainers
+        component_trainer.trainer.pipeline.facts.accepts_imported_tasks for component_trainer in current.trainers
     ):
         raise ValueError(f"the recipe of scenario {current.name!r} does not train on imported tasks")

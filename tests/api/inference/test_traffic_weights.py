@@ -160,7 +160,7 @@ def test_weights_split_requests_and_each_record_names_the_artifact_that_answered
             assert set(handler.artifact_ids) == set(weights)
 
             # Each record names the artifact that answered.
-            scenario = value.get_or_create_scenario("math")
+            scenario = value.registry.get_or_create("math")
             stored = [scenario.records.read("math", record_id) for record_id in answers]
             assert [item.artifact_id for item in stored] == handler.artifact_ids
             assert stored[0].payload["metadata"]["traffic"]["weights"] == weights
@@ -269,7 +269,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
         try:
             # The state while an artifact starts: the split names it, and it has no route. No request fails.
             waiting = {newest["artifact_id"]: 0, older["artifact_id"]: 100}
-            value.publisher.write_traffic_weights("math", waiting)
+            value.lifecycle.publisher.write_traffic_weights("math", waiting)
             assert table.read_traffic_weights("math") == waiting
             assert older["artifact_id"] not in table.read_scenario("math")
             assert await answered_by() == {newest["artifact_id"]}
@@ -278,7 +278,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             refused = await client.post("/reef/scenarios/math/update", json={"served": {newest["artifact_id"]: 50}})
             assert refused.status == 400
             assert table.read_traffic_weights("math") == waiting
-            assert not value.get_or_create_scenario("math").served_beside()
+            assert not value.registry.get_or_create("math").served_beside()
 
             # A mapping gives an artifact without a route its weight, and starts the artifact.
             weights = {newest["artifact_id"]: 50, older["artifact_id"]: 50}
@@ -286,7 +286,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             assert accepted.status == 200, await accepted.text()
             assert table.read_traffic_weights("math") == weights
             assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
-            assert set(value.get_or_create_scenario("math").served_beside()) == set(weights) - {min(weights)}
+            assert set(value.registry.get_or_create("math").served_beside()) == set(weights) - {min(weights)}
             wait_for_serving(value)
             assert await answered_by() == set(weights)
         finally:
@@ -498,7 +498,7 @@ def test_the_samples_service_learns_which_artifacts_serve_beside_from_the_commit
     value, _, _, newest, older = two_artifacts(tmp_path)
     try:
         serving_both(value, newest["artifact_id"], older["artifact_id"])
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
         assert older["artifact_id"] in scenario.served_beside()
         served = scenario.served_artifacts()
         assert served.artifact_ids[-1] == scenario.serving_artifact_id()

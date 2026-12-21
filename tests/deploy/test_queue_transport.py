@@ -175,7 +175,6 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
     # Worker transport behavior is covered by the HTTP integration tests. Here,
     # build real dispatchers without starting polling against an external host.
     monkeypatch.setattr(ServiceWorkers, "start", lambda self: None)
-    monkeypatch.setattr(ServedModelsPublisher, "start", lambda self: None)
     dispatcher = server.build_dispatcher(
         replace(service_settings(tmp_path), work_max_attempts=7), environ=CLIENT_ENV, components=frozenset({service})
     )

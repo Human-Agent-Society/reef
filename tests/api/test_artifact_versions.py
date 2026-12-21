@@ -27,6 +27,7 @@ from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
@@ -62,22 +63,22 @@ def stored_paths(tmp_path: Path) -> set[Path]:
 def restart(tmp_path: Path, backend_factory) -> tuple[Dispatcher, ImportingComponent]:
     """A new process on the same repository and commit storage."""
     component = ImportingComponent(tmp_path / "restarted-export")
-    value = Dispatcher(
+    value = assemble_dispatcher(
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     return value, component
 
 
 @pytest.mark.unit
 def test_the_settings_report_the_components_defaults_under_the_recipes_job_parameters(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path, job_defaults={"batch_size": 4})
-    with closing(value):
-        value.get_or_create_scenario("math")
+    with value:
+        value.registry.get_or_create("math")
         # What a job of each kind trains with: the recipe names the objective, and the component the batch size.
         assert value.settings.scenario_settings("math")["job_parameters"] == {
             kind: {"objective": "sft", "batch_size": 4} for kind in ("trajectory", "task")
@@ -87,8 +88,8 @@ def test_the_settings_report_the_components_defaults_under_the_recipes_job_param
 @pytest.mark.unit
 def test_the_settings_report_the_recipes_job_parameters_of_a_component_without_defaults(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    with closing(value):
-        value.get_or_create_scenario("math")
+    with value:
+        value.registry.get_or_create("math")
         assert value.settings.scenario_settings("math")["job_parameters"] == {
             kind: {"objective": "sft"} for kind in ("trajectory", "task")
         }
@@ -99,13 +100,13 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
     """Both start at the root snapshot; training moves both, activation moves only the active one, and train-from
     moves only the training start."""
     value, _, _ = dispatcher(tmp_path)
-    with closing(value):
-        scenario = value.get_or_create_scenario("math")
+    with value:
+        scenario = value.registry.get_or_create("math")
         base = scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         (component,) = scenario.artifact_status()
 
         def artifacts() -> dict:
-            return value.build_training_status()["scenarios"]["math"]["artifacts"][component]
+            return value.training_status.build()["scenarios"]["math"]["artifacts"][component]
 
         assert artifacts() == {"active": base, "training_start": base}
         train(value, 1)
@@ -120,11 +121,11 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
 @pytest.mark.unit
 def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
-    with closing(value):
+    with value:
         train(value, 1)
         train(value, 2)
         train(value, 3)
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
 
         before = value.list_artifacts("math")
         # Each job commits its submission, its checkpoint and its end; only the checkpoint is an artifact.
@@ -139,7 +140,7 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
         )
         target = before[-2]
         target_ref = scenario.artifact_snapshot(target["artifact_id"])[1]
-        last_training_commit = value.build_training_status()["scenarios"]["math"]["last_training_commit"]
+        last_training_commit = value.training_status.build()["scenarios"]["math"]["last_training_commit"]
         checkpoint = scenario.repository.checkpoint_artifact
         stored = stored_paths(tmp_path)
         trainer_state = dict(scenario.trainer.state)
@@ -168,7 +169,7 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
         after = value.list_artifacts("math")
         assert len(after) == len(before)
         assert [row["artifact_id"] for row in after if row["active"]] == [target["artifact_id"]]
-        status = value.build_training_status()["scenarios"]["math"]
+        status = value.training_status.build()["scenarios"]["math"]
         assert status["commit_number"] == 10
         assert status["last_training_commit"] == last_training_commit
         # Activating the active artifact changes nothing.
@@ -179,10 +180,10 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
 @pytest.mark.unit
 def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -> None:
     value, runtime, _ = dispatcher(tmp_path)
-    with closing(value):
+    with value:
         train(value, 1)
         train(value, 2)
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
         served = scenario.current_snapshot()
         target = value.list_artifacts("math")[-2]
         runtime.restore_order.clear()
@@ -217,10 +218,10 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
 def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        with closing(value):
+        with value:
             train(value, 1)
             train(value, 2)
-            scenario = value.get_or_create_scenario("math")
+            scenario = value.registry.get_or_create("math")
             artifacts = scenario.artifacts()
             target = artifacts[-2]
             component = target["component"]
@@ -263,8 +264,8 @@ def test_restore_and_operation_history_use_artifact_identities(tmp_path) -> None
 @pytest.mark.unit
 def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
-    with closing(value):
-        created = value.get_or_create_scenario("math").artifacts()[0]
+    with value:
+        created = value.registry.get_or_create("math").artifacts()[0]
         train(value, 1)
         train(value, 2)
         first = value.list_artifacts("math")[-2]
@@ -273,7 +274,7 @@ def test_activation_and_training_start_survive_a_restart(tmp_path) -> None:
 
     restarted, component = restart(tmp_path, backend_factory)
     with closing(restarted):
-        recovered = restarted.get_or_create_scenario("math")
+        recovered = restarted.registry.get_or_create("math")
         wait_for_serving(restarted)
 
         # The active artifact is the last activation in the log, not the newest checkpoint.
@@ -291,7 +292,7 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
     value, _, backend_factory = dispatcher(tmp_path)
     train(value, 1)
     train(value, 2)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     newest = scenario.current_snapshot()
     value.serving.activate("math", value.list_artifacts("math")[-2]["artifact_id"])
     assert isinstance(scenario.store, CommitHistoryScenarioStore)
@@ -303,7 +304,7 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
         connection.execute("DELETE FROM scenario_commit WHERE commit_number = ?", (last_step,))
 
     restarted, _ = restart(tmp_path, backend_factory)
-    recovered = restarted.get_or_create_scenario("math")
+    recovered = restarted.registry.get_or_create("math")
 
     assert recovered.current_snapshot() == newest
     assert recovered.store.history()[-1].operation == "training"
@@ -314,7 +315,7 @@ def test_a_lost_activation_record_leaves_the_artifact_the_log_names(tmp_path) ->
 def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tmp_path) -> None:
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    with closing(value):
+    with value:
         train(value, 1)
         train(value, 2)
         creation, target = value.list_artifacts("math")[:-3:-1]
@@ -342,19 +343,20 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
 
 
 @pytest.mark.unit
-def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
+def test_older_versions_and_version_catalog_survive_restart(dispatcher_stack, tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
-    with closing(value):
+    with value:
         for index in (1, 2, 3):
             train(value, index)
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
 
         version_one = scenario.artifacts()[-2]
         version_one_ref = scenario.artifact_snapshot(version_one["artifact_id"])[1]
         assert scenario.repository.materialize(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
 
         restarted, _ = restart(tmp_path, backend_factory)
-        recovered = restarted.get_or_create_scenario("math")
+        dispatcher_stack.enter_context(restarted)
+        recovered = restarted.registry.get_or_create("math")
         assert [
             version["operation"] for version in recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
         ] == [
@@ -371,10 +373,10 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
 
     async def run() -> None:
         value, _, _ = serving_dispatcher(tmp_path)
-        with closing(value):
+        with value:
             train(value, 1)
             await asyncio.to_thread(wait_for_serving, value)
-            selected_version = value.get_or_create_scenario("math").serving_artifact_id()
+            selected_version = value.registry.get_or_create("math").serving_artifact_id()
             backend = BlockingBackend()
             async with TestClient(TestServer(create_app(value, inference_handler=backend))) as client:
                 request = asyncio.create_task(
@@ -387,13 +389,13 @@ def test_request_records_the_artifact_id_captured_before_inference(tmp_path) -> 
                 await asyncio.wait_for(backend.started.wait(), timeout=10)
 
                 await asyncio.to_thread(train, value, 2)
-                assert value.get_or_create_scenario("math").serving_artifact_id() != selected_version
+                assert value.registry.get_or_create("math").serving_artifact_id() != selected_version
 
                 backend.finish.set()
                 response = await request
                 assert response.status == 200
                 record_id = response.headers["x-reef-agent-record-id"]
-            item = value.get_or_create_scenario("math").records.read("math", record_id)
+            item = value.registry.get_or_create("math").records.read("math", record_id)
             assert backend.artifact_id == selected_version
             assert item.artifact_id is not None
             assert item.artifact_id == selected_version
@@ -476,10 +478,10 @@ def test_served_and_train_from_http_api(tmp_path, monkeypatch) -> None:
 @pytest.mark.parametrize("component", ["training", "inference"])
 def test_a_failed_start_preserves_training_and_reports_inference_failure(tmp_path, monkeypatch, component):
     value, training, _ = dispatcher(tmp_path)
-    created = value.get_or_create_scenario("math").artifacts()[0]["artifact_id"]
+    created = value.registry.get_or_create("math").artifacts()[0]["artifact_id"]
     train(value, 1)
     wait_for_serving(value)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     head = scenario.current_snapshot()
     trainer_state = dict(scenario.trainer.state)
 
@@ -536,7 +538,7 @@ def test_commit_preserves_experiment_metadata_and_isolates_tracker_failures(
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
     try:
         train(value, 1)
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
         assert recorded.wait(5), "commit event was not reported"
         value.registry.experiment_reports.flush()
         commits = scenario.store.history()
@@ -570,7 +572,7 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     observed = []
     recorded = Event()
     advance_to = scenario._committer.advance_to
@@ -619,7 +621,7 @@ def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolut
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, runtime, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     entered, release = Event(), Event()
     record_train_from = tracker.record_train_from
 
@@ -636,7 +638,7 @@ def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolut
         )
         assert entered.wait(5), "the tracker was not called"
         assert runtime.inference.inference_admission_status["open"]
-        assert value.get_or_create_scenario("math") is scenario
+        assert value.registry.get_or_create("math") is scenario
         release.set()
         value.registry.experiment_reports.flush()
         assert tracker.starts[0].start_artifacts.components == {"weights": start.artifact_id}
@@ -652,7 +654,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     initial = scenario.current_snapshot()
     entered, release, recorded = Event(), Event(), Event()
     record_event = tracker.record
@@ -700,7 +702,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
 ) -> None:
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     entered, release, recorded = Event(), Event(), Event()
     record_event = tracker.record
 
@@ -717,7 +719,7 @@ def test_slow_training_tracker_does_not_block_scenario_resolution(
         with ThreadPoolExecutor(max_workers=1) as executor:
             try:
                 assert entered.wait(5), "training tracker was not called"
-                lookup = executor.submit(value.get_or_create_scenario, "math")
+                lookup = executor.submit(value.registry.get_or_create, "math")
                 assert lookup.result(timeout=2) is scenario
                 assert not recorded.is_set(), "tracker must remain blocked during the read"
             finally:
@@ -750,7 +752,7 @@ def test_each_saved_checkpoint_becomes_an_artifact_version(tmp_path, monkeypatch
 
     monkeypatch.setattr(runtime, "train", save_checkpoints)
     try:
-        scenario = value.get_or_create_scenario("math")
+        scenario = value.registry.get_or_create("math")
         train(value, 1)
         train(value, 2)
         assert [record.checkpoint for record in scenario.store.history()] == [False, *[True] * checkpoints, False] * 2

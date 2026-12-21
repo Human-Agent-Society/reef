@@ -198,7 +198,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         progress: Table,
         recipe_calls: Table,
         stop_reasons: Table,
-        pending_activations: Table | None = None,
+        pending_activations: Table,
     ) -> None:
         self.database = database
         self.table = table
@@ -451,11 +451,10 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
             reasons = self.stop_reasons
             connection.execute(reasons.delete().where(reasons.c.sequence == row["sequence"]))
-            if self.pending_activations_table is not None:
-                pending = self.pending_activations_table
-                connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
-                if activation_pending and state == "finished" and finished_at is not None:
-                    connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
+            pending = self.pending_activations_table
+            connection.execute(pending.delete().where(pending.c.sequence == row["sequence"]))
+            if activation_pending and state == "finished" and finished_at is not None:
+                connection.execute(pending.insert().values(sequence=row["sequence"], finished_at=finished_at))
             if stop_reason is not None:
                 connection.execute(
                     reasons.insert().values(
@@ -562,30 +561,8 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
         return True
 
-    def mark_activation_pending(self, evaluation_id: str, finished_at: float) -> bool:
-        pending = self.pending_activations_table
-        if pending is None:
-            return False
-        table = self.table.table
-        with self.database._transaction(write=True) as connection:
-            sequence = connection.execute(
-                select(table.c.sequence).where(
-                    self.table.condition(),
-                    table.c.evaluation_id == evaluation_id,
-                    table.c.state == "finished",
-                    table.c.finished_at == finished_at,
-                )
-            ).scalar_one_or_none()
-            if sequence is None:
-                return False
-            connection.execute(pending.delete().where(pending.c.sequence == sequence))
-            connection.execute(pending.insert().values(sequence=sequence, finished_at=finished_at))
-        return True
-
     def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:
         pending = self.pending_activations_table
-        if pending is None:
-            return False
         table = self.table.table
         with self.database._transaction(write=True) as connection:
             sequence = connection.execute(
@@ -601,8 +578,6 @@ class SQLEvaluationStore(KeyedEvaluationStore):
 
     def pending_activations(self) -> tuple[StoredEvaluation, ...]:
         pending = self.pending_activations_table
-        if pending is None:
-            return ()
         table = self.table.table
         with self.database._transaction(write=False) as connection:
             rows = (

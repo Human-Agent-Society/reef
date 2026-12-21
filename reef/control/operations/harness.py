@@ -288,9 +288,9 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
 def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
     """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ArtifactNotFoundError`` for an
     unknown one or one without files. It never creates a scenario."""
-    if not dispatcher.has_scenario(scenario_name):
+    if not dispatcher.registry.has(scenario_name):
         raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
-    scenario = dispatcher.get_or_create_scenario(scenario_name)
+    scenario = dispatcher.registry.get_or_create(scenario_name)
     if scenario is None:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
     if scenario.components.files_component is None:

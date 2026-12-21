@@ -132,7 +132,7 @@ def list_processing(
     """
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    with dispatcher.locked_scenario(scenario) as current:
+    with dispatcher.access.locked(scenario) as current:
         trains = frozenset(component.component for component in current.trainers if component.trainer.trains)
         records = current.store.records
     rows, hidden, next_cursor = (

@@ -24,6 +24,7 @@ from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
@@ -39,7 +40,6 @@ from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
 from reef.control.trainers.recipe_calls import RecipeCalls
-from reef.control.workers.served_models import wait_for_control_lease
 from reef.core.http.auth import evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
@@ -376,18 +376,12 @@ def build_dispatcher(
             if settings.scenario_admission is None
             else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
         )
-        # A standby waits here, before it loads or serves anything, until the active instance stops.
-        control_lease = (
-            wait_for_control_lease(coordination.control_lease, instance_id("control"))
-            if services.runs_control
-            else None
-        )
         training_manager = (
             None
             if settings.training_manager is None
             else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
         )
-        dispatcher = Dispatcher(
+        dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
@@ -400,13 +394,12 @@ def build_dispatcher(
             scenario_idle_unload_seconds=settings.scenario_idle_unload_s,
             scenario_admission=scenario_admission,
             coordination=coordination,
-            control_lease=control_lease,
+            wait_for_control=True,
             components=components,
             work_retention_seconds=settings.work_retention_s,
             training_max_jobs=settings.training_max_jobs,
             training_manager=training_manager,
             recipes=DeploymentRecipes(settings, env),
-            start=False,
         )
         add_server_workers(dispatcher, settings, live, env)
         return dispatcher.start()
@@ -652,6 +645,6 @@ class EndOnLeaseLoss:
             await task
 
     async def watch(self) -> None:
-        while not self.dispatcher.lease_lost.is_set():
+        while not self.dispatcher.lifecycle.lease_lost.is_set():
             await asyncio.sleep(self.poll_seconds)
         signal.raise_signal(signal.SIGTERM)

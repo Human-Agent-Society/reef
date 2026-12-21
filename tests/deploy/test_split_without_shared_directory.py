@@ -43,13 +43,15 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentSpec
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe import Recipe
 from reef.control.recipe.composite import CompositeRecipe
-from reef.control.scenario.factory import FixedRecipe, ItemStart
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
+from reef.control.scenario.registration import ItemStart
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.snapshot import ItemIdentity
 from reef.core.training_jobs import SavedCheckpoint
@@ -194,7 +196,7 @@ def split(
         )
         if apart
     }
-    control = Dispatcher(
+    control = assemble_dispatcher(
         git_backends(tmp_path / "control"),
         live=replace(live, training=live.training_facts, harness=live.harness_facts, data_store=storage.data),
         local_artifact_dir=tmp_path / "control" / "staged",
@@ -203,11 +205,11 @@ def split(
         coordination=coordination,
         components=frozenset(SERVICE_NAMES) - {"training"} - names,
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     apart: dict[str, Dispatcher] = {} if services is None else services
     for name in sorted(names):
         service_storage = data_storage(tmp_path / "records")
-        apart[name] = Dispatcher(
+        apart[name] = assemble_dispatcher(
             git_backends(tmp_path / name),
             live=replace(
                 live, training=live.training_facts, harness=live.harness_facts, data_store=service_storage.data
@@ -220,7 +222,7 @@ def split(
             ),
             components=frozenset({name}),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
     training_backends = git_backends(tmp_path / "training")
     workers: list[TrainingJobWorker | TrainingCheckWorker] = []
     for component in components:
@@ -284,7 +286,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
     with split(
         tmp_path, TestPolicyRecipe(max_artifact_lag=4), live, (component,), samples_apart=samples_apart
     ) as control:
-        scenario = control.get_or_create_scenario("math")
+        scenario = control.registry.get_or_create("math")
         root = scenario.serving_artifact_id()
         control.records.accept_record(token_inference("i1", artifact_id=root))
         control.records.accept_record(report("r1", "i1"))
@@ -304,7 +306,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert job["state"] == "finished"
         (checkpoint,) = job["checkpoints"]
         assert checkpoint["content"] and checkpoint["path"].startswith(str(tmp_path / "training"))
-        status = control.build_training_status()["scenarios"]["math"]
+        status = control.training_status.build()["scenarios"]["math"]
         assert status["last_training_commit"]["metrics"]["training_job"]["event"] == "finished"
         trained = scenario.artifact_status()["weights"]["active"]
         assert trained != root
@@ -318,7 +320,7 @@ def test_a_weight_scenario_trains_serves_and_is_deleted_with_no_weight_byte_in_c
         assert (snapshot.materialize().local_path / VERSION_FILE).read_text() == "w1"
 
         assert control.lifecycle.delete_scenario("math")["scenario"] == "math"
-        control.sweeper.sweep()
+        control.lifecycle.sweeper.sweep()
         wait_until(
             lambda: all(item.final for item in control.queue.items(CHECKS_QUEUE)),
             timeout_seconds=WAIT_SECONDS,
@@ -352,7 +354,7 @@ def test_a_check_that_reads_the_weights_runs_where_they_are_and_brings_no_weight
         done.append(operation)
 
     with split(tmp_path, recipe, live, (component,), inference_apart=True) as control:
-        scenario = control.get_or_create_scenario("math")
+        scenario = control.registry.get_or_create("math")
         root = scenario.serving_artifact_id()
         control.records.accept_record(token_inference("i1", artifact_id=root))
         control.records.accept_record(report("r1", "i1"))
@@ -453,7 +455,7 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
     training_state = tmp_path / "training" / "harness"
     before = sorted(path.name for path in control_state.iterdir()) if control_state.is_dir() else []
     with split(tmp_path, recipe, control_live, (component,)) as control:
-        scenario = control.get_or_create_scenario("demo")
+        scenario = control.registry.get_or_create("demo")
         for record in report_records("demo", "1"):
             control.records.accept_record(record)
         wait_until(
@@ -478,7 +480,7 @@ def test_a_harness_scenario_trains_shows_its_step_and_is_deleted_with_no_directo
         # They are one content for each job, and a harness step is one job.
         assert len(stored_content_refs(tmp_path)) == 1
         control.lifecycle.delete_scenario("demo")
-        control.sweeper.sweep()
+        control.lifecycle.sweeper.sweep()
         wait_until(
             lambda: not (training_state / "demo").exists(),
             timeout_seconds=WAIT_SECONDS,
@@ -543,7 +545,7 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         samples_apart=True,
         services=services,
     ) as control:
-        scenario = control.get_or_create_scenario("demo")
+        scenario = control.registry.get_or_create("demo")
         for record in report_records("demo", "1"):
             control.records.accept_record(record)
         wait_until(
@@ -559,8 +561,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
 
         control.lifecycle.delete_scenario("demo")
         # The mark alone: the scenario is gone for every caller before any cleanup.
-        assert not control.has_scenario("demo")
-        control.sweeper.sweep()
+        assert not control.registry.has("demo")
+        control.lifecycle.sweeper.sweep()
         # Each service ends the items of its cleanup: the training service's archive, the samples worker's drop.
         queues = (JOBS_QUEUE, CHECKS_QUEUE, SAMPLES_QUEUE, DELETES_QUEUE)
         # The training service queues its archive only when it reads the cleanup item, so wait for the archive too:
@@ -587,8 +589,8 @@ def test_a_deleted_scenario_leaves_nothing_in_any_service_after_the_sweep(tmp_pa
         ):
             found = {service: scenario_files(tmp_path / service, "demo") for service in SERVICE_DIRECTORIES}
             raise AssertionError(f"a service kept a file of the deleted scenario: {found}")
-        assert not services["harness"].has_scenario("demo")
-        assert services["harness"].get_or_create_scenario("demo", allow_implicit_creation=False) is None
+        assert not services["harness"].registry.has("demo")
+        assert services["harness"].registry.get_or_create("demo", allow_implicit_creation=False) is None
     assert stored_content_refs(tmp_path) == []
     for service in SERVICE_DIRECTORIES:
         assert scenario_files(tmp_path / service, "demo") == [], service
@@ -621,7 +623,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         done.append(operation)
 
     with split(tmp_path, recipe, live, (weights, evolving), inference_apart=True) as control:
-        scenario = control.get_or_create_scenario("agent")
+        scenario = control.registry.get_or_create("agent")
         root = dict(scenario.artifact_selection().components)
 
         def trained(component: str) -> bool:
@@ -638,7 +640,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
             )
 
         def state() -> object:
-            return control.build_training_status(), scenario_jobs(control.queue, "agent")
+            return control.training_status.build(), scenario_jobs(control.queue, "agent")
 
         # One record trains both components, and the harness trains first: the weights job waits, so that each
         # operation below sees both components trained in one order. A harness trace never goes stale, so the
@@ -728,7 +730,7 @@ def test_no_operation_of_control_on_a_composite_brings_a_weight_byte_to_control(
         ):
             raise AssertionError(f"no further job was queued: {state()}")
         control.lifecycle.delete_scenario("agent")
-        control.sweeper.sweep()
+        control.lifecycle.sweeper.sweep()
         checked("delete during a job")
         wait_until(
             lambda: all(item.final for queue in (JOBS_QUEUE, CHECKS_QUEUE) for item in control.queue.items(queue)),
@@ -751,28 +753,28 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     its clone and cached snapshots of the scenario when it starts: it checks the mark of what it keeps."""
     recipe = Recipe()
     storage = data_storage(tmp_path / "records")
-    control = Dispatcher(
+    control = assemble_dispatcher(
         git_backends(tmp_path / "control"),
         live=LiveObjects(data_store=storage.data),
         scenario_storage=storage,
         record_storage=storage.inner,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        assert control.get_or_create_scenario("demo") is not None
+        assert control.registry.get_or_create("demo") is not None
         # The data service made the scenario local in an earlier run, then stopped.
         earlier = git_backends(tmp_path / "data")
         backend = earlier("demo")
         backend.materialize(backend.current())
         assert scenario_files(tmp_path / "data", "demo")
         control.lifecycle.delete_scenario("demo")
-        control.sweeper.sweep()
+        control.lifecycle.sweeper.sweep()
         control.queue.maintenance.delete_final(finished_before=time.time() + 1)
         assert control.queue.items(DELETES_QUEUE) == ()
 
         service_storage = data_storage(tmp_path / "records")
-        service = Dispatcher(
+        service = assemble_dispatcher(
             git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
@@ -782,7 +784,7 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
             ),
             components=frozenset({"data"}),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
         try:
             if not became_true(
                 lambda: not scenario_files(tmp_path / "data", "demo"),

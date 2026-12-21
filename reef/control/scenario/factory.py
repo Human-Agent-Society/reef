@@ -9,19 +9,15 @@ failure closes the trainer and opened storage session owned by this attempt.
 from __future__ import annotations
 
 import json
-import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
-from reef.artifact.composite import compose_snapshot
 from reef.artifact.repository import Repository
-from reef.artifact.sources import SourceFiles
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe, WeightTrainingRecipe
 from reef.control.recipe.composite import CompositeRecipe, component_recipes
 from reef.control.recipe.errors import RecipeConfigError
@@ -34,6 +30,7 @@ from reef.control.scenario.factory_recovery import (
     RepositoryCommitSnapshots,
     check_registered_components,
     committed_records,
+    recovered_repository,
     recovered_trainer_states,
 )
 from reef.control.scenario.live_objects import (
@@ -41,12 +38,11 @@ from reef.control.scenario.live_objects import (
     check_harness_objects,
     check_recipe_components,
     check_recipe_objects,
-    check_root_start,
-    default_start,
     deployment_model,
     root_model,
     scenario_components,
 )
+from reef.control.scenario.registration import ItemStart, ModelStart, register_scenario
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
@@ -54,24 +50,18 @@ from reef.control.trainers.trainer import ComponentTrainer
 from reef.control.trainers.training_slot import TrainingSlot
 from reef.control.training_requests import TrainingRequestQueue
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT, SnapshotComponents, snapshot_components
+from reef.core.components import RECORDS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.reports import shared_report_type
-from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource, SnapshotRef
+from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.observability import ExperimentTracker, NullExperimentTracker
 from reef.observability.commits import CommitExperimentObserver, ExperimentReportQueue, training_starts
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
 from reef.samples import NoSamples
 from reef.storage.coordination.served_models import ServedModels
-from reef.storage.scenario.commits import (
-    CommitRecord,
-    active_snapshot,
-    parse_scenario_metadata,
-    scenario_metadata_for,
-    served_snapshot,
-)
+from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
@@ -80,53 +70,7 @@ from reef.train.jobs.sft import SFTJobData
 from reef.train.jobs.traces import TraceJobData
 
 
-@dataclass(frozen=True)
-class ItemStart:
-    """The artifact item that a new scenario's root snapshot holds.
-
-    Values: ``item`` is the item's ``ItemIdentity``, and ``uri`` its non-empty ``source_uri``. ``files`` is the
-    ``SourceFiles`` that ``uri`` names, not yet checked. ``component`` is the component that the item fills, or
-    ``None`` for the scenario's one component. The root's artifact of ``component`` keeps the item's artifact ID.
-
-    Purpose: ``ArtifactImports.create_from_item`` makes it for ``POST /reef/scenarios`` with ``artifact_id``.
-    ``ScenarioFactory.register`` checks it and writes it as the root snapshot.
-    """
-
-    item: ItemIdentity
-    uri: str
-    files: SourceFiles
-    component: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.item, ItemIdentity):
-            raise TypeError("an item start's item is an ItemIdentity")
-        if not isinstance(self.uri, str) or not self.uri:
-            raise ValueError("an item start names a non-empty uri")
-        if not isinstance(self.files, SourceFiles):
-            raise TypeError("an item start's files are SourceFiles")
-        if self.component is not None and (not isinstance(self.component, str) or not self.component):
-            raise ValueError("an item start's component is a non-empty string or None")
-
-
-@dataclass(frozen=True)
-class ModelStart:
-    """The model that a new scenario names: its root snapshot holds the recipe's default start of that model.
-
-    Values: ``model`` is a non-empty string without surrounding white space: a model that the deployment's runtime
-    answers for, such as a provider's model name. The root's ``RootSource`` keeps it as the input ``MODEL_INPUT``
-    (``reef.control.scenario.live_objects.default_start``).
-
-    Purpose: ``POST /reef/scenarios`` with ``model`` makes it; ``ScenarioFactory.root_snapshot`` writes its root.
-    """
-
-    model: str
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.model, str) or not self.model or self.model != self.model.strip():
-            raise ValueError("a scenario's model is a non-empty string without surrounding white space")
-
-
-def request_component(recipe: Recipe, live: LiveObjects) -> str | None:
+def request_component(recipe: Recipe, live: LiveObjects, settings: ScenarioSettings) -> str | None:
     """The component that a scenario of ``recipe`` trains on training requests alone, or None for a scenario that
     trains by its recipe or trains nothing.
 
@@ -135,7 +79,7 @@ def request_component(recipe: Recipe, live: LiveObjects) -> str | None:
     has a weights training backend, else ``harness`` when it has a harness backend, else there is none
     (``read_trainer_specs``).
     """
-    if type(recipe) is not Recipe:
+    if settings.recipe is not None or type(recipe) is not Recipe:
         return None
     stages = recipe.stages()
     # A samples overlay keeps the recipe one that trains nothing; a jobs class does not.
@@ -366,11 +310,11 @@ class ScenarioFactory:
         facts = self.live.training_facts
         self.training_slot = TrainingSlot(self.live.runtime, None if facts is None else facts.name)
         #: The training requests of every scenario; None builds scenarios that take no request.
-        self._training_requests = training_requests
+        self.training_requests = training_requests
         self.served_models = served_models
         self.backend_factory = backend_factory
-        self._local_artifact_dir = local_artifact_dir
-        self._experiment_tracker = experiment_tracker
+        self.local_artifact_dir = local_artifact_dir
+        self.experiment_tracker = experiment_tracker
         self.storage = scenario_storage
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
@@ -416,10 +360,6 @@ class ScenarioFactory:
         check_harness_objects(mounted, live)
         return mounted
 
-    def has_registration(self, scenario: str) -> bool:
-        """True when the scenario is durably registered with the backend."""
-        return self.backend_factory.has_registration(scenario)
-
     def load_or_create(self, scenario: str, start: ItemStart | ModelStart | None = None) -> Scenario:
         """Recover the scenario ``scenario``, or create it when the backend has no registration of it.
 
@@ -438,7 +378,12 @@ class ScenarioFactory:
                 raise ScenarioDeletedError(
                     f"scenario {scenario!r} was deleted, and its ID is not used again; create a scenario with a new ID"
                 )
-            self.register(scenario, backend, components, start)
+            settings = self.storage.read_settings(scenario)
+            recipe = self.scenario_recipe(scenario, settings)
+            requested = request_component(recipe, self.live, settings)
+            register_scenario(
+                self.live, recipe, requested, self.local_artifact_dir, scenario, backend, components, start
+            )
             # register() is the atomic registration point. Another caller may have won it, so always rebuild from
             # the durable registration instead of assuming this creation attempt won.
             metadata = backend.metadata()
@@ -452,106 +397,6 @@ class ScenarioFactory:
             components=components,
             registered_components=snapshot_components(metadata),
         )
-
-    def register(
-        self,
-        scenario: str,
-        backend: RepositoryBackend,
-        components: ScenarioComponents,
-        start: ItemStart | ModelStart | None,
-    ) -> None:
-        """Write the root snapshot of the new scenario ``scenario`` and register it with ``backend``.
-
-        The root holds the artifact item ``start`` in its component, or the recipe's default start
-        (``reef.control.scenario.live_objects.default_start``) when ``start`` is ``None``. A root of several components holds each other
-        component's default start; a default start with files outside the component directories raises
-        ``ReefError``. The registration metadata records the root's ``RootSource`` and, for several components, the
-        manifest of the components that the root makes. An item that the component's layout or admission check
-        refuses raises ``ValueError``, and so does an item root that the training component cannot
-        start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
-        evolves its harness on training requests (``request_component``) that the harness backend cannot start from.
-        Nothing is registered after a refusal.
-        """
-        if self._local_artifact_dir is not None:
-            self._local_artifact_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="reef-root-", dir=self._local_artifact_dir) as work:
-            root, source = self.root_snapshot(scenario, components, start, Path(work))
-            if isinstance(start, ItemStart):
-                check_root_start(self.live, ScenarioRoot(root, source))
-            elif (
-                start is None
-                and self.request_component(scenario, self.storage.read_settings(scenario)) == HARNESS_COMPONENT
-            ):
-                # The scenario's harness trainer starts from the default root when it loads. The backend's default
-                # is the empty tree, which an adapter whose tree needs files refuses: refuse the scenario now, not at
-                # each later load.
-                try:
-                    check_root_start(self.live, ScenarioRoot(root, source))
-                except ValueError as exc:
-                    raise ValueError(
-                        f"scenario {scenario!r} evolves its harness on training requests from its root, and the "
-                        f"default root cannot start it: {exc}. Create the scenario from an artifact item that holds "
-                        "a valid tree"
-                    ) from exc
-            registration_metadata: dict[str, object] = {
-                SCENARIO_METADATA_KEY: scenario_metadata_for(name=scenario, source=source)
-            }
-            names = components.names or (RECORDS_COMPONENT,)
-            if components.single:
-                registration_metadata[COMPONENTS_METADATA_KEY] = {
-                    names[0]: {"artifact_id": root.artifact_id, "metadata": {}}
-                }
-            else:
-                registration_metadata[COMPONENTS_METADATA_KEY] = root.metadata[COMPONENTS_METADATA_KEY]
-            backend.register(root, metadata=registration_metadata)
-
-    def root_snapshot(
-        self, scenario: str, components: ScenarioComponents, start: ItemStart | ModelStart | None, work: Path
-    ) -> tuple[Artifact, RootSource]:
-        """The unpublished root snapshot of the new scenario ``scenario`` that ``components`` serves, under ``work``,
-        and its source. The components that no item starts hold the default start of the recipe that the scenario
-        runs (``scenario_recipe``), of the model of a ``ModelStart``.
-
-        Raise ``ValueError`` for an item that the component's layout or admission check refuses, and ``ReefError``
-        for a default start of several components with files outside the component directories."""
-        item: tuple[str, Artifact] | None = None
-        if isinstance(start, ItemStart):
-            component, layout = components.import_target(start.component)
-            directory = work / "item"
-            directory.mkdir()
-            stored = layout.stored(start.files, directory, artifact_id=start.item.artifact_id)
-            source = RootSource("item", item=start.item.item_id, uri=start.uri, version=start.files.version)
-            # The admission checks of an import, on the files that this process copied.
-            components.validate(directory, component)
-            if components.single:
-                return stored, source
-            item = (component, stored)
-            # The item fills one component; the default start fills the others.
-            default = default_start(self.scenario_recipe(scenario, self.storage.read_settings(scenario)), self.live)
-        else:
-            model = None if start is None else start.model
-            default = default_start(
-                self.scenario_recipe(scenario, self.storage.read_settings(scenario)), self.live, model
-            )
-            source = RootSource("default", inputs=default.inputs)
-        tree = work / "default"
-        tree.mkdir()
-        default.write(tree)
-        if components.single:
-            return Artifact.local(tree), source
-        # Files outside every component directory belong to no component.
-        stray = sorted(
-            entry.name for entry in tree.iterdir() if entry.name not in components.names or not entry.is_dir()
-        )
-        if stray:
-            raise ReefError(
-                f"the default start keeps {stray} outside its components {list(components.names)}: a snapshot serving "
-                "several components keeps one directory per component"
-            )
-        artifacts = {name: Artifact.local(tree / name) for name in components.names}
-        if item is not None:
-            artifacts[item[0]] = item[1]
-        return compose_snapshot(artifacts, directory=work / "root"), source
 
     def recover_scenario(
         self,
@@ -597,12 +442,12 @@ class ScenarioFactory:
         start_artifact = backend.resolve_snapshot(start_artifact.revision)
         settings = self.storage.read_settings(name)
         recipe = self.scenario_recipe(name, settings)
-        requested = self.request_component(name, settings)
+        requested = request_component(recipe, self.live, settings)
         store = self.storage.open(name)
-        store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
         scenario: Scenario | None = None
         trainers: tuple[ComponentTrainer, ...] = ()
         try:
+            store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
             records = committed_records(store, head_record)
@@ -612,7 +457,8 @@ class ScenarioFactory:
                 else (trainer_component(requested or recipe.trained_component, components),)
             )
             recovered_states = recovered_trainer_states(store, records, trainer_names)
-            repository = self.recovered_repository(
+            repository = recovered_repository(
+                self.local_artifact_dir,
                 backend,
                 store,
                 registration,
@@ -633,12 +479,13 @@ class ScenarioFactory:
                 start_artifact=start_artifact,
                 root_source=root_source,
                 root_artifacts=root_artifacts,
+                requested=requested,
                 records=records,
                 recovered_states=recovered_states,
             )
             if any(
                 component_trainer.trainer.trains
-                and component_trainer.trainer.pipeline.training_mode
+                and component_trainer.trainer.pipeline.context.training_mode
                 != ("manual" if requested is not None else recipe.training_mode)
                 for component_trainer in trainers
             ):
@@ -650,9 +497,9 @@ class ScenarioFactory:
                     "which needs durable commit storage"
                 )
             experiment_observer = None
-            if not isinstance(self._experiment_tracker, NullExperimentTracker):
+            if not isinstance(self.experiment_tracker, NullExperimentTracker):
                 experiment_observer = CommitExperimentObserver(
-                    self._experiment_tracker,
+                    self.experiment_tracker,
                     scenario=name,
                     recipe=recipe.name,
                     source_artifacts=root_artifacts,
@@ -671,7 +518,7 @@ class ScenarioFactory:
                 store=store,
                 recovered_head_record=head_record,
                 experiment_observer=experiment_observer,
-                training_requests=None if self._training_requests is None else self._training_requests.of(name),
+                training_requests=None if self.training_requests is None else self.training_requests.of(name),
                 samples_config=settings.samples_config,
                 recipe_setting=settings.recipe,
             )
@@ -696,60 +543,6 @@ class ScenarioFactory:
                     store.close()
             raise
 
-    def recovered_repository(
-        self,
-        backend: RepositoryBackend,
-        store: ScenarioStore,
-        registration: Mapping[str, Any],
-        records: tuple[CommitRecord, ...],
-        *,
-        start_artifact: SnapshotRef,
-        checkpoint_head: SnapshotRef,
-        served_at_head: SnapshotRef,
-        checkpoint: CommitRecord | None,
-    ) -> Repository:
-        """The artifact repository of a recovered scenario, as its commit history ``records`` leaves it.
-
-        ``registration`` is the scenario's registration metadata, and ``start_artifact`` its root snapshot.
-        ``checkpoint_head`` is the backend's head, ``served_at_head`` the snapshot that served at it
-        (``served_snapshot``), and ``checkpoint`` the commit that the head names (``parse_scenario_metadata``), or
-        None.
-
-        - The chain tip, the parent of the next publication, is the newest checkpoint. Publication stores the bytes
-          before the commit record is durable, and the backend's head only follows the record. So a crash between
-          the two leaves a durable log's newest checkpoint ahead of the backend's head: the log wins.
-        - The active artifact is the newest activation in the log, else ``served_at_head``.
-        - The repository knows the artifact selection of each recorded snapshot, and of the snapshot that served at
-          the backend's head.
-
-        The backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``), which raises
-        the artifact errors of that move.
-        """
-        if store.durable:
-            checkpoint_commit_number = 0 if checkpoint is None else checkpoint.commit_number
-            checkpoints = [
-                record
-                for record in store.history()
-                if record.trained_artifact and record.commit_number >= checkpoint_commit_number
-            ]
-            if checkpoints:
-                checkpoint_head = checkpoints[-1].snapshot
-        repository = Repository(
-            backend,
-            start_artifact,
-            current_artifact=active_snapshot(records, served_at_head),
-            checkpoint_artifact=checkpoint_head,
-            local_dir=self._local_artifact_dir,
-        )
-        active_selection = registration.get("active_selection")
-        if active_selection is not None:
-            repository.remember_selection(served_at_head, ArtifactSelection.from_dict(active_selection))
-        for record in records:
-            if record.selection is not None:
-                repository.remember_selection(record.snapshot, record.selection)
-        repository.synchronize_checkpoint()
-        return repository
-
     def recovered_trainers(
         self,
         name: str,
@@ -762,6 +555,7 @@ class ScenarioFactory:
         start_artifact: SnapshotRef,
         root_source: RootSource,
         root_artifacts: ArtifactSelection,
+        requested: str | None,
         records: tuple[CommitRecord, ...],
         recovered_states: Mapping[str, RecoveredTrainerState],
     ) -> tuple[ComponentTrainer, ...]:
@@ -781,7 +575,7 @@ class ScenarioFactory:
         training_artifacts = root_artifacts
         for record in records:
             training_artifacts = training_starts(training_artifacts, record)
-        experiment_logger = self._experiment_tracker.bind_scenario(
+        experiment_logger = self.experiment_tracker.bind_scenario(
             scenario=name,
             recipe=recipe.name,
             source_artifacts=training_artifacts,
@@ -789,7 +583,6 @@ class ScenarioFactory:
         )
         # A stored samples config that does not load keeps its PluginConfigError, so callers can tell it from a
         # recipe error.
-        requested = self.request_component(name, settings)
         trainer_recipe = with_samples_configs(recipe, components, settings.samples_config, requested)
         data_service = self.live.data_service
         try:
@@ -812,15 +605,6 @@ class ScenarioFactory:
             )
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
-
-    def request_component(self, name: str, settings: ScenarioSettings) -> str | None:
-        """The component that the scenario ``name`` with ``settings`` trains on training requests alone, or None: it
-        mounts no recipe of its own (``ScenarioSettings.recipe`` is None), and the recipe that it runs trains nothing
-        by itself (``request_component``). It is decided from the recipe before the scenario's samples overlay, which
-        never changes it; an explicitly mounted record-only recipe keeps its own trainer."""
-        if settings.recipe is not None:
-            return None
-        return request_component(self.scenario_recipe(name, settings), self.live)
 
     def scenario_binding(
         self, recipe: Recipe, components: ScenarioComponents, *, request_component: str | None = None

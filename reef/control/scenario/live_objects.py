@@ -204,9 +204,9 @@ def close_runtimes(
             training_component.close()
         except BaseException as exc:
             errors.append(exc)
-    if runtime is not None and not runtime.lease_owns_shutdown:
+    if runtime is not None:
         try:
-            runtime.shutdown()
+            runtime.lifecycle.shutdown()
         except BaseException as exc:
             errors.append(exc)
     return errors

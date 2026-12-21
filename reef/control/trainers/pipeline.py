@@ -78,13 +78,13 @@ from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJob
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
 from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
+from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import Failed
-from reef.observability import ExperimentLogger
 from reef.protocol.base import JsonValue
-from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.samples import NoSamples, Samples, SampleStage
@@ -102,7 +102,7 @@ from reef.samples.service import QueuedSampleSets, Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
-from reef.storage.scenario.samples import ListedSample, TrainerSamples, memory_samples
+from reef.storage.scenario.samples import TrainerSamples, memory_samples
 from reef.train.jobs import Jobs, NoJobData
 
 logger = logging.getLogger(__name__)
@@ -212,7 +212,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         #: What the recipe told control when it was mounted (``RecipeAlgorithm.facts``). Control reads no object
         #: of the recipe.
         self.facts = self.recipe.facts
-        self.supported_training_modes = self.facts.training_modes
         #: Sample listing, trainability checks, and request validation for this pipeline.
         self.sample_reads = PipelineReads(self)
         #: Execute recipe decisions and persist recipe state.
@@ -284,14 +283,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         #: judges the stored samples again.
         self.judged_once = False
 
-        # The untrained samples of automatic jobs (``read_store``).
-        #: The sequence of the last stored sample that the pipeline read.
-        self.store_sequence = 0
-        #: The metadata listings of the stored samples that this trainer has not trained, in store order. Content is
-        #: read lazily when building job data or answering ``PipelineQueries.samples``.
-        self.held: dict[str, ListedSample] = {}
-        #: The stored samples that job data of this process consumed; their train count may not be durable yet.
-        self.trained_sample_ids: set[str] = set()
+        self.untrained = SampleSelection()
 
         # The training requests that the scenario queued (``queue_requests``).
         self.requests = PipelineRequests()
@@ -324,50 +316,19 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         """The stage of the recipe's samples class (``Samples.make_stage``, ``classic_recipe``)."""
         return self.classic_recipe.stage
 
-    @property
-    def required_request_types(self) -> frozenset[RequestType]:
-        """The kinds of record that the trainer gives the pipeline: the stage's."""
-        return self.facts.request_types
-
-    @property
-    def accepts_trajectories(self) -> bool:
-        """Whether the trainer gives the pipeline uploaded trajectories."""
-        return self.facts.accepts_trajectories
-
-    @property
-    def accepts_imported_tasks(self) -> bool:
-        """Whether the recipe trains the scenario's imported ``train`` tasks (``Jobs.accepts_imported_tasks``)."""
-        return self.facts.accepts_imported_tasks
-
-    @property
-    def buffer_size(self) -> int | None:
-        """The most samples that one automatic job takes before group completion, or None for every sample."""
-        return self.facts.buffer_size
-
-    @property
-    def training_mode(self) -> str:
-        """The training mode selected for this pipeline."""
-        return self.context.training_mode
-
-    @property
-    def experiment_logger(self) -> ExperimentLogger:
-        """The scenario logger shared by its recipe, pipeline, and backend."""
-        return self.context.experiment_logger
-
     def set_training_mode(self, training_mode: str) -> None:
         """Select future job data while preserving the handed out job data."""
         if training_mode not in ("auto", "manual"):
             raise ValueError("training_mode must be 'auto' or 'manual'")
-        if training_mode not in self.supported_training_modes:
-            supported = ", ".join(sorted(self.supported_training_modes))
+        if training_mode not in self.facts.training_modes:
+            supported = ", ".join(sorted(self.facts.training_modes))
             raise NotImplementedError(
                 f"the recipe does not implement training_mode={training_mode!r}: it supports {supported}"
             )
         self.context = replace(self.context, training_mode=training_mode)
         if training_mode == "manual":
             # A later switch to auto reads the store again: the train counts skip the samples that trained.
-            self.held.clear()
-            self.store_sequence = 0
+            self.untrained.reset_scan()
         self.give(TrainingModeChanged(training_mode))
 
     # ------------------------------------------------------------ requests
@@ -499,7 +460,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
             return False
         if self.judged_once and self.store.judged_commit(self.staleness_rule) >= served.commit_number:
             return False
-        self.sample_reads.reconcile_held()
+        self.untrained.reconcile_held(self.store)
         self.give(ServedChanged(served))
         self.check_lease()
         self.store.write_judged(served.commit_number, self.staleness_rule)
@@ -557,8 +518,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
             left = [sample_id for sample_id in ids if sample_id not in used]
             if not left:
                 return True
-            for sample_id in left:
-                self.held.pop(sample_id, None)
+            self.untrained.discard(left)
         return self.holds_job_data(sample_count)
 
     def holds_job_data(self, sample_count: int | None) -> bool:
@@ -570,7 +530,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         """
         if self.job_data.pending is not None or self.next_request() is not None:
             return True
-        if self.training_mode != "auto" or sample_count is None:
+        if self.context.training_mode != "auto" or sample_count is None:
             return False
         return len(self.sample_reads.auto_sample_ids()) >= sample_count
 
@@ -589,14 +549,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         request = self.next_request()
         failed = request is not None and request.id in self.requests.failures
         return self.job_data.build(sample_count, request, request_failed=failed)
-
-    def acknowledge(self, data_id: str) -> frozenset[str]:
-        """Consume the handed out job data ``data_id`` and return the consumed IDs (``PipelineJobData.acknowledge``)."""
-        return self.job_data.acknowledge(data_id)
-
-    def release_job_data(self, data_id: str) -> None:
-        """Forget the handed out job data ``data_id`` without consuming anything (``PipelineJobData.release``)."""
-        self.job_data.release(data_id)
 
     # ------------------------------------------- stores and work outside the lock
 
@@ -766,7 +718,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         The stages add terminal outcomes that can never train, so a bounded
         external wait can fail explicitly.
         """
-        state = {"ready_samples": len(self.sample_reads.auto_sample_ids()), "buffer_size": self.buffer_size}
+        state = {"ready_samples": len(self.sample_reads.auto_sample_ids()), "buffer_size": self.facts.buffer_size}
         return {**state, **self.recipe.status()}
 
     def close(self) -> None:

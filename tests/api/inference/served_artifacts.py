@@ -8,6 +8,7 @@ from tests.support.runtime_stubs import live_objects
 
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.inference.contracts import InferenceHandler
@@ -59,14 +60,14 @@ def serving_dispatcher(
     """The dispatcher of ``tests.support.artifact_versions.dispatcher`` whose runtime serves under a model name."""
     component = NamedComponent(tmp_path / "exported", inference_type)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    value = Dispatcher(
+    value = assemble_dispatcher(
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     return value, component, backend_factory
 
 
@@ -88,7 +89,7 @@ def two_artifacts(tmp_path, *, checkpoint_slots: bool = False):
         answering_each_artifact(runtime)
     train(value, 1)
     train(value, 2)
-    artifacts = value.get_or_create_scenario("math").artifacts()
+    artifacts = value.registry.get_or_create("math").artifacts()
     # The two trained artifacts, newest first, then the scenario's root artifact.
     assert len(artifacts) == 3
     newest, older = artifacts[:2]

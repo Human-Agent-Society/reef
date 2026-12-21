@@ -10,9 +10,9 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 from reef.core.serving_config import ServingConfig
 from reef.core.work.data import check_owner
@@ -85,9 +85,9 @@ OLDER_BUILTIN_RECIPES: Mapping[str, OlderBuiltinRecipe] = {
 class ScenarioSettings:
     """The settings of one scenario, kept with its records and commits.
 
-    ``training_mode`` is a string or ``None``, which Reef ignores since RFC #2117: a scenario runs the training
-    mode of the recipe that it mounts. The field stays so that stored settings still parse, and so that a write
-    keeps the stored value. Reef sets no new value. A later release removes the field. ``artifact_evaluation`` is the
+    owner_change_step is None unless a stored owner change is unfinished. With an owner,
+    "reload" requires loading that owner's items and "copy" requires requesting the artifact copy.
+    ``artifact_evaluation`` is the
     ``ArtifactEvaluationSettings`` as JSON that Reef evaluates each new
     artifact with (``None`` evaluates none). ``activation`` is the scenario's
     own activation rule as JSON: ``{"module": <built-in rule>, "config": {...}}``.
@@ -113,18 +113,29 @@ class ScenarioSettings:
     scenario loads.
     """
 
-    training_mode: str | None = None
     artifact_evaluation: Mapping[str, object] | None = None
     activation: Mapping[str, object] | None = None
     owner: str | None = None
+    owner_change_step: Literal["reload", "copy"] | None = None
     serving_config: ServingConfig = field(default_factory=ServingConfig)
     serves: bool = True
     samples_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     recipe: Mapping[str, Any] | None = None
 
+    def after_owner_step(self, expected: ScenarioSettings) -> ScenarioSettings | None:
+        """Advance a pending step once, or return None if the stored owner or pending step differs."""
+        if self.owner_change_step is None or (self.owner, self.owner_change_step) != (
+            expected.owner,
+            expected.owner_change_step,
+        ):
+            return None
+        return replace(self, owner_change_step="copy" if self.owner_change_step == "reload" else None)
+
     def __post_init__(self) -> None:
-        if self.training_mode is not None and not isinstance(self.training_mode, str):
-            raise ValueError("scenario settings training_mode must be a string or null")
+        if self.owner_change_step is not None and (
+            self.owner is None or self.owner_change_step not in ("reload", "copy")
+        ):
+            raise ValueError("an unfinished owner change requires an owner and a reload or copy step")
         if self.artifact_evaluation is not None and not isinstance(self.artifact_evaluation, Mapping):
             raise ValueError("scenario settings artifact_evaluation must be an object or null")
         if self.activation is not None and not isinstance(self.activation, Mapping):
@@ -276,7 +287,7 @@ class ScenarioStorage(ABC):
 
     Every piece of per-scenario state that Reef owns goes through this
     interface: records, commits, generated tasks, training state and evaluations through sessions, settings
-    through ``read_settings`` and ``write_settings``. Archiving a scenario
+    through ``read_settings``, ``write_settings`` and ``advance_owner_change``. Archiving a scenario
     retires all of it. Reef keeps scenarios in SQLite or PostgreSQL (``storage.record_backend``).
     """
 
@@ -293,6 +304,11 @@ class ScenarioStorage(ABC):
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         """Replace the scenario's settings durably; the caller serializes writers of one scenario. Raise
         ``ScenarioDeletedError`` for a scenario that ``archive`` archived."""
+
+    @abstractmethod
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        """Atomically advance the matching owner and step, preserving all other settings.
+        Return the updated settings on success or None when there is no matching pending step."""
 
     @abstractmethod
     def open(self, scenario: str) -> ScenarioStore:

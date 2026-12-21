@@ -148,6 +148,7 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
             evaluations.progress,
             evaluations.recipe_calls,
             evaluations.stop_reasons,
+            evaluations.pending_activations_table,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
 

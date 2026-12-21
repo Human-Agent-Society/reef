@@ -18,7 +18,7 @@ from reef.config.layout import translate_layout
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.registration import ModelStart
 from reef.deploy import build_app
 from reef.deploy.server import startup as assembly
 from reef.inference.contracts import InferenceHandler
@@ -72,7 +72,7 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     dispatcher.create_scenario("math", ModelStart("reef"))
 
     async def scenario_names(request: web.Request) -> web.Response:
-        return web.json_response(get_dispatcher(request.app).list_scenarios())
+        return web.json_response(get_dispatcher(request.app).registry.list())
 
     app.router.add_get("/extension/scenarios", scenario_names)
 
@@ -106,7 +106,7 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
         assert isinstance(factory, MemoryArtifactBackend)
         assert factory.label == "memory"
         assert factory.context == RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         assert scenario.repository.current_artifact is not None
         assert factory.list_registrations() == ("math",)
     finally:
@@ -161,8 +161,10 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
 def test_a_failed_app_closes_the_dispatcher_and_keeps_the_original_error(tmp_path, monkeypatch, no_git_lfs) -> None:
     dispatcher = assembly.build_dispatcher(_settings(tmp_path), environ={})
     closed = []
+    close_dispatcher = dispatcher.close
 
     def close() -> None:
+        close_dispatcher()
         closed.append(True)
         raise RuntimeError("close failed")
 

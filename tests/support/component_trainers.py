@@ -19,6 +19,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import CompositeRecipe, Recipe
 from reef.control.recipe.base import WeightTrainingRecipe
@@ -383,7 +384,7 @@ def _scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scena
     ``preload_scenarios`` starts them again.
     """
     loads = dispatcher.registry.get_optional(name) is None
-    scenario = dispatcher.get_or_create_scenario(name)
+    scenario = dispatcher.registry.get_or_create(name)
     assert scenario is not None
     if loads:
         stop_workers(dispatcher, name)
@@ -456,7 +457,7 @@ def _dispatcher(
     live = two_trainer_live(built) if live is None else live
     records = tmp_path / "records" if records_dir is None else records_dir
     storage = data_storage(records)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         repository,
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -468,7 +469,7 @@ def _dispatcher(
         coordination=open_coordination("sqlite", agent_record_dir=str(records), record_database_url=None),
         components=components,
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     return dispatcher, built
 
 

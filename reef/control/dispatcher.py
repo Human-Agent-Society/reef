@@ -3,45 +3,31 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
-from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
 from reef.artifact.backend import ArtifactBackend
-from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.artifacts import ArtifactOperations
-from reef.control.assembly import assemble_control_publisher, assemble_service_workers, assemble_training_workers
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_manager import DispatcherManager
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
-from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.scenario.admission import ScenarioAdmission
-from reef.control.scenario.factory import ItemStart, ModelStart, RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, close_runtimes, refuses_images
+from reef.control.scenario.live_objects import LiveObjects, close_runtimes
+from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
-from reef.control.trainers.memory_store import memory_data_store
-from reef.control.training_requests import TrainingRequestQueue
-from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
-from reef.control.workers.work_retention import EndedWorkSweeper
-from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
-from reef.observability import ExperimentTracker, NullExperimentTracker
-from reef.storage.coordination.control_lease import ControlLeaseState
+from reef.execution.workers import ServiceSet, ServiceWorkers
+from reef.observability import ExperimentTracker
 from reef.storage.coordination.store import Coordination
 from reef.storage.data.store import DataStore
-from reef.storage.data.sync import ScenarioUses
-from reef.storage.scenario.records import RecordAccess
 from reef.storage.scenario.store import ScenarioStorage
-from reef.train.manager import TrainingManager
-from reef.train.service.job_queue import JobExperimentRecorder, JobQueueComponent
+from reef.train.component import TrainingComponent
 
 logger = logging.getLogger(__name__)
 
@@ -61,284 +47,63 @@ class BackgroundThreads:
     idle_unload_thread: Thread | None = None
 
 
-class Dispatcher(
-    ControlInstance,
-    ScenarioUses,
-    RoundActivation,
-):
-    """Coordinate scenario creation, inference state, training, and model commits.
+@dataclass(eq=False, kw_only=True)
+class Dispatcher:
+    """Run one assembled service group and coordinate access to its scenarios.
 
-    A process trains the weights of one scenario on the deployment's
-    training component. It trains more than one only when the serving
-    runtime serves each scenario its own weights
-    (``shared_by_training_scenarios``). :class:`ScenarioRegistry` refuses any
-    other weight-training scenario. Each trainer that trains runs on its own
-    worker thread (:class:`LocalTrainingWorkers`).
-    The dispatcher owns the runtime and the job components of its ``live`` objects and closes them after all
-    scenarios.
-    It unloads an idle scenario (see :meth:`scenario_is_idle`) after
-    ``scenario_idle_unload_seconds``. It also unloads one when scenario
-    admission needs a load slot.
-
-    The dispatcher assembles these parts for one deployment:
-
-    - The process and its shared stores: ``services``, ``coordination``, ``queue``, ``workers``.
-    - Storage: ``storage``, ``record_storage``, ``records.record_access``, ``data_store``, ``job_directory_store``.
-    - Training: ``job_components`` and their training workers, ``live`` (the trainers' view of the live objects),
-      ``experiment_tracker``.
-    - Scenarios: ``registry``, ``access``, ``candidates``, ``errors``, ``local_workers``.
-    - Control's workers: ``publisher``, ``sweeper``, and the samples service's
-      ``sample_workers``. Each is None in a process that does not run its service.
-    - Operations: ``records``, ``settings``, ``artifacts``, ``manager`` and ``serving``.
-    - Reads: ``training_status``, ``operational_metrics``.
-    - Lifecycle: ``lease_lost``, ``background_threads``, ``started``, ``closed``, ``close_done``.
+    Assembly supplies the services, workers, stores, backend and live resources for one process.
+    The lifecycle owns the scenario registry, access and local workers shared by all operations.
+    Stage builders share the environment read at assembly, empty when no loader supplies one.
+    Hosted sample workers are present only when configured. Local training waits for control startup.
+    When hold_local_cycles is true, it also waits for the service to call open_local_cycles.
+    Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
+    Start transitions an idle dispatcher to running. Close is terminal, including after a failed start.
     """
 
-    # The longest time between two checks for scenarios that are idle for long enough to unload.
-    idle_unload_check_seconds: float = 30.0
+    backend_factory: ArtifactBackend
+    services: ServiceSet
+    coordination: Coordination
+    workers: ServiceWorkers
+    storage: ScenarioStorage
+    record_storage: ScenarioStorage
+    job_directory_store: DataStore
+    job_components: tuple[TrainingComponent, ...]
+    live: LiveObjects
+    experiment_tracker: ExperimentTracker
+    lifecycle: DispatcherLifecycle
+    stage_environ: Mapping[str, str] = field(repr=False)
+    serving: ScenarioServing
+    records: DispatcherRecords
+    artifacts: ArtifactOperations
+    manager: DispatcherManager
+    settings: DispatcherSettings
+    sample_workers: HostedSampleWorkers | None
+    hold_local_cycles: bool
+    work_retention_seconds: float
+    scenario_idle_unload_seconds: float | None
+    idle_unload_check_seconds: ClassVar[float] = 30.0
 
-    def __init__(
-        self,
-        backend_factory: ArtifactBackend,
-        *,
-        live: LiveObjects | None = None,
-        local_artifact_dir: Path | None = None,
-        allow_implicit_creation: bool = True,
-        experiment_tracker: ExperimentTracker | None = None,
-        scenario_storage: ScenarioStorage,
-        record_storage: ScenarioStorage | None = None,
-        record_access: RecordAccess | None = None,
-        hold_local_cycles: bool = False,
-        scenario_idle_unload_seconds: float | None = None,
-        scenario_admission: ScenarioAdmission | None = None,
-        coordination: Coordination,
-        control_lease: ControlLeaseState | None = None,
-        workers: ServiceWorkers | None = None,
-        components: frozenset[str] = frozenset(SERVICE_NAMES),
-        work_retention_seconds: float = 7 * 24 * 3600.0,
-        training_max_jobs: int = 1,
-        training_manager: TrainingManager | None = None,
-        recipes: RecipeLoader | None = None,
-        start: bool = True,
-    ) -> None:
-        """Build the parts of the dispatcher in the order that the class docstring lists them.
-
-        Args:
-            backend_factory: opens the artifact store of each scenario.
-            live: the runtime, the job components, the data store and the served endpoint that this process built
-                (``LiveObjects``). The dispatcher owns them. None is a process with none of them, which fits a
-                recipe that only reads records. Each training backend whose facts ``live`` holds gets its jobs
-                through the jobs queue: the trainers see a ``JobQueueComponent`` of the facts (``self.live``).
-                ``live`` holds a backend's component only in a process that runs ``training``. The dispatcher then
-                runs a ``TrainingJobWorker`` and a ``TrainingCheckWorker`` on it, and nothing else reads the
-                component. A process that runs every service takes the same path as control of a split
-                deployment.
-            local_artifact_dir: the directory where this process stages artifact files; None uses a temporary
-                directory.
-            allow_implicit_creation: create a scenario that does not exist on its first record
-                (``get_or_create_scenario``).
-            experiment_tracker: receives the experiment events; None records none. In a process with job
-                components, control's tracker also writes each training job's run into the job's item, for the job
-                listing (``JobExperimentRecorder``).
-            scenario_storage: the records, commits and settings of the scenarios. The dispatcher closes it after the
-                data store.
-            record_storage: the scenario storage that the work outside a loaded scenario uses, such as the
-                inference path that appends records and the data service that copies them. It is
-                ``scenario_storage`` without what a scenario's session does when it opens (the data sync). None
-                means ``scenario_storage``.
-            record_access: when supplied, persists accepted records and serves their audit reads. Scenario creation
-                and consumer wakeup remain in this dispatcher. None uses each loaded scenario's record store.
-            hold_local_cycles: run no local cycle until :meth:`open_local_cycles`. Use it when the recipe calls this
-                same service. The service does not answer while the dispatcher starts.
-            scenario_idle_unload_seconds: unload a scenario that is idle for this time. With None, every scenario
-                stays loaded. Raise ``ValueError`` for a value that is not positive.
-            scenario_admission: decides whether a scenario is created or loaded. The default admits all scenarios.
-            coordination: the deployment's coordination store: ``served_models``, the work queues and the control
-                lease. A process that runs every service and keeps no state across restarts, such as an embedded
-                dispatcher, gives it ``reef.storage.sql.coordination.store.memory_coordination()``.
-            control_lease: the control lease of this instance, when it runs control. A standby waits for it before
-                it builds the dispatcher (``wait_for_control_lease``). None takes the lease now, and raises
-                ``ReefError`` when another instance holds it. When another instance takes the lease, the local
-                cycles stop and ``lease_lost`` is set: the process that owns the dispatcher ends, so that its
-                supervisor starts it again as a standby.
-            workers: the background workers of the services that this process runs; None starts with none. The
-                dispatcher adds its own workers to them and stops them first.
-            components: the services that this process runs (``SERVICE_NAMES``). With ``control``, the dispatcher
-                queues serving requests, watches the shared store, and runs the trainers' local workers, which add
-                the training jobs. With ``samples``, it runs the samples worker; without ``control``, that worker
-                loads each scenario on demand and leaves the jobs to control.
-            work_retention_seconds: control deletes the work items that ended more than this time ago, and cleans up
-                the deleted scenarios (``EndedWorkSweeper``).
-            training_max_jobs: the training jobs that each ``TrainingJobWorker`` of this process runs at once.
-            training_manager: decides the jobs of the trainers in ``auto`` mode. With one, a trainer starts no job
-                by Reef's own rule.
-            recipes: gives each scenario its recipe: the recipe that it mounts (``ScenarioRegistry.set_recipe``), or
-                the recipe of a scenario that mounts none (``RecipeLoader.unmounted``). None loads no mounted
-                recipe, so each scenario runs the record-only ``Recipe``.
-            start: call :meth:`start` at the end. With False, the constructor still takes the control lease (when
-                ``control_lease`` is None and ``control`` runs), but starts no background threads or service
-                workers (including ``ServedModelsPublisher``) until the caller calls :meth:`start`. Call
-                :meth:`start` promptly or close the dispatcher, so that a taken lease does not expire.
-        """
-        if scenario_idle_unload_seconds is not None and scenario_idle_unload_seconds <= 0:
-            raise ValueError("scenario_idle_unload_seconds must be positive")
-
-        # The process and its shared stores.
-        #: The services that this process runs. Control runs the trainers' local workers, ``served_models`` and
-        #: the store watcher.
-        self.services = ServiceSet.of(components)
-        #: The deployment's coordination store: ``served_models``, the work queues and the control lease.
-        self.coordination = coordination
-        #: The work queue of the samples, jobs and evaluations queues.
-        self.queue = coordination.work_queue
-        #: The background workers of the services that this process runs; the dispatcher stops them first.
-        self.workers = workers if workers is not None else ServiceWorkers()
-        self.work_retention_seconds = work_retention_seconds
-        #: Opens the artifact store of a scenario.
-        self.backend_factory = backend_factory
-
-        # Storage.
-        live = LiveObjects() if live is None else live
-        self.storage = scenario_storage
-        self.record_storage = scenario_storage if record_storage is None else record_storage
-        self.data_store = live.data_store
-        #: The store of the job data directories of the training jobs: the data store, or one in memory.
-        self.job_directory_store: DataStore = memory_data_store() if self.data_store is None else self.data_store
-
-        # Training. Every job component's jobs go through the jobs queue: the weight trainer's and a harness's
-        # alike. The training service runs one worker for each of them.
-        #: The components that the process built. Its training workers run their jobs and close them; a process
-        #: that runs no training service should hold none, and the dispatcher closes those that it holds.
-        self.job_components = live.job_components()
-        assemble_training_workers(
-            self.workers,
-            services=self.services,
-            job_components=self.job_components,
-            queue=self.queue,
-            job_directory_store=self.job_directory_store,
-            backend_factory=backend_factory,
-            live=live,
-            local_artifact_dir=local_artifact_dir,
-            training_max_jobs=training_max_jobs,
-        )
-        #: The live objects as the trainers see them: each component is the jobs queue's view of the backend whose
-        #: facts the process holds, and the data store is the store of the job data directories. The trainers send
-        #: their record sets to the samples queue, unless this process runs the samples service and the class calls
-        #: no model.
-        self.live = replace(
-            live,
-            sample_queue=self.queue,
-            samples_in_process=self.services.runs_samples,
-            training=None if live.training_facts is None else JobQueueComponent(live.training_facts, self.queue),
-            harness=None if live.harness_facts is None else JobQueueComponent(live.harness_facts, self.queue),
-            data_store=self.job_directory_store,
-        )
-        tracker = experiment_tracker if experiment_tracker is not None else NullExperimentTracker()
-        if self.live.job_components() and not isinstance(tracker, NullExperimentTracker):
-            tracker = JobExperimentRecorder(tracker, self.queue)
-        self.experiment_tracker = tracker
-
-        # Scenarios.
-        factory = ScenarioFactory(
-            backend_factory,
-            live=self.live,
-            local_artifact_dir=local_artifact_dir,
-            scenario_storage=scenario_storage,
-            experiment_tracker=self.experiment_tracker,
-            served_models=coordination.served_models,
-            training_requests=TrainingRequestQueue(self.queue),
-            recipes=recipes,
-        )
-        self.lifecycle = DispatcherLifecycle(
-            factory,
-            queue=self.queue,
-            data_store=self.data_store,
-            admission=scenario_admission,
-            allow_implicit_creation=allow_implicit_creation,
-            runs_control=self.services.runs_control,
-            hold_local_cycles=hold_local_cycles,
-            automatic_jobs=training_manager is None,
-        )
-        self.recipe_loader = recipes
+    def __post_init__(self) -> None:
+        timeout = self.scenario_idle_unload_seconds
+        if timeout is not None and (isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("scenario_idle_unload_seconds must be positive and finite")
+        if self.serving.registry is not self.lifecycle.registry:
+            raise ValueError("serving and lifecycle must use the same scenario registry")
+        self.queue = self.coordination.work_queue
+        self.data_store = self.lifecycle.work.data_store
         self.registry = self.lifecycle.registry
         self.access = self.lifecycle.access
         self.candidates = self.lifecycle.candidates
         self.errors = self.lifecycle.errors
         self.local_workers = self.lifecycle.local_workers
-        work = self.lifecycle.work
-
-        # Control's workers. They are None before the build: the publisher takes the control lease while it is
-        # built, and a lease loss calls ``control_lease_lost``, which sets ``lease_lost``.
-        #: Set when another control instance took the lease (``control_lease_lost``).
-        self.lease_lost = Event()
-        #: The writer of serving requests, when this process runs control.
-        self.publisher: ServedModelsPublisher | None = None
-        #: The sweep of ended work and deleted scenarios, when this process runs control.
-        self.sweeper: EndedWorkSweeper | None = None
-        #: The sample workers of this process's samples service, when its recipes run out of control's process.
-        self.sample_workers: HostedSampleWorkers | None = None
-        #: Control's round loop of the recipe runs, when this process runs control.
-        self.round_loop: RoundLoop | None = None
-        self.publisher = assemble_control_publisher(
-            self.workers,
-            services=self.services,
-            coordination=coordination,
-            live=self.live,
-            registry=self.registry,
-            control_lease=control_lease,
-            control_instance=self,
-            start=start,
-        )
-        self.lifecycle.publisher = self.publisher
-        self.serving = ScenarioServing(self.registry, coordination.served_models, self.publisher)
-        self.records = DispatcherRecords(work, record_access, refuses_images=refuses_images(self.live))
-        self.artifacts = ArtifactOperations(work)
-        self.manager = DispatcherManager(self.records, self.artifacts)
-        self.settings = DispatcherSettings(work, self.serving)
-        assembled = assemble_service_workers(
-            self.workers,
-            services=self.services,
-            coordination=coordination,
-            queue=self.queue,
-            live=self.live,
-            registry=self.registry,
-            access=self.access,
-            backend_factory=backend_factory,
-            record_storage=self.record_storage,
-            record_retention_lock=self.lifecycle.record_retention_lock,
-            local_workers=self.local_workers,
-            local_artifact_dir=local_artifact_dir,
-            publisher=self.publisher,
-            work_retention_seconds=work_retention_seconds,
-            training_manager=training_manager,
-            data_store=self.data_store,
-            recipes=recipes,
-            store_changes=work,
-            item_sync=self.settings,
-            managed_training=self.manager,
-            round_activation=self,
-        )
-        self.sweeper = assembled.sweeper
-        self.lifecycle.sweeper = self.sweeper
-        self.sample_workers = assembled.sample_workers
-        self.round_loop = assembled.round_loop
-        # The lease can be lost while the workers are built, before ``round_loop`` is set.
-        if self.lease_lost.is_set() and self.round_loop is not None:
-            self.round_loop.begin_stop()
-
-        # Reads.
         self.training_status = TrainingStatus(self.live, self.registry, self.errors)
         self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
 
-        # Lifecycle (see ``start``).
-        self.scenario_idle_unload_seconds = scenario_idle_unload_seconds
         self.background_threads = BackgroundThreads()
         self.lifecycle_lock = Lock()
         self.started = False
         self.closed = False
         self.close_done = Event()
-        if start:
-            self.start()
 
     def start(self) -> Self:
         """Start background threads and service workers (``start_threads_and_workers``).
@@ -379,8 +144,8 @@ class Dispatcher(
         """
         if self.services.runs_control:
             # Start lease renewal before registration discovery so slow Git lookups cannot expire it.
-            if self.publisher is not None:
-                self.publisher.start()
+            if self.lifecycle.publisher is not None:
+                self.lifecycle.publisher.start()
             registrations = self.backend_factory.list_registrations()
             self.background_threads.preload_thread = start_daemon_thread(
                 "reef-preload", self.lifecycle.preload_scenarios, registrations
@@ -397,24 +162,15 @@ class Dispatcher(
                 self.idle_unload_check_seconds,
             )
         self.workers.start()
+        publisher = self.lifecycle.publisher
+        if not self.hold_local_cycles and publisher is not None and publisher.held:
+            self.local_workers.open()
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
-
-    # -- Scenario API (delegates to registry) ----------------------------
-
-    def has_scenario(self, scenario: str) -> bool:
-        return self.registry.has(scenario)
-
-    def get_or_create_scenario(
-        self, scenario: str, start: ModelStart | None = None, *, allow_implicit_creation: bool | None = None
-    ) -> Scenario | None:
-        """The scenario ``scenario``, created when it does not exist and implicit creation is allowed, of the model of
-        ``start`` (``ScenarioRegistry.get_or_create``); None when creation is not allowed."""
-        return self.registry.get_or_create(scenario, start, allow_implicit_creation=allow_implicit_creation)
 
     def create_scenario(
         self,
@@ -433,7 +189,7 @@ class Dispatcher(
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
         written (``ScenarioRegistry.get_or_create``), which the caller checks first (``check_recipe``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
-        ``get_or_create_scenario`` does when the creation is refused, and ``ValueError`` when the item's layout or
+        ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
         """
         with self.registry.lock_for(scenario):
@@ -445,26 +201,17 @@ class Dispatcher(
             raise RuntimeError("scenario creation returned no scenario")
         return current, created
 
-    def list_scenarios(self) -> tuple[dict[str, Any], ...]:
-        return self.registry.list()
-
     def list_artifacts(self, scenario: str) -> tuple[dict[str, Any], ...]:
         """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
-        with self.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             return current.artifacts()
 
     def next_job(self, scenario: str, component: str | None = None) -> Mapping[str, Any]:
         """The next automatic job of the trainer of ``component`` (the only one when None): its mode and samples."""
-        with self.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             if component is None and len(current.trainers) > 1:
                 raise ValueError(f"scenario {current.name!r} has several components: name one with component")
             return current.next_job_listing(component)
-
-    def locked_scenario(
-        self, scenario: str, *, wait_for_newest_commit: bool = True
-    ) -> AbstractContextManager[Scenario]:
-        """The loaded scenario ``scenario`` under its lock, at its newest commit (``ScenarioAccess.locked``)."""
-        return self.access.locked(scenario, wait_for_newest_commit=wait_for_newest_commit)
 
     def check_recipe(self, scenario: str, recipe: object) -> None:
         """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
@@ -485,42 +232,16 @@ class Dispatcher(
         current = self.registry.set_recipe(scenario, recipe)
         return {"recipe": current.recipe_setting}
 
-    def control_lease_lost(self) -> None:
-        """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
-        ``lease_lost`` is set for the process that owns the dispatcher."""
-        self.lease_lost.set()
-        self.local_workers.stop()
-        if self.round_loop is not None:
-            self.round_loop.begin_stop()
-
-    def stage_environ(self) -> Mapping[str, str]:
-        """The environment that the samples classes read when they are built (``Samples.from_config``), as the samples
-        service builds them: a recipe round's ``register_set`` builds a built-in samples class with it."""
-        return {} if self.recipe_loader is None else self.recipe_loader.stage_environ()
-
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
-        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of
-        ``Scenario.resolve_artifact`` refuse the choice before anything changes; they become ``RoundChoiceError``."""
-        with self.registry.lock_for(scenario):
-            try:
-                self.registry.require(scenario).resolve_artifact(artifact_id, component)
-            except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
-                raise RoundChoiceError(str(exc)) from exc
-            self.serving.activate(scenario, artifact_id, component)
-
-    # -- Background workers ---------------------------------------------
-
-    def build_training_status(self) -> Mapping[str, Any]:
-        """The training status block; reading it also checks training health (see :class:`TrainingStatus`)."""
-        return self.training_status.build()
-
     # -- Lifecycle -------------------------------------------------------
 
     def open_local_cycles(self) -> None:
-        """Let local cycles run, and wake every loaded scenario's workers for the rows they hold."""
-        self.local_workers.open()
-        for current in self.registry.loaded_scenarios():
-            self.local_workers.wake(current)
+        """Release held training only after control startup succeeds. Ignore earlier calls."""
+        if not self.started:
+            return
+        with self.lifecycle_lock:
+            publisher = self.lifecycle.publisher
+            if not self.closed and publisher is not None and publisher.held:
+                self.local_workers.open()
 
     def stop_local_cycles(self) -> None:
         """Start no more local cycles, and commit nothing from a cycle that ends from now on.
@@ -610,14 +331,6 @@ class Dispatcher(
         finally:
             self.close_done.set()
 
-    def scenario_owner(self, scenario: str) -> str | None:
-        """Delegate to ``self.settings`` to keep ``Dispatcher`` compatible as ``ScenarioUses``."""
-        return self.settings.scenario_owner(scenario)
-
-    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
-        """Delegate to ``self.settings`` to keep ``Dispatcher`` compatible as ``ScenarioUses``."""
-        self.settings.check_use(scenario, trajectories, train_tasks)
-
 
 def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:
     """Start and return a daemon thread named ``name`` that calls ``target(*arguments)``."""
@@ -632,29 +345,3 @@ def join_started(thread: Thread | None) -> bool:
         return False
     thread.join()
     return True
-
-
-def build_default_dispatcher(
-    *,
-    backend_factory: ArtifactBackend | None = None,
-    local_artifact_dir: Path | None = None,
-    scenario_storage: ScenarioStorage,
-    coordination: Coordination,
-    start: bool = True,
-) -> Dispatcher:
-    """Build a Dispatcher whose scenarios mount no recipe, so each runs the record-only ``Recipe``.
-
-    Convenience for tests and service entrypoints that want a working dispatcher.
-    Uses an in-memory artifact backend when ``backend_factory`` is not
-    provided. Record and commit storage must be supplied explicitly through
-    ``scenario_storage``, and the coordination store through ``coordination``; this helper selects neither.
-    """
-    if backend_factory is None:
-        backend_factory = InMemoryRepositoryBackend.factory()
-    return Dispatcher(
-        backend_factory,
-        local_artifact_dir=local_artifact_dir,
-        scenario_storage=scenario_storage,
-        coordination=coordination,
-        start=start,
-    )

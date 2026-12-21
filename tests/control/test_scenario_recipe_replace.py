@@ -15,6 +15,7 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -75,21 +76,21 @@ def held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = HeldJobs(tmp_path / "checkpoints")
     # A record that waits for a running job is one artifact behind when it trains (PolicyRecipes).
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         recipes=PolicyRecipes(),
-    )
+    ).start()
     yield dispatcher, component
     dispatcher.close()
 
 
 def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recipe(held) -> None:
     dispatcher, component = held
-    served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
     dispatcher.records.accept_records((inference(1, served), report(1)))
     wait_until(
         lambda: len(component.submitted) == 1,
@@ -149,17 +150,17 @@ def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
     def restart(recipes: RecipeLoader) -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             repository,
             live=live_objects(StubTrainingComponent(tmp_path / "checkpoints")),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
             recipes=recipes,
-        )
+        ).start()
 
     with closing(restart(PolicyRecipes())) as dispatcher:
-        dispatcher.get_or_create_scenario("math")
+        dispatcher.registry.get_or_create("math")
         dispatcher.set_recipe("math", {"implementation": POLICY})
     # After a change of the deployment, the stored recipe no longer loads, and the scenario does not load.
     with closing(restart(RefusingRecipes())) as dispatcher:
@@ -171,7 +172,7 @@ def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_
 
 def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held, monkeypatch) -> None:
     dispatcher, _ = held
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.registry.get_or_create("math")
     mounted = {"implementation": POLICY, "config": {"job_parameters": {"marker": "new"}}}
 
     def fail_on_reloaded(instance) -> None:
@@ -193,7 +194,7 @@ def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenari
     held, monkeypatch
 ) -> None:
     dispatcher, _ = held
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.registry.get_or_create("math")
     with dispatcher.registry.lock_for("math"):
         dropped = dispatcher.registry.unload("math")
     assert dropped is not None

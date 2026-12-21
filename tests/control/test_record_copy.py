@@ -32,7 +32,7 @@ def record_item_ids(dispatcher: Dispatcher, count: int) -> list[str]:
 def test_each_accepted_report_becomes_a_record_item(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
-        dispatcher.get_or_create_scenario("s")
+        dispatcher.registry.get_or_create("s")
         dispatcher.records.accept_record(report("r1"))
         dispatcher.records.accept_record(report("r2"))
         assert record_item_ids(dispatcher, 2) == ["s/r1", "s/r2"]
@@ -46,7 +46,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         for scenario in ("s", "t"):
-            dispatcher.get_or_create_scenario(scenario)
+            dispatcher.registry.get_or_create(scenario)
         dispatcher.settings.set_scenario_owner("t", "s")
         dispatcher.records.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
@@ -57,7 +57,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
             worker.stop()
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
         dispatcher.settings.sync_items("s", ["t"])
-        with dispatcher.locked_scenario("t") as current:
+        with dispatcher.access.locked("t") as current:
             trainer = current.trainers[0].trainer
             assert trainer.holds_untrained_records()
             assert trainer.data.produce_samples().records_read == 1
@@ -67,12 +67,12 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
 
         # A new process reads the item again: no commit consumed it.
         dispatcher.registry.reload("t")
-        with dispatcher.locked_scenario("t") as current:
+        with dispatcher.access.locked("t") as current:
             assert current.trainers[0].trainer.data.produce_samples().records_read == 1
 
         # Without the use, the read stops.
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": None}})
-        with dispatcher.locked_scenario("t") as current:
+        with dispatcher.access.locked("t") as current:
             assert current.used_record("s/r1") is None
         dispatcher.data_store.update("s", ["s/r1"], {"scenarios": {"t": "train"}})
 
@@ -81,13 +81,13 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
             worker.start()
         # Archiving t releases the item; the record stays an item of its origin.
         dispatcher.lifecycle.delete_scenario("t")
-        dispatcher.sweeper.sweep()
+        dispatcher.lifecycle.sweeper.sweep()
         (item,) = dispatcher.data_store.query("s", kind="record")
         assert item.scenarios == {"s": "train"}
 
         # Deleting the origin releases its record items too: no scenario reads them.
         dispatcher.lifecycle.delete_scenario("s")
-        dispatcher.sweeper.sweep()
+        dispatcher.lifecycle.sweeper.sweep()
         (item,) = dispatcher.data_store.query("s", kind="record")
         assert item.scenarios == {}
         assert dispatcher.data_store.query("s", scenario="s") == ()
@@ -106,7 +106,7 @@ def test_the_calls_of_an_evaluation_read_the_scenarios_generation_once_and_again
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
         for scenario in ("s", "t"):
-            dispatcher.get_or_create_scenario(scenario)
+            dispatcher.registry.get_or_create(scenario)
         dispatcher.settings.set_scenario_owner("t", "s")
         data = dispatcher.data_store
         reads: list[str] = []

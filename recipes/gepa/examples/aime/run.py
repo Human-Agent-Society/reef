@@ -51,7 +51,7 @@ from harness.heldout import CheckpointedEvaluator
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
@@ -252,14 +252,14 @@ class RunService:
         self.live = live
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
-        self.dispatcher = Dispatcher(
+        self.dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=run_dir / "artifacts"),
             live=live,
             local_artifact_dir=run_dir / "staged",
             scenario_storage=SQLiteScenarioStorage(run_dir / "reef-data"),
             coordination=memory_coordination(),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
         self.app = create_app(
             self.dispatcher,
             inference_handler=inference_handler
@@ -277,7 +277,7 @@ class RunService:
     def start(self) -> None:
         # Scenario creation (or durable recovery from the commit history) happens
         # before any request lands.
-        self.dispatcher.get_or_create_scenario(self.scenario)
+        self.dispatcher.registry.get_or_create(self.scenario)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="reef-embedded", daemon=True)
         self.thread.start()
@@ -309,7 +309,7 @@ class RunService:
     def committed_state(self) -> HarnessState:
         """The harness state after the latest step that ended, which the harness training component keeps; the
         initial state before any."""
-        scenario = self.dispatcher.get_or_create_scenario(self.scenario)
+        scenario = self.dispatcher.registry.get_or_create(self.scenario)
         assert scenario is not None
         component = harness_component(self.live)
         last = JobLoopState.from_dict(scenario.trainer.state).last_job
@@ -321,13 +321,13 @@ class RunService:
         return History(state_dir / HISTORY_DIR)
 
     def records(self) -> RecordStore:
-        scenario = self.dispatcher.get_or_create_scenario(self.scenario)
+        scenario = self.dispatcher.registry.get_or_create(self.scenario)
         assert scenario is not None
         return scenario.records
 
     def training_step(self) -> int:
         """The steps that ended: each step is one training job of the scenario's trainer."""
-        current = self.dispatcher.get_or_create_scenario(self.scenario)
+        current = self.dispatcher.registry.get_or_create(self.scenario)
         assert current is not None
         return JobLoopState.from_dict(current.trainer.state).finished_jobs
 
@@ -336,7 +336,7 @@ class RunService:
         while time.monotonic() < deadline:
             if self.training_step() > after:
                 return
-            if error := self.dispatcher.build_training_status()["error"]:
+            if error := self.dispatcher.training_status.build()["error"]:
                 raise RuntimeError(f"the training step failed: {error}")
             time.sleep(1.0)
         raise TimeoutError(f"training did not advance past step {after}")

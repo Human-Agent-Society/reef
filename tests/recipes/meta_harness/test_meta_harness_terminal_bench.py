@@ -174,7 +174,7 @@ def test_the_campaign_starts_from_the_seed_tree(driver, campaign):
     recipe, live, _, _, directory = campaign
     dispatcher = driver.open_campaign(recipe, live, directory)
     try:
-        assert driver.served_tree(dispatcher.get_or_create_scenario(driver.SCENARIO)) == recipe.seed
+        assert driver.served_tree(dispatcher.registry.get_or_create(driver.SCENARIO)) == recipe.seed
     finally:
         dispatcher.close()
 
@@ -183,7 +183,7 @@ def test_search_commits_and_restart_resumes_from_the_commit_without_more_runs(dr
     recipe, live, chat, launches, directory = campaign
     dispatcher = driver.open_campaign(recipe, live, directory)
     try:
-        scenario = dispatcher.get_or_create_scenario(driver.SCENARIO)
+        scenario = dispatcher.registry.get_or_create(driver.SCENARIO)
         summary = driver.search(dispatcher, scenario, recipe, directory, 1)
         assert summary["generated_candidates"] == 1
         assert summary["evaluation_runs"] == 2
@@ -204,7 +204,7 @@ def test_search_commits_and_restart_resumes_from_the_commit_without_more_runs(dr
     # A restarted process builds its recipe again, and with it its own harness component.
     restarted = driver.open_campaign(*rebuilt_recipe(recipe, live), directory)
     try:
-        scenario = restarted.get_or_create_scenario(driver.SCENARIO)
+        scenario = restarted.registry.get_or_create(driver.SCENARIO)
         assert driver.search(restarted, scenario, recipe, directory, 1) == summary
         assert json.loads((directory / "summary.json").read_text())["served_id"] == summary["served_id"]
         assert len(launches) == 2 and len(chat.prompts) == 1
@@ -216,7 +216,7 @@ def test_commit_failure_writes_no_summary_and_restart_commits_the_queued_job(dri
     recipe, live, chat, launches, directory = campaign
     dispatcher = driver.open_campaign(recipe, live, directory)
     try:
-        scenario = dispatcher.get_or_create_scenario(driver.SCENARIO)
+        scenario = dispatcher.registry.get_or_create(driver.SCENARIO)
         before = copy.deepcopy(scenario.trainer.state)
 
         def fail(record):
@@ -233,7 +233,7 @@ def test_commit_failure_writes_no_summary_and_restart_commits_the_queued_job(dri
     # A restarted process builds its recipe again, and with it its own harness component.
     restarted = driver.open_campaign(*rebuilt_recipe(recipe, live), directory)
     try:
-        scenario = restarted.get_or_create_scenario(driver.SCENARIO)
+        scenario = restarted.registry.get_or_create(driver.SCENARIO)
         summary = driver.search(restarted, scenario, recipe, directory, 1)
         # The commit of the job's submission failed, but the jobs queue on disk kept the job: the restart queues the
         # step's request again, which finds the queued one, submits the same job again, and commits the step that it

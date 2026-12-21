@@ -105,7 +105,7 @@ def test_next_state_binds_by_trace_matching_and_verdicts_batch() -> None:
     assert isinstance(batch, JobData)
     assert [trajectory_reward(sample) for sample in batch.samples] == [1.0]
     assert source_record_id(batch.samples[0]) == "t1"
-    processor.acknowledge(batch.data_id)
+    processor.job_data.acknowledge(batch.data_id)
     processor.produce()
     assert not processor.ready(1)
     decision = processor.stage.releasable_record_ids()
@@ -359,7 +359,7 @@ def test_the_pipeline_section_configures_the_stages() -> None:
         assert judging.max_hint_candidates == 2
         assert judging.tags.ttl_s == 60.0 and judging.tags.max_sessions == 16
         assert built.samples.model_call_concurrency == 2, "the samples service judges prm_concurrency turns at once"
-        assert (built.jobs.job_samples, built.buffer_size) == (2, 8)
+        assert (built.jobs.job_samples, built.facts.buffer_size) == (2, 8)
         assert built.jobs.openclawrl_judging is judging, "the job data reports what the sample stage judged"
         assert str(built.jobs.record_path) == "/tmp/prm-records.jsonl"
     finally:
@@ -373,7 +373,7 @@ def test_the_default_stages_are_correlate_only_and_buffer_one_job() -> None:
     )
     assert isinstance(built.samples, OpenClawRLSamples)
     assert built.samples.openclawrl_judging.prm is None and built.samples.model_call_concurrency == 0
-    assert built.buffer_size == 16
+    assert built.facts.buffer_size == 16
     assert isinstance(built.jobs, OpenClawRLJobData) and built.jobs.record_path is None
     built.close()
 

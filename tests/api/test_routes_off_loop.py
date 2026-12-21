@@ -27,7 +27,7 @@ def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(tmp_p
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
-        assert dispatcher.get_or_create_scenario("agent") is not None
+        assert dispatcher.registry.get_or_create("agent") is not None
         holder.start()
         assert held.wait(5)
 

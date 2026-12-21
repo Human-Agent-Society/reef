@@ -325,7 +325,7 @@ def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness",
         **({"adapter": adapter} if adapter else {}),
     }
     content = {"source_uri": uri, "kind": kind, "component": "harness"}
-    owner = cast(str, dispatcher.scenario_owner("s"))
+    owner = cast(str, dispatcher.settings.scenario_owner("s"))
     DataAccess.of(dispatcher).require_store().create(owner, [NewItem(item_id, content, metadata)])
     return item_id
 

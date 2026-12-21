@@ -12,7 +12,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.payload import read_object
@@ -35,7 +35,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     """The reads of what each scenario stores, which every service with the scenarios' stores answers."""
 
     async def list_scenarios(request: web.Request) -> web.Response:
-        return web.json_response({"scenarios": list(request_handling.dispatcher.list_scenarios())})
+        return web.json_response({"scenarios": list(request_handling.dispatcher.registry.list())})
 
     async def scenario_settings(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -159,7 +159,7 @@ def register_scenario_changes(
             await asyncio.to_thread(dispatcher.check_recipe, name, payload["recipe"])
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
-        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.has_scenario(name) else None
+        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.registry.has(name) else None
 
         # Run creation, owner update, and recipe mount in one worker call so client disconnect cannot stop midway.
         def run_create() -> tuple[dict[str, object], int]:
@@ -188,7 +188,7 @@ def register_scenario_changes(
                 mounted = dispatcher.set_recipe(name, payload["recipe"])
                 scenario = dispatcher.registry.require(name)
             components = dict(scenario.artifact_selection().artifact_ids)
-            return scenario_response(scenario.name, dispatcher.scenario_owner(name), components, mounted), (
+            return scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components, mounted), (
                 201 if created else 200
             )
 
@@ -310,7 +310,7 @@ def register_training_cancels(app: web.Application, *, request_handling: Request
     async def cancel_job(request: web.Request) -> web.Response:
         scenario, job_id = request.match_info["scenario"], request.match_info["job_id"]
         dispatcher = request_handling.dispatcher
-        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
+        if not await asyncio.to_thread(dispatcher.registry.has, scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         job = await asyncio.to_thread(cancel_scenario_job, dispatcher.queue, scenario, job_id)
         if job is None:

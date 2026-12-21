@@ -25,8 +25,9 @@ from typing import Any
 
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.scenario.admission import LoadedScenario, ScenarioAdmission, ScenarioLimits
-from reef.control.scenario.factory import ItemStart, ModelStart, ScenarioFactory
+from reef.control.scenario.factory import ScenarioFactory
 from reef.control.scenario.live_objects import check_source_recipes, harness_adapter
+from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
@@ -159,7 +160,7 @@ class ScenarioRegistry:
         """True when the scenario exists in memory or in durable registration."""
         with self._lock:
             loaded = scenario in self._scenarios
-        return loaded or self.factory.has_registration(scenario)
+        return loaded or self.factory.backend_factory.has_registration(scenario)
 
     def get(self, scenario: str) -> Scenario:
         """Get a loaded scenario by name (must exist in memory)."""
@@ -204,7 +205,7 @@ class ScenarioRegistry:
         ``ReefError`` when another scenario holds the training."""
         for component_trainer in current.trainers:
             trainer = component_trainer.trainer
-            if trainer.trains and (trainer.has_trained or trainer.pipeline.training_mode == "auto"):
+            if trainer.trains and (trainer.has_trained or trainer.pipeline.context.training_mode == "auto"):
                 trainer.job_loop_required().bind_training()
 
     def get_or_create(
@@ -637,7 +638,7 @@ class ScenarioRegistry:
         if current is not None:
             self.touch(scenario)
             return current
-        created = not self.factory.has_registration(scenario)
+        created = not self.factory.backend_factory.has_registration(scenario)
         if created:
             self.check_creation(scenario)
         mounted = created and recipe is not None

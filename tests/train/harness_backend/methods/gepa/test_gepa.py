@@ -671,7 +671,7 @@ def test_one_job_of_the_method_is_one_minibatch(tmp_path: Path) -> None:
         offline.pipeline.produce()
         if offline.pipeline.ready(stage.job_samples):
             data = offline.pipeline.build_job_data(stage.job_samples)
-            offline.pipeline.acknowledge(data.data_id)
+            offline.pipeline.job_data.acknowledge(data.data_id)
             sizes.append(len(data.samples))
     assert sizes == [2] and len(offline.samples()) == 1
     # Without a size in the method's config, a job holds the method's default minibatch.

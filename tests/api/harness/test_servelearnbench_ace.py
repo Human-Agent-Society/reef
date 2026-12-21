@@ -24,7 +24,7 @@ from tests.support.samples_service import make_samples
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe import build_recipe, load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.deploy.server.startup_recipes import DeploymentRecipes
@@ -141,7 +141,7 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
         models={"reflection": chat},
     )
     storage = data_storage(tmp_path / "agent-record")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -149,7 +149,7 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
         record_storage=storage.inner,
         coordination=memory_coordination(),
         recipes=DeploymentRecipes(ServiceSettings(), {}),
-    )
+    ).start()
     monkeypatch.setenv("REEF_MODEL", "other-model")
     # Bootstrap through the real CLI and HTTP route; the one-episode check below replaces the benchmark stream.
     monkeypatch.setattr(benchmark.Runner, "run", lambda self: {})
@@ -243,8 +243,8 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
 
         try:
             await asyncio.to_thread(benchmark.main)
-            scenario = dispatcher.get_or_create_scenario("benchmark")
-            evaluation_scenario = dispatcher.get_or_create_scenario("benchmark-test")
+            scenario = dispatcher.registry.get_or_create("benchmark")
+            evaluation_scenario = dispatcher.registry.get_or_create("benchmark-test")
             assert scenario.model == evaluation_scenario.model == "local"
             work = asyncio.create_task(asyncio.to_thread(campaign))
             while not work.done():

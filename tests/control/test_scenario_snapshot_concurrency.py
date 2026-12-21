@@ -20,7 +20,7 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from reef.artifact.artifact import Artifact, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
@@ -84,7 +84,7 @@ def local_scenario(tmp_path):
     _BlockingJobData.block = False
     _BlockingJobData.started = Event()
     _BlockingJobData.resume = Event()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(backend),
         local_artifact_dir=tmp_path / "staged",
@@ -94,10 +94,10 @@ def local_scenario(tmp_path):
         # the test.
         hold_local_cycles=True,
         recipes=FixedRecipe(_LocalRecipe()),
-    )
+    ).start()
     # The test makes the samples and commits each step itself: no samples worker makes them.
     without_samples_worker(dispatcher)
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     assert scenario is not None
     try:
         yield scenario, backend

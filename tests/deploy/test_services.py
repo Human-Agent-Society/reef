@@ -106,7 +106,7 @@ import signal
 
 from tests.support.job_data import job_data_ref
 
-from reef.control.dispatcher import build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.protocol.base import ReefError
 
 
@@ -366,7 +366,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
     def observe_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
         dispatchers.append(dispatcher)
         workers.extend(dispatcher.workers.workers)
-        publisher = dispatcher.publisher
+        publisher = dispatcher.lifecycle.publisher
         assert publisher is not None and publisher.thread is None
         close_storage = dispatcher.storage.close
 
@@ -381,7 +381,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 
     def fail_start(worker: DataWorker) -> None:
         workers.append(worker)
-        publisher = dispatchers[0].publisher
+        publisher = dispatchers[0].lifecycle.publisher
         assert publisher is not None and publisher.thread is not None
         threads.append(publisher.thread)
         start_data_worker(worker)
@@ -429,6 +429,9 @@ class Changes(StoreChanges):
     def __init__(self) -> None:
         self.records: list[str] = []
         self.woken: list[str] = []
+
+    def retry_owner_copies(self) -> None:
+        return
 
     def records_added(self, current) -> None:
         self.records.append(current.name)
@@ -583,7 +586,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
             created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
-            scenario = get_dispatcher(app).get_or_create_scenario("math")
+            scenario = get_dispatcher(app).registry.get_or_create("math")
             start = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
             assert start == SnapshotStart(
                 scenario.repository.start_artifact.revision, RootSource("default", inputs={"model": "stub"})
@@ -830,7 +833,7 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
 
 
 @pytest.mark.unit
-def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path: Path) -> None:
+def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatcher_stack, tmp_path: Path) -> None:
     initial = tmp_path / "initial"
     initial.mkdir()
     (initial / "model.txt").write_text("w0")
@@ -839,24 +842,26 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(tmp_path
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return Dispatcher(
-            repository,
-            live=live_objects(component, component.inference),
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-            coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
-            components=components,
-            recipes=FixedRecipe(TestPolicyRecipe()),
+        return dispatcher_stack.enter_context(
+            assemble_dispatcher(
+                repository,
+                live=live_objects(component, component.inference),
+                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+                coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
+                components=components,
+                recipes=FixedRecipe(TestPolicyRecipe()),
+            ).start()
         )
 
     control = dispatcher(frozenset({"control"}))
     try:
-        control.get_or_create_scenario("math")
+        control.registry.get_or_create("math")
     finally:
         control.close()
     assert component.inference.activated == []
     data = dispatcher(frozenset({"data"}))
     try:
-        with data.locked_scenario("math") as current:
+        with data.access.locked("math") as current:
             assert current.name == "math"
     finally:
         data.close()
@@ -870,14 +875,14 @@ def _control_and_data(tmp_path: Path) -> tuple[Dispatcher, Dispatcher]:
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
     def dispatcher(components: frozenset[str]) -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             repository,
             live=live_objects(component, component.inference),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
             components=components,
             recipes=FixedRecipe(TestPolicyRecipe()),
-        )
+        ).start()
 
     return dispatcher(frozenset({"control"})), dispatcher(frozenset({"data"}))
 
@@ -906,7 +911,7 @@ def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data
 ) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.get_or_create_scenario("math")
+        control.registry.get_or_create("math")
         before = {row["artifact_id"] for row in _listed(data)}
         artifact_id = _import_weights(control, tmp_path)
         assert artifact_id not in before
@@ -925,9 +930,9 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
     as an evaluation read, gets the loaded instance under the scenario's lock while the load runs."""
     control, data = _control_and_data(tmp_path)
     try:
-        control.get_or_create_scenario("math")
+        control.registry.get_or_create("math")
         _listed(data)
-        with data.locked_scenario("math") as loaded:
+        with data.access.locked("math") as loaded:
             behind = loaded
         artifact_id = _import_weights(control, tmp_path)
         factory = data.registry.factory
@@ -946,14 +951,14 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
             reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
             assert started.wait(20)
             assert EvaluationReads(EvaluationResults(data)).summaries_json("math") == []
-            with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+            with data.access.locked("math", wait_for_newest_commit=False) as current:
                 assert current is behind
             assert not any(read.done() for read in reads)
             release.set()
             for read in reads:
                 assert artifact_id in {row["artifact_id"] for row in read.result(timeout=20)}
         assert loads == ["math"]
-        with data.locked_scenario("math", wait_for_newest_commit=False) as current:
+        with data.access.locked("math", wait_for_newest_commit=False) as current:
             assert current is not behind
         assert became_true(lambda: behind._closed)
     finally:
@@ -965,7 +970,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
 def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Path, monkeypatch) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.get_or_create_scenario("math")
+        control.registry.get_or_create("math")
         _listed(data)
         artifact_id = _import_weights(control, tmp_path)
 
@@ -977,7 +982,7 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
             for _ in range(2):
                 with (
                     pytest.raises(RuntimeError, match="cannot start worker"),
-                    data.locked_scenario("math", wait_for_newest_commit=False),
+                    data.access.locked("math", wait_for_newest_commit=False),
                 ):
                     pytest.fail("the read reused a load that never started")
         assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
@@ -992,7 +997,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 ) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.get_or_create_scenario("math")
+        control.registry.get_or_create("math")
         _listed(data)
         artifact_id = _import_weights(control, tmp_path)
         factory = data.registry.factory
@@ -1015,7 +1020,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
 def _listed(dispatcher: Dispatcher) -> tuple[dict[str, object], ...]:
     """The data service's artifact list. It loads the scenario on its first read."""
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.registry.get_or_create("math")
     return dispatcher.list_artifacts("math")
 
 
@@ -1071,22 +1076,26 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
 
 
 @pytest.mark.unit
-def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(tmp_path: Path) -> None:
+def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispatcher_stack, tmp_path: Path) -> None:
     coordination = memory_coordination()
     assert coordination.control_lease.acquire("control-other") is not None
     with pytest.raises(ReefError, match="holds the control lease"):
-        build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination)
+        dispatcher_stack.enter_context(
+            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
+        )
 
 
 @pytest.mark.unit
 def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
-    dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
+    dispatcher = assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+    ).start()
     signals: list[int] = []
     monkeypatch.setattr(assembly.signal, "raise_signal", signals.append)
     try:
-        dispatcher.control_lease_lost()
+        dispatcher.lifecycle.control_lease_lost()
         # An embedded dispatcher ends no process: it only says that the lease is lost.
-        assert dispatcher.lease_lost.is_set() and not dispatcher.local_workers.cycles_run() and signals == []
+        assert dispatcher.lifecycle.lease_lost.is_set() and not dispatcher.local_workers.cycles_run() and signals == []
         asyncio.run(assembly.EndOnLeaseLoss(dispatcher, poll_seconds=0.01).watch())
         assert signals == [signal.SIGTERM]
     finally:

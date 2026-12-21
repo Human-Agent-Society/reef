@@ -468,7 +468,7 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     )
     dispatcher = build_dispatcher(settings)
     try:
-        store = dispatcher.get_or_create_scenario("math").store.tasks.open("tasks")
+        store = dispatcher.registry.get_or_create("math").store.tasks.open("tasks")
         store.begin_generation(generation=0, source_record_ids=("record-1",))
         store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha")))
         directory = store.path(store.publish_task(generation=0, index=0, split="train").files_digest)

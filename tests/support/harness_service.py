@@ -28,6 +28,7 @@ from tests.support.samples_service import make_samples
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -112,7 +113,7 @@ def harness_dispatcher(
     same step a second time. ``training_manager`` decides what the scenarios in ``auto`` mode train.
     """
     storage = data_storage(tmp_path / "agent-record")
-    return Dispatcher(
+    return assemble_dispatcher(
         harness_repository(tmp_path),
         live=replace(live, data_store=storage.data),
         local_artifact_dir=tmp_path / "staged",
@@ -122,7 +123,7 @@ def harness_dispatcher(
         coordination=memory_coordination(),
         training_manager=training_manager,
         recipes=ModeRecipes(recipe),
-    )
+    ).start()
 
 
 def report_records(scenario: str, suffix: str, *, prompt: str = "q", score: float = 0.0) -> tuple[AgentRecord, ...]:

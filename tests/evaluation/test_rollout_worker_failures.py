@@ -483,7 +483,7 @@ def test_a_verifier_output_that_cannot_be_kept_is_logged_and_changes_nothing(tmp
     (judge / "calls.jsonl").write_text("\n".join([judge_call(), "{}", judge_call()]))
     endpoints = UnreachableEndpoints(refused_index=0)
     worker = ServedWorker(memory_coordination().work_queue, endpoints, worker_id="w")
-    worker.keep_verifier_output(rollout(), 1, tmp_path)
+    worker.records.keep_verifier_output(rollout(), 1, tmp_path)
     assert [call.summary.index for call in endpoints.calls] == [1]
     assert "skipped 1 verifier lines or files of rollout evaluation_rollout:e1:00002:00000" in caplog.text
     assert "could not keep verifier call 0 of rollout evaluation_rollout:e1:00002:00000" in caplog.text

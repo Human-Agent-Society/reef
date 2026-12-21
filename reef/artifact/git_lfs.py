@@ -188,8 +188,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             existing = self._workspace.ls_remote(ref_name)
             if existing is None:
                 try:
-                    self._workspace.force_push_with_lease(
-                        f"--force-with-lease={ref_name}:", f"{ref.revision}:{ref_name}", uploads_lfs=uploads_lfs
+                    self._workspace.push(
+                        f"{ref.revision}:{ref_name}", expected=(ref_name, ""), uploads_lfs=uploads_lfs
                     )
                     continue
                 except ArtifactPublicationError:
@@ -419,17 +419,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             # A pending snapshot lives under the snapshots namespace; the scenario's ref and the head stay put.
             self._workspace.push(f"+{commit}:{self._workspace.refs.snapshot(commit)}", uploads_lfs=uploads_lfs)
         else:
-            try:
-                self._workspace.force_push_with_lease(
-                    f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
-                    f"{commit}:{self.ref_name}",
-                    uploads_lfs=uploads_lfs,
-                )
-            except ArtifactPublicationError as exc:
-                current = self._workspace.ls_remote(self.ref_name)
-                if current != expected_parent.revision:
-                    raise ArtifactConflictError(f"repository advanced from {expected_parent.revision}") from exc
-                raise
+            self.advance_head(commit, expected_parent, uploads_lfs=uploads_lfs)
         self._workspace.fetch_version(commit)
         return snapshot.ref
 
@@ -534,20 +524,21 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 return
             if current != expected_parent.revision:
                 raise ArtifactConflictError("repository head changed before the staged snapshot was committed")
-            try:
-                # The push of the staged snapshot uploaded its objects, and the clone may hold none of them.
-                self._workspace.force_push_with_lease(
-                    f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
-                    f"{ref.revision}:{self.ref_name}",
-                    uploads_lfs=False,
-                )
-            except ArtifactPublicationError as exc:
-                current = self._workspace.ls_remote(self.ref_name)
-                if current == ref.revision:
-                    return
-                if current != expected_parent.revision:
-                    raise ArtifactConflictError("repository head changed while committing a staged snapshot") from exc
-                raise
+            self.advance_head(ref.revision, expected_parent, uploads_lfs=False)
+
+    def advance_head(self, commit: str, parent: SnapshotRef, *, uploads_lfs: bool) -> None:
+        """Advance from parent under the workspace lock. A lost reply is success if the head reached commit."""
+        try:
+            self._workspace.push(
+                f"{commit}:{self.ref_name}", expected=(self.ref_name, parent.revision), uploads_lfs=uploads_lfs
+            )
+        except ArtifactPublicationError as exc:
+            current = self._workspace.ls_remote(self.ref_name)
+            if current == commit:
+                return
+            if current != parent.revision:
+                raise ArtifactConflictError(f"repository advanced from {parent.revision}") from exc
+            raise
 
 
 @dataclass(frozen=True)

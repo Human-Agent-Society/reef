@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Mapping
 from typing import Any, TypeVar
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.records import import_record, normalize_request_payload
 from reef.core.http.wire import RequestHeaders, parse_request_headers, scenario_header, with_request_tags
@@ -37,7 +37,7 @@ class DispatcherRecords(RoutedRecords):
         self.dispatcher = dispatcher
 
     def open_scenario(self, name: str, model: str) -> RoutedScenario:
-        scenario = self.dispatcher.get_or_create_scenario(name, ModelStart(model))
+        scenario = self.dispatcher.registry.get_or_create(name, ModelStart(model))
         if scenario is None:
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())

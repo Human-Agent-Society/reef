@@ -35,8 +35,10 @@ def test_work_item_active_by_serial_index_exists_on_fresh_and_upgraded_sqlite(tm
         assert "work_item_active_by_serial" in _index_names(db)
 
 
-def test_settle_batches_multiple_rollout_appends(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     request = ArtifactEvaluationRequest(
@@ -46,7 +48,7 @@ def test_settle_batches_multiple_rollout_appends(tmp_path: Path) -> None:
         task_names=("t0", "t1", "t2"),
         rollouts_per_task=1,
     )
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=request, created_at=1.0)
     first = EvaluationRollout(
         scenario="s",

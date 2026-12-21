@@ -60,7 +60,7 @@ def dispatcher(tmp_path):
     section = {"samples": {"module": STAGE, "config": {"window": 1}}}
     recipe = Recipe(pipeline_stages=PipelineSettings.from_setting(section, spec=PipelineSpec(), environ={}))
     opened = harness_dispatcher(tmp_path, recipe, LiveObjects())
-    opened.get_or_create_scenario("s")
+    opened.registry.get_or_create("s")
     yield opened
     opened.close()
 

@@ -97,7 +97,7 @@ class TrainerData:
             # The report ends without samples at the end of the step (``produce_samples``).
             self.trainer.skipped_record_ids.add(item.agent_record_id)
             return
-        if item.request_type not in self.trainer.pipeline.required_request_types:
+        if item.request_type not in self.trainer.pipeline.facts.request_types:
             return
         reader = self.trainer._pipeline.context.records
         if reader is None:

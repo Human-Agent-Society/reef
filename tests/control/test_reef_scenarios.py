@@ -15,10 +15,12 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe, RecipeConfigError
 from reef.control.recipe.stages import PipelineSettings
-from reef.control.scenario.factory import FixedRecipe, ItemStart
+from reef.control.scenario.factory import FixedRecipe
+from reef.control.scenario.registration import ItemStart
 from reef.control.scenario.registry import InstanceState
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.plugins import PluginReference
@@ -47,10 +49,10 @@ def test_artifact_state_and_metadata_are_not_parallel_public_types() -> None:
     assert importlib.util.find_spec("reef.scenarios") is None
 
 
-def test_scenario_owns_recipe_derived_policy_and_its_root_snapshot() -> None:
-    scenario = build_default_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).get_or_create_scenario("math")
+def test_scenario_owns_recipe_derived_policy_and_its_root_snapshot(dispatcher_stack) -> None:
+    scenario = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    ).registry.get_or_create("math")
 
     assert not hasattr(scenario, "recipe")
     # A new scenario is at its root snapshot: a snapshot with no parent, made from the recipe's default start.
@@ -59,10 +61,10 @@ def test_scenario_owns_recipe_derived_policy_and_its_root_snapshot() -> None:
     assert scenario.repository.current_artifact == scenario.repository.checkpoint_artifact == root
 
 
-def test_commit_number_is_owned_by_scenario() -> None:
-    scenario = build_default_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).get_or_create_scenario("math")
+def test_commit_number_is_owned_by_scenario(dispatcher_stack) -> None:
+    scenario = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    ).registry.get_or_create("math")
 
     assert not hasattr(scenario.repository.start_artifact, "scenario")
     assert scenario.commit_number == 0
@@ -72,10 +74,10 @@ def test_commit_number_is_owned_by_scenario() -> None:
     assert not hasattr(scenario, "selected_release_id")
 
 
-def test_scenario_owns_scenario_scoped_repository() -> None:
-    scenario = build_default_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).get_or_create_scenario("math")
+def test_scenario_owns_scenario_scoped_repository(dispatcher_stack) -> None:
+    scenario = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    ).registry.get_or_create("math")
 
     repository = scenario.repository
 
@@ -88,12 +90,12 @@ def test_scenario_owns_scenario_scoped_repository() -> None:
     assert not hasattr(scenario, "checkpoint_artifact")
 
 
-def test_scenario_metadata_round_trips() -> None:
+def test_scenario_metadata_round_trips(dispatcher_stack) -> None:
     from reef.storage.scenario.commits import parse_scenario_metadata, scenario_metadata_for
 
-    scenario = build_default_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).get_or_create_scenario("math")
+    scenario = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    ).registry.get_or_create("math")
     source = RootSource("default", inputs={"seed": "s"})
     metadata = scenario_metadata_for(name=scenario.name, source=source, commit_number=scenario.commit_number)
 
@@ -133,13 +135,15 @@ def test_checkpoint_metadata_names_only_a_training_step(operation) -> None:
         parse_scenario_metadata(metadata, checkpoint_head=SnapshotRef("head", base.revision))
 
 
-def test_dispatcher_restores_agent_record_from_configured_directory(tmp_path) -> None:
+def test_dispatcher_restores_agent_record_from_configured_directory(dispatcher_stack, tmp_path) -> None:
     backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     agent_record_dir = tmp_path / "agent-record"
-    first = build_default_dispatcher(
-        backend_factory=backend,
-        scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-        coordination=memory_coordination(),
+    first = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            backend_factory=backend,
+            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
+            coordination=memory_coordination(),
+        ).start()
     )
     record = AgentRecord.create(
         agent_record_id="persisted",
@@ -148,24 +152,28 @@ def test_dispatcher_restores_agent_record_from_configured_directory(tmp_path) ->
         payload={"score": 1.0},
         created_at=1.0,
     )
-    first.get_or_create_scenario("math").records.append(record)
+    first.registry.get_or_create("math").records.append(record)
 
-    second = build_default_dispatcher(
-        backend_factory=backend,
-        scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-        coordination=memory_coordination(),
+    second = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            backend_factory=backend,
+            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
+            coordination=memory_coordination(),
+        ).start()
     )
 
-    assert second.get_or_create_scenario("math").records.replay("math") == (record,)
+    assert second.registry.get_or_create("math").records.replay("math") == (record,)
 
 
-def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) -> None:
+def test_dispatcher_restores_algorithm_state_from_artifact_metadata(dispatcher_stack, tmp_path) -> None:
     backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     agent_record_dir = tmp_path / "agent-record"
-    first = build_default_dispatcher(
-        backend_factory=backend,
-        scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-        coordination=memory_coordination(),
+    first = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            backend_factory=backend,
+            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
+            coordination=memory_coordination(),
+        ).start()
     )
     first.records.accept_record(
         AgentRecord.create(
@@ -177,14 +185,16 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
         ),
     )
     # recipe never trains, so step stays at 0 and records accumulate.
-    assert first.get_or_create_scenario("math").trainer.state == {}
+    assert first.registry.get_or_create("math").trainer.state == {}
 
-    second = build_default_dispatcher(
-        backend_factory=backend,
-        scenario_storage=SQLiteScenarioStorage(agent_record_dir),
-        coordination=memory_coordination(),
+    second = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            backend_factory=backend,
+            scenario_storage=SQLiteScenarioStorage(agent_record_dir),
+            coordination=memory_coordination(),
+        ).start()
     )
-    recovered = second.get_or_create_scenario("math")
+    recovered = second.registry.get_or_create("math")
 
     # recipe publishes no artifact, so algorithm_state is not recovered
     # from artifact metadata. The trainer restarts from step 0.
@@ -201,10 +211,10 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(tmp_path) ->
     assert recovered.trainer.state == {}
 
 
-def test_scenario_close_closes_processor_before_records() -> None:
-    scenario = build_default_dispatcher(
-        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    ).get_or_create_scenario("math")
+def test_scenario_close_closes_processor_before_records(dispatcher_stack) -> None:
+    scenario = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    ).registry.get_or_create("math")
     calls: list[str] = []
 
     def _spy(name: str, original):
@@ -226,8 +236,10 @@ def test_scenario_close_closes_processor_before_records() -> None:
 
 
 def test_dispatcher_close_tears_down_scenarios_through_close() -> None:
-    dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
-    scenario = dispatcher.get_or_create_scenario("math")
+    dispatcher = assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+    ).start()
+    scenario = dispatcher.registry.get_or_create("math")
     closed: list[str] = []
     original = scenario.close
     scenario.close = lambda: (closed.append("scenario"), original())[-1]
@@ -237,9 +249,11 @@ def test_dispatcher_close_tears_down_scenarios_through_close() -> None:
     assert closed == ["scenario"]
 
 
-def test_dispatcher_reload_closes_the_dropped_scenario_instance() -> None:
-    dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
-    dropped = dispatcher.get_or_create_scenario("math")
+def test_dispatcher_reload_closes_the_dropped_scenario_instance(dispatcher_stack) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
+    dropped = dispatcher.registry.get_or_create("math")
     closed: list[str] = []
     original = dropped.close
     dropped.close = lambda: (closed.append("dropped"), original())[-1]
@@ -248,14 +262,16 @@ def test_dispatcher_reload_closes_the_dropped_scenario_instance() -> None:
 
     assert closed == ["dropped"]
     assert recovered is not dropped
-    assert dispatcher.get_or_create_scenario("math") is recovered
+    assert dispatcher.registry.get_or_create("math") is recovered
 
 
 def test_lock_instance_tells_a_replaced_instance_from_a_removed_one() -> None:
-    dispatcher = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
+    dispatcher = assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+    ).start()
     registry = dispatcher.registry
     try:
-        dropped = dispatcher.get_or_create_scenario("math")
+        dropped = dispatcher.registry.get_or_create("math")
         with registry.lock_instance(dropped) as state:
             assert state is InstanceState.CURRENT
 
@@ -466,21 +482,21 @@ class _RootImportingComponent(StubTrainingComponent):
 def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
     """A dispatcher of the test policy recipe whose training component's default start is the model ``model``."""
     component = _RootImportingComponent(model)
-    return Dispatcher(
+    return assemble_dispatcher(
         backend_factory,
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
 
 
 @pytest.mark.unit
 def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
-        first, second = (dispatcher.get_or_create_scenario(name) for name in ("first", "second"))
+        first, second = (dispatcher.registry.get_or_create(name) for name in ("first", "second"))
         roots = [scenario.repository.start_artifact for scenario in (first, second)]
         assert roots[0].revision != roots[1].revision
         # Equal default bytes still have independently allocated artifact IDs.
@@ -503,12 +519,12 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
     """The old scenario keeps serving and training its own root; a new scenario gets the new default start."""
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     first = weights_dispatcher(tmp_path, backend_factory, "old-model")
-    old_root = first.get_or_create_scenario("old").repository.start_artifact
+    old_root = first.registry.get_or_create("old").repository.start_artifact
     first.close()
 
     second = weights_dispatcher(tmp_path, backend_factory, "new-model")
     try:
-        old = second.get_or_create_scenario("old")
+        old = second.registry.get_or_create("old")
         assert old.repository.start_artifact == old.current_snapshot() == old_root
         # The runtime serves the old scenario's own root.
         wait_for_serving(second, "old")
@@ -520,7 +536,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
         assert (old.repository.materialize(old_root).local_path / "model.txt").read_text() == "old-model"
         assert old.artifacts()[0]["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
 
-        new = second.get_or_create_scenario("new")
+        new = second.registry.get_or_create("new")
         new_root = new.repository.materialize(new.repository.start_artifact)
         assert (new_root.local_path / "model.txt").read_text() == "new-model"
         new_start = SnapshotStart.from_text(JobLoopState.from_dict(new.trainer.state).start)
@@ -548,15 +564,15 @@ def test_a_scenario_stored_by_an_earlier_reef_is_refused_not_read(tmp_path) -> N
     (tmp_path / "old-root").mkdir()
     stored = {"format": "reef-scenario/4", "scenario": "math", "base_artifact": {}, "commit_number": 0}
     backend_factory("math").register(Artifact.local(tmp_path / "old-root"), metadata={SCENARIO_METADATA_KEY: stored})
-    dispatcher = build_default_dispatcher(
+    dispatcher = assemble_dispatcher(
         backend_factory=backend_factory, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
-    )
+    ).start()
     try:
         with pytest.raises(
             ValueError,
             match=r"'reef-scenario/4'; this Reef reads reef-scenario/8",
         ):
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.registry.get_or_create("math")
     finally:
         dispatcher.close()
 
@@ -597,13 +613,13 @@ def test_composite_item_roots_are_checked_before_registration(
         DirectorySource(directory, source_version="v1", link=False),
         component,
     )
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         backend_factory,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
         if accepts_item:
             scenario, created = dispatcher.create_scenario("retry", item)
@@ -616,7 +632,7 @@ def test_composite_item_roots_are_checked_before_registration(
             with pytest.raises(ValueError, match="trains only its configured weights"):
                 dispatcher.create_scenario("retry", item)
             assert backend_factory("retry").metadata() is None
-            assert not dispatcher.has_scenario("retry")
+            assert not dispatcher.registry.has("retry")
             scenario, created = dispatcher.create_scenario("retry")
         assert created
         assert scenario.repository.start_artifact.parent_revision is None
@@ -645,7 +661,7 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
     try:
         with pytest.raises(ValueError, match=r"config\.json and weight files"):
             dispatcher.create_scenario("refused", item(notes))
-        assert not dispatcher.has_scenario("refused")
+        assert not dispatcher.registry.has("refused")
         scenario, created = dispatcher.create_scenario("started", item(weights))
         assert created
         root = scenario.repository.start_artifact
@@ -657,17 +673,17 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
         dispatcher.close()
 
     component = _NoArtifactStarts("base-model")
-    pinned = Dispatcher(
+    pinned = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         live=live_objects(component, StubInferenceRuntime(shared_by_training_scenarios=True)),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
         with pytest.raises(ValueError, match="trains only its configured weights"):
             pinned.create_scenario("refused", item(weights))
-        assert not pinned.has_scenario("refused")
+        assert not pinned.registry.has("refused")
     finally:
         pinned.close()
 
@@ -677,15 +693,15 @@ def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config
     """The scenario factory builds the trainers from the recipe's stages, and reports a stage's refusal as an error
     of the recipe's config."""
     stages = PipelineSettings(samples=PluginReference(NoSamples, {"typo": 1}), jobs=PluginReference(NoJobData, {}))
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=FixedRecipe(Recipe(pipeline_stages=stages)),
-    )
+    ).start()
     try:
         with pytest.raises(RecipeConfigError, match="typo"):
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.registry.get_or_create("math")
         assert dispatcher.registry.get_optional("math") is None
     finally:
         dispatcher.close()

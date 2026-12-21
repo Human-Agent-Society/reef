@@ -53,7 +53,7 @@ def test_a_job_has_no_experiment_without_a_tracker(tmp_path):
 def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, monkeypatch):
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     # The creation's artifact is the scenario's root snapshot.
     base_artifact = scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
     entered, release = Event(), Event()
@@ -72,7 +72,7 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         assert entered.wait(5)
         value.artifacts.train_from("math", trained)
         value.serving.activate("math", base_artifact)
-        assert value.get_or_create_scenario("math") is scenario
+        assert value.registry.get_or_create("math") is scenario
         assert tracker.starts == []
         release.set()
         value.registry.experiment_reports.flush()
@@ -119,7 +119,7 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
                 assert entered.wait(5)
                 if callback == "record":
                     assert operation.result(timeout=2)
-                    assert value.get_or_create_scenario("agent") is scenario
+                    assert value.registry.get_or_create("agent") is scenario
                 else:
                     pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=2)
                     assert not operation.done()

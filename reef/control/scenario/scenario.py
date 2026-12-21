@@ -267,7 +267,7 @@ class Scenario:
     @property
     def training_mode(self) -> str:
         """The mode the scenario's stepping trainers run in; a trainer that runs no step keeps none."""
-        return self.stepping_trainers()[0].trainer.pipeline.training_mode
+        return self.stepping_trainers()[0].trainer.pipeline.context.training_mode
 
     def evaluation_refusal(self, component: str) -> str | None:
         """Why this scenario cannot evaluate an artifact of ``component``, a component that the scenario declares
@@ -352,7 +352,7 @@ class Scenario:
         # artifact before. A job's end waits too: the worker polls while a job runs, so the step after the end
         # comes without a new record. A request names its samples (``TrainingPipeline.request_entries``), so manual
         # training does not wait, also when the selected artifact does not start.
-        if trainer.pipeline.training_mode == "auto" and automatic_jobs and not self.selection_serves():
+        if trainer.pipeline.context.training_mode == "auto" and automatic_jobs and not self.selection_serves():
             return None
         result = trainer.jobs.pending_result() or trainer.jobs.poll_jobs()
         if result is not None:

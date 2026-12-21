@@ -30,6 +30,7 @@ from reef.config.recipe_settings import RecipeSettings
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_recipe_config
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
@@ -285,7 +286,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
 
 @pytest.mark.unit
-def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -> None:
+def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkeypatch, tmp_path) -> None:
     backend = {}
 
     def factory(config, *, context):
@@ -294,9 +295,11 @@ def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(GitLFSArtifactBackend, "from_config", factory)
 
-    dispatcher = build_dispatcher(
-        service_settings(agent_record_dir=str(tmp_path / "agent-record")),
-        environ={},
+    dispatcher = dispatcher_stack.enter_context(
+        build_dispatcher(
+            service_settings(agent_record_dir=str(tmp_path / "agent-record")),
+            environ={},
+        )
     )
 
     # A mounted recipe's trainers add their jobs to the jobs queue; the training worker runs them on the component.
@@ -329,25 +332,24 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
         # A harness deployment trains no weights.
         "training_backend": None,
     }
-    dispatcher = build(tmp_path, **settings)
-
-    recipe = load(
-        recipe="reef.plugins.recipe_host:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
-    )
-    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
-    # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
-    # service built.
-    assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
-    (harness,) = dispatcher.job_components
-    assert isinstance(harness, HarnessTrainingComponent)
-    assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
-    assert recipe.configured_tasks() == ("t",)
+    with build(tmp_path, **settings) as dispatcher:
+        recipe = load(
+            recipe="reef.plugins.recipe_host:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+        )
+        assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
+        # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
+        # service built.
+        assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
+        (harness,) = dispatcher.job_components
+        assert isinstance(harness, HarnessTrainingComponent)
+        assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
+        assert recipe.configured_tasks() == ("t",)
 
 
 @pytest.mark.unit
 def test_a_recipe_applies_common_recipe_controls() -> None:
     recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
-    assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).buffer_size == 4
+    assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).facts.buffer_size == 4
 
 
 @pytest.mark.unit
@@ -458,8 +460,9 @@ def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_it
     # A training recipe loads through the weight-recipe branch.
     assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE), WeightTrainingRecipe)
     # The deployment's training backend built the component.
-    (component,) = build(tmp_path).job_components
-    assert component.received_model_path == "/models/demo"
+    with build(tmp_path) as dispatcher:
+        (component,) = dispatcher.job_components
+        assert component.received_model_path == "/models/demo"
 
 
 @pytest.mark.unit
@@ -468,7 +471,8 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
     recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
 
     # The key belongs to the samples class; the training component never receives it.
-    assert "prm_m" not in build(tmp_path).job_components[0].config
+    with build(tmp_path) as dispatcher:
+        assert "prm_m" not in dispatcher.job_components[0].config
     assert recipe.stages().samples.config == {"prm_m": 2}
     TrainingPipeline.of(recipe.stages(), PipelineContext("s")).close()
 
@@ -523,14 +527,14 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = HeldJobComponent(tmp_path / "checkpoints")
     runtime = AdapterInference(per_scenario_adapters=per_scenario_adapters)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
 
     async def math_status(client: TestClient) -> dict:
         response = await client.get("/reef/status")
@@ -545,7 +549,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
                 block["finished_jobs"] == finished_jobs
                 and bool(block["training_jobs"]) == running
                 and block["served_artifact_id"]
-                == dispatcher.get_or_create_scenario("math").artifact_status()["weights"]["active"]
+                == dispatcher.registry.get_or_create("math").artifact_status()["weights"]["active"]
             ):
                 return block
             await asyncio.sleep(0.01)
@@ -553,7 +557,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.registry.get_or_create("math")
             idle = await wait_for(client, finished_jobs=0, running=False)
             assert (idle["training_jobs"], idle["finished_jobs"]) == ([], 0)
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
@@ -822,9 +826,11 @@ def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
 
     stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
 
-    stack._watchdog()
-
-    assert stack.exit_code == exit_code
+    try:
+        stack._watchdog()
+        assert stack.exit_code == exit_code
+    finally:
+        stack._executors["service"].shutdown()
 
 
 @pytest.mark.unit

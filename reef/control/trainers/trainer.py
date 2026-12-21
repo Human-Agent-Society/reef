@@ -157,7 +157,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             # Control writes the stores; the recipe reads only through the context.
             pipeline.use_stores(PipelineStores(task_storage, samples))
             try:
-                if pipeline.training_mode != training_mode:
+                if pipeline.context.training_mode != training_mode:
                     raise ValueError("pipeline_factory must preserve the requested training_mode")
                 # Only an automatic job needs a size: in manual, each job holds what its request names.
                 if trains and training_mode == "auto" and pipeline.facts.job_samples is None:
@@ -300,7 +300,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             values["training/reserved_job_data"] = int(
                 self.pending_commit is not None and self.pending_commit.data is not None
             )
-            values["training/auto_enabled"] = int(self._pipeline.training_mode == "auto")
+            values["training/auto_enabled"] = int(self._pipeline.context.training_mode == "auto")
             pipeline_metrics = {
                 **self._pipeline.status(),
                 "job_samples": self.job_samples,
@@ -345,14 +345,6 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
     @property
     def pipeline(self) -> TrainingPipeline:
         return self._pipeline
-
-    @property
-    def accepts_imported_tasks(self) -> bool:
-        """Whether the trainer's pipeline trains the scenario's imported train tasks
-        (``TrainingPipeline.accepts_imported_tasks``). Admission refuses a train-split task upload when no trainer
-        of the scenario accepts them.
-        """
-        return self._pipeline.accepts_imported_tasks
 
     @property
     def job_loop(self) -> JobLoop | None:
@@ -484,7 +476,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         with self._lock:
             self._pipeline.sample_reads.read_store()
             return {
-                "training_mode": self._pipeline.training_mode,
+                "training_mode": self._pipeline.context.training_mode,
                 "samples": list(self._pipeline.sample_reads.next_job_listing()),
             }
 

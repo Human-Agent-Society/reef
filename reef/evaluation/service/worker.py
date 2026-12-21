@@ -48,14 +48,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
-from reef.core.evaluation import TRIAL_EXCEPTION_CAUSES, RolloutRequest
+from reef.core.evaluation import RolloutRequest
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
-    AGENT_CALLS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
     TASK_TEMPLATE_KIND_CONTRACT,
@@ -71,16 +69,16 @@ from reef.core.work.evaluation import (
 from reef.core.work.images import PreparedImage
 from reef.core.work.inference import SERVE_ARTIFACT_KIND_CONTRACT, SERVING_QUEUE
 from reef.core.work.queue import WorkItem
-from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output, verifier_rewards
+from reef.evaluation.service.calls import PendingCalls, RolloutCalls
 from reef.evaluation.service.endpoints import CandidateEndpoint, CandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, release_pin, resolve_package
+from reef.evaluation.service.rollout_results import RolloutRecords, trial_result
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.handoff import AttemptSandboxes, HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS
 from reef.execution.sandbox.task_environment import package_source
 from reef.execution.workers import (
-    ItemAttemptFailedError,
     ItemDeferredError,
     ItemFailedError,
     ItemHandedBackError,
@@ -92,7 +90,6 @@ from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.harness.harbor.runner import task_agent_tools, trial_directory
 from reef.protocol.base import JsonValue, ReefError
-from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -141,13 +138,6 @@ class MovableAttempt:
             logger.warning("could not save the sandbox stop record; the trial runs on", exc_info=True)
             return False
         return True
-
-
-def failed_attempt(error: Exception, attempt: int, cause: str) -> ItemAttemptFailedError:
-    """``error``, which fails attempt ``attempt`` of a rollout, with the record that the attempt has no score for
-    ``cause``, a name of ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSE_METADATA``). The change that fails the attempt
-    sets the record, so an attempt that does not end the item records nothing."""
-    return ItemAttemptFailedError(error, {FAILURE_CAUSE_METADATA: {"attempt": attempt, "cause": cause}})
 
 
 def prepared_task_images(template: WorkItem | None, task_digest: str | None) -> tuple[PreparedImage, ...]:
@@ -329,7 +319,7 @@ class EvaluationRolloutWorker(QueueWorker):
         )
         self.endpoints = endpoints
         self.lab = lab
-        self.trial_observer = trial_observer
+        self.records = RolloutRecords(queue, endpoints, trial_observer)
         self.sandbox_handoff = sandbox_handoff
         self.agent_host = agent_host
         self.on_stop = on_stop
@@ -593,11 +583,26 @@ class EvaluationRolloutWorker(QueueWorker):
                     )
                 finally:
                     calls.close()
-                    self.write_agent_calls(rollout, attempt, calls.submitted)
+                    self.records.write_agent_calls(rollout, attempt, calls.submitted)
                 # The trial directory is under ``work``, so read it before the block removes it.
                 trial = trial_directory(result.trial_uri)
-                self.keep_verifier_output(rollout, attempt, trial)
-                return self.trial_result(rollout, attempt, runner, result, calls, trial)
+                self.records.keep_verifier_output(rollout, attempt, trial)
+                exception_type = trial_exception_type(result.trial_uri)
+                self.records.observe_trial(
+                    rollout,
+                    EvaluationTrial(
+                        rollout.scenario,
+                        rollout.evaluation_id,
+                        rollout.task_index,
+                        rollout.task_name,
+                        rollout.repeat,
+                        attempt,
+                        trial,
+                        result.error,
+                        deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
+                    ),
+                )
+                return trial_result(attempt, runner, result, calls, exception_type)
 
     def prepared_template(self, rollout: EvaluationRollout) -> WorkItem | None:
         """The template item of ``rollout``'s task on ``e2b``; None on another sandbox, or when the queue no longer
@@ -660,136 +665,6 @@ class EvaluationRolloutWorker(QueueWorker):
             builds_templates=not rollout.requires_prepared_templates,
             task_images=TaskImages.of_task(task_directory, prepared_images) if prepared_images else None,
         )
-
-    def trial_result(
-        self,
-        rollout: EvaluationRollout,
-        attempt: int,
-        runner: TaskRolloutRunner,
-        result: TaskRollout,
-        calls: RolloutCalls,
-        trial: Path | None,
-    ) -> RolloutResult:
-        """The result of attempt ``attempt`` of ``rollout`` from its ended trial: ``result`` of ``runner``, the
-        kept ``calls``, and the trial directory ``trial``, which must still exist. First give the trial to the
-        observer (``observe_trial``). Raise as ``score`` documents for a trial with no score of the candidate: a
-        sandbox with no capacity, an invalid sandbox request, a provider refusal, a failed inference service, and a
-        rollout that reached no model."""
-        # A trial that the sandbox service refused for want of capacity waits in the queue for capacity and runs
-        # again, and the attempt does not count. That holds also after the agent called the model: a separate
-        # verifier that found no sandbox gave no score of the candidate. A sandbox request that the service
-        # refused as invalid fails the same way again, so the rollout fails for good, with the service's reason
-        # and no score.
-        exception_type = trial_exception_type(result.trial_uri)
-        self.observe_trial(
-            rollout,
-            EvaluationTrial(
-                rollout.scenario,
-                rollout.evaluation_id,
-                rollout.task_index,
-                rollout.task_name,
-                rollout.repeat,
-                attempt,
-                trial,
-                result.error,
-                deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
-            ),
-        )
-        if exception_type in SANDBOX_CAPACITY_ERRORS:
-            raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
-        if exception_type in SANDBOX_REQUEST_ERRORS:
-            raise failed_attempt(
-                ItemFailedError(f"the sandbox service refused the sandbox: {result.error}"),
-                attempt,
-                "sandbox_start_failed",
-            )
-        # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
-        # with ``result.error``, so a refusal of the last call counts then.
-        refusal = calls.refusal_and_cause(trial_failed=bool(result.error))
-        if refusal is not None:
-            # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
-            # sandbox at once would meet the same refusal.
-            refusal_error, refusal_cause = refusal
-            raise failed_attempt(ItemFailedError(refusal_error), attempt, refusal_cause)
-        service_failure = calls.service_failure()
-        if service_failure is not None:
-            # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
-            # judge the service. Another attempt can find the service well again.
-            raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
-        if not calls.answered:
-            # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
-            # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
-            # the rollout is retried as any other failed attempt.
-            no_model = ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
-            if exception_type in TRIAL_EXCEPTION_CAUSES:
-                raise failed_attempt(no_model, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
-            raise no_model
-        score = runner.rollout_score(result)
-        if score.is_failed:
-            # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
-            return RolloutResult(score, None, result.error, exception_type, calls.truncated, result.extra_instructions)
-        # A trial that ended with an error can still have a score: the verifier scores what an agent left when
-        # it ran out of time. The class of the error stays with the score, so a reader can count such rollouts.
-        return RolloutResult(
-            score,
-            verifier_rewards(result.rewards),
-            None,
-            exception_type,
-            calls.truncated,
-            result.extra_instructions,
-        )
-
-    def write_agent_calls(self, rollout: EvaluationRollout, attempt: int, count: int) -> None:
-        """Write that attempt ``attempt`` of ``rollout`` captured ``count`` agent calls (``AGENT_CALLS_METADATA``),
-        before the attempt ends. It writes with no lease: a worker that lost its lease still counts its own attempt.
-        A failed write is logged; a reader then takes the kept calls of the attempt as complete."""
-        try:
-            found = self.queue.read_items(EVALUATIONS_QUEUE, [rollout.item_id()], payload=False)
-            if not found:
-                return
-            item = found[0]
-            stored = item.metadata.get(AGENT_CALLS_METADATA)
-            counts = dict(stored) if isinstance(stored, Mapping) else {}
-            counts[str(attempt)] = count
-            self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, AGENT_CALLS_METADATA, counts)
-        except Exception:
-            logger.exception("could not count the agent calls of attempt %d of rollout %s", attempt, rollout.item_id())
-
-    def observe_trial(self, rollout: EvaluationRollout, trial: EvaluationTrial) -> None:
-        """Give ``trial`` of ``rollout`` to the trial observer, when there is one. Its failure is logged, and the
-        rollout and its score do not change."""
-        if self.trial_observer is None:
-            return
-        try:
-            self.trial_observer.observe(trial)
-        except Exception:
-            logger.exception("the trial observer failed on rollout %s", rollout.item_id())
-
-    def keep_verifier_output(self, rollout: EvaluationRollout, attempt: int, trial: Path | None) -> None:
-        """Keep the calls and trajectories that the verifier of attempt ``attempt`` of ``rollout`` wrote to the trial
-        directory ``trial`` (``verifier_output``). They are for people to read, so a file that Reef cannot read, or a
-        call or trajectory that it cannot keep, is logged, and the rollout and its score do not change."""
-        try:
-            calls, trajectories, skipped = verifier_output(trial, rollout, attempt)
-        except OSError:
-            logger.exception("could not read the verifier output of rollout %s", rollout.item_id())
-            return
-        if skipped:
-            logger.warning("skipped %d verifier lines or files of rollout %s", skipped, rollout.item_id())
-        for call in calls:
-            try:
-                self.endpoints.add_call(rollout, call)
-            except Exception:
-                logger.exception(
-                    "could not keep verifier call %d of rollout %s", call.summary.index, rollout.item_id()
-                )
-        for trajectory in trajectories:
-            try:
-                self.endpoints.add_trajectory(rollout, trajectory)
-            except Exception:
-                logger.exception(
-                    "could not keep verifier trajectory %s of rollout %s", trajectory.name, rollout.item_id()
-                )
 
 
 __all__ = [

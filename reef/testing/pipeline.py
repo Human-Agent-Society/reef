@@ -212,7 +212,7 @@ class OfflinePipeline:
         data = self.pipeline.build_job_data(job_samples)
         evaluation_tasks = self.pipeline.classic_recipe.evaluation_tasks(self.pipeline.queries)
         job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data, evaluation_tasks)))
-        self.pipeline.acknowledge(data.data_id)
+        self.pipeline.job_data.acknowledge(data.data_id)
         return job
 
     def prepare(self, job: OfflineJob, state: Mapping[str, Any] | None = None) -> TrainingSignal:

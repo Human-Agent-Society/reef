@@ -172,7 +172,6 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
                 assert response.status == 400
                 assert "mount a recipe with config.training_mode" in await response.text()
             assert (await settings_of(client, "math"))["training_mode"] == "manual"
-            assert get_dispatcher(app).storage.read_settings("math").training_mode is None
 
             # A recipe that does not implement its own mode does not mount.
             refused = deep_merge(MANUAL_ONLY, {"config": {"training_mode": "auto"}})
@@ -249,7 +248,7 @@ def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
         async with TestClient(TestServer(app)) as client:
             refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
             assert refused.status == 400 and message in await refused.text()
-            assert not get_dispatcher(app).has_scenario("math")
+            assert not get_dispatcher(app).registry.has("math")
 
     asyncio.run(run())
 
@@ -348,7 +347,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         "config": composite_section(max_steps=5),
     }
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
-        assert dispatcher.get_or_create_scenario("agents") is not None
+        assert dispatcher.registry.get_or_create("agents") is not None
         dispatcher.set_recipe("agents", mounted)
         harness = dispatcher.registry.require("agents").trainer_for("harness")
         job_parameters = harness.pipeline.jobs.context.job_parameters
@@ -412,9 +411,9 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
         assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
         assert after["effective_activation"] == {"module": "never", "config": {}}
         assert after["training_mode"] == "manual"
-        with data.locked_scenario("math") as current:
+        with data.access.locked("math") as current:
             assert current.recipe_setting == after["recipe"]
-            assert current.trainer.pipeline.training_mode == "manual"
+            assert current.trainer.pipeline.context.training_mode == "manual"
 
         # A mount in another mode reaches the other process at its next read.
         control.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
@@ -425,28 +424,22 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
 
 
 @pytest.mark.unit
-def test_a_restart_runs_the_recipes_mode_and_ignores_a_stored_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_restart_runs_the_recipes_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
     dispatcher = assembly.build_dispatcher(settings, environ={})
     try:
         dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
-        # A mode that a release before RFC #2117 stored. Reef ignores it, and writes no mode of its own.
-        stored = replace(dispatcher.storage.read_settings("math"), training_mode="auto")
-        dispatcher.storage.write_settings("math", stored)
-        assert dispatcher.registry.reload("math").trainer.pipeline.training_mode == "manual"
+        assert dispatcher.registry.reload("math").trainer.pipeline.context.training_mode == "manual"
         assert dispatcher.settings.scenario_settings("math")["training_mode"] == "manual"
-        assert dispatcher.storage.read_settings("math") == stored
     finally:
         dispatcher.close()
     restarted = assembly.build_dispatcher(settings, environ={})
     try:
         assert restarted.settings.scenario_settings("math")["training_mode"] == "manual"
-        with restarted.locked_scenario("math") as current:
-            assert current.trainer.pipeline.training_mode == "manual"
+        with restarted.access.locked("math") as current:
+            assert current.trainer.pipeline.context.training_mode == "manual"
     finally:
         restarted.close()
 

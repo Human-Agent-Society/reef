@@ -14,7 +14,6 @@ from reef.core.errors import ConfigError, DeployConfigError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 
@@ -32,16 +31,10 @@ def test_record_types_live_in_protocol_and_storage() -> None:
 @pytest.mark.unit
 def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
     from reef.core import weight_layout
-    from reef.core.evaluation import selection
     from reef.inference import contracts
-    from reef.protocol import reports as report_types
     from reef.protocol.training import job_data
     from reef.samples import base as stage
 
-    assert reef.Report is report_types.Report
-    assert reef.ReportValidationError is report_types.ReportValidationError
-    assert reef.TrainingJob is TrainingJob
-    assert reef.CandidateSelector is selection.CandidateSelector
     assert contracts.InferenceBackend.__module__ == "reef.inference.contracts"
     assert contracts.WeightFiles is weight_layout.WeightFiles
     assert stage.JobOutcome is job_data.JobOutcome

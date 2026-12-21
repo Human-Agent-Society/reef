@@ -66,8 +66,9 @@ from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, evaluation_call
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, artifact_agent
+from reef.evaluation.service.rollout_results import failed_attempt
 from reef.evaluation.service.trials import EvaluationTrial
-from reef.evaluation.service.worker import EvaluationRolloutWorker, failed_attempt
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.protocol.base import ReefError

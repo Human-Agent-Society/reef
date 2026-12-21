@@ -22,7 +22,7 @@ from typing import Any
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data import DataAccess
-from reef.control.scenario.factory import ItemStart
+from reef.control.scenario.registration import ItemStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
@@ -92,7 +92,7 @@ class ArtifactImports:
         Raise ``ScenarioNotFoundError`` for an unknown scenario; otherwise raise as ``artifact_item_of``,
         ``source_uri_of`` and ``import_source``.
         """
-        owner = dispatcher.scenario_owner(scenario)
+        owner = dispatcher.settings.scenario_owner(scenario)
         if owner is None:
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         item = artifact_item_of(dispatcher, owner, item_id)

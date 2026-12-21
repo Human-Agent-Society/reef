@@ -1387,7 +1387,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
             )
 
     pushing, release = Event(), Event()
-    push, push_with_lease = GitWorkspace.push, GitWorkspace.force_push_with_lease
+    push = GitWorkspace.push
 
     def pause(workspace: GitWorkspace) -> None:
         if workspace.work_dir != writer_work_dir:
@@ -1402,14 +1402,12 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         pushing.set()
         assert release.wait(30)
 
-    def paused_push(workspace: GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push(
+        workspace: GitWorkspace, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True
+    ) -> None:
         if not any(ref.startswith(":") for ref in refs):
             pause(workspace)
-        push(workspace, *refs, uploads_lfs=uploads_lfs)
-
-    def paused_push_with_lease(workspace: GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
-        pause(workspace)
-        push_with_lease(workspace, lease, *refs, uploads_lfs=uploads_lfs)
+        push(workspace, *refs, expected=expected, uploads_lfs=uploads_lfs)
 
     def objects() -> set[str]:
         return {path.name for path in (remote / "lfs" / "objects").rglob("*/*/*")}
@@ -1440,7 +1438,6 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
 
     lfs_objects = LocalLFSObjects(remote)
     monkeypatch.setattr(GitWorkspace, "push", paused_push)
-    monkeypatch.setattr(GitWorkspace, "force_push_with_lease", paused_push_with_lease)
     with ThreadPoolExecutor(1) as pool:
         if starts == "before the pass":
             started = pool.submit(write)
@@ -1480,3 +1477,26 @@ def test_an_archived_scenario_id_stays_known_to_every_later_process(tmp_path: Pa
     later = factory("later")
     assert later.has_archived_registration("math") and not later.has_registration("math")
     assert not later.has_archived_registration("code")
+
+
+@pytest.mark.integration
+def test_publish_recovers_when_git_loses_the_reply_after_advancing_head(tmp_path, fake_git_lfs, monkeypatch):
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    parent = backend.register(root_tree(tmp_path / "root"), metadata={})
+    push = GitWorkspace.push
+    lost = []
+
+    def lose_reply(
+        workspace: GitWorkspace, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True
+    ) -> None:
+        push(workspace, *refs, expected=expected, uploads_lfs=uploads_lfs)
+        if expected == (backend.ref_name, parent.revision):
+            lost.append(expected)
+            raise ArtifactPublicationError("reply lost")
+
+    monkeypatch.setattr(GitWorkspace, "push", lose_reply)
+    published = backend.publish(root_tree(tmp_path / "next", {"model.txt": "new"}), expected_parent=parent)
+    assert lost == [(backend.ref_name, parent.revision)]
+    assert backend.current() == published

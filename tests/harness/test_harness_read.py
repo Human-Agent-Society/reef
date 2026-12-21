@@ -10,6 +10,7 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
 from reef.control.recipe import Recipe
@@ -37,15 +38,15 @@ def pull_delivery(rules: str | None) -> LiveObjects:
 
 
 def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
-    dispatcher.get_or_create_scenario("delivery")
+    ).start()
+    dispatcher.registry.get_or_create("delivery")
     return dispatcher
 
 
@@ -67,7 +68,7 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         def fail_materialize(ref):
             raise AssertionError("weights artifact must not be materialized for a files read")
 
-        monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
+        monkeypatch.setattr(dispatcher.registry.get_or_create("delivery").repository, "materialize", fail_materialize)
         with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
             harness_manifest(dispatcher, "delivery")
 
@@ -119,22 +120,22 @@ def test_harness_components_ignore_repository_bookkeeping(tmp_path) -> None:
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
 
 
-def test_scenario_list_names_the_harness_adapter(tmp_path) -> None:
+def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> None:
     (tmp_path / "harness").mkdir()
     (tmp_path / "weights").mkdir()
     claude = load_recipe(
         HarnessEvolutionRecipe, {"model": {"path": "small"}, **evolution_config(adapter="claude")}, {}
     )
-    harness = _dispatcher(
-        tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"})
+    harness = dispatcher_stack.enter_context(
+        _dispatcher(tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"}))
     )
-    weights = _dispatcher(tmp_path / "weights", recipe=Recipe())
-    assert [(row["scenario"], row["adapter"]) for row in harness.list_scenarios()] == [("delivery", "claude")]
-    assert all("adapter" not in row for row in weights.list_scenarios())
+    weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights", recipe=Recipe()))
+    assert [(row["scenario"], row["adapter"]) for row in harness.registry.list()] == [("delivery", "claude")]
+    assert all("adapter" not in row for row in weights.registry.list())
     # A registered scenario that is not in memory, as while it loads or after its preload failed, names it too.
-    harness.get_or_create_scenario("waiting")
+    harness.registry.get_or_create("waiting")
     harness.registry.remove("waiting")
-    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.list_scenarios()] == [
+    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.registry.list()] == [
         ("delivery", True, "claude"),
         ("waiting", False, "claude"),
     ]

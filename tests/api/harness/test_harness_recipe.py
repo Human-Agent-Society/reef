@@ -63,6 +63,7 @@ from tests.support.trajectories import recorded_trajectory
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import ArtifactBackend
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -706,15 +707,15 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
     stages = (records.pipeline.samples, records.pipeline.jobs)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
-    assert (records.job_samples, records.pipeline.buffer_size) == (2, 6)
+    assert (records.job_samples, records.pipeline.facts.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
     stages = (reported.pipeline.samples, reported.pipeline.jobs)
     assert [type(stage).__name__ for stage in stages] == ["ReportSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
-    assert (reported.job_samples, reported.pipeline.buffer_size) == (1, 1)
+    assert (reported.job_samples, reported.pipeline.facts.buffer_size) == (1, 1)
     sized = trainer_of(*from_config(settings(pipeline={"jobs": {"config": {"job_samples": 3}}}), runtime=proxy))
-    assert (sized.job_samples, sized.pipeline.buffer_size) == (3, 3)
+    assert (sized.job_samples, sized.pipeline.facts.buffer_size) == (3, 3)
 
     with pytest.raises(RecipeConfigError, match="does not consume"):
         from_config(settings({"batch_size": 2}))
@@ -992,7 +993,8 @@ def test_failed_runs_are_counted_never_scored(tmp_path: Path) -> None:
     recipe, live = harness_recipe(
         tmp_path, lambda workspace, services: MARKER, binary=str(tmp_path / "no-such-binary")
     )
-    result = step(backend_of(recipe, live))
+    with closing(backend_of(recipe, live)) as backend:
+        result = step(backend)
     assert result.metrics["run_failures"] == 2  # both sides, one task
     assert result.metrics["selected"] is False  # both failed: a tie
     json.loads(json.dumps(result.metrics, allow_nan=False))
@@ -1004,15 +1006,16 @@ def test_a_scorer_that_fails_or_returns_no_number_aborts_the_step_and_the_next_o
 
     patches = iter((MARKER,))
     backend, _ = harness_backend(tmp_path, lambda workspace, services: next(patches, None), score=broken)
-    with pytest.raises(RuntimeError, match="run scorer bug"):
-        step(backend)
-    assert step(backend).metrics["skipped"] == UNCHANGED
+    with closing(backend):
+        with pytest.raises(RuntimeError, match="run scorer bug"):
+            step(backend)
+        assert step(backend).metrics["skipped"] == UNCHANGED
 
     (tmp_path / "nan").mkdir()
     backend, _ = harness_backend(
         tmp_path / "nan", lambda workspace, services: MARKER, score=lambda task, result: float("nan")
     )
-    with pytest.raises(ValueError, match="run scorer returned a non-finite score"):
+    with closing(backend), pytest.raises(ValueError, match="run scorer returned a non-finite score"):
         step(backend)
 
 
@@ -1324,7 +1327,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
     factory = harness_repository(tmp_path)
 
     def open_dispatcher() -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             factory,
             live=live,
             local_artifact_dir=tmp_path / "staged",
@@ -1332,11 +1335,11 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
             hold_local_cycles=True,
             coordination=memory_coordination(),
             recipes=FixedRecipe(built),
-        )
+        ).start()
 
     dispatcher = open_dispatcher()
     try:
-        scenario = dispatcher.get_or_create_scenario("review")
+        scenario = dispatcher.registry.get_or_create("review")
         assert scenario is not None
         served = scenario.current_snapshot()
         run_step(scenario, "1")
@@ -1347,7 +1350,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
 
     reopened = open_dispatcher()
     try:
-        recovered = reopened.get_or_create_scenario("review")
+        recovered = reopened.registry.get_or_create("review")
         assert recovered is not None
         assert recovered.repository.require_checkpoint_artifact() == tip
         assert recovered.current_snapshot() == served
@@ -1367,7 +1370,7 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
         hold_local_cycles=True,
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("review")
+        scenario = dispatcher.registry.get_or_create("review")
         assert scenario is not None
         head_before = scenario.current_snapshot()
         result = run_step(scenario, "1")
@@ -1430,7 +1433,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
     factory = harness_repository(tmp_path)
     dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.get_or_create_scenario("start")
+        scenario = dispatcher.registry.get_or_create("start")
         assert scenario is not None
         for suffix in ("1", "2"):
             result = run_step(scenario, suffix)
@@ -1453,7 +1456,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
     # A restart before the trainer's next commit takes the start again from the train_from record.
     restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r3"))
     try:
-        scenario = restarted.get_or_create_scenario("start")
+        scenario = restarted.registry.get_or_create("start")
         assert scenario is not None
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]
         # The next step evolves the first snapshot's tree: r3 joins r1, and r2 is not there. It publishes on the
@@ -1480,7 +1483,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     factory = harness_repository(tmp_path)
     dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.get_or_create_scenario("sync")
+        scenario = dispatcher.registry.get_or_create("sync")
         assert scenario is not None
         assert run_step(scenario, "1").artifact is not None
         trained = last_made(scenario).snapshot.revision
@@ -1507,7 +1510,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
 
     restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r2"))
     try:
-        scenario = restarted.get_or_create_scenario("sync")
+        scenario = restarted.registry.get_or_create("sync")
         assert scenario is not None
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.artifact_status()[COMPONENT]["training_start"] == synced.artifact_id
@@ -1545,7 +1548,7 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         tmp_path, *harness_recipe(tmp_path, lambda workspace, services: MARKER), hold_local_cycles=True
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("render-cleanup")
+        scenario = dispatcher.registry.get_or_create("render-cleanup")
         assert scenario is not None
         report_once(scenario, "1")
         result = drive_job(scenario)
@@ -1583,7 +1586,7 @@ def restartable_dispatcher(
     tmp_path: Path, repository: ArtifactBackend, built: HarnessEvolutionRecipe, live: LiveObjects
 ) -> Dispatcher:
     """A dispatcher over ``built`` whose repository and commit history outlive it, so a second one restarts it."""
-    return Dispatcher(
+    return assemble_dispatcher(
         repository,
         live=live,
         local_artifact_dir=tmp_path / "staged",
@@ -1591,7 +1594,7 @@ def restartable_dispatcher(
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(built),
-    )
+    ).start()
 
 
 def last_made(scenario):
@@ -1616,7 +1619,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
     def dispatcher() -> Dispatcher:
         # Each process makes its own harness component, as each service process builds its recipe.
         recipe, rebuilt_live = rebuilt_recipe(built, live)
-        return Dispatcher(
+        return assemble_dispatcher(
             repository,
             live=rebuilt_live,
             local_artifact_dir=tmp_path / "staged",
@@ -1624,11 +1627,11 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
             hold_local_cycles=True,
             coordination=memory_coordination(),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
 
     first = dispatcher()
     try:
-        scenario = first.get_or_create_scenario("leak-476")
+        scenario = first.registry.get_or_create("leak-476")
         assert scenario is not None
         result = run_step(scenario, "1")
         assert "inline credential" in result.metrics["skipped"] and result.artifact is None
@@ -1641,7 +1644,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
 
     restarted = dispatcher()
     try:
-        recovered = restarted.get_or_create_scenario("leak-476")
+        recovered = restarted.registry.get_or_create("leak-476")
         # The step's job committed its submission and its end.
         assert recovered is not None and recovered.commit_number == 2
         assert run_step(recovered, "2").metrics["skipped"] == UNCHANGED

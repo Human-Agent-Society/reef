@@ -996,14 +996,14 @@ def test_tinker_serves_its_snapshots_with_the_training_options_as_cli_text_gives
     }
 
 
-def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(tmp_path, objective):
+def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(dispatcher_stack, tmp_path, objective):
     from dataclasses import dataclass
 
     from tests.support.runtime_stubs import job_sized_stages
     from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 
     from reef.artifact.memory import InMemoryRepositoryBackend
-    from reef.control.dispatcher import Dispatcher
+    from reef.control.assembly import assemble_dispatcher
     from reef.control.recipe.base import WeightTrainingRecipe
     from reef.control.recipe.stages import PipelineSpec
     from reef.protocol.records import AgentRecord, RequestType
@@ -1026,13 +1026,15 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         component = TinkerTrainingComponent(MODEL, settings, SingleModelClients(MODEL, client))
         component.start_jobs()
         inference = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL)
-        dispatcher = Dispatcher(
-            factory,
-            live=LiveObjects(runtime=inference, training=component),
-            local_artifact_dir=tmp_path / "staged",
-            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(PolicyRecipe(pipeline_stages=job_sized_stages(PolicyRecipe.pipeline_spec()))),
+        dispatcher = dispatcher_stack.enter_context(
+            assemble_dispatcher(
+                factory,
+                live=LiveObjects(runtime=inference, training=component),
+                local_artifact_dir=tmp_path / "staged",
+                scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+                coordination=memory_coordination(),
+                recipes=FixedRecipe(PolicyRecipe(pipeline_stages=job_sized_stages(PolicyRecipe.pipeline_spec()))),
+            ).start()
         )
         return dispatcher, component, inference
 
@@ -1041,7 +1043,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
     first, component, inference = build(RemoteClient())
     try:
-        scenario = first.get_or_create_scenario("math")
+        scenario = first.registry.get_or_create("math")
         wait_for_serving(first)
         base = scenario.current_snapshot().revision
         handler = inference.inference_handler
@@ -1079,7 +1081,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         while (loop_state(scenario).finished_jobs < 1) and time.monotonic() < deadline:
             time.sleep(0.01)
         state = loop_state(scenario)
-        assert state.finished_jobs == 1 and state.jobs == (), first.build_training_status()
+        assert state.finished_jobs == 1 and state.jobs == (), first.training_status.build()
         published = scenario.current_snapshot()
         assert published.revision != base
         wait_for_serving(first)
@@ -1093,7 +1095,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
 
     second, component, inference = build(RemoteClient())
     try:
-        scenario = second.get_or_create_scenario("math")
+        scenario = second.registry.get_or_create("math")
         assert scenario.commit_number == step
         assert loop_state(scenario) == state
         # The creation is the scenario's root snapshot: its artifact_id is the root's revision.
@@ -1128,7 +1130,7 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
     from recipes.tttd.recipe import TTTDRecipe
     from reef.artifact.memory import InMemoryRepositoryBackend
     from reef.control.api.app import create_app
-    from reef.control.dispatcher import Dispatcher
+    from reef.control.assembly import assemble_dispatcher
     from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -1158,14 +1160,14 @@ def test_documented_smoke_runs_through_http_and_ttdd_recipe(tmp_path, monkeypatc
             assert recipe["implementation"] == "recipes.tttd.recipe:TTTDRecipe"
             return TTTDRecipe(pipeline_stages=step_grid)
 
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=inference, training=component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=StepGridTTTD(),
-    )
+    ).start()
     script = Path(__file__).resolve().parents[2] / "tutorials" / "tinker" / "smoke.py"
     monkeypatch.setenv("REEF_TOKEN", "test-token")
 

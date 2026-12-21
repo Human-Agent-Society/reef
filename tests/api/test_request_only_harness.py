@@ -20,6 +20,7 @@ from reef.harness.adapters import get_adapter
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario.store import ScenarioSettings
 from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.harness_backend.methods import BUILTIN_METHODS
 from reef.train.harness_backend.settings import HarnessJobSettings, JobLimits
@@ -119,14 +120,14 @@ def test_a_scenario_whose_default_tree_the_adapter_refuses_is_not_created(tmp_pa
 def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_request_names(tmp_path) -> None:
     component = ParameterJobs()
     live = LiveObjects(harness=component)
-    assert request_component(Recipe(), live) == "harness"
+    assert request_component(Recipe(), live, ScenarioSettings()) == "harness"
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live)
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             assert (await upload_trajectories(client, AUTH, "t1", "t2")).status == 201
-            current = dispatcher.get_or_create_scenario("s")
+            current = dispatcher.registry.get_or_create("s")
             store = dispatcher.storage.sample_store("s", current.store)
             store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
             headers = {**AUTH, "x-reef-scenario": "s"}

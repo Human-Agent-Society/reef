@@ -172,6 +172,10 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             self._connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
             yield self._connection
 
+    def advance_owner_change(self, expected: ScenarioSettings) -> ScenarioSettings | None:
+        with self._transaction(write=True) as connection:
+            return self.advance_owner_change_in(connection, self._settings, expected)
+
     def _write_if_absent(
         self,
         connection: Connection,
@@ -290,6 +294,22 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 self._memory_settings[scenario] = settings
                 return
             self._write_database_settings(self._directory / f"{key}.sqlite3", settings)
+
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        with self._lock:
+            self._ensure_open()
+            key = self._scenario_key(scenario)
+            if self._directory is None:
+                current = self._memory_settings.get(scenario)
+                changed = None if current is None else current.after_owner_step(expected)
+                if changed is not None:
+                    self._memory_settings[scenario] = changed
+                return changed
+            database = self._directory / f"{key}.sqlite3"
+            if database.exists():
+                with closing(SQLiteScenarioDatabase(database)) as opened:
+                    return opened.advance_owner_change(expected)
+            return None
 
     def refuse_archived(self, scenario: str, key: str) -> None:
         """Raise ``ScenarioDeletedError`` when ``archive`` archived ``scenario`` and no state of it exists, so no

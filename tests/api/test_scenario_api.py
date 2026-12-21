@@ -21,11 +21,13 @@ from reef.artifact.components import ScenarioComponents
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.admission import ScenarioLimits
-from reef.control.scenario.factory import FixedRecipe, ModelStart
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
+from reef.control.scenario.registration import ModelStart
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
@@ -45,44 +47,44 @@ from reef.train.service.worker import TrainingJobWorker
 
 
 def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher:
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         allow_implicit_creation=allow_implicit_creation,
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
-    )
+    ).start()
 
 
-def test_get_or_create_scenario_returns_same_instance(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path)
-    first = dispatcher.get_or_create_scenario("code-repair")
+def test_get_or_create_scenario_returns_same_instance(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    first = dispatcher.registry.get_or_create("code-repair")
     assert first is not None
-    again = dispatcher.get_or_create_scenario("code-repair")
+    again = dispatcher.registry.get_or_create("code-repair")
     assert again is first
 
 
-def test_implicit_creation_off_returns_none_for_unknown_scenarios(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, allow_implicit_creation=False)
-    assert dispatcher.get_or_create_scenario("typo-name") is None
+def test_implicit_creation_off_returns_none_for_unknown_scenarios(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
+    assert dispatcher.registry.get_or_create("typo-name") is None
 
 
-def test_implicit_creation_off_still_resolves_created_scenarios(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, allow_implicit_creation=False)
-    dispatcher.get_or_create_scenario("code-repair", allow_implicit_creation=True)
-    assert dispatcher.get_or_create_scenario("code-repair").name == "code-repair"
+def test_implicit_creation_off_still_resolves_created_scenarios(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
+    dispatcher.registry.get_or_create("code-repair", allow_implicit_creation=True)
+    assert dispatcher.registry.get_or_create("code-repair").name == "code-repair"
 
 
-def test_implicit_creation_on_keeps_current_behavior(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path)
-    assert dispatcher.get_or_create_scenario("fresh").name == "fresh"
+def test_implicit_creation_on_keeps_current_behavior(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    assert dispatcher.registry.get_or_create("fresh").name == "fresh"
 
 
-def test_list_scenarios_shows_loaded_bindings(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path)
-    dispatcher.get_or_create_scenario("a")
-    dispatcher.get_or_create_scenario("b")
-    rows = dispatcher.list_scenarios()
+def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    dispatcher.registry.get_or_create("a")
+    dispatcher.registry.get_or_create("b")
+    rows = dispatcher.registry.list()
     names = [row["scenario"] for row in rows]
     assert names == ["a", "b"]
     assert all(row["loaded"] and row["components"] for row in rows)
@@ -90,13 +92,13 @@ def test_list_scenarios_shows_loaded_bindings(tmp_path) -> None:
     assert all("recipe" not in row for row in rows)
 
 
-def test_list_scenarios_empty_when_nothing_exists(tmp_path) -> None:
-    assert _dispatcher(tmp_path).list_scenarios() == ()
+def test_list_scenarios_empty_when_nothing_exists(dispatcher_stack, tmp_path) -> None:
+    assert dispatcher_stack.enter_context(_dispatcher(tmp_path)).registry.list() == ()
 
 
-def test_scenario_contract_returns_processor_and_request_types(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path)
-    dispatcher.get_or_create_scenario("math")
+def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    dispatcher.registry.get_or_create("math")
     contract = dispatcher.settings.scenario_contract("math")
     assert contract["scenario"] == "math"
     assert "recipe" not in contract
@@ -112,13 +114,13 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
         def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
         recipes=FixedRecipe(Scored()),
-    )
-    dispatcher.get_or_create_scenario("math")
+    ).start()
+    dispatcher.registry.get_or_create("math")
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -134,41 +136,41 @@ def test_scenario_contract_route_serves_the_report_types_schema(tmp_path) -> Non
         dispatcher.close()
 
 
-def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(tmp_path) -> None:
+def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(dispatcher_stack, tmp_path) -> None:
     class Declaring(StubTrainingComponent):
         def stub_parameters_schema(self, kind):
             return {"title": kind} if kind == "task" else None
 
-    dispatcher = _dispatcher(tmp_path)
-    scenario = dispatcher.get_or_create_scenario("math")
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    scenario = dispatcher.registry.get_or_create("math")
     scenario._binding = replace(scenario._binding, training_component=Declaring())
     assert dispatcher.settings.scenario_contract("math")["parameters_schema"] == {"task": {"title": "task"}}
 
 
-def test_scenario_contract_raises_for_unknown_scenario(tmp_path) -> None:
+def test_scenario_contract_raises_for_unknown_scenario(dispatcher_stack, tmp_path) -> None:
     with pytest.raises(ScenarioNotFoundError):
-        _dispatcher(tmp_path).settings.scenario_contract("nope")
+        dispatcher_stack.enter_context(_dispatcher(tmp_path)).settings.scenario_contract("nope")
 
 
-def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_again(tmp_path) -> None:
+def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_again(dispatcher_stack, tmp_path) -> None:
     """A deleted scenario leaves the registry and the listing, and its lock slot goes. Its ID is not used again: an
     explicit creation and an implicit one, as an incoming record makes, are refused."""
-    value = _dispatcher(tmp_path)
-    assert value.get_or_create_scenario("delivery") is not None
+    value = dispatcher_stack.enter_context(_dispatcher(tmp_path))
+    assert value.registry.get_or_create("delivery") is not None
 
     result = value.lifecycle.delete_scenario("delivery")
 
     assert result["scenario"] == "delivery"
-    assert not value.has_scenario("delivery")
-    assert "delivery" not in {row["scenario"] for row in value.list_scenarios()}
-    assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is None
+    assert not value.registry.has("delivery")
+    assert "delivery" not in {row["scenario"] for row in value.registry.list()}
+    assert value.registry.get_or_create("delivery", allow_implicit_creation=False) is None
     with pytest.raises(ScenarioNotFoundError):
         value.lifecycle.delete_scenario("delivery")
     with pytest.raises(ScenarioDeletedError, match="create a scenario with a new ID"):
-        value.get_or_create_scenario("delivery", allow_implicit_creation=True)
+        value.registry.get_or_create("delivery", allow_implicit_creation=True)
     with pytest.raises(ScenarioDeletedError):
         value.create_scenario("delivery")
-    assert not value.has_scenario("delivery")
+    assert not value.registry.has("delivery")
     assert value.create_scenario("delivery-2")[1]
 
 
@@ -201,19 +203,19 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     tmp_path, monkeypatch, swept_by_the_test
 ) -> None:
     factory = FailingDiscard.factory(directory=tmp_path / "artifacts")
-    value = Dispatcher(
+    value = assemble_dispatcher(
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-    )
-    created = value.get_or_create_scenario("delivery")
+    ).start()
+    created = value.registry.get_or_create("delivery")
     assert created is not None
     factory("delivery").contents.store("job:records", tmp_path / "artifacts")
     # A backend that cannot archive a registration, such as a remote Git repository, refuses first.
     monkeypatch.setattr(type(factory), "archives_registrations", False)
     with pytest.raises(NotImplementedError, match="cannot archive a scenario"):
         value.lifecycle.delete_scenario("delivery")
-    assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is created
+    assert value.registry.get_or_create("delivery", allow_implicit_creation=False) is created
     assert cleanup_items(value, "delivery") == []
     monkeypatch.undo()
     assert not GitLFSArtifactBackend(
@@ -228,14 +230,14 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
         value.lifecycle.delete_scenario("delivery")
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["queued"]
     # The store does not answer the discard: the scenario stays deleted, and its item waits for the next sweep.
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["failed"]
-    assert not value.has_scenario("delivery")
+    assert not value.registry.has("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.create_scenario("delivery")
     assert factory("delivery").contents.materialize("job:records").is_dir()
     # The next sweep finishes the cleanup, and no content stays.
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     ((state, result),) = cleanup_items(value, "delivery")
     assert state == "finished" and result["deleted"] is True
     with pytest.raises(ArtifactNotFoundError):
@@ -252,11 +254,11 @@ def swept_by_the_test(monkeypatch) -> None:
 
 def durable_dispatcher(tmp_path, factory) -> Dispatcher:
     """A dispatcher over the store of the directory ``tmp_path``, as a process of a deployment builds it."""
-    return Dispatcher(
+    return assemble_dispatcher(
         factory,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
-    )
+    ).start()
 
 
 def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_the_scenario_is_gone_meanwhile(
@@ -266,7 +268,7 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
     next process, the scenario does not exist, and its sweep removes the rest."""
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     first = durable_dispatcher(tmp_path, factory)
-    current = first.get_or_create_scenario("delivery")
+    current = first.registry.get_or_create("delivery")
     assert current is not None
     root = current.serving_artifact_id()
     factory("delivery").contents.store("job:records", tmp_path / "artifacts")
@@ -275,8 +277,8 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
     first.close()
 
     value = durable_dispatcher(tmp_path, factory)
-    assert not value.has_scenario("delivery")
-    assert "delivery" not in {row["scenario"] for row in value.list_scenarios()}
+    assert not value.registry.has("delivery")
+    assert "delivery" not in {row["scenario"] for row in value.registry.list()}
     with pytest.raises(ScenarioNotFoundError):
         value.settings.scenario_contract("delivery")
     with pytest.raises(ScenarioNotFoundError):
@@ -289,7 +291,7 @@ def test_a_delete_that_stopped_after_its_mark_is_finished_by_the_next_sweep_and_
         value.registry.reload("delivery")
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["queued"]
 
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     ((state, result),) = cleanup_items(value, "delivery")
     assert state == "finished" and result["deleted"] is True
     with pytest.raises(ArtifactNotFoundError):
@@ -304,17 +306,17 @@ def test_a_delete_that_stopped_before_its_mark_leaves_the_scenario_whole_and_a_r
 ) -> None:
     factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     value = durable_dispatcher(tmp_path, factory)
-    assert value.get_or_create_scenario("delivery") is not None
+    assert value.registry.get_or_create("delivery") is not None
     request_cleanup(value.queue, "delivery")
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "delivery") == [("finished", {"deleted": False})]
-    assert value.get_or_create_scenario("delivery", allow_implicit_creation=False) is not None
+    assert value.registry.get_or_create("delivery", allow_implicit_creation=False) is not None
     assert any(path.suffix == ".sqlite3" for path in (tmp_path / "records").iterdir())
 
     value.lifecycle.delete_scenario("delivery")
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
-    assert not value.has_scenario("delivery")
+    assert not value.registry.has("delivery")
     value.close()
 
 
@@ -356,7 +358,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
     the discard, and the worker's check still finds the scenario. With the mark first, the check finds none."""
     factory = StoringOrphanJob.factory(directory=tmp_path / "artifacts")
     value = durable_dispatcher(tmp_path, factory)
-    assert value.get_or_create_scenario("delivery") is not None
+    assert value.registry.get_or_create("delivery") is not None
     backend = factory("delivery")
     StoringOrphanJob.worker = TrainingJobWorker(
         StubTrainingComponent(),
@@ -368,7 +370,7 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
     )
     try:
         value.lifecycle.delete_scenario("delivery")
-        value.sweeper.sweep()
+        value.lifecycle.sweeper.sweep()
     finally:
         StoringOrphanJob.worker = None
     with pytest.raises(ArtifactNotFoundError):
@@ -377,8 +379,10 @@ def test_the_records_that_an_orphan_job_stores_while_its_scenario_is_deleted_do_
     value.close()
 
 
-def test_delete_scenario_refuses_names_that_are_paths() -> None:
-    value = build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination())
+def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
+    value = dispatcher_stack.enter_context(
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
+    )
     for name in ("", ".", "..", "a/b"):
         with pytest.raises(ScenarioNotFoundError):
             value.lifecycle.delete_scenario(name)
@@ -388,18 +392,18 @@ def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
     """With a record directory, the scenario's SQLite store and commit history move under ``archived``; the
     directory keeps nothing of the name at the top level, so a restart does not find it."""
     record_dir = tmp_path / "records"
-    value = Dispatcher(
+    value = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(record_dir),
         coordination=memory_coordination(),
-    )
-    assert value.get_or_create_scenario("delivery") is not None
+    ).start()
+    assert value.registry.get_or_create("delivery") is not None
     before = {path.name for path in record_dir.iterdir() if path.is_file()}
     assert any(name.endswith(".sqlite3") for name in before)
 
     value.lifecycle.delete_scenario("delivery")
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
 
     assert not [path for path in record_dir.iterdir() if path.is_file()]
     archived = list((record_dir / "archived").iterdir())
@@ -410,13 +414,15 @@ def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
 
 
 @pytest.mark.unit
-def test_delete_scenario_over_http() -> None:
+def test_delete_scenario_over_http(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -440,10 +446,10 @@ def test_delete_scenario_over_http() -> None:
 
 
 @pytest.mark.unit
-def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
+def test_a_scenario_names_its_model_when_it_is_created(dispatcher_stack, tmp_path) -> None:
     async def run() -> None:
-        dispatcher = build_default_dispatcher(
-            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+        dispatcher = dispatcher_stack.enter_context(
+            assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
         )
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             created = await client.post("/reef/scenarios", json={"name": "support", "model": " provider/small "})
@@ -468,18 +474,18 @@ def test_a_scenario_names_its_model_when_it_is_created(tmp_path) -> None:
 @pytest.mark.unit
 def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends_model(tmp_path) -> None:
     live = LiveObjects(runtime=StubInferenceRuntime(), training=StubTrainingComponent().facts)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
         # The stub backend trains only its own model.
         with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
             dispatcher.create_scenario("math", ModelStart("other-model"))
-        assert not dispatcher.has_scenario("math")
+        assert not dispatcher.registry.has("math")
     finally:
         dispatcher.close()
 
@@ -487,19 +493,19 @@ def test_a_deployment_that_trains_weights_starts_each_scenario_from_its_backends
 @pytest.mark.unit
 def test_a_provider_deployment_without_a_model_creates_only_scenarios_that_name_one(tmp_path) -> None:
     proxy = InferenceProxyRuntime(base_url="http://provider.example")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=proxy),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-    )
+    ).start()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             # The provider would get the scenario's requests under no model name.
             plain = await client.post("/reef/scenarios", json={"name": "plain"})
             assert plain.status == 400 and "each scenario names its model" in await plain.text()
-            assert not dispatcher.has_scenario("plain")
+            assert not dispatcher.registry.has("plain")
             created = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
             assert created.status == 201
         assert proxy.endpoint_model_name("support", "provider/small") == "provider/small"
@@ -551,19 +557,19 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
     # Several scenarios train on one component, as on Slime, and the runtime serves each its own checkpoint.
     runtime = (ModelRuntime if runtime_serves_models else StubInferenceRuntime)(shared_by_training_scenarios=True)
     live = LiveObjects(runtime=runtime, training=ModelFacts(StubTrainingComponent(shares_scenarios=True)))
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
         if not runtime_serves_models:
             # The backend trains the model, but the runtime cannot serve it.
             with pytest.raises(ReefError, match=r"trains and serves weights of the model .* only"):
                 dispatcher.create_scenario("code", ModelStart("other-model"))
-            assert not dispatcher.has_scenario("code")
+            assert not dispatcher.registry.has("code")
             return
         code, _ = dispatcher.create_scenario("code", ModelStart("other-model"))
         # The deployment's own model, named or not, starts a scenario that names no model of its own.
@@ -576,13 +582,15 @@ def test_a_deployment_that_trains_each_scenarios_model_starts_a_scenario_from_th
 
 
 @pytest.mark.unit
-def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
-        scenario_admission=ScenarioLimits(max_loaded_scenarios=1, max_scenarios=2),
-        coordination=memory_coordination(),
+def test_scenario_limits_answer_409_and_503_over_http(dispatcher_stack, tmp_path) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "local",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            scenario_admission=ScenarioLimits(max_loaded_scenarios=1, max_scenarios=2),
+            coordination=memory_coordination(),
+        ).start()
     )
 
     async def run() -> None:
@@ -590,7 +598,7 @@ def test_scenario_limits_answer_409_and_503_over_http(tmp_path) -> None:
         await client.start_server()
         try:
             assert (await client.post("/reef/scenarios", json={"name": "a"})).status == 201
-            busy = dispatcher.get_or_create_scenario("a")
+            busy = dispatcher.registry.get_or_create("a")
             assert busy is not None
             # A running record write keeps the loaded scenario busy, so it cannot be unloaded.
             measurement = busy.operations.start("ingest/write")
@@ -623,7 +631,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
     # No training service runs: the sweep stops waiting for its archive soon, and the test answers it below.
-    dispatcher.sweeper.deletions.answer_seconds = 2.0
+    dispatcher.lifecycle.sweeper.deletions.answer_seconds = 2.0
     sweeping: list[threading.Thread] = []
     # The test joins the sweep only after it started: the list holds the thread before its start.
     sweep_started = threading.Event()
@@ -633,7 +641,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         if not sweeping:
             request_cleanup(dispatcher.queue, "math")
             dispatcher.registry.archive_registration("math")
-            sweeping.append(threading.Thread(target=dispatcher.sweeper.sweep))
+            sweeping.append(threading.Thread(target=dispatcher.lifecycle.sweeper.sweep))
             sweeping[0].start()
             sweep_started.set()
             # The sweep holds the cleanup item and waits for the selections, the delete selection among them.
@@ -650,7 +658,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
 
     monkeypatch.setattr(TrainingPipeline, "write_record_samples", marked_then_written)
     try:
-        current = dispatcher.get_or_create_scenario("math")
+        current = dispatcher.registry.get_or_create("math")
         assert current is not None
         root = current.serving_artifact_id()
         dispatcher.records.accept_record(token_inference("i1", artifact_id=root))
@@ -668,7 +676,7 @@ def test_a_selection_between_its_read_and_its_write_when_the_mark_lands_stores_n
         (archive,) = dispatcher.queue.items(CHECKS_QUEUE, scenario="math")
         taken = dispatcher.queue.take(CHECKS_QUEUE, "training", [archive.kind])
         dispatcher.queue.finish(CHECKS_QUEUE, taken.id, "training", {"refusal": None})
-        dispatcher.sweeper.sweep()
+        dispatcher.lifecycle.sweeper.sweep()
         ((state, result),) = cleanup_items(dispatcher, "math")
         assert state == "finished" and result["deleted"] is True
     finally:
@@ -695,19 +703,19 @@ def test_a_mark_that_lands_after_another_instances_sweep_ended_the_first_item_st
     import reef.control.dispatcher_lifecycle as dispatcher_lifecycle_module
 
     value = durable_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts"))
-    assert value.get_or_create_scenario("delivery") is not None
+    assert value.registry.get_or_create("delivery") is not None
     calls: list[str] = []
 
     def then_swept(queue, scenario):
         request_cleanup(queue, scenario)
         if not calls:
             calls.append(scenario)
-            value.sweeper.sweep()
+            value.lifecycle.sweeper.sweep()
 
     monkeypatch.setattr(dispatcher_lifecycle_module, "request_cleanup", then_swept)
     value.lifecycle.delete_scenario("delivery")
     assert cleanup_items(value, "delivery") == [("finished", {"deleted": False}), ("queued", None)]
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
     assert not any(path.suffix == ".sqlite3" for path in (tmp_path / "records").iterdir())
     value.close()
@@ -722,10 +730,10 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
         TestPolicyRecipe(),
         live=LiveObjects(runtime=StubInferenceRuntime(), training=component.facts),
     )
-    value.sweeper.deletions.answer_seconds = 0.2
-    assert value.get_or_create_scenario("math") is not None
+    value.lifecycle.sweeper.deletions.answer_seconds = 0.2
+    assert value.registry.get_or_create("math") is not None
     value.lifecycle.delete_scenario("math")
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     # No training service answers: the cleanup waits, and the next sweep tries again.
     assert [state for state, _ in cleanup_items(value, "math")] == ["failed"]
     (archive,) = value.queue.items(CHECKS_QUEUE, scenario="math")
@@ -733,7 +741,7 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # The training service fails the archive for good.
     taken = value.queue.take(CHECKS_QUEUE, "training", [archive.kind])
     value.queue.fail(CHECKS_QUEUE, taken.id, "training", "the directory did not move", retryable=False)
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     assert value.queue.read(CHECKS_QUEUE, archive.id).state == "queued"
     assert [state for state, _ in cleanup_items(value, "math")] == ["failed"]
     # It archives on the next attempt, and the next sweep ends the cleanup.
@@ -742,24 +750,25 @@ def test_the_cleanup_ends_only_after_the_training_service_archived_and_a_failed_
     # The short wait made the two sweeps above fail fast. This sweep must also wait for the delete selection
     # of the samples service, which a busy machine can start later than 0.2 s: wait as a deployment does.
     # The sweep returns as soon as the selection ends.
-    value.sweeper.deletions.answer_seconds = 30.0
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.deletions.answer_seconds = 30.0
+    value.lifecycle.sweeper.sweep()
     assert cleanup_items(value, "math")[-1][0] == "finished"
     value.close()
 
 
 def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, swept_by_the_test) -> None:
     value = durable_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts"))
-    assert value.get_or_create_scenario("delivery") is not None
-    value.publisher.held = False
+    assert value.registry.get_or_create("delivery") is not None
+    value.lifecycle.publisher.stop()
     value.lifecycle.delete_scenario("delivery")
-    value.sweeper.sweep()
+    value.lifecycle.sweeper.sweep()
     ((state, _),) = cleanup_items(value, "delivery")
     assert state == "failed" and "control lease" in value.queue.items(DELETES_QUEUE)[0].error
-    value.publisher.held = True
-    value.sweeper.sweep()
-    assert cleanup_items(value, "delivery")[-1][0] == "finished"
+    backend = value.backend_factory
     value.close()
+    with durable_dispatcher(tmp_path, backend) as replacement:
+        replacement.lifecycle.sweeper.sweep()
+        assert cleanup_items(replacement, "delivery")[-1][0] == "finished"
 
 
 def test_public_request_decoders_preserve_receipts_and_item_names():

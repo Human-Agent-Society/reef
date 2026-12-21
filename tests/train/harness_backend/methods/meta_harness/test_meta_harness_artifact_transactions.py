@@ -11,7 +11,7 @@ from tests.support.harness_service import checkpoint_result, report_once
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
@@ -46,16 +46,16 @@ def publication_case(tmp_path, request):
 @pytest.mark.parametrize("recovery", ["retry", "restart"])
 def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publication_case, monkeypatch, recovery):
     recipe, live, factory, chat, records = publication_case
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("selected-commit")
+        scenario = dispatcher.registry.get_or_create("selected-commit")
         head = scenario.current_snapshot()
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
@@ -95,16 +95,16 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         dispatcher.close()
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
-    restarted = Dispatcher(
+    restarted = assemble_dispatcher(
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(restarted_recipe),
-    )
+    ).start()
     try:
-        scenario = restarted.get_or_create_scenario("selected-commit")
+        scenario = restarted.registry.get_or_create("selected-commit")
         assert scenario.trainer.state == (result.state if recovery == "retry" else previous)
         assert scenario.commit_number == (2 if recovery == "retry" else 1)
         assert scenario.current_snapshot() == scenario.repository.backend.current()
@@ -115,16 +115,16 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
 
 def test_restart_repairs_artifact_head_from_successful_journal_commit(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("stale-artifact-head")
+        scenario = dispatcher.registry.get_or_create("stale-artifact-head")
         old_head = scenario.current_snapshot()
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
@@ -145,22 +145,22 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
             "state": "pending",
             "error": "backend pointer unavailable",
         }
-        assert dispatcher.build_training_status()["scenarios"]["stale-artifact-head"]["artifact_head_sync"] == sync
+        assert dispatcher.training_status.build()["scenarios"]["stale-artifact-head"]["artifact_head_sync"] == sync
         assert scenario.store.history()[-1].snapshot == committed_head
     finally:
         dispatcher.close()
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
-    restarted = Dispatcher(
+    restarted = assemble_dispatcher(
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(restarted_recipe),
-    )
+    ).start()
     try:
-        scenario = restarted.get_or_create_scenario("stale-artifact-head")
+        scenario = restarted.registry.get_or_create("stale-artifact-head")
         assert scenario.commit_number == 2 and scenario.trainer.state == result.state
         assert scenario.current_snapshot() == scenario.repository.backend.current() == committed_head
         assert len(scenario.store.history()) == 2 and len(chat.prompts) == 1
@@ -170,16 +170,16 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
 
 def test_without_a_journal_the_backend_publication_remains_the_commit(publication_case, monkeypatch):
     recipe, live, factory, _, _ = publication_case
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("no-journal")
+        scenario = dispatcher.registry.get_or_create("no-journal")
         head = scenario.current_snapshot()
 
         def unexpected(*args, **kwargs):
@@ -204,16 +204,16 @@ def test_without_a_journal_the_backend_publication_remains_the_commit(publicatio
 
 def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_again(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("lost-journal-ack")
+        scenario = dispatcher.registry.get_or_create("lost-journal-ack")
         report_once(scenario, "1")
         result = checkpoint_result(scenario)
         append_commit = scenario.store.append_commit
@@ -239,16 +239,16 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
 
 def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publication_case, monkeypatch):
     recipe, live, factory, chat, records = publication_case
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("postcommit-head-conflict")
+        scenario = dispatcher.registry.get_or_create("postcommit-head-conflict")
         backend = scenario.repository.backend
         old_head = backend.current()
         competing_path = records.parent / "competing-artifact"
@@ -289,17 +289,17 @@ def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publi
 
     # Each process makes its own harness component, as each service process builds its recipe.
     restarted_recipe, restarted_live = rebuilt_recipe(recipe, live)
-    restarted = Dispatcher(
+    restarted = assemble_dispatcher(
         factory(),
         live=restarted_live,
         scenario_storage=SQLiteScenarioStorage(records),
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(restarted_recipe),
-    )
+    ).start()
     try:
         with pytest.raises(ArtifactConflictError):
-            restarted.get_or_create_scenario("postcommit-head-conflict")
+            restarted.registry.get_or_create("postcommit-head-conflict")
         assert len(chat.prompts) == 1
     finally:
         restarted.close()

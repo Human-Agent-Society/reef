@@ -194,7 +194,7 @@ class TrainerJobs:
             with self.trainer._lock:
                 reservation = self.trainer.pending_commit
                 if isinstance(reservation, JobDataReservation) and reservation.data_id == data.data_id:
-                    self.trainer._pipeline.release_job_data(data.data_id)
+                    self.trainer._pipeline.job_data.release(data.data_id)
                     self.trainer.pending_commit = None
                 self.trainer.job_check_waits = True
             return None
@@ -220,7 +220,7 @@ class TrainerJobs:
             pending = self.trainer.pending_commit
             if not isinstance(pending, JobDataReservation) or pending.data_id != data.data_id:
                 raise RuntimeError("trainer reservation changed while its request was being skipped")
-            self.trainer._pipeline.release_job_data(data.data_id)
+            self.trainer._pipeline.job_data.release(data.data_id)
             self.trainer.pending_commit = replace(
                 pending, consumed_ids=self.trainer._pipeline.job_data.discard_request(request_id)
             )
@@ -279,7 +279,7 @@ class TrainerJobs:
             consumed = pending.consumed_ids
             if consumed is None:
                 # A commit about a running job consumes no job data.
-                consumed = frozenset() if data_id is None else self.trainer._pipeline.acknowledge(data_id)
+                consumed = frozenset() if data_id is None else self.trainer._pipeline.job_data.acknowledge(data_id)
             released = frozenset(self.trainer._pipeline.requests.consumed)
             # The records that the stages ended since the last commit, in whichever process the stages run.
             ended_records = self.trainer._pipeline.store.ended_record_ids() - self.trainer.committed_record_ids

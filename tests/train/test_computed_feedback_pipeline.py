@@ -110,7 +110,7 @@ def test_track_complete_judge_batch_acknowledge() -> None:
     assert processor.ready(1)
     batch = processor.build_job_data(1)
     assert source_record_id(batch.samples[0]) == "r1"
-    processor.acknowledge(batch.data_id)
+    processor.job_data.acknowledge(batch.data_id)
     decision = processor.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r2" not in decision  # still tracked

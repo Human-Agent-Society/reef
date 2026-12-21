@@ -28,30 +28,6 @@ def test_lifecycle_modules_are_removed(module: str) -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "symbol",
-    [
-        "SessionHandle",
-        "AttemptHandle",
-        "TraceKey",
-        "RolloutGroupSpec",
-        "SessionIndex",
-        "ReefClient",
-        "ReefClientError",
-    ],
-)
-def test_lifecycle_symbols_are_not_exported(symbol: str) -> None:
-    assert not hasattr(reef, symbol)
-
-
-@pytest.mark.unit
-def test_recipe_symbols_are_removed_in_favor_of_processors_and_trainer() -> None:
-    assert not hasattr(reef, "TrainerRecipe")
-    assert not hasattr(reef, "TrainerRecipeRuntime")
-    assert hasattr(reef, "Trainer")
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
     "module",
     [
         "reef.core.records",
@@ -87,49 +63,6 @@ def test_old_naming_modules_are_removed(module: str) -> None:
     except ModuleNotFoundError:
         spec = None
     assert spec is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "symbol",
-    [
-        "ScenarioRouter",
-        "TypedRecord",
-        "ScenarioRecordStore",
-        "ScenarioRuntime",
-        "TrainingDataManager",
-        "WeightTrainingRecipe",
-        "BackendRecipeLoader",
-        "TypedRequestService",
-        "DuplicateRecordError",
-        "WeightUpdatePipeline",
-        "Pipeline",
-        # Renamed in the records vocabulary unification.
-        "AgentData",
-        "AgentDataStore",
-        "AgentDataCodec",
-        "AgentDataConflict",
-        # Inlined into the SQL record store as private methods; never a public class again.
-        "RecordCodec",
-        # The record tables went with RFC #1219: a scenario's records are record items.
-        "SQLiteRecordStore",
-        "PostgresRecordStore",
-    ],
-)
-def test_old_naming_symbols_are_not_exported(symbol: str) -> None:
-    assert not hasattr(reef, symbol)
-
-
-@pytest.mark.unit
-def test_readme_names_are_exported() -> None:
-    assert reef.Dispatcher is not None
-    assert reef.AgentRecord is not None
-    assert reef.RecordStore is not None
-    assert reef.Scenario is not None
-    assert reef.TrainingPipeline is not None
-    assert reef.Jobs is not None
-    assert reef.Trainer is not None
-    assert reef.Recipe is not None
 
 
 @pytest.mark.unit
@@ -222,8 +155,9 @@ def test_online_grpo_objective_and_recipe_are_removed() -> None:
 
 @pytest.mark.unit
 def test_noop_naming_is_removed_in_favor_of_recipe() -> None:
-    assert not hasattr(reef, "NoopRecipe")
-    assert not hasattr(reef.Dispatcher, "noop")
+    from reef.control.dispatcher import Dispatcher
+
+    assert not hasattr(Dispatcher, "noop")
     assert not hasattr(jobs, "NoopProcessor")
     assert importlib.util.find_spec("reef.noop") is None
 

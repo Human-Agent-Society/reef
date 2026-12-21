@@ -28,8 +28,8 @@ def bearer(run_id: str, phase: str, *, round: int = 0, attempt: int = 1) -> dict
 
 
 @pytest.mark.integration
-def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -108,8 +108,8 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(tmp_path: Pat
 
 
 @pytest.mark.integration
-def test_rounds_open_in_order(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe())
+def test_rounds_open_in_order(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

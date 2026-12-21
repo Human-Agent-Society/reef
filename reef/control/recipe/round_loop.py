@@ -77,7 +77,7 @@ class RoundChoiceError(ReefError):
 class RoundActivation(ABC):
     """What the loop asks of the dispatcher: serve a candidate that a round chose.
 
-    Purpose: the dispatcher implements it; the loop serves each round's choice through it.
+    Purpose: ScenarioServing implements it; the loop serves each round's choice through it.
     """
 
     @abstractmethod

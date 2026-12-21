@@ -18,11 +18,9 @@ The modules follow these responsibilities:
   and the served endpoint that one process builds for the recipe
   (``LiveObjects``), and the functions that need both a recipe and one of
   those objects. A recipe is configuration and holds none of them.
-- ``factory`` writes a new scenario's root snapshot (the recipe's default
-  start, or an artifact item), opens storage, reconciles committed state, synchronizes and
-  activates the checkpoint, builds the trainer, and replays retained records. It builds the trainer from the
-  scenario's recipe: the one that the scenario mounts, which its ``RecipeLoader`` loads and it checks, else the
-  deployment's.
+- ``registration`` selects a new scenario's starting model or artifact and writes its root snapshot.
+- ``factory_recovery`` resolves committed snapshots and restores repository and trainer state.
+- ``factory`` opens storage, selects the mounted or deployment recipe, builds the trainer and replays records.
   It returns a complete ``Scenario`` and closes owned resources on failure.
 - ``committer`` orders commits, activations, new training starts, retries, and artifact publication
   around store settlement. Trainer state is exposed only after settlement. It delegates artifact

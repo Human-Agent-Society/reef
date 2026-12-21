@@ -22,7 +22,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from reef.config.settings import ServiceSettings
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import (
     ContainerCommandError,
@@ -161,11 +162,11 @@ async def provider_models(request: web.Request) -> web.Response:
 
 
 def routing_dispatcher(tmp_path: Path) -> Dispatcher:
-    return build_default_dispatcher(
+    return assemble_dispatcher(
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-    )
+    ).start()
 
 
 def preview_reply(

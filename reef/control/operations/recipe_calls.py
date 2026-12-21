@@ -136,7 +136,7 @@ class RecipeCallRunner:
                 result = {"request_id": item.id, "samples": len(request_of(item).samples)}
                 self.calls.deliver(call, CallFinished(decision.call_id, result=result))
             else:
-                owner = self.dispatcher.scenario_owner(call.scenario)
+                owner = self.dispatcher.settings.scenario_owner(call.scenario)
                 if owner is None:
                     raise ScenarioNotFoundError(f"unknown scenario {call.scenario!r}")
                 if self.processor is None:
@@ -157,7 +157,7 @@ class RecipeCallRunner:
         for (scenario, evaluation_id), call in list(self.open_evaluations.items()):
             call_id = call.decision.call_id
             try:
-                with self.dispatcher.locked_scenario(scenario) as current:
+                with self.dispatcher.access.locked(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
             except ScenarioNotFoundError:
                 stored = None

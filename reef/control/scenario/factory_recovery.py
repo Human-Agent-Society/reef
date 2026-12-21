@@ -4,16 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError, artifact_components
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ScenarioComponents
-from reef.artifact.repository import selection_digest
+from reef.artifact.repository import Repository, selection_digest
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import SnapshotComponents
 from reef.core.snapshot import SELECTION_VIEW_PREFIX, SnapshotRef
 from reef.protocol.base import ReefError
-from reef.storage.scenario.commits import UNLOCATED_SNAPSHOT, CommitHistoryError, CommitRecord, CommitSnapshots
+from reef.storage.scenario.commits import (
+    UNLOCATED_SNAPSHOT,
+    CommitHistoryError,
+    CommitRecord,
+    CommitSnapshots,
+    active_snapshot,
+)
 from reef.storage.scenario.store import ScenarioStore
 
 
@@ -202,3 +210,58 @@ def recovered_trainer_states(
             committed_ids=committed,
         )
     return states
+
+
+def recovered_repository(
+    local_dir: Path | None,
+    backend: RepositoryBackend,
+    store: ScenarioStore,
+    registration: Mapping[str, Any],
+    records: tuple[CommitRecord, ...],
+    *,
+    start_artifact: SnapshotRef,
+    checkpoint_head: SnapshotRef,
+    served_at_head: SnapshotRef,
+    checkpoint: CommitRecord | None,
+) -> Repository:
+    """The artifact repository of a recovered scenario, as its commit history ``records`` leaves it.
+
+    ``registration`` is the scenario's registration metadata, and ``start_artifact`` its root snapshot.
+    ``checkpoint_head`` is the backend's head, ``served_at_head`` the snapshot that served at it
+    (``served_snapshot``), and ``checkpoint`` the commit that the head names (``parse_scenario_metadata``), or
+    None.
+
+    - The chain tip, the parent of the next publication, is the newest checkpoint. Publication stores the bytes
+      before the commit record is durable, and the backend's head only follows the record. So a crash between
+      the two leaves a durable log's newest checkpoint ahead of the backend's head: the log wins.
+    - The active artifact is the newest activation in the log, else ``served_at_head``.
+    - The repository knows the artifact selection of each recorded snapshot, and of the snapshot that served at
+      the backend's head.
+
+    The backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``), which raises
+    the artifact errors of that move.
+    """
+    if store.durable:
+        checkpoint_commit_number = 0 if checkpoint is None else checkpoint.commit_number
+        checkpoints = [
+            record
+            for record in store.history()
+            if record.trained_artifact and record.commit_number >= checkpoint_commit_number
+        ]
+        if checkpoints:
+            checkpoint_head = checkpoints[-1].snapshot
+    repository = Repository(
+        backend,
+        start_artifact,
+        current_artifact=active_snapshot(records, served_at_head),
+        checkpoint_artifact=checkpoint_head,
+        local_dir=local_dir,
+    )
+    active_selection = registration.get("active_selection")
+    if active_selection is not None:
+        repository.remember_selection(served_at_head, ArtifactSelection.from_dict(active_selection))
+    for record in records:
+        if record.selection is not None:
+            repository.remember_selection(record.snapshot, record.selection)
+    repository.synchronize_checkpoint()
+    return repository

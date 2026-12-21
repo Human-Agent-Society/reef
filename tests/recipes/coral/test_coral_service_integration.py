@@ -25,7 +25,7 @@ from recipes.beta.coral.journal import CallJournal
 from recipes.beta.coral.middleware import ReefGatewayMiddleware
 from recipes.beta.coral.reporter import AttemptReport
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
@@ -97,14 +97,14 @@ async def _post_through(mw, scope, body: bytes):
 @pytest.mark.unit
 def test_full_loop_against_real_reef_service(tmp_path):
     # The runtime's engine has an HTTP address, so the scenario has a served model; the stub answers for it.
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=InferenceProxyRuntime(base_url="http://engine.test", model_path="reef")),
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-    )
+    ).start()
     # An inference call never creates a scenario.
-    dispatcher.get_or_create_scenario("coral-demo")
+    dispatcher.registry.get_or_create("coral-demo")
 
     async def run():
         reef_client = TestClient(TestServer(reef_service.create_app(dispatcher, inference_handler=_EchoBackend())))

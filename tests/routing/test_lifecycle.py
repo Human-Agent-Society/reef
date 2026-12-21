@@ -41,7 +41,7 @@ from yarl import URL
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.api.request_handling import RequestHandling
-from reef.control.scenario.factory import ModelStart
+from reef.control.scenario.registration import ModelStart
 from reef.core.http.auth import create_authentication_middleware
 from reef.core.http.payload import read_object
 from reef.execution.listener import bind_listener
@@ -314,7 +314,7 @@ def test_unexpected_stream_error_does_not_send_a_successful_terminal_response() 
 
 @pytest.mark.parametrize("failure", [ValueError, RecordConflictError, RuntimeError])
 def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
 ) -> None:
     """Error translation maps the first two to 400 and 409 inside admission; the third is unmapped."""
     appends: list[str] = []
@@ -336,7 +336,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
         provider_app.router.add_post("/v1/chat/completions", completion)
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
+            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
             stack.callback(dispatcher.close)
             router = await stack.enter_async_context(running_router(adapter.snapshot))
             lifecycle = LifecycleSettings(
@@ -386,7 +386,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
             assert b'"reef"' not in raw and b"[DONE]" not in raw
             # The stream was recorded once, and that write failed; nothing was stored.
             assert len(appends) == 1 and acceptance.writes.failed_count == 1
-            assert dispatcher.get_or_create_scenario("coding").records.replay("coding") == ()
+            assert dispatcher.registry.get_or_create("coding").records.replay("coding") == ()
 
     asyncio.run(run())
 
@@ -553,7 +553,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     started = threading.Event()
     finish = threading.Event()
     dispatcher = routing_dispatcher(tmp_path)
-    original = dispatcher.get_or_create_scenario
+    original = dispatcher.registry.get_or_create
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
@@ -563,7 +563,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
             raise TimeoutError("test initialization was not released")
         return original(scenario, start)
 
-    monkeypatch.setattr(dispatcher, "get_or_create_scenario", initialize)
+    monkeypatch.setattr(dispatcher.registry, "get_or_create", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
@@ -715,7 +715,7 @@ def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_pat
                     )
                     assert response.status == 200, await response.text()
                     await response.read()
-                    records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
+                    records = list(dispatcher.registry.get_or_create("coding").records.replay("coding"))
                     assert len(records) == 1
                     assert records[0].payload["metadata"]["routing"]["execution_outcome"] == "completed"
                     await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("close", 1))
@@ -804,7 +804,7 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
                 finish.set()
                 async with asyncio.timeout(2):
                     while True:
-                        records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
+                        records = list(dispatcher.registry.get_or_create("coding").records.replay("coding"))
                         if records:
                             break
                         await asyncio.sleep(0.01)
@@ -820,7 +820,9 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
     asyncio.run(run())
 
 
-def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(tmp_path: Path) -> None:
+def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_gone_client(
+    dispatcher_stack, tmp_path: Path
+) -> None:
     """The production server: Unix-only control (0600), public TCP, and real disconnect during selection.
 
     The fake router holds the preview; the client's TCP connection closes; the router's answer comes later.
@@ -850,7 +852,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
         port = listener.getsockname()[1]
         async with TestServer(provider_app) as provider, contextlib.AsyncExitStack() as stack:
             adapter = routing_adapter(tmp_path, str(provider.make_url("")))
-            dispatcher = routing_dispatcher(tmp_path)
+            dispatcher = dispatcher_stack.enter_context(routing_dispatcher(tmp_path))
             stack.callback(dispatcher.close)
             router = await stack.enter_async_context(running_router(adapter.snapshot))
             lifecycle = LifecycleSettings(
