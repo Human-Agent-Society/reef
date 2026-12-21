@@ -86,7 +86,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             rounds, record = open_round(dispatcher, credential)
             require_phase(credential, "src", "propose a candidate")
             # An artifact of the component that the recipe trains; one of another scenario, or none, is refused.
-            catalog = dispatcher.registry.require(credential.scenario).artifacts()
+            catalog = dispatcher.registry.require(credential.scenario).artifact_catalog.artifacts()
             row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
             if row is None:
                 raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")

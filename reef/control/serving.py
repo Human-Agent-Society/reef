@@ -51,7 +51,7 @@ class ScenarioServing(RoundActivation):
         """Make ``artifact_id`` the active artifact of ``component`` in ``scenario``; no training start moves."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            changed = current.activate(artifact_id, component)
+            changed = current.committer.activate(artifact_id, component)
             if self.publisher is not None:
                 self.publisher.publish(current, retry_failed=True)
             self.registry.lifecycle.scenario_committed(current)
@@ -106,8 +106,8 @@ class ScenarioServing(RoundActivation):
                 raise ValueError("an empty served mapping stops the whole scenario: leave component out")
             with self.registry.lock_for(scenario):
                 current = self.registry.require(scenario)
-                for artifact_id in sorted(current.served_beside()):
-                    current.stop_serving(artifact_id)
+                for artifact_id in sorted(current.artifact_catalog.served_beside()):
+                    current.committer.stop_serving(artifact_id)
                 self.set_serves(current, False)
                 self.publisher.publish(current)
                 self.publisher.write_traffic_weights(scenario, {})
@@ -120,14 +120,18 @@ class ScenarioServing(RoundActivation):
             for artifact_id in served:
                 current.artifact_snapshot(artifact_id, name)
             self.require_served_capacity(current, name, sorted(served))
-            beside = {artifact_id for artifact_id, entry in current.served_beside().items() if entry.component == name}
+            beside = {
+                artifact_id
+                for artifact_id, entry in current.artifact_catalog.served_beside().items()
+                if entry.component == name
+            }
             others = set(served) - {active_id}
             # The artifact that is active now keeps its route while the new one starts.
             for artifact_id in sorted(others - beside):
-                current.serve(artifact_id, name)
-            current.activate(active_id, name)
+                current.committer.serve(artifact_id, name)
+            current.committer.activate(active_id, name)
             for artifact_id in sorted(beside - others):
-                current.stop_serving(artifact_id)
+                current.committer.stop_serving(artifact_id)
             split = dict(served) if sum(weight > 0 for weight in served.values()) > 1 else {}
             self.set_serves(current, True)
             self.publisher.publish(current, retry_failed=True)
@@ -176,7 +180,7 @@ class ScenarioServing(RoundActivation):
         if not self.registry.storage.read_settings(current.name).serves:
             return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
         weights = dict(self.routes.read_traffic_weights(current.name))
-        beside = current.served_beside()
+        beside = current.artifact_catalog.served_beside()
         mapping: dict[str, dict[str, int]] = {}
         for name, status in current.artifact_status().items():
             active_id = status["active"]
@@ -195,7 +199,7 @@ class ScenarioServing(RoundActivation):
         """Restore the complete selection at a recorded commit number and queue its serving startup."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            selection = current.restore(commit_number)
+            selection = current.committer.restore(commit_number)
             if self.publisher is not None:
                 self.publisher.publish(current, retry_failed=True)
             self.registry.lifecycle.scenario_committed(current)

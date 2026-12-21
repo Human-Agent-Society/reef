@@ -1,7 +1,4 @@
-"""Commit execution, retry settlement, and checkpoint synchronization collaborator for ``ScenarioCommitter``.
-
-Split out from ``reef.control.scenario.committer`` with zero back-references.
-"""
+"""Settle training results, synchronize checkpoint heads and append scenario records."""
 
 from __future__ import annotations
 
@@ -9,7 +6,6 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from contextlib import suppress
-from threading import RLock
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactPublicationError
@@ -42,8 +38,6 @@ class CommitterCommitsHost(ABC):
     activation: ScenarioActivation
     experiment_observer: CommitExperimentObserver | None
     snapshot_queries: ScenarioSnapshots
-    _lock: RLock
-    _publication_lock: RLock
     _store: ScenarioStore
     _repository: Repository
     _commit_number: int
@@ -70,86 +64,71 @@ class CommitterCommits:
     and appends durable commit records for its host committer.
     """
 
-    def __init__(self, host: CommitterCommitsHost, artifact_ops: CommitterArtifacts) -> None:
+    def __init__(self, host: CommitterCommitsHost, artifacts: CommitterArtifacts) -> None:
         self._host = host
-        self._artifact_ops = artifact_ops
+        self.artifacts = artifacts
 
     def start_trainer(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> None:
         """Start ``component_trainer`` from its component of ``snapshot``."""
         component_trainer.trainer.data.start_from(self._host.training_start(component_trainer, snapshot))
 
-    def commit(self, result: TrainingCommit, *, component: str | None = None) -> Any:
-        """Commit ``component``'s pending training result ``result`` as one record at the next commit number; return
-        ``result.state``.
+    def settle(
+        self,
+        component_trainer: ComponentTrainer,
+        result: TrainingCommit,
+        correlation_metrics: Mapping[str, Any] | None,
+    ) -> None:
+        """Settle the pending result of one of this scenario's component trainers.
 
-        The steps, under the operation lock:
+        ScenarioCommitter.commit holds the operation and publication locks. It supplies the
+        component trainer selected from this host, that trainer's pending result and the
+        tracker's fields for this attempt, or None when absent or retrying a recorded commit.
 
-        1. Ask the experiment tracker for the commit's correlation fields (``prepare_experiment``), unless the
-           commit history holds the record already: then this call retries after a lost acknowledgment.
-        2. The trainer prepares the commit (``Trainer.prepare_commit``). The recipe's activation decides whether
-           the step's artifact serves (``activates``).
-        3. A record that an earlier attempt left settles again (``recorded_retry``, ``finish_recorded_retry``).
-        4. Else, a durable store first moves the backend's head to the chain tip (``synchronize_checkpoint``).
-           A step without an artifact records the active snapshot. A step with an artifact publishes and records
-           it (``commit_saved_artifact``). ``finish_commit`` then completes the commit.
-
-        The trainers of one scenario run one step at a time, so no other trainer's commit lands while this step
-        runs. The head is the snapshot that the step was prepared against. Raise ``ScenarioStoreConflictError``
-        when the record on file at the next commit number is not this commit's.
+        The next number is the host's current commit number plus one. A matching record at
+        that number completes a retry without another publication. A different record raises
+        ScenarioStoreConflictError. Otherwise publish any saved artifact and append the record.
+        On success the host advances to that number and the trainer adopts the committed state.
         """
-        with self._host._lock:
-            with self._host._publication_lock:
-                component_trainer = self._artifact_ops.component_trainer(component)
-                trainer, component = component_trainer.trainer, component_trainer.component
-                next_commit_number = self._host._commit_number + 1
-                # A commit that is in the commit history already is a retry after a lost acknowledgment.
-                records = self._host._store.history()
-                retrying = bool(records) and records[-1].commit_number == next_commit_number
-            # The operation lock keeps the commit number and source stable while tracker
-            # I/O runs; published artifact readers need only the publication lock.
-            correlation_metrics = (
-                None if retrying else self.prepare_experiment(trainer, next_commit_number, component, result)
-            )
-            with self._host._publication_lock:
-                prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
-                # The recipe's activation decides whether the step's artifact serves. The training record keeps the
-                # result. The artifact has no ID yet, so the event names the commit.
-                activated = (
-                    not prepared.isolated
-                    and not isinstance(result.publication, NoArtifactPublication)
-                    and self.activates(
-                        ArtifactMade(
-                            f"{self._host.name}:commit:{next_commit_number}",
-                            MadeArtifact(component, result.changed_kinds),
-                        )
-                    )
+        trainer, component = component_trainer.trainer, component_trainer.component
+        next_commit_number = self._host._commit_number + 1
+        prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
+        # The recipe's activation decides whether the step's artifact serves. The training record keeps the
+        # result. The artifact has no ID yet, so the event names the commit.
+        activated = (
+            not prepared.isolated
+            and not isinstance(result.publication, NoArtifactPublication)
+            and self.activates(
+                ArtifactMade(
+                    f"{self._host.name}:commit:{next_commit_number}",
+                    MadeArtifact(component, result.changed_kinds),
                 )
-                recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
-                if recorded is not None:
-                    self.finish_recorded_retry(recorded, prepared, trainer)
-                    return result.state
+            )
+        )
+        recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
+        if recorded is not None:
+            self.finish_recorded_retry(recorded, prepared, trainer)
+            return
 
-                if self._host._store.durable:
-                    self.synchronize_checkpoint()
-                publication = result.publication
-                if isinstance(publication, NoArtifactPublication):
-                    record = self.append_training_record(
-                        commit_number=next_commit_number,
-                        snapshot=self._host._repository.require_current_artifact(),
-                        checkpoint=False,
-                        prepared=prepared,
-                        component=component,
-                    )
-                    self.finish_commit(
-                        prepared,
-                        record,
-                        trainer,
-                        expected=self._host._repository.require_current_artifact(),
-                        expected_checkpoint=self._host._repository.require_checkpoint_artifact(),
-                    )
-                else:
-                    self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
-                return result.state
+        if self._host._store.durable:
+            self.synchronize_checkpoint()
+        publication = result.publication
+        if isinstance(publication, NoArtifactPublication):
+            record = self.append_training_record(
+                commit_number=next_commit_number,
+                snapshot=self._host._repository.require_current_artifact(),
+                checkpoint=False,
+                prepared=prepared,
+                component=component,
+            )
+            self.finish_commit(
+                prepared,
+                record,
+                trainer,
+                expected=self._host._repository.require_current_artifact(),
+                expected_checkpoint=self._host._repository.require_checkpoint_artifact(),
+            )
+        else:
+            self.commit_saved_artifact(publication, prepared, trainer, component, activated=activated)
 
     def prepare_experiment(
         self, trainer: Trainer, commit_number: int, component: str | None, result: TrainingCommit
@@ -174,7 +153,7 @@ class CommitterCommits:
             run_step=observer.run_step,
             backend=backend_name,
             backend_config=backend_config,
-            component=self._artifact_ops.component_on_record(component),
+            component=self.artifacts.component_on_record(component),
         )
         return observer.prepare(context, repository=None if result.artifact is None else self._host._repository)
 
@@ -211,16 +190,16 @@ class CommitterCommits:
         durable = self._host._store.durable
         if publication.component is None:
             publication = SavedArtifactPublication(publication.artifact, component)
-        publication = self._artifact_ops.with_training_starts(publication, prepared.train_from)
-        local_artifact = self._artifact_ops.stage_publication(next_commit_number, publication, checkpoint)
+        publication = self.artifacts.with_training_starts(publication, prepared.train_from)
+        local_artifact = self.artifacts.stage_publication(next_commit_number, publication, checkpoint)
         try:
             # The durable snapshot must exist before inference can take the committed selection.
-            published_ref = self._artifact_ops.published_attempt(publication, checkpoint) if durable else None
+            published_ref = self.artifacts.published_attempt(publication, checkpoint) if durable else None
             if published_ref is None:
                 published_ref = repository.publish(
                     local_artifact,
                     expected_parent=checkpoint,
-                    metadata=self._artifact_ops.snapshot_metadata(
+                    metadata=self.artifacts.snapshot_metadata(
                         local_artifact,
                         prepared,
                         next_commit_number,
@@ -239,7 +218,7 @@ class CommitterCommits:
                 prepared=prepared,
                 activated=activated,
                 component=component,
-                components=self._artifact_ops.recorded_components(local_artifact, published_ref.revision),
+                components=self.artifacts.recorded_components(local_artifact, published_ref.revision),
             )
         except Exception:
             # A lost append acknowledgment can leave a committed local snapshot.
@@ -343,7 +322,7 @@ class CommitterCommits:
         record = records[-1]
         if (
             record.activated != activated
-            or not self._artifact_ops.own_record(record, self._artifact_ops.component_on_record(component))
+            or not self.artifacts.own_record(record, self.artifacts.component_on_record(component))
             or not record_matches_prepared(record, prepared)
         ):
             raise ScenarioStoreConflictError(f"commit {next_commit_number} conflicts with the pending training commit")
@@ -378,7 +357,7 @@ class CommitterCommits:
             operation=operation,
             component=component,
             components=components,
-            selection=selection or self._artifact_ops.recorded_selection(snapshot),
+            selection=selection or self.artifacts.recorded_selection(snapshot),
         )
         return self._host._store.append_commit(expected_commit_number=self._host._commit_number, commit=record)
 
@@ -409,9 +388,9 @@ class CommitterCommits:
             training_job_id=prepared.training_job_id,
             train_from=prepared.train_from if checkpoint else None,
             isolated=prepared.isolated,
-            component=self._artifact_ops.component_on_record(component),
+            component=self.artifacts.component_on_record(component),
             components=components,
-            selection=self._artifact_ops.recorded_selection(snapshot),
+            selection=self.artifacts.recorded_selection(snapshot),
         )
         return self._host._store.append_commit(expected_commit_number=self._host._commit_number, commit=record)
 

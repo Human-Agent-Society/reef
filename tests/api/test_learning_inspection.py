@@ -56,7 +56,7 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
         commit = CommitRecord(
             scenario="one",
             commit_number=1,
-            snapshot=scenario.current_snapshot(),
+            snapshot=scenario.repository.require_current_artifact(),
             checkpoint=False,
             algorithm_state={"private_state": "not part of the public history"},
             high_water_sequence=3,

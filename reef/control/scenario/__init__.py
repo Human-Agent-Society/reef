@@ -24,7 +24,7 @@ The modules follow these responsibilities:
   It returns a complete ``Scenario`` and closes owned resources on failure.
 - ``committer`` orders commits, activations, new training starts, retries, and artifact publication
   around store settlement. Trainer state is exposed only after settlement. It delegates artifact
-  helpers to ``artifact_ops`` (``CommitterArtifacts``) and commit execution to ``commit_ops``
+  resolution to ``artifacts`` (``CommitterArtifacts``) and training settlement to ``training``
   (``CommitterCommits``).
 - ``snapshots`` queries snapshots, artifact content, and committed training metadata.
   It shares the committer's publication lock. Writers take the operation lock

@@ -79,7 +79,7 @@ def run_round(
     directory = REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
     current = dispatcher.registry.get_or_create("s")
-    target = next(row["component"] for row in current.artifacts() if row["active"])
+    target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
     with dispatcher.registry.lock_for("s"):
         run = scenario_runs(dispatcher, "s").start(
             "0" * 64,

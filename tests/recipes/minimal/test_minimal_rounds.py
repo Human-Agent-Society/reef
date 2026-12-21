@@ -128,7 +128,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
             dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=float(number < 4)))
         # Round 0 reads all five reports: its cursor is the last one.
         cursor = dispatcher.registry.require("s").records.last_sequence("s")
-        target = next(row["component"] for row in current.artifacts() if row["active"])
+        target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
         with dispatcher.registry.lock_for("s"):
             run = scenario_runs(dispatcher, "s").start(
                 source_digest(data),

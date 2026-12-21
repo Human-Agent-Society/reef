@@ -352,7 +352,7 @@ def harness_manifest_for_artifact(scenario: Scenario, artifact: Artifact, *, sou
             "nothing until a step publishes a tree."
         )
     artifact_id = scenario.components.component_artifact(artifact, component).artifact_id
-    catalog = scenario.artifacts()
+    catalog = scenario.artifact_catalog.artifacts()
     row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
     manifest = {
         "artifact_id": artifact_id,

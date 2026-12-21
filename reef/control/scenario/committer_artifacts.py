@@ -20,7 +20,7 @@ from reef.artifact.components import ArtifactLayout
 from reef.artifact.repository import Repository
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.snapshots import ScenarioSnapshots
-from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
@@ -106,9 +106,6 @@ class CommitterArtifacts:
             if component_trainer.component == component:
                 return component_trainer
         raise ReefError(f"scenario {self._host.name!r} has no trainer for component {component!r}")
-
-    def trainer_for(self, component: str | None) -> Trainer:
-        return self.component_trainer(component).trainer
 
     def component_on_record(self, component: str | None) -> str | None:
         """The trainer a record or receipt names: ``component`` with several, none with one.

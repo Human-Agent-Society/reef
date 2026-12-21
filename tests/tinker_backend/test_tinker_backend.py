@@ -1045,7 +1045,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
     try:
         scenario = first.registry.get_or_create("math")
         wait_for_serving(first)
-        base = scenario.current_snapshot().revision
+        base = scenario.repository.require_current_artifact().revision
         handler = inference.inference_handler
         # As the inference service does: the request names the row's model, the sampler that serves now.
         response = asyncio.run(
@@ -1082,7 +1082,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
             time.sleep(0.01)
         state = loop_state(scenario)
         assert state.finished_jobs == 1 and state.jobs == (), first.training_status.build()
-        published = scenario.current_snapshot()
+        published = scenario.repository.require_current_artifact()
         assert published.revision != base
         wait_for_serving(first)
         assert inference.served_model_name("math") == "tinker://update-1/sampler"
@@ -1102,10 +1102,10 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
         base_artifact = scenario.snapshot_queries.artifact_for_version(base).artifact_id
         assert base_artifact == scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         assert scenario.repository.start_artifact.revision == base
-        scenario.activate(base_artifact)
-        scenario.train_from(base_artifact)
+        scenario.committer.activate(base_artifact)
+        scenario.committer.train_from(base_artifact)
         assert scenario.commit_number == step + 2
-        assert scenario.current_snapshot().revision == base
+        assert scenario.repository.require_current_artifact().revision == base
         wait_for_serving(second)
         # The root is a base root: serving samples the base model, and the next job starts a new LoRA of it.
         assert inference.served_model_name("math") == MODEL

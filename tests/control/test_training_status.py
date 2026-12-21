@@ -83,7 +83,7 @@ def scenario_double(
         trainers=(SimpleNamespace(component=None, trainer=trainer),),
         trainer_for=lambda component: trainer,
         runtime=runtime,
-        commit_status={"commit_number": 0, "last_training_commit": last_training_commit},
+        committer=SimpleNamespace(commit_status={"commit_number": 0, "last_training_commit": last_training_commit}),
         artifact_status=lambda: {"weights": {"active": "base", "training_start": "base"}},
         served_artifact_id=lambda: "base",
         close=lambda: None,

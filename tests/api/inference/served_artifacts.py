@@ -89,7 +89,7 @@ def two_artifacts(tmp_path, *, checkpoint_slots: bool = False):
         answering_each_artifact(runtime)
     train(value, 1)
     train(value, 2)
-    artifacts = value.registry.get_or_create("math").artifacts()
+    artifacts = value.registry.get_or_create("math").artifact_catalog.artifacts()
     # The two trained artifacts, newest first, then the scenario's root artifact.
     assert len(artifacts) == 3
     newest, older = artifacts[:2]

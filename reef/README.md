@@ -44,7 +44,7 @@ Manages the scenarios and runs their training in the background.
 - **`control/`**: loads scenarios, accepts records, queues training requests (`training_requests.py`) and reports the
   training status.
   - `api/`: Entry layer for Control, the combined service and Harness. `routes/` contains public endpoints and `pages/` renders harness pages.
-  - `scenario/`: keeps and recovers the state of one scenario.
+  - `scenario/`: keeps and recovers scenario state. The committer serializes changes and the artifact catalog serves reads.
   - `trainers/`: the trainers of a scenario: they turn its records into samples and samples into the data of each
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.

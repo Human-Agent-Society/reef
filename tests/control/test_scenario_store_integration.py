@@ -206,7 +206,7 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         assert scenario.store is factory.sessions[0]
         assert scenario.store.durable
         scenario.records.append(trace("first"))
-        scenario.commit(TrainingCommit(state={}))
+        scenario.committer.commit(TrainingCommit(state={}))
         assert scenario.commit_number == 1
         assert ("commit", "math") in factory.events
         assert [row["commit_number"] for row in dispatcher.records.read_commits("math")["commits"]] == [1]
@@ -316,7 +316,7 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
     try:
         current = dispatcher.registry.get_or_create("math")
         assert current is not None
-        current.commit(TrainingCommit(state={}))
+        current.committer.commit(TrainingCommit(state={}))
         with monkeypatch.context() as patch:
             patch.setattr(Trainer, "close", track_close)
             if failure_point == "binding":

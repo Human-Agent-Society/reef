@@ -960,14 +960,14 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
     assert submitted is not None
     pending = scenario.trainer.pending_job_data
     assert pending is not None
-    scenario.commit(submitted)
+    scenario.committer.commit(submitted)
     submitted_state = dict(scenario.trainer.state)
     result = checkpoint_commit(scenario)
 
     def fail(*args, **kwargs):
         raise RuntimeError(f"injected {failure_point} failure")
 
-    active = scenario.current_snapshot()
+    active = scenario.repository.require_current_artifact()
     with monkeypatch.context() as patch:
         if failure_point == "commit_history":
             assert isinstance(scenario.store, CommitHistoryScenarioStore)
@@ -976,21 +976,21 @@ def test_artifact_commit_failure_keeps_the_pending_job_data_retryable(tmp_path, 
         else:
             patch.setattr(scenario.repository, failure_point, fail)
         with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
-            scenario.commit(result)
+            scenario.committer.commit(result)
 
     # The active selection moves only after the runtime serves the new one and its record lands.
-    assert scenario.current_snapshot() == active
+    assert scenario.repository.require_current_artifact() == active
     assert scenario.commit_number == 1
     assert scenario.trainer.state == submitted_state
     assert [record.agent_record_id for record in scenario.records.replay("math")] == ["i1", "r1"]
 
     scenario.records.append(token_inference("i2"))
-    scenario.commit(result)
+    scenario.committer.commit(result)
 
     # The component ran the one job of the pending batch, once.
     assert [job.job_id for job in backend.submitted] == [submitted.training_job_id]
     assert scenario.trainer.state == result.state
-    assert scenario.current_snapshot() != active
+    assert scenario.repository.require_current_artifact() != active
     assert [record.agent_record_id for record in scenario.records.replay("math")] == ["i1", "r1", "i2"]
     assert len(scenario.store.history()) == 2
     dispatcher.close()
@@ -1028,7 +1028,7 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
 
     # The job's submission consumes the batch, so its commit releases the batch's records.
     with pytest.raises(RuntimeError, match="injected release_requests failure"):
-        scenario.commit(result)
+        scenario.committer.commit(result)
 
     assert scenario.commit_number == 0
     assert scenario.trainer.state == initial_state
@@ -1037,9 +1037,9 @@ def test_post_commit_failure_resumes_the_recorded_step_without_republication(tmp
     [record] = scenario.store.history()
     recorded_snapshot = record.snapshot.revision
     with pytest.raises(RuntimeError, match="does not match the pending commit"):
-        scenario.commit(replace(result, state={"steps": 999}))
+        scenario.committer.commit(replace(result, state={"steps": 999}))
 
-    scenario.commit(result)
+    scenario.committer.commit(result)
 
     assert scenario.commit_number == 1
     assert scenario.trainer.state == result.state
@@ -1090,7 +1090,7 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
     monkeypatch.setattr(scenario.store, "append_commit", fail_once)
 
     with pytest.raises(RuntimeError, match="injected append_commit failure"):
-        scenario.commit(result)
+        scenario.committer.commit(result)
 
     assert scenario.commit_number == 0
     assert scenario.trainer.state == started
@@ -1098,7 +1098,7 @@ def test_a_commit_failure_keeps_one_retryable_batch_and_one_record(tmp_path, mon
     assert scenario.store.durable
     assert len(scenario.store.history()) == 1
 
-    scenario.commit(result)
+    scenario.committer.commit(result)
 
     assert scenario.commit_number == 1
     assert scenario.trainer.state == result.state

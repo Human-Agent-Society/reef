@@ -186,7 +186,7 @@ class ServedModelsPublisher(IntervalWorker):
                 current.serving_artifact_id(),
                 current.artifact_selection(),
                 aliases,
-                dict(current.served_beside()),
+                dict(current.artifact_catalog.served_beside()),
                 current.served_serving_config(),
                 model=current.named_model,
             )

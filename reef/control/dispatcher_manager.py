@@ -64,12 +64,12 @@ class DispatcherManager(ManagedTraining):
                     )
                     for item, payload in unended_jobs(self.work.queue, loaded.name)
                 )
-                artifacts, starts = loaded.artifacts(), loaded.artifact_status()
+                artifacts, starts = loaded.artifact_catalog.artifacts(), loaded.artifact_status()
                 for component_trainer in loaded.trainers:
                     trainer, component = component_trainer.trainer, component_trainer.component
                     if not trainer.trains or trainer.job_samples is None:
                         continue
-                    listing = loaded.next_job_listing(component)
+                    listing = loaded.trainer_for(component).next_job_listing()
                     views.append(
                         ManagerView(
                             scenario=loaded.name,

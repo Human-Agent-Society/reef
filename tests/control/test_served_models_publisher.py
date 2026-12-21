@@ -58,11 +58,10 @@ class Registry:
             artifact_status=lambda: {"weights": {"active": runtime.artifact_id, "training_start": None}},
             served_component=lambda: "weights",
             serving_artifact_id=lambda: runtime.artifact_id,
-            current_snapshot=lambda: SimpleNamespace(revision=runtime.artifact_id),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}
             ),
-            served_beside=dict,
+            artifact_catalog=SimpleNamespace(served_beside=dict),
             served_serving_config=lambda: {"temperature": 0.6},
             # A scenario of weights, whose root names the training backend's model.
             components=SimpleNamespace(loaded_component="weights"),
@@ -147,7 +146,7 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
 def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current_request() -> None:
     runtime = Runtime()
     registry = Registry(runtime)
-    registry.scenario.served_beside = lambda: {
+    registry.scenario.artifact_catalog.served_beside = lambda: {
         "older-weights": ServedBesideArtifact(
             "weights", "older-weights", ArtifactSelection({"weights": "older-weights"})
         )

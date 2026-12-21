@@ -54,9 +54,11 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
         store_checkpoints(
             component,
             "math",
-            ScenarioRoot(Artifact(scenario.current_snapshot(), scenario.repository), RootSource("default")),
+            ScenarioRoot(
+                Artifact(scenario.repository.require_current_artifact(), scenario.repository), RootSource("default")
+            ),
         )
-        root = scenario.current_snapshot()
+        root = scenario.repository.require_current_artifact()
         assert runtime.activated == []
         for record in _records(1, scenario.serving_artifact_id(), "math"):
             scenario.records.append(record)
@@ -70,14 +72,14 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
             )
             result = scenario.next_commit()
             assert result is not None
-            scenario.commit(result)
-        assert scenario.current_snapshot() != root
-        scenario.activate(scenario.repository.materialize(root).artifact_id)
-        assert scenario.current_snapshot() == root
+            scenario.committer.commit(result)
+        assert scenario.repository.require_current_artifact() != root
+        scenario.committer.activate(scenario.repository.materialize(root).artifact_id)
+        assert scenario.repository.require_current_artifact() == root
         assert runtime.activated == []
 
     with closing(factory.load_or_create("math")) as recovered:
-        assert recovered.current_snapshot() == root
+        assert recovered.repository.require_current_artifact() == root
         assert runtime.activated == []
 
 
@@ -114,7 +116,7 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(defe
         make_samples(scenario)
         result = scenario.next_commit()
         assert result is not None
-        scenario.commit(result)
+        scenario.committer.commit(result)
         (job,) = scenario.training_component.submitted
         assert [sample.source_agent_record_ids for sample in job.read_data().samples] == [("math-i2", "math-r2")]
 
@@ -135,7 +137,7 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
 
         result = scenario.next_commit()
         assert result is not None
-        scenario.commit(result)
+        scenario.committer.commit(result)
         (job,) = scenario.training_component.submitted
         assert job.request_id == "t1"
         assert runtime.activated == []

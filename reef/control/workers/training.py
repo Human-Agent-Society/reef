@@ -416,7 +416,7 @@ class LocalTrainingWorkers:
                         return state is InstanceState.REPLACED
                 else:
                     try:
-                        current.commit(result, component=component)
+                        current.committer.commit(result, component=component)
                     except Exception:
                         # A record may already have crossed the fsync commit point.
                         # Reload before an activation or acceptance can observe the stale

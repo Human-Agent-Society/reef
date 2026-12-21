@@ -133,7 +133,7 @@ def test_a_harness_artifact_served_beside_the_active_one_answers_under_its_own_i
     try:
         scenario = control.create_scenario("math")[0]
         active = scenario.serving_artifact_id()
-        beside = scenario.import_artifact(
+        beside = scenario.committer.import_artifact(
             DirectorySource(tree, source_version="", link=False),
             COMPONENT,
             source={"uri": tree.as_uri(), "version": ""},
@@ -184,7 +184,7 @@ def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_e
     # The older artifact becomes active, and the artifact that was active stays loaded with weight 0.
     assert value.serving.set_served("math", {old_id: 100, new_id: 0}) == {"served": {old_id: 100, new_id: 0}}
     assert scenario.serving_artifact_id() == old_id
-    assert scenario.served_beside()[new_id].selection.components == {"weights": new_id}
+    assert scenario.artifact_catalog.served_beside()[new_id].selection.components == {"weights": new_id}
     rows = {row["artifact_id"]: row for row in value.list_artifacts("math")}
     assert (rows[new_id]["served"], rows[new_id]["active"]) == (True, False)
     assert (rows[old_id]["served"], rows[old_id]["active"]) == (False, True)
@@ -196,9 +196,9 @@ def test_a_mapping_serves_exactly_its_artifacts_and_the_commit_history_records_e
     # A mapping without the artifact stops it.
     assert value.serving.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
     assert [record.operation for record in scenario.store.history()[-3:]] == ["serve", "activate", "stop_serving"]
-    assert new_id not in scenario.served_beside()
+    assert new_id not in scenario.artifact_catalog.served_beside()
     with pytest.raises(ArtifactNotFoundError):
-        scenario.stop_serving(new_id)
+        scenario.committer.stop_serving(new_id)
     # The active artifact still answers at its artifact's URL; the stopped artifact has no row.
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
@@ -212,11 +212,11 @@ def test_a_mapping_of_one_artifact_makes_it_active_and_stops_the_artifacts_serve
     scenario = value.registry.get_or_create("math")
     new_id, old_id = newest["artifact_id"], older["artifact_id"]
     value.serving.set_served("math", {new_id: 100, old_id: 0})
-    assert set(scenario.served_beside()) == {old_id}
+    assert set(scenario.artifact_catalog.served_beside()) == {old_id}
     # The artifact that was served beside becomes the only served artifact.
     assert value.serving.set_served("math", {old_id: 100}) == {"served": {old_id: 100}}
     assert scenario.serving_artifact_id() == old_id
-    assert not scenario.served_beside()
+    assert not scenario.artifact_catalog.served_beside()
     assert value.settings.scenario_settings("math")["served"] == {"weights": {old_id: 100}}
     wait_for_serving(value)
     rows = value.coordination.served_models.read_scenario("math")
@@ -234,7 +234,7 @@ def test_the_largest_weight_is_active_and_the_first_in_sorted_order_among_equals
     assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 50, last: 50}}
     value.serving.set_served("math", {first: 40, last: 60})
     assert scenario.serving_artifact_id() == last
-    assert set(scenario.served_beside()) == {first}
+    assert set(scenario.artifact_catalog.served_beside()) == {first}
     assert value.settings.scenario_settings("math")["served"] == {"weights": {first: 40, last: 60}}
     value.close()
 
@@ -251,7 +251,7 @@ def test_a_mapping_that_names_an_unknown_artifact_changes_nothing(tmp_path) -> N
     with pytest.raises(ValueError, match="no component 'other'"):
         value.serving.set_served("math", {old_id: 100}, "other")
     assert len(scenario.store.history()) == steps
-    assert scenario.serving_artifact_id() == new_id and not scenario.served_beside()
+    assert scenario.serving_artifact_id() == new_id and not scenario.artifact_catalog.served_beside()
     assert value.coordination.served_models.read_traffic_weights("math") == {}
     assert value.settings.scenario_settings("math")["served"] == {"weights": {new_id: 100}}
     value.close()
@@ -278,7 +278,7 @@ def test_an_empty_mapping_makes_the_scenario_serve_nothing_until_a_mapping_names
             # The routes, the artifacts beside and the split go; the active selection stays.
             assert value.coordination.served_models.read_scenario("math") == {}
             assert value.coordination.served_models.read_traffic_weights("math") == {}
-            assert not scenario.served_beside()
+            assert not scenario.artifact_catalog.served_beside()
             assert scenario.serving_artifact_id() == new_id
             assert value.settings.scenario_settings("math")["served"] == {"weights": {}}
             assert (await client.post("/v1/chat/completions", json=CHAT, headers=headers)).status == 404
@@ -373,7 +373,9 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
         ).start()
     ) as restarted:
         scenario = restarted.registry.get_or_create("math")
-        assert scenario.served_beside()[older["artifact_id"]].selection.components == {"weights": older["artifact_id"]}
+        assert scenario.artifact_catalog.served_beside()[older["artifact_id"]].selection.components == {
+            "weights": older["artifact_id"]
+        }
         assert [row["artifact_id"] for row in restarted.list_artifacts("math") if row["served"]] == [
             older["artifact_id"]
         ]
@@ -383,7 +385,7 @@ def test_the_served_artifacts_survive_a_restart(tmp_path) -> None:
 def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_served_artifact(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
-    active, older = value.registry.get_or_create("math").artifacts()
+    active, older = value.registry.get_or_create("math").artifact_catalog.artifacts()
     scenario = value.registry.get_or_create("math")
     steps = len(scenario.store.history())
     for mapping in (
@@ -394,10 +396,10 @@ def test_a_runtime_that_answers_only_from_its_loaded_artifact_refuses_a_second_s
             value.serving.set_served("math", mapping)
     # The scenario itself refuses the artifact too, for a caller that does not pass a mapping.
     with pytest.raises(ReefError, match="answers only from the snapshot it has loaded"):
-        scenario.serve(older["artifact_id"], older["component"])
+        scenario.committer.serve(older["artifact_id"], older["component"])
     assert len(scenario.store.history()) == steps
     assert scenario.serving_artifact_id() == active["artifact_id"]
-    assert not scenario.served_beside()
+    assert not scenario.artifact_catalog.served_beside()
     value.close()
 
 
@@ -409,7 +411,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
         scenario = value.registry.get_or_create("math")
         new_id, old_id = newest["artifact_id"], older["artifact_id"]
         # The artifact that the scenario started with is the third one.
-        root_id = scenario.artifacts()[-1]["artifact_id"]
+        root_id = scenario.artifact_catalog.artifacts()[-1]["artifact_id"]
         served_models = value.coordination.served_models
         client = TestClient(TestServer(create_app(value)))
         await client.start_server()
@@ -426,7 +428,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
             return (
                 [record.operation for record in scenario.store.history()],
                 scenario.serving_artifact_id(),
-                sorted(scenario.served_beside()),
+                sorted(scenario.artifact_catalog.served_beside()),
                 served_models.read_scenario("math"),
                 served_models.read_traffic_weights("math"),
                 (request.id, request.state),
@@ -446,7 +448,7 @@ def test_a_runtime_with_two_checkpoint_slots_serves_two_artifacts_and_refuses_a_
                 assert await accepted.json() == {"scenario": "math", "served": mapping}
                 assert await served() == {"weights": mapping}
                 assert scenario.serving_artifact_id() == active_id
-                assert set(scenario.served_beside()) == {new_id, old_id} - {active_id}
+                assert set(scenario.artifact_catalog.served_beside()) == {new_id, old_id} - {active_id}
                 split = mapping if min(mapping.values()) > 0 else {}
                 assert served_models.read_traffic_weights("math") == split
             # Each of the two artifacts has its own route: the runtime loaded the older one under its own model name.
@@ -505,7 +507,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     value, newest, older = trained[0], trained[3], trained[4]
     scenario = value.registry.get_or_create("math")
     new_id, old_id = newest["artifact_id"], older["artifact_id"]
-    root_id = scenario.artifacts()[-1]["artifact_id"]
+    root_id = scenario.artifact_catalog.artifacts()[-1]["artifact_id"]
     value.serving.set_served("math", {new_id: 100, old_id: 0})
     # The mapping keeps the older artifact and replaces the newest one. The test covers only how control accepts the
     # final mapping, which names two artifacts, as many as the runtime keeps loaded. ``TwoSlotInference`` is a stub
@@ -515,7 +517,7 @@ def test_a_mapping_that_replaces_one_of_two_loaded_artifacts_counts_only_the_art
     assert value.serving.set_served("math", mapping) == {"served": mapping}
     assert [record.operation for record in scenario.store.history()[-3:]] == ["serve", "activate", "stop_serving"]
     assert scenario.serving_artifact_id() == old_id
-    assert set(scenario.served_beside()) == {root_id}
+    assert set(scenario.artifact_catalog.served_beside()) == {root_id}
     assert value.settings.scenario_settings("math")["served"] == {"weights": mapping}
     rows = {row["artifact_id"]: row for row in value.list_artifacts("math")}
     assert (rows[new_id]["served"], rows[new_id]["active"]) == (False, False)

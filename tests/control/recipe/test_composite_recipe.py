@@ -550,7 +550,7 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
         assert scenario is not None
         # Automatic training waits until the runtime serves the selected weights.
         wait_for_serving(dispatcher, "agent")
-        artifact = Artifact(scenario.current_snapshot(), scenario.repository)
+        artifact = Artifact(scenario.repository.require_current_artifact(), scenario.repository)
         local = artifact.component("weights").materialize().local_path
         assert json.loads((local / CONFIG_FILE).read_text()) == {"request_defaults": {"temperature": 0.2}}
 
@@ -580,7 +580,7 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
         make_samples(scenario)
         result = checked_commit(scenario, "harness")
         assert result is not None
-        scenario.commit(result, component="harness")
+        scenario.committer.commit(result, component="harness")
 
         rows = scenario.snapshot_queries.snapshot_rows(scenario.commit_number)
         assert rows[0]["component"] == "harness"
@@ -603,7 +603,7 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
 
         while scenario.trainer_for("harness").job_running:
             wait_until(job_reported, message="the training worker did not report the running job")
-            scenario.commit(polled[-1], component="harness")
+            scenario.committer.commit(polled[-1], component="harness")
         assert any(result.artifact is not None for result in polled)
         assert all(record.consumed_ids == frozenset() for record in scenario.store.history()[1:])
         status = dispatcher.training_status.build()["scenarios"]["agent"]
@@ -788,14 +788,16 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
         evolved = tmp_path / "evolved"
         evolved.mkdir()
         (evolved / "rules.md").write_text("evolved")
-        scenario.commit(TrainingCommit(state={}, artifact=Artifact.local(evolved)))
-        head = scenario.current_snapshot().revision
+        scenario.committer.commit(TrainingCommit(state={}, artifact=Artifact.local(evolved)))
+        head = scenario.repository.require_current_artifact().revision
         source = harness_manifest(dispatcher, "agent", form="source")
         assert source["files"] == {"rules.md": "evolved"}
         artifact_id = source["artifact_id"]
         assert artifact_id != head
         assert scenario.artifact_selection().components["harness"] == artifact_id
-        assert any(row["artifact_id"] == artifact_id and row["active"] for row in scenario.artifacts())
+        assert any(
+            row["artifact_id"] == artifact_id and row["active"] for row in scenario.artifact_catalog.artifacts()
+        )
         assert (
             harness_manifest(dispatcher, "agent", artifact_id=artifact_id, form="source")["files"] == source["files"]
         )
@@ -989,12 +991,16 @@ def test_inside_a_composite_the_deployments_check_admits_each_step_of_its_compon
     with closing(_serve(_composite(), tmp_path / "svc", live=live)) as dispatcher:
         scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
-        seed = scenario.current_snapshot()
+        seed = scenario.repository.require_current_artifact()
         with pytest.raises(ValueError, match="validator refused the artifact"):
-            scenario.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "unvetted")), component="harness")
-        assert scenario.current_snapshot() == seed
-        scenario.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "v", "vetted")), component="harness")
-        assert scenario.current_snapshot() != seed
+            scenario.committer.commit(
+                TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "unvetted")), component="harness"
+            )
+        assert scenario.repository.require_current_artifact() == seed
+        scenario.committer.commit(
+            TrainingCommit(state={}, artifact=_tree(tmp_path, "v", "vetted")), component="harness"
+        )
+        assert scenario.repository.require_current_artifact() != seed
 
 
 class _CountedChecks(_RefuseUnvetted):
@@ -1026,24 +1032,24 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
     with closing(_serve(composite, tmp_path / "svc", live=live)) as dispatcher:
         scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
-        scenario.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "a", "one")), component="harness")
-        first = scenario.current_snapshot()
-        scenario.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "b", "two")), component="harness")
+        scenario.committer.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "a", "one")), component="harness")
+        first = scenario.repository.require_current_artifact()
+        scenario.committer.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "b", "two")), component="harness")
         checks.count = 0
         dispatcher.serving.activate(
             "agent", scenario.repository.materialize(first).component("harness").artifact_id, "harness"
         )
-        served = scenario.repository.materialize(scenario.current_snapshot()).components
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact()).components
         assert served is not None
-        current = scenario.current_snapshot()
+        current = scenario.repository.require_current_artifact()
         assert served.artifact_ids(current.revision) == scenario.store.history()[0].components
         assert checks.count == 0
-        head = scenario.current_snapshot()
-        scenario.commit(
+        head = scenario.repository.require_current_artifact()
+        scenario.committer.commit(
             TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three"), changed_kinds=frozenset({"held"})),
             component="harness",
         )
-        assert scenario.current_snapshot() == head
+        assert scenario.repository.require_current_artifact() == head
         held = scenario.repository.materialize(scenario.store.history()[-1].snapshot).component("harness").artifact_id
         assert dispatcher.serving.activate("agent", held, "harness").artifact_id == held
         assert checks.count == 1

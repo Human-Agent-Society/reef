@@ -653,7 +653,7 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
         candidate_path.mkdir()
         (candidate_path / "model.txt").write_text("trained")
         committed = dispatcher.registry.get("chat")
-        committed.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
+        committed.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
         dispatcher.lifecycle.scenario_committed(committed)
         new_ref = dispatcher.registry.get_or_create("chat").repository.current_artifact
 
@@ -679,7 +679,7 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
     checkpoint.mkdir()
     (checkpoint / "model.txt").write_text(version)
     current = dispatcher.registry.get(scenario)
-    current.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
+    current.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
     dispatcher.lifecycle.scenario_committed(current)
 
 
@@ -1113,7 +1113,7 @@ def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_
         dispatcher.registry.get_or_create("math")
         dispatcher.registry.get_or_create("code")
         math_head = dispatcher.registry.get_or_create("math").repository.require_current_artifact()
-        dispatcher.registry.get("math").commit(TrainingCommit(state={"label": "no artifact"}))
+        dispatcher.registry.get("math").committer.commit(TrainingCommit(state={"label": "no artifact"}))
         # A no-artifact commit advances the step (the trainer consumed records and
         # state) but does not move the serving head: there is no candidate to publish.
         assert dispatcher.registry.get_or_create("math").commit_number == 1
@@ -1123,7 +1123,7 @@ def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_
             version = dispatcher.registry.get_or_create(scenario).commit_number + 1
             candidate = tmp_path / f"{scenario}-{version}"
             candidate.mkdir()
-            dispatcher.registry.get(scenario).commit(
+            dispatcher.registry.get(scenario).committer.commit(
                 TrainingCommit(state={"version": version}, artifact=Artifact.local(candidate))
             )
 
@@ -1151,7 +1151,7 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
         candidate.mkdir()
 
         with pytest.raises(ArtifactPublicationError, match="repository failed"):
-            dispatcher.registry.get("chat").commit(
+            dispatcher.registry.get("chat").committer.commit(
                 TrainingCommit(state={"label": "new"}, artifact=Artifact.local(candidate))
             )
 
@@ -1316,7 +1316,7 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
                 candidate.mkdir()
                 (candidate / "rules.md").write_text(f"v{version}")
                 current = dispatcher.registry.get("chat")
-                current.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+                current.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
                 dispatcher.lifecycle.scenario_committed(current)
             artifacts.append(dispatcher.registry.get_or_create("chat").serving_artifact_id())
         assert len(set(artifacts)) == 3

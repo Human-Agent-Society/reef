@@ -339,7 +339,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
         scenario = dispatcher.registry.get_or_create("math")
         wait_for_serving(dispatcher)
         base = inference.activated[:]
-        served = scenario.current_snapshot()
+        served = scenario.repository.require_current_artifact()
         _rollout(dispatcher, 1, 0.9)
 
         _wait_for_finished_jobs(dispatcher, 1)
@@ -355,7 +355,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
             "event": "checkpoint",
             "step": 0,
         }
-        assert scenario.current_snapshot() == served
+        assert scenario.repository.require_current_artifact() == served
         assert scenario.repository.checkpoint_artifact == record.snapshot
     finally:
         dispatcher.close()
