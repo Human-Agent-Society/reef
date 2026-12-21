@@ -575,27 +575,20 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             assert processor.end("s", "s", "run-1") == result
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "other", "run-1")
-            (written,) = store.stored_sets.read("s", "trajectory_set", names=[result["set"]])
-            assert written.attributes == {"title": "edited"}
+            (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
+            assert written.name == result["set"] and written.attributes == {"title": "edited"}
             with pytest.raises(ValueError, match="has no evaluation"):
                 processor.start("s", "s", "run-1", dict(request, evaluation_id="missing"))
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
-            # Legacy source keys also survive edits that remove all source metadata.
-            legacy, _ = store.stored_sets.create(
-                "s",
-                "trajectory_set",
-                source_key="recipe-run:s:run-2",
-                attributes={"title": "edited"},
-            )
-            # Without min_score, every scored rollout stays in the older run's set.
+            # Without min_score, a new run keeps every scored rollout, including the late call.
             await asyncio.to_thread(
                 processor.start, "s", "s", "run-2", {"evaluation_id": evaluation_id, "name": "all"}
             )
             everything = processor.end("s", "s", "run-2")
-            assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] == legacy.name
+            assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
             assert everything["trajectory_count"] == 3
             items = store.query("s", kind="trajectory", trajectory_set=everything["set"])
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add", "sort"]
@@ -611,14 +604,11 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "s", "run-3")
 
-            # An archive ends the generation. A reused run ID must validate and write a separate set.
+            # Archiving between publication and polling cannot undo the owner's completed output.
             store.delete_scenario("s", "s")
-            with pytest.raises(ReefError, match="ran in this process"):
-                processor.end("s", "s", "run-1")
+            assert processor.end("s", "s", "run-1") == result
             with pytest.raises(ValueError, match="has no evaluation"):
                 processor.start("s", "s", "run-1", dict(request, evaluation_id="missing"))
-            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
-            assert processor.end("s", "s", "run-1")["set"] != result["set"]
 
     asyncio.run(run())
 
