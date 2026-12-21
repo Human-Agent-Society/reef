@@ -39,7 +39,7 @@ from reef.control.operations.evaluation_progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
@@ -543,7 +543,8 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
 
     async def run() -> None:
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        processor = ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+        reads = EvaluationCallReads(dispatcher, evaluations.results)
+        processor = ScoredRolloutProcessor(dispatcher.data_store, reads)
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
@@ -554,21 +555,29 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
                 await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             assert (await finished(client, evaluation_id))["state"] == "finished"
 
-            # A subagent's conversation is a second trajectory of the same scored rollout.
+            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            result = processor.end("s", "s", "run-1")
+            assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 1}
+
+            restarted = ScoredRolloutProcessor(dispatcher.data_store, reads)
+            await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
+            assert restarted.end("s", "s", "run-1") == result
+
+            # A subagent's call arrives after this run finished. Only a new run should include it.
             summary = EvaluationCallSummary(0, 0, 1, 1, "/v1/chat/completions", 200, 5.0, 0.1, 3, 1, "stop", 0)
             question = {"messages": [{"role": "user", "content": "check the sum"}]}
             reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
             call = EvaluationCall(summary, question, reply)
             dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
-            for _ in range(2):
-                await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
-            result = processor.end("s", "s", "run-1")
-            assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
+            await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
+            assert processor.end("s", "s", "run-1") == result
+            with pytest.raises(ReefError, match="ran in this process"):
+                processor.end("s", "other", "run-1")
             store = dispatcher.data_store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
-            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 
             # Without min_score, every scored rollout stays; another run writes another set.
@@ -578,6 +587,8 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             everything = processor.end("s", "s", "run-2")
             assert (everything["read"], everything["kept"]) == (2, 2) and everything["set"] != result["set"]
             assert everything["trajectory_count"] == 3
+            items = store.query("s", kind="trajectory", trajectory_set=everything["set"])
+            assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add", "sort"]
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),

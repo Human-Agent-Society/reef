@@ -29,7 +29,7 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
@@ -593,7 +593,7 @@ def build_app(
         # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
         recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
         recipe_call_runner.use_processor(
-            ScoredRolloutProcessor(dispatcher, EvaluationReads(dispatcher, evaluations.results))
+            ScoredRolloutProcessor(dispatcher.data_store, EvaluationCallReads(dispatcher, evaluations.results))
         )
         # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
         # not auth with the empty string.

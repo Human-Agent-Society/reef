@@ -73,8 +73,7 @@ def test_the_recipe_evaluation_token_is_its_own_and_opens_the_evaluation_routes_
 
     def build_dispatcher(settings, **kwargs):
         seen["recipe_token"] = kwargs["evaluation_token"]
-        # The artifact evaluations read the dispatcher's work queue.
-        return SimpleNamespace(queue=memory_coordination().work_queue)
+        return SimpleNamespace(queue=memory_coordination().work_queue, data_store=None)
 
     def create_app(dispatcher, **kwargs):
         seen["tokens"] = kwargs["tokens"]

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
@@ -15,7 +14,7 @@ from reef.control.operations.evaluation_trajectories import (
     iter_attempt_trajectories,
     verifier_trajectory,
 )
-from reef.core.evaluation import Caller, EvaluationCall
+from reef.core.evaluation import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, agent_calls_kept, item_position, rollout_item_id, rollout_of
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
@@ -37,37 +36,72 @@ from reef.storage.scenario.record_items import (
 CALLS_SETTLE_SECONDS = 1800.0
 
 
-class EvaluationLookup(ABC):
-    """Lookup contract that ``EvaluationCallReads`` uses to read one stored evaluation.
+def verifier_files(
+    data: DataStore, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int
+) -> list[StoredItem]:
+    """Load only this rollout's verifier files, in attempt and file index order."""
 
-    Purpose: ``EvaluationReads`` implements this contract so ``EvaluationCallReads`` reads stored
-    evaluations without mixin inheritance or import cycles.
-    """
+    def _matching(items: Iterable[StoredItem]) -> list[StoredItem]:
+        matches: list[StoredItem] = []
+        for item in items:
+            if item.kind != "trajectory" or not item.item_id.startswith(f"{scenario}/"):
+                continue
+            try:
+                location = check_evaluation_trajectory(item.metadata.get("evaluation"), evaluation_id)
+            except ValueError:
+                continue
+            if (location["task_index"], location["repeat"]) == (task_index, repeat):
+                matches.append(item)
+        return sorted(
+            matches, key=lambda item: (item.metadata["evaluation"]["attempt"], item.metadata["evaluation"]["index"])
+        )
 
-    @abstractmethod
-    def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None: ...
+    metadata = evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False)
+    matched = _matching(metadata)
+    if not matched:
+        return []
+    # Metadata can change between the scan and the content read.
+    return _matching(data.read_many(owner, [item.item_id for item in matched]))
+
+
+def rollout_call_metadata(
+    place: tuple[DataStore, str] | None,
+    scenario: str,
+    evaluation_id: str,
+    task_index: int,
+    repeat: int,
+    caller: Caller,
+) -> list[tuple[StoredItem, EvaluationCallSummary]]:
+    """Pair the caller's items with their summaries in attempt and call order, without reading bodies."""
+    if place is None:
+        return []
+    items = evaluation_call_items(*place, scenario, evaluation_id, content=False, rollout=(task_index, repeat))
+    calls = []
+    for item in items:
+        summary = evaluation_call_summary(item)
+        if summary.caller == caller:
+            calls.append((item, summary))
+    calls.sort(key=lambda call: (call[1].attempt, call[1].index))
+    return calls
 
 
 class EvaluationCallReads:
-    """Reads the kept calls and trajectories of an evaluation's rollouts.
+    """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    Values: ``dispatcher`` supplies the data store and scenario owner. ``queue`` is
-    ``dispatcher.queue`` and holds rollout items. ``results`` lists the rollouts of an
-    evaluation. ``evaluations`` resolves stored evaluations through ``EvaluationLookup``.
-    Purpose: ``EvaluationReads`` constructs one instance in ``__init__`` and delegates call
-    and trajectory reads to it without mixin inheritance.
+    ``dispatcher`` resolves scenarios, owners and the data store. ``queue`` is its work queue.
+    ``results`` lists the rollouts in that queue. The scored rollout processor uses these
+    reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
     """
 
-    def __init__(
-        self,
-        dispatcher: Dispatcher,
-        results: EvaluationResults,
-        evaluations: EvaluationLookup,
-    ) -> None:
+    def __init__(self, dispatcher: Dispatcher, results: EvaluationResults) -> None:
         self.dispatcher = dispatcher
         self.queue = dispatcher.queue
         self.results = results
-        self.evaluations = evaluations
+
+    def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
+        """The evaluation ``evaluation_id`` of ``scenario``, or None."""
+        with self.dispatcher.locked_scenario(scenario, wait_for_newest_commit=False) as current:
+            return current.store.evaluations.read(evaluation_id)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
@@ -87,26 +121,8 @@ class EvaluationCallReads:
         if now - item.ended_at >= CALLS_SETTLE_SECONDS:
             return True
         task_index, repeat = item_position(item.id)[1:]
-        kept = Counter(
-            evaluation_call_summary(call).attempt
-            for call in self.rollout_items(scenario, evaluation_id, task_index, repeat, "agent")
-        )
-        return agent_calls_kept(item, kept)
-
-    def rollout_items(
-        self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller
-    ) -> list[StoredItem]:
-        """The items of the kept calls of ``caller`` of rollout ``(task_index, repeat)`` of one evaluation, without
-        their content, in attempt and then index order. It reads the calls of this rollout only."""
-        place = self.call_store(scenario)
-        kept = (
-            ()
-            if place is None
-            else evaluation_call_items(*place, scenario, evaluation_id, content=False, rollout=(task_index, repeat))
-        )
-        found = [item for item in kept if evaluation_call_summary(item).caller == caller]
-        summaries = {item.item_id: evaluation_call_summary(item) for item in found}
-        return sorted(found, key=lambda item: (summaries[item.item_id].attempt, summaries[item.item_id].index))
+        calls = rollout_call_metadata(self.call_store(scenario), scenario, evaluation_id, task_index, repeat, "agent")
+        return agent_calls_kept(item, Counter(summary.attempt for _, summary in calls))
 
     def rollout_calls(
         self,
@@ -122,13 +138,11 @@ class EvaluationCallReads:
         it is given, in attempt and then index order. The content of a call is read when the sequence gives it
         (``StoredCalls``)."""
         place = self.call_store(scenario)
-        items = self.rollout_items(scenario, evaluation_id, task_index, repeat, caller)
-        if attempt is not None:
-            items = [item for item in items if evaluation_call_summary(item).attempt == attempt]
-        if place is None or not items:
+        if place is None:
             return ()
-        data, owner = place
-        return StoredCalls(data, owner, tuple(items))
+        calls = rollout_call_metadata(place, scenario, evaluation_id, task_index, repeat, caller)
+        items = tuple(item for item, summary in calls if attempt is None or summary.attempt == attempt)
+        return StoredCalls(*place, items) if items else ()
 
     def calls_json(
         self, scenario: str, evaluation_id: str, task_index: int, repeat: int, caller: Caller = "agent"
@@ -136,10 +150,10 @@ class EvaluationCallReads:
         """The summaries of the kept calls of ``caller`` of rollout ``(task_index, repeat)`` of one evaluation as JSON,
         in attempt and then index order; None when ``scenario`` has no evaluation ``evaluation_id``. It reads no
         content."""
-        if self.evaluations.get(scenario, evaluation_id) is None:
+        if self.get(scenario, evaluation_id) is None:
             return None
-        items = self.rollout_items(scenario, evaluation_id, task_index, repeat, caller)
-        return [evaluation_call_summary(item).to_json() for item in items]
+        calls = rollout_call_metadata(self.call_store(scenario), scenario, evaluation_id, task_index, repeat, caller)
+        return [summary.to_json() for _, summary in calls]
 
     def call_json(
         self,
@@ -154,7 +168,7 @@ class EvaluationCallReads:
         """The kept call with the key ``(task_index, repeat, attempt, caller, index)`` of one evaluation as JSON, with
         its bodies; None when ``scenario`` has no such evaluation or call. It reads the call's item by its ID."""
         place = self.call_store(scenario)
-        if place is None or self.evaluations.get(scenario, evaluation_id) is None:
+        if place is None or self.get(scenario, evaluation_id) is None:
             return None
         data, owner = place
         record_id = evaluation_call_id(evaluation_id, task_index, repeat, attempt, index, caller)
@@ -171,7 +185,7 @@ class EvaluationCallReads:
         hold has none. The agent's trajectories are stitched from its calls (``attempt_trajectories``). In each
         attempt, the verifier's trajectories are the files that it wrote (``verifier_trajectory``), in name order, and
         then the trajectories stitched from its calls."""
-        if self.evaluations.get(scenario, evaluation_id) is None:
+        if self.get(scenario, evaluation_id) is None:
             return None
         item = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
         if item is None:
@@ -180,37 +194,7 @@ class EvaluationCallReads:
             return self.rollout_trajectories(scenario, evaluation_id, item, every_attempt=True)
         rollout = rollout_of(item)
         place = self.call_store(scenario)
-        written: list[StoredItem] = []
-        if place is not None:
-            data, owner = place
-            # Filter on validated metadata first so we only fetch full content for this rollout's trajectories.
-            matched: list[StoredItem] = []
-            for found in evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False):
-                try:
-                    location = check_evaluation_trajectory(found.metadata.get("evaluation"), evaluation_id)
-                except ValueError:
-                    continue
-                if (location["task_index"], location["repeat"]) == (task_index, repeat):
-                    matched.append(found)
-            matched.sort(
-                key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"])
-            )
-            if matched:
-                # Re-check metadata and sort on loaded items so a concurrent metadata update cannot slip through.
-                eligible: list[StoredItem] = []
-                for loaded in data.read_many(owner, [found.item_id for found in matched]):
-                    if loaded.kind != "trajectory" or not loaded.item_id.startswith(f"{scenario}/"):
-                        continue
-                    try:
-                        location = check_evaluation_trajectory(loaded.metadata.get("evaluation"), evaluation_id)
-                    except ValueError:
-                        continue
-                    if (location["task_index"], location["repeat"]) == (task_index, repeat):
-                        eligible.append(loaded)
-                written = sorted(
-                    eligible,
-                    key=lambda found: (found.metadata["evaluation"]["attempt"], found.metadata["evaluation"]["index"]),
-                )
+        written = [] if place is None else verifier_files(*place, scenario, evaluation_id, task_index, repeat)
         calls = self.rollout_calls(scenario, evaluation_id, task_index, repeat, "verifier")
         stitched = attempt_trajectories(scenario, evaluation_id, item, calls, "verifier")
         views = [verifier_trajectory(found, rollout) for found in written] + stitched
@@ -220,7 +204,7 @@ class EvaluationCallReads:
     def exported_rollouts(self, scenario: str, evaluation_id: str) -> tuple[WorkItem, ...] | None:
         """The rollout items of one evaluation, in task and repeat order, for an export of its trajectories; None when
         ``scenario`` has no evaluation ``evaluation_id``."""
-        if self.evaluations.get(scenario, evaluation_id) is None:
+        if self.get(scenario, evaluation_id) is None:
             return None
         return self.results.rollouts(evaluation_id, scenario)
 
@@ -263,5 +247,4 @@ class EvaluationCallReads:
 __all__ = [
     "CALLS_SETTLE_SECONDS",
     "EvaluationCallReads",
-    "EvaluationLookup",
 ]
