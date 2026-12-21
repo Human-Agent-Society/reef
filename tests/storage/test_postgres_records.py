@@ -218,11 +218,12 @@ def wait_for_blocked_session(connection: Connection, blocker: int) -> int:
         sleep(0.01)
 
 
-def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config):
+def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_config, tmp_path):
     url, schema = postgres_config
     with (
         closing(PostgresRecordDatabase(url, schema=schema)) as database,
         closing(PostgresRecordDatabase(url, schema=f"{schema}_data")) as independent,
+        closing(PostgresScenarioStorage(url, tmp_path, schema=schema)) as factory,
         ThreadPoolExecutor(3) as pool,
     ):
         storage_id = database.storage_id("math")
@@ -232,10 +233,14 @@ def test_open_waiting_for_archive_cannot_recreate_a_deleted_scenario(postgres_co
             blocker = connection.scalar(select(func.pg_backend_pid()))
             archive = pool.submit(database.archive, "math")
             archiver = wait_for_blocked_session(connection, blocker)
-            opening = pool.submit(database.storage_id, "math")
+            opening = pool.submit(factory.open, "math")
             wait_for_blocked_session(connection, archiver)
             other = pool.submit(independent.storage_id, "math")
             assert other.result(timeout=5) == independent.active_storage_id("math")
+            # A same-name wait in one factory must not block its other scenarios.
+            unrelated = pool.submit(factory.open, "science")
+            with closing(unrelated.result(timeout=5)):
+                assert database.active_storage_id("science") is not None
         assert archive.result(timeout=5) == storage_id
         with pytest.raises(ScenarioDeletedError):
             opening.result(timeout=5)

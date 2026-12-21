@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 
 from sqlalchemy import Column, Float, ForeignKey, Integer, MetaData, String, Table, Text, create_engine, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -324,7 +324,9 @@ class PostgresScenarioStorage(ScenarioStorage):
     default is a ``LocalTaskFileStore`` in ``directory/task-files``. ``data`` is the data store. The default is a
     ``PostgresDataStore`` in the schema ``<schema>_data`` of the same database, so that two record schemas do not
     share records; the storage closes a default data store with itself.
-    Deployment assembly gives its data store.
+    Deployment assembly gives its data store. Each name in busy_scenarios has one factory operation in progress.
+    The condition protects this set and the closing and closed flags. Close stops admission, waits for the set
+    to empty and releases the shared resources once. Operations on different names may run concurrently.
     """
 
     def __init__(
@@ -340,8 +342,10 @@ class PostgresScenarioStorage(ScenarioStorage):
         self._directory.mkdir(parents=True, exist_ok=True)
         self._database = PostgresRecordDatabase(database_url, schema=schema)
         self._schema = schema
-        self._lock = RLock()
-        self._closed = False
+        self.condition = Condition()
+        self.busy_scenarios: set[str] = set()
+        self.closing = False
+        self.closed = False
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
         try:
@@ -356,9 +360,24 @@ class PostgresScenarioStorage(ScenarioStorage):
     def durable(self) -> bool:
         return True
 
+    @contextmanager
+    def operation(self, scenario: str) -> Iterator[None]:
+        """Reserve this name without holding the factory lock during database or file operations."""
+        with self.condition:
+            while scenario in self.busy_scenarios and not self.closing:
+                self.condition.wait()
+            if self.closing:
+                raise RuntimeError("scenario storage is closed")
+            self.busy_scenarios.add(scenario)
+        try:
+            yield
+        finally:
+            with self.condition:
+                self.busy_scenarios.remove(scenario)
+                self.condition.notify_all()
+
     def open(self, scenario: str) -> CommitHistoryScenarioStore:
-        with self._lock:
-            self._ensure_open()
+        with self.operation(scenario):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
                 owner = database.read_settings().owner or scenario
@@ -377,23 +396,23 @@ class PostgresScenarioStorage(ScenarioStorage):
                 raise
 
     def read_settings(self, scenario: str) -> ScenarioSettings:
-        with self._lock:
-            self._ensure_open()
-            if self._database.active_storage_id(scenario) is None:
-                return ScenarioSettings()
-            with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
-                return database.read_settings()
+        with self.operation(scenario):
+            return self.settings_for_active_generation(scenario)
+
+    def settings_for_active_generation(self, scenario: str) -> ScenarioSettings:
+        """Read under the name reservation without creating a generation for an unknown scenario."""
+        if self._database.active_storage_id(scenario) is None:
+            return ScenarioSettings()
+        with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            return database.read_settings()
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
-        with self._lock:
-            self._ensure_open()
-            with closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
-                database.write_settings(settings)
+        with self.operation(scenario), closing(PostgresScenarioDatabase(self._database, name=scenario)) as database:
+            database.write_settings(settings)
 
     def archive(self, scenario: str) -> tuple[str, ...]:
-        with self._lock:
-            self._ensure_open()
-            self.data.delete_scenario(self.read_settings(scenario).owner or scenario, scenario)
+        with self.operation(scenario):
+            self.data.delete_scenario(self.settings_for_active_generation(scenario).owner or scenario, scenario)
             storage_id = self._database.archive(scenario)
             archived_files = self.task_files.archive(scenario)
             if storage_id is None:
@@ -401,9 +420,13 @@ class PostgresScenarioStorage(ScenarioStorage):
             return (f"postgres://{self._schema}/record-store/{storage_id}", *archived_files)
 
     def close(self) -> None:
-        with self._lock:
-            if not self._closed:
-                self._closed = True
+        with self.condition:
+            self.closing = True
+            self.condition.notify_all()
+            while self.busy_scenarios:
+                self.condition.wait()
+            if not self.closed:
+                self.closed = True
                 try:
                     self._database.close()
                     if self._owns_data:
@@ -411,7 +434,3 @@ class PostgresScenarioStorage(ScenarioStorage):
                         self.data.close()
                 finally:
                     self.task_files.close()
-
-    def _ensure_open(self) -> None:
-        if self._closed:
-            raise RuntimeError("scenario storage is closed")
