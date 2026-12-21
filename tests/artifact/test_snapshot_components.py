@@ -523,7 +523,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             with closing(checkpoint_factory.load_or_create("agent")) as recovered:
                 assert recovered.current_snapshot() == active
                 assert {name: state["active"] for name, state in recovered.artifact_status().items()} == after_first
-                view = recovered.repository.resolve(active)
+                view = recovered.repository.materialize(active)
                 assert view.component(WEIGHTS).artifact_id == after_first[WEIGHTS]
                 assert view.component(HARNESS).artifact_id == after_first[HARNESS]
                 with pytest.raises(ValueError, match="earlier operation history is unavailable"):
@@ -560,11 +560,11 @@ def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monke
 
     def second_reader() -> Artifact:
         second_started.set()
-        return recovered.resolve(reference)
+        return recovered.materialize(reference)
 
     monkeypatch.setattr("reef.artifact.repository.compose_snapshot", compose_once)
     with ThreadPoolExecutor(max_workers=2) as readers:
-        first = readers.submit(recovered.resolve, reference)
+        first = readers.submit(recovered.materialize, reference)
         try:
             assert entered.wait(timeout=5)
             second = readers.submit(second_reader)
@@ -607,7 +607,7 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
                     component=HARNESS,
                 )
             selected = scenario.restore(1)
-            view = scenario.repository.resolve(scenario.current_snapshot())
+            view = scenario.repository.materialize(scenario.current_snapshot())
             assert view.component(HARNESS).local_path.joinpath("AGENTS.md").read_text() == "harness 1"
             assert selected[WEIGHTS] == scenario.artifact_status()[WEIGHTS]["active"]
 
@@ -634,7 +634,7 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
                 component=HARNESS,
             )
             checkpoint = scenario.repository.require_checkpoint_artifact()
-            selected_id = scenario.repository.resolve(checkpoint).component(HARNESS).artifact_id
+            selected_id = scenario.repository.materialize(checkpoint).component(HARNESS).artifact_id
             previous = scenario.current_snapshot()
 
             def interrupted(*args: Any, **kwargs: Any) -> None:
@@ -650,7 +650,7 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
             assert recovered.artifact_status()[HARNESS]["active"] == selected_id
             assert recovered.repository.require_checkpoint_artifact() == checkpoint
             assert (
-                recovered.repository.resolve(recovered.current_snapshot()).component(HARNESS).artifact_id
+                recovered.repository.materialize(recovered.current_snapshot()).component(HARNESS).artifact_id
                 == selected_id
             )
 
@@ -712,7 +712,7 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
             ),
             component=HARNESS,
         )
-        first_harness_id = scenario.repository.resolve(scenario.current_snapshot()).component(HARNESS).artifact_id
+        first_harness_id = scenario.repository.materialize(scenario.current_snapshot()).component(HARNESS).artifact_id
         weights = Artifact.local(
             tree(tmp_path / "w1", {"adapter_config.json": '{"r": 8}'}), metadata={"runtime_load_id": "inc:1"}
         )

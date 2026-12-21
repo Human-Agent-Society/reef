@@ -1061,8 +1061,8 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     wait_for_serving(dispatcher, "s")
     scenario = dispatcher.get_or_create_scenario("s")
     assert runtime.served == "w2"
-    assert scenario.served_artifact_id() == scenario.repository.resolve(scenario.current_snapshot()).artifact_id
-    assert (scenario.repository.resolve(scenario.current_snapshot()).local_path / "model.txt").read_text() == "w2"
+    assert scenario.served_artifact_id() == scenario.repository.materialize(scenario.current_snapshot()).artifact_id
+    assert (scenario.repository.materialize(scenario.current_snapshot()).local_path / "model.txt").read_text() == "w2"
     assert scenario.trainer.pipeline.training_mode == "manual"
     assert scenario.pending_requests() == 0
 

@@ -115,11 +115,10 @@ class Scenario:
         )
         #: Read-only queries of committed snapshots and their content. They take only the publication lock.
         self.snapshot_queries = self._committer.snapshot_queries
-        #: Artifact catalog, harness history, and snapshot selection queries.
+        #: Artifact catalog, harness history, and served artifacts.
         self.artifact_catalog = ScenarioArtifactCatalog(
             store=store,
             components=self._components,
-            repository=repository,
             committer=self._committer,
             snapshot_queries=self.snapshot_queries,
         )
@@ -219,11 +218,10 @@ class Scenario:
 
     @property
     def repository(self) -> Repository:
-        """The snapshot chain's scenario-scoped artifact repository.
+        """The repository of this scenario.
 
-        The public read path to the root snapshot (``start_artifact``), the active selection (``current``) and the
-        chain tip (``checkpoint``); mutation goes through Scenario methods so it stays serialized with activation
-        and commit.
+        Read the root, active selection and checkpoint here. Use scenario methods for changes so they
+        run in order with activation and commit.
         """
         return self._repository
 
@@ -522,11 +520,14 @@ class Scenario:
 
     def current_snapshot(self) -> SnapshotRef:
         """The private storage or local-view locator of the current component selection."""
-        return self.artifact_catalog.current_snapshot()
+        return self.repository.require_current_artifact()
 
     def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""
-        return self.artifact_catalog.artifact_selection(ref)
+        with self.snapshot_queries.publication_lock:
+            return self.repository.selection(
+                self.current_snapshot() if ref is None else ref, self._committer.artifact_ops.component_names()
+            )
 
     def resume_training_starts(self) -> None:
         """Give each trainer the training start of a ``train_from`` record that its own training commits do not hold yet."""

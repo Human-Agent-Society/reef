@@ -40,7 +40,7 @@ from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.protocol.base import JsonValue, ReefError
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.storage.data.training_job import TrainingJob
 
 
@@ -328,7 +328,7 @@ class TrainingBackendFacts(ABC):
         return ComponentSpec()
 
     @abstractmethod
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
         declares none.
 
@@ -337,7 +337,7 @@ class TrainingBackendFacts(ABC):
         still checks each job.
         """
 
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+    def job_defaults(self, kind: SampleKind) -> Mapping[str, Any]:
         """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
 
         Each key is a parameter of this backend. Its value is the one that a job of ``kind`` trains with when

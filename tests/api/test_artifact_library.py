@@ -235,7 +235,7 @@ def test_a_new_scenario_starts_from_an_artifact_item_of_its_owner(tmp_path: Path
                 assert scenario is not None
                 assert (
                     directory_checksum(
-                        scenario.repository.resolve(scenario.repository.require_current_artifact()).local_path
+                        scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path
                     )
                     == expected_checksum
                 )

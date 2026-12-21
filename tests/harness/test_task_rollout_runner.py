@@ -506,7 +506,7 @@ def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_runners_agent(
     """The build and the rollouts of a task get one lifetime, from the limits of the agent config that Harbor gets.
 
     Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or 0,
-    and sets it up for its ``override_setup_timeout_sec`` (harbor 0.25.0, ``Trial._compute_agent_timeout_sec`` and
+    and sets it up for its ``override_setup_timeout_sec`` (Harbor 0.30.0, ``Trial._compute_agent_timeout_sec`` and
     ``Trial._compute_agent_setup_timeout_sec``). Harbor's ``AgentConfig`` reads a numeric string as a number, so the
     lifetime counts it, and the trial still gets the caller's own value. When neither the task nor the agent config
     gives the agent a time limit (None), each provider has its own default, and a setup time limit does not count.

@@ -1,4 +1,4 @@
-"""Artifact catalog, harness history, and snapshot selection queries for ``Scenario``."""
+"""Artifact catalog, harness history, and served artifacts for ``Scenario``."""
 
 from __future__ import annotations
 
@@ -6,11 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
-from reef.artifact.repository import Repository
 from reef.control.scenario.committer import ScenarioCommitter
 from reef.control.scenario.snapshots import ScenarioSnapshots
-from reef.core.artifact_selection import ArtifactSelection
-from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import active_record
 from reef.storage.scenario.store import ScenarioStore
@@ -20,14 +17,12 @@ SNAPSHOT_ROW_KEYS = frozenset({"snapshot", "artifact_snapshot", "parent_snapshot
 
 
 class ScenarioArtifactCatalog:
-    """Artifact catalog, harness history, and snapshot selection queries for a scenario.
+    """Artifact catalog, harness history, and served artifacts for a scenario.
 
     Values: ``store`` is the scenario's commit history store, ``components`` is its component layout,
-    ``repository`` is its artifact repository and holds the current snapshot ref,
     ``committer`` provides commit numbers and component names, and ``snapshot_queries`` reads published snapshots.
 
-    Purpose: ``Scenario`` owns one as ``artifact_catalog`` to answer catalog, history, and selection queries
-    without mixin inheritance.
+    Purpose: ``Scenario`` uses this catalog to list artifacts and read their commit history.
     """
 
     def __init__(
@@ -35,13 +30,11 @@ class ScenarioArtifactCatalog:
         *,
         store: ScenarioStore,
         components: ScenarioComponents,
-        repository: Repository,
         committer: ScenarioCommitter,
         snapshot_queries: ScenarioSnapshots,
     ) -> None:
         self.store = store
         self.components = components
-        self.repository = repository
         self.committer = committer
         self.snapshot_queries = snapshot_queries
 
@@ -174,17 +167,6 @@ class ScenarioArtifactCatalog:
                     }
                 )
             return kept
-
-    def current_snapshot(self) -> SnapshotRef:
-        """The private storage or local-view locator of the current component selection."""
-        return self.repository.require_current_artifact()
-
-    def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
-        """Return the complete component-to-artifact-ID mapping for independent serving workers."""
-        with self.snapshot_queries.publication_lock:
-            return self.repository.selection(
-                self.current_snapshot() if ref is None else ref, self.committer.artifact_ops.component_names()
-            )
 
     def served_beside(self) -> Mapping[str, ServedBesideArtifact]:
         """The artifacts that the scenario serves beside its active selection, by ``artifact_id``; see

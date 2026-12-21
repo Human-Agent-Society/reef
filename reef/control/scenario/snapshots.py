@@ -401,7 +401,7 @@ class ScenarioSnapshots:
             raise ArtifactNotFoundError(f"scenario {self._name!r} has no snapshot {revision!r}")
         ref, _ = found
         try:
-            return self._repository.resolve(ref)
+            return self._repository.materialize(ref)
         except ArtifactError as exc:
             raise ArtifactNotFoundError(
                 f"scenario {self._name!r} cannot restore snapshot {revision!r}: {exc}"

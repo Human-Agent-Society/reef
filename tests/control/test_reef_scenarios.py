@@ -484,12 +484,14 @@ def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
         roots = [scenario.repository.start_artifact for scenario in (first, second)]
         assert roots[0].revision != roots[1].revision
         # Equal default bytes still have independently allocated artifact IDs.
-        assert first.repository.resolve(roots[0]).artifact_id != second.repository.resolve(roots[1]).artifact_id
+        assert (
+            first.repository.materialize(roots[0]).artifact_id != second.repository.materialize(roots[1]).artifact_id
+        )
         assert all(root.parent_revision is None for root in roots)
         (creation,) = first.artifacts()
         assert (
             creation["operation"] == "creation"
-            and creation["artifact_id"] == first.repository.resolve(roots[0]).artifact_id
+            and creation["artifact_id"] == first.repository.materialize(roots[0]).artifact_id
         )
         assert creation["source"] == {"kind": "default", "inputs": {"model": "base-model"}}
     finally:
@@ -511,7 +513,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
         # The runtime serves the old scenario's own root.
         wait_for_serving(second, "old")
         assert second.live.runtime.served == "old-model"
-        assert old.served_artifact_id() == old.repository.resolve(old_root).artifact_id
+        assert old.served_artifact_id() == old.repository.materialize(old_root).artifact_id
         # The trainer's start names the scenario's own root, with the inputs that the root was made from.
         old_start = SnapshotStart.from_text(JobLoopState.from_dict(old.trainer.state).start)
         assert old_start == SnapshotStart(old_root.revision, RootSource("default", inputs={"model": "old-model"}))

@@ -1,0 +1,325 @@
+"""The actions of a recipe round (RFC #2370 §5): ``src`` reads the scenario's records, registers some of them as a
+trajectory set, trains on it and proposes the artifact; each action keeps its first result under its key."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.records import inference, report
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+
+from reef.artifact.backend import DefaultStart
+from reef.control.api.app import create_app
+from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
+from reef.control.recipe import Recipe
+from reef.control.recipe.round_store import fingerprint_of
+from reef.control.recipe.round_training import round_request_id
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.trajectory.atif import make_trajectory
+from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
+from reef.storage.data.items import NewItem
+from reef.storage.data.training_job import TrainingJob
+
+TOKEN = "service-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+ROUND = "/reef/scenarios/s/rounds/v1"
+REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
+
+
+class SavingComponent(UploadComponent):
+    """An upload component whose jobs save one checkpoint, so that each finished job publishes an artifact."""
+
+    def train(self, job: TrainingJob):
+        super().train(job)
+        return StubTrainingComponent.train(self, job)
+
+
+def bearer(run_id: str, phase: str) -> dict[str, str]:
+    credential = RoundCredential("s", run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+    return {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
+
+
+def nothing_written(dispatcher, run_id: str, key: str) -> bool:
+    """Whether the actions of ``key`` wrote no trajectory set and filed no training request."""
+    sets = dispatcher.data_store.stored_sets.read("s", "trajectory_set", source_key=f"recipe-round:s:{run_id}:{key}")
+    return sets == () and dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, key)) is None
+
+
+def call(record_id: str, question: str):
+    return inference(record_id, scenario="s", messages=[{"role": "user", "content": question}], response=REPLY)
+
+
+@pytest.mark.integration
+def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_path: Path) -> None:
+    batches: list[RecordedJob] = []
+    component = SavingComponent(batches, DefaultStart())
+    component.checkpoint_root = tmp_path / "checkpoints"
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for record in (call("i1", "2+2"), report("r1", "i1", scenario="s", score=1.0), call("i2", "3+1")):
+                dispatcher.records.accept_record(record)
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+            target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
+                )
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
+
+            page = await (await client.get(f"{ROUND}/records", headers=src)).json()
+            assert [row["agent_record_id"] for row in page["records"]] == ["i1", "r1", "i2"]
+            assert next(row for row in page["records"] if row["agent_record_id"] == "r1")["score"] == 1.0
+            detail = await client.get(f"{ROUND}/records/i1", headers=src)
+            assert (await detail.json())["payload"]["response"] == REPLY
+
+            # A report gives the trajectory of the call that it references; an inference record its own.
+            body = {"key": "set-0", "records": ["r1", "i2"]}
+            made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert made.status == 200, await made.text()
+            registered = await made.json()
+            assert (registered["records"], registered["trajectory_count"]) == (2, 2)
+            assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == registered
+            other = await client.post(f"{ROUND}/sets", headers=src, json={**body, "records": ["i1"]})
+            assert other.status == 409 and "another register_set request" in await other.text()
+
+            train = {"key": "train-0", "sets": [{"name": registered["set"]}], "objective": "sft"}
+            filed = await client.post(f"{ROUND}/train", headers=src, json=train)
+            assert filed.status == 200, await filed.text()
+            request_id = (await filed.json())["request_id"]
+            assert await (await client.post(f"{ROUND}/train", headers=src, json=train)).json() == {
+                "request_id": request_id
+            }
+            other_train = await client.post(f"{ROUND}/train", headers=src, json={**train, "text": "another"})
+            assert other_train.status == 409 and "another train request" in await other_train.text()
+
+            async with asyncio.timeout(20):
+                while (progress := await (await client.get(f"{ROUND}/train/train-0", headers=src)).json())[
+                    "state"
+                ] != "finished":
+                    assert progress["state"] in ("queued", "running"), progress
+                    await asyncio.sleep(0.05)
+            assert progress["request_id"] == request_id and progress["artifact_id"] is not None
+            assert len(batches) == 1 and len(batches[0].samples) == 2 and batches[0].request_id == request_id
+            assert component.submitted[0].parameters["objective"] == "sft"
+            proposed = await client.post(
+                f"{ROUND}/propose", headers=src, json={"artifact_id": progress["artifact_id"]}
+            )
+            assert (await proposed.json())["candidates"] == [progress["artifact_id"]]
+
+            # The tests read the records and the training, and neither register nor train.
+            assert (await client.get(f"{ROUND}/train/train-0", headers=tests)).status == 200
+            for path, sent in (("sets", {"key": "set-1", "records": ["i1"]}), ("train", {**train, "key": "t-1"})):
+                refused = await client.post(f"{ROUND}/{path}", headers=tests, json=sent)
+                assert refused.status == 403 and "only src may" in await refused.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, "weights", {}, actions=("register_set", "train"), objectives=("sft", "opd")
+                )
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            for path, body in (
+                ("sets", {"key": "k", "records": []}),
+                ("sets", {"key": "k", "records": ["no-such-record"]}),
+                ("sets", {"key": "k", "records": ["a"], "extra": 1}),
+                ("train", {"key": "k", "sets": [{"name": "no-such-set"}]}),
+                ("train", {"key": "k", "objective": "sft", "parameters": {"objective": "opd"}}),
+                ("resume", {"new_records": 0}),
+                ("resume", {"new_records": 1, "at": 5}),
+                ("resume", {"done": "no-such-train"}),
+                ("finish", {"reason": ""}),
+            ):
+                refused = await client.post(f"{ROUND}/{path}", headers=src, json=body)
+                assert refused.status == 400, (path, body, await refused.text())
+            # No refused action wrote anything.
+            assert nothing_written(dispatcher, started.run_id, "k")
+            unknown = await client.get(f"{ROUND}/train/k", headers=src)
+            assert unknown.status == 400
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2"))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            unlisted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1"]})
+            assert unlisted.status == 403 and "permissions.actions" in await unlisted.text()
+            objective = await client.post(f"{ROUND}/train", headers=src, json={"key": "k", "objective": "sft"})
+            assert objective.status == 403 and "permissions.objectives" in await objective.text()
+            assert nothing_written(dispatcher, started.run_id, "k")
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_repeated_set_registration_survives_the_loss_of_its_records(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for record_id in ("i1", "i2", "i3"):
+                dispatcher.records.accept_record(call(record_id, record_id))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            records = dispatcher.registry.require("s").records
+            kept = records.read_for_audit
+
+            # A first call made the set and wrote the item of i1, then stopped.
+            body = {"key": "k", "records": ["i1", "i2"], "title": "k"}
+            source = {"kind": "recipe_round", "scenario": "s", "run_id": started.run_id, "key": "k"}
+            made, _ = dispatcher.data_store.stored_sets.create(
+                "s",
+                "trajectory_set",
+                source_key=f"recipe-round:s:{started.run_id}:k",
+                attributes={"title": "k", "source": {**source, "request": fingerprint_of(body)}},
+            )
+            metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "trajectory_sets": [made.name]}
+            # Its content is that of another record, so a rewrite would show.
+            before = make_trajectory(records.read_many("s", ["i3"]).values()).trajectory
+            first = NewItem(f"recipe-round/{made.name}/i1.0", before, metadata)
+            dispatcher.data_store.create("s", [first])
+            # Another request may not use the key, and writes nothing.
+            other = await client.post(f"{ROUND}/sets", headers=src, json={**body, "records": ["i3"]})
+            assert other.status == 409
+            # Retention removed i1 since: the same request writes the item of i2 alone and keeps the one of i1.
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i1" else kept(s, r))
+            same = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            assert same.status == 200, await same.text()
+            result = await same.json()
+            assert result == {"set": made.name, "records": 2, "trajectory_count": 2}
+            assert dispatcher.data_store.read_many("s", [first.item_id])[0].content == first.content
+            # Every record is gone now: a repeat answers the result that the set keeps.
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+            again = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1", "i2"]})
+            assert again.status == 200 and await again.json() == result
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_gone(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
+                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+                rounds.open(0, 1, None, None)
+                # The key filed a request whose queue item the work retention deleted since.
+                train = {"key": "t", "sets": [{"name": "picked"}]}
+                request = {
+                    "session": "",
+                    "artifact_id": "",
+                    "sets": [{"name": "picked"}],
+                    "parameters": {},
+                    "text": f"recipe run {started.run_id}: t",
+                }
+                rounds.write_filed_request("t", fingerprint_of({"key": "t", **request}))
+            src = bearer(started.run_id, "src")
+            other = await client.post(f"{ROUND}/train", headers=src, json={**train, "text": "another"})
+            assert other.status == 409
+            same = await client.post(f"{ROUND}/train", headers=src, json=train)
+            assert same.status == 200
+            assert (await same.json())["request_id"] == round_request_id(started.run_id, "t")
+            # Nothing is filed again.
+            assert dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(started.run_id, "t")) is None
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path: Path, monkeypatch) -> None:
+    batches: list[RecordedJob] = []
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    dispatcher = dispatcher_for(
+        tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
+    )
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            dispatcher.records.accept_record(call("i1", "2+2"))
+            artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
+            target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start(
+                    "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
+                )
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+
+            made = await (
+                await client.post(f"{ROUND}/sets", headers=src, json={"key": "s0", "records": ["i1"]})
+            ).json()
+
+            def no_wake(current) -> None:
+                raise RuntimeError("cannot start a thread")
+
+            monkeypatch.setattr(dispatcher.local_workers, "wake", no_wake)
+            train = {"key": "t0", "sets": [{"name": made["set"]}], "objective": "sft"}
+            filed = await client.post(f"{ROUND}/train", headers=src, json=train)
+            assert filed.status == 200, await filed.text()
+            # The request is queued, and a repeat of the call finds it.
+            progress = await (await client.get(f"{ROUND}/train/t0", headers=src)).json()
+            assert progress["state"] == "queued" and progress["request_id"] == (await filed.json())["request_id"]
+            assert (await client.post(f"{ROUND}/train", headers=src, json=train)).status == 200
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()

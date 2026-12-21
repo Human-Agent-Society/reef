@@ -85,7 +85,7 @@ config:
     defaults: {}
     checks:
       # Terminus 2 constructor arguments a tree may set, verified against
-      # harbor 0.25.0, which Reef's lock pins; a bump should check the
+      # Harbor 0.30.0, which Reef's lock pins; a bump should check the
       # signature again. The last three are the ones Reef's model
       # binding writes, which the render refuses from a tree without it.
       #

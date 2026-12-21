@@ -1097,7 +1097,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         assert loop_state(scenario) == state
         # The creation is the scenario's root snapshot: its artifact_id is the root's revision.
         base_artifact = scenario.snapshot_queries.artifact_for_version(base).artifact_id
-        assert base_artifact == scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        assert base_artifact == scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         assert scenario.repository.start_artifact.revision == base
         scenario.activate(base_artifact)
         scenario.train_from(base_artifact)
@@ -1109,7 +1109,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(t
         # The training start names the root snapshot; the training service imports it when a job starts from it.
         named = SnapshotStart.from_text(loop_state(scenario).start)
         assert named == SnapshotStart(base)
-        root_files = scenario.repository.resolve(scenario.repository.start_artifact)
+        root_files = scenario.repository.materialize(scenario.repository.start_artifact)
         assert component.snapshot_start(root_files) == component.base_start
         assert component.start_at(Path(component.base_start)) == FRESH
         assert component.clients.client(MODEL).initializations == 0
