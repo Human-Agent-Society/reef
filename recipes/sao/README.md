@@ -2,7 +2,8 @@
 
 Single-Rollout Asynchronous Optimization ([arXiv:2607.07508](https://arxiv.org/abs/2607.07508)) trains the served
 model on one scored rollout per prompt. A scored rollout joins the next optimizer step at once: it does not wait for
-other rollouts. A critic (value model) gives the baseline that a group of rollouts gives in GRPO.
+other rollouts. A critic (value model) gives the baseline that a group of rollouts gives in GRPO. The SAO recipe is
+a recipe directory, `recipe/`: each round trains Slime's built-in `sao` algorithm on the next scored rollouts.
 
 - **You will:** train Qwen2.5-1.5B-Instruct on three IMOAnswerBench problems, one optimizer step per scored rollout.
 - **You need:**
@@ -25,6 +26,28 @@ prints its reward and `trained: N/M rollouts committed`. The service log is `wor
 
 - [SAO on IMOAnswerBench](examples/imo_answerbench/README.md) also has the paper-scale configurations.
 - [SAO on CEO-Bench](examples/ceobench/README.md) trains on long conversations.
+
+## Run the recipe directory
+
+The deployment needs Docker on the host of Reef for the rounds, and the two keys that run recipe directories
+(`reef.recipe-sources` and `reef.recipe-api-url`, as in [minimal](../minimal/README.md)). Start it on a scenario:
+
+```bash
+reef recipe run sao-imo recipes/sao/recipe --model ~/models/Qwen2.5-1.5B-Instruct --config @sao-config.json
+```
+
+`sao-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
+of the example's `recipe.yaml`: `{"job_samples": 1, "job_parameters": {"options": {"global-batch-size": 1, ...}}}`.
+Keep `algorithm_options` in `job_parameters` when you replace it.
+
+Each round reads the reports after the last job, takes the next `job_samples` scored rollouts that are not stale,
+registers them with Reef's built-in `ScoredRolloutSamples` (each rollout one sample, its score the reward) and
+trains `sao` on them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
+rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
+served; it does not train. Without enough rollouts, a round waits for the missing ones.
+
+The examples still mount their recipe files with `reef scenario mount`; their move to `reef recipe run` needs a GPU
+run.
 
 ## What it trains
 
@@ -52,6 +75,13 @@ Use another algorithm or recipe for other feedback:
 - Many attempts at one problem without a known answer: [TTT-Discover](../tttd/README.md).
 
 ## Configuration
+
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+
+- `job_samples`: the rollouts of one job (8), equal to Slime's `global-batch-size`.
+- `max_artifact_lag`: how many versions older than the serving one a rollout may be (64).
+- `job_parameters`: the parameters of each job: `algorithm_options` (`length-adaptive-lambda: true`) and, on Slime,
+  `options`.
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
@@ -89,6 +119,12 @@ The [settings reference](../../docs/reference/configuration-settings.rst) descri
 
 ```text
 sao/
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    environment/
+      Dockerfile         the image of each round: Python and reef-client
+    src/
+      run.py             one round: propose the finished job's artifact, then train sao on the next rollouts
   examples/
     imo_answerbench/     three IMOAnswerBench problems as Harbor tasks, and the batch-128 comparison
     ceobench/            CEO-Bench through Reef, trained in the rollout
@@ -103,4 +139,5 @@ critic beside the actor, the schedule and the `--sao-*` flags), `rows.py` (the r
 The tests of the algorithm are the `test_sao_*` modules of [`tests/slime_backend/`](../../tests/slime_backend/), and
 the samples class is tested in
 [`tests/samples/test_scored_rollout_samples.py`](../../tests/samples/test_scored_rollout_samples.py). The tests of
-the examples and their recipe files are in [`tests/recipes/sao/`](../../tests/recipes/sao/).
+the recipe directory, the examples and their recipe files are in [`tests/recipes/sao/`](../../tests/recipes/sao/).
+They check that a round trains the samples that the example's recipe file trains.
