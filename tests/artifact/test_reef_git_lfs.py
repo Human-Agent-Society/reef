@@ -1231,12 +1231,15 @@ def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp
 def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     named_by: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Five checkpoints are stored and one is committed. The trainer's clone keeps no object after a store. The
-    discards remove no file. The next sweep removes every object but the committed one, and the sweep after it
-    removes control's cache entries of the discarded content, which another process could still read."""
+    """Only the committed checkpoint survives reclamation.
+
+    The trainer keeps no copy. Discarding a checkpoint leaves its files available until the first sweep.
+    The second sweep removes local cache entries that another process could still read during the first.
+    """
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    byte_count = 4 * 1024 * 1024
+    byte_count = 64 * 1024 + 1  # Distinguish the weights from fixed-size Git files.
+    jobs = ("job:cached", "job:committed", "job:uncached")
     remote = tmp_path / "artifacts.git"
     repository: str | Path = remote
     if named_by == "file URL":
@@ -1252,27 +1255,27 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     training, control = training_factory("agent"), control_factory("agent")
     root = control.register(root_tree(tmp_path / "root", {"config.json": "{}"}), metadata={})
     export = tmp_path / "export"
-    for step in range(5):
+    for job in jobs:
         export.mkdir()
-        (export / "model.safetensors").write_bytes(os.urandom(byte_count))
-        training.contents.store(f"job:{step}", export)
+        (export / "model.safetensors").write_bytes(job.encode().ljust(byte_count, b"0"))
+        training.contents.store(job, export)
         shutil.rmtree(export)
     assert copies_of(tmp_path / "training", byte_count) == 0
     published = control.publish_stored(
-        StoredFiles(content="job:2"), metadata={"artifact_id": "a1"}, expected_parent=root
+        StoredFiles(content="job:committed"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
     # An admission check made a discarded checkpoint local in control.
-    committed = (control.contents.materialize("job:2") / "model.safetensors").read_bytes()
-    control.contents.materialize("job:0")
-    assert object_bytes(remote) == 5 * byte_count
-    assert copies_of(tmp_path, byte_count) == 5
+    committed = (control.contents.materialize("job:committed") / "model.safetensors").read_bytes()
+    control.contents.materialize("job:cached")
+    assert object_bytes(remote) == len(jobs) * byte_count
+    assert copies_of(tmp_path, byte_count) == len(jobs)
 
-    for step in range(5):
-        control.contents.discard(f"job:{step}")
-    assert object_bytes(remote) == 5 * byte_count
+    for job in jobs:
+        control.contents.discard(job)
+    assert object_bytes(remote) == len(jobs) * byte_count
     control_factory.reclaim_discarded()
     assert object_bytes(remote) == byte_count
-    # The cache entry of job:0 keeps its bytes until the next sweep.
+    # The cache entry of job:cached keeps its bytes until the next sweep.
     assert copies_of(tmp_path / "control", byte_count) == 2
     control_factory.reclaim_discarded()
     assert copies_of(tmp_path / "control", byte_count) == 0
