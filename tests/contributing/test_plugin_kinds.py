@@ -94,18 +94,23 @@ def test_reef_imports_no_plugin_kind_and_not_the_assembly_list() -> None:
         check=True,
         timeout=60,
     )
+    # The Git index can still name a module removed from the working tree.
+    names = [name for name in listed.stdout.split("\0") if name and (REPO_ROOT / name).is_file()]
+    assert len(names) > 100
     importers = []
-    for name in filter(None, listed.stdout.split("\0")):
+    for name in names:
         if name.startswith(("reef/plugins/", "reef/assembly/")):
             continue
-        tree = ast.parse((REPO_ROOT / name).read_text(encoding="utf-8"))
+        source = (REPO_ROOT / name).read_text(encoding="utf-8")
+        if "plugins" not in source and "assembly" not in source:
+            continue
+        tree = ast.parse(source)
         for node in ast.walk(tree):
             modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else []
             modules += [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
             public = ("reef.plugins", "reef.assembly")
             if any(module in public or module.startswith("reef.plugins.") for module in modules):
                 importers.append(name)
-    assert len(listed.stdout.split("\0")) > 100
     assert importers == []
 
 
