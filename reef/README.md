@@ -115,7 +115,7 @@ Shared building blocks that the layers above use.
   - `scenario/`: commit records, recovery and record access for one scenario.
   - `data/`: user data items and training job directories and their batch summaries.
   - `coordination/`: the shared work queues, served models and the control lease.
-  - `sql/`: the SQLite and PostgreSQL code, in one subpackage for each of the three stores.
+  - `sql/`: SQLite and PostgreSQL implementations of the three stores, including atomic work request receipts.
 - **`artifact/`**: stores each published version of the weights or the harness.
 - **`execution/`**: schedules jobs, and starts and cleans up processes.
   - `executor/`: starts the training and inference workers.
