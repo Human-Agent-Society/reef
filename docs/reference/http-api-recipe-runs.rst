@@ -224,9 +224,10 @@ List the scenario's records
 ``request_type`` (``inference``, ``report`` or another record type; default all).
 
 **Response:** 200 with the page that ``GET /reef/scenarios/{scenario}/records`` gives: ``records``, each with its
-``sequence``, ``agent_record_id``, ``request_type``, ``created_at``, ``references``, ``artifact_id`` and, for a
-report, ``score``; and ``next_after_sequence``. A script picks records by these fields, such as reports with a score
-of at least 1.
+``sequence``, ``agent_record_id``, ``request_type``, ``created_at``, ``references``, ``artifact_id``, for a
+report, ``score``, and the ``tags`` and ``parent`` that a call declared (``x-reef-tag-*``, ``x-reef-parent``); and
+``next_after_sequence``. A script picks records by these fields, such as reports with a score of at least 1, or the
+calls of one tagged session.
 
 Read one record
 ---------------
@@ -243,8 +244,9 @@ Read one record
 gives it. A record that the scenario no longer keeps returns 404.
 
 An inference record also has ``call``: the call as a chat template reads it, as a distillation sample of it has it.
-``call`` is ``{"messages": [...], "tools": [...], "reply": "..."}``: the request's messages with text content and
-chat roles, its tools or null, and the text of the reply; null for a record whose response is no reply. A script
+``call`` is ``{"messages": [...], "tools": [...], "reply": "...", "reply_message": {...}}``: the request's messages
+with text content and chat roles, its tools or null, the text of the reply, and the reply as an assistant message in
+the same form, with its reasoning and tool calls; null for a record whose response is no reply. A script
 writes a teacher request from it (`Register a trajectory set`_).
 
 It also has ``trajectory``: the calls of the trajectory that it ends, oldest first, each ``{"record": "<ID>",

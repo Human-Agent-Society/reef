@@ -157,8 +157,10 @@ Lists the retained records, oldest first, without payloads.
 (``inference`` or ``report``).
 
 **Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, records, next_after_sequence}``. Each row is
-``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score}``; ``artifact_id`` is the
-artifact that answered, or null.
+``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score, tags, parent}``;
+``artifact_id`` is the artifact that answered, or null. ``tags`` holds the ``x-reef-tag-*`` headers of the call, such
+as ``{"session": "..."}`` for ``x-reef-tag-session``, ``{}`` without any; ``parent`` is the receipt that its
+``x-reef-parent`` header names, or null.
 
 Read a record
 -------------
