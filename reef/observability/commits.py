@@ -25,7 +25,7 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import ObservedScenarioStore, RecordObserver
+from reef.storage.scenario.observer import CommitObserver, ObservedScenarioStore
 from reef.storage.scenario.store import ScenarioStore
 
 logger = logging.getLogger(__name__)
@@ -126,7 +126,7 @@ def training_starts(source: ArtifactSelection, commit: CommitRecord) -> Artifact
     return ArtifactSelection(components)
 
 
-class CommitExperimentObserver(RecordObserver):
+class CommitExperimentObserver(CommitObserver):
     """Observe serialized commits for one recovered scenario storage session."""
 
     def __init__(

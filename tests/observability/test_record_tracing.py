@@ -404,7 +404,8 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     tmp_path, observer_type
 ) -> None:
     observer = observer_type()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer)
+    second = _CapturingObserver()
+    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer, second)
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -432,6 +433,9 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     assert [commit.commit_number for commit in observer.committed] == [1]
     assert observer.committed[0].consumed_ids == frozenset({"i1", "r1"})
     assert observer.closed
+    assert second.accepted == observer.accepted
+    assert second.committed == [recorded]
+    assert second.closed
 
 
 @pytest.mark.unit

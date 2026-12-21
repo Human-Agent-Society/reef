@@ -230,7 +230,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
         server, restored_evaluations = evaluating_server(restarted, ModelCallingLab({"add": 1.0}))
         async with TestClient(server) as client:
             if interruption == "cancelled":
-                restored_evaluations.results.finisher.fail_stopped()
+                restored_evaluations.results.fail_stopped()
                 assert not restarted.queue.items(EVALUATIONS_QUEUE, scenario="s")
                 resumed = await client.post(f"/reef/scenarios/s/evaluations/{evaluation_id}/resume", headers=AUTH)
                 assert resumed.status == 202, await resumed.text()
@@ -897,7 +897,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
 
 @pytest.mark.integration
 def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("reef.control.operations.evaluation_results_end.TEMPLATE_TASKS_AHEAD", 1)
+    monkeypatch.setattr("reef.control.operations.evaluation_scheduling.TEMPLATE_TASKS_AHEAD", 1)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     queue = dispatcher.queue
 
@@ -1279,7 +1279,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
 
     async def run() -> None:
         evaluations = ArtifactEvaluations(dispatcher)
-        store_end = evaluations.results.finisher.end
+        store_end = evaluations.results.end
         retries: list[threading.Thread] = []
 
         def end_while_a_retry_arrives(current, evaluation_id, request, **ending):
@@ -1300,7 +1300,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
                 retry.join(timeout=5)
             return store_end(current, evaluation_id, request, **ending)
 
-        evaluations.results.finisher.end = end_while_a_retry_arrives
+        evaluations.results.end = end_while_a_retry_arrives
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}

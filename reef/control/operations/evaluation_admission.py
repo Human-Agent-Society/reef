@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations import evaluation_results_end
+from reef.control.operations import evaluation_scheduling
 from reef.control.operations.collections import collection_tasks
 from reef.control.operations.data import DataAccess, DataStoreUnavailableError
 from reef.control.operations.evaluation_progress import rollout_work, template_work
@@ -434,7 +434,7 @@ class EvaluationAdmission:
         initial_work = (
             [
                 template_work(rollout)
-                for rollout in rollouts[:: request.rollouts_per_task][: evaluation_results_end.TEMPLATE_TASKS_AHEAD]
+                for rollout in rollouts[:: request.rollouts_per_task][: evaluation_scheduling.TEMPLATE_TASKS_AHEAD]
             ]
             if request.sandbox == "e2b"
             else [rollout_work(rollout) for rollout in rollouts[: request.max_concurrent_rollouts]]
