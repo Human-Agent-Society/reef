@@ -21,7 +21,8 @@ from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from reef.artifact.artifact import Artifact, ArtifactConflictError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
@@ -85,7 +86,7 @@ COMMITS_PER_JOB = 3
 def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
     """Wait until the scenario's trainer has finished ``expected`` jobs."""
     wait_until(
-        lambda: dispatcher.get_or_create_scenario("math").trainer.state["finished_jobs"] == expected,
+        lambda: dispatcher.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
         message=f"math did not finish exactly {expected} training jobs",
     )
 
@@ -127,17 +128,17 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
     pairs_per_thread = 4
     thread_count = 4
     with closing(
-        Dispatcher(
+        assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
             live=live_objects(component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
             recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=pairs_per_thread * thread_count)),
-        )
+        ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        base_artifact_id = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+        base_artifact_id = dispatcher.registry.get_or_create("math").serving_artifact_id()
 
         def worker(seed: int) -> None:
             for offset in range(pairs_per_thread):
@@ -150,7 +151,7 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         assert errors == []
         total = pairs_per_thread * thread_count
         wait_for_jobs(dispatcher, total)
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         assert component.train_calls == total
         assert len({job.job_id for job in component.submitted}) == total
         assert scenario.trainer.state["jobs"] == []
@@ -171,17 +172,17 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = CountingComponent(tmp_path / "checkpoints")
     with closing(
-        Dispatcher(
+        assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
             live=live_objects(component),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
             recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=4)),
-        )
+        ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         base_artifact_id = scenario.serving_artifact_id()
         original_prepare_commit = scenario.trainer.jobs.prepare_commit
 
@@ -206,14 +207,14 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
 @pytest.mark.unit
 def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
     with closing(
-        build_default_dispatcher(
+        assemble_dispatcher(
             backend_factory=InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
             local_artifact_dir=tmp_path / "staged",
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
-        )
+        ).start()
     ) as dispatcher:
-        dispatcher.get_or_create_scenario("chat")
+        dispatcher.registry.get_or_create("chat")
         commits_per_thread = 3
         thread_count = 4
 
@@ -229,7 +230,7 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
 
         assert errors == []
         total = commits_per_thread * thread_count
-        scenario = dispatcher.get_or_create_scenario("chat")
+        scenario = dispatcher.registry.get_or_create("chat")
         assert scenario.commit_number == total
 
         backend = scenario.repository.backend

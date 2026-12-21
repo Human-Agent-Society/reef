@@ -35,13 +35,8 @@ def test_sqlite_pending_activation_roundtrip_and_stale_guard() -> None:
         store = db.evaluation_store()
         store.create(evaluation_id="e1", owner="u", request=_request("a1"), created_at=1.0)
         store.create(evaluation_id="e2", owner="u", request=_request("a2"), created_at=2.0)
-        store.finish("e1", result=_result(0.5), finished_at=20.0)
-        store.finish("e2", result=_result(0.9), finished_at=10.0)
-
-        # Wrong finished_at is refused.
-        assert store.mark_activation_pending("e1", 99.0) is False
-        assert store.mark_activation_pending("e1", 20.0) is True
-        assert store.mark_activation_pending("e2", 10.0) is True
+        store.finish("e1", result=_result(0.5), finished_at=20.0, activation_pending=True)
+        store.finish("e2", result=_result(0.9), finished_at=10.0, activation_pending=True)
         # Oldest finished_at comes first.
         assert [row.evaluation_id for row in store.pending_activations()] == ["e2", "e1"]
 
@@ -68,12 +63,16 @@ def test_sqlite_pending_activation_roundtrip_and_stale_guard() -> None:
         assert store.pending_activations() == ()
 
 
-def test_fail_stopped_reconciles_persisted_pending_activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+def test_fail_stopped_reconciles_persisted_pending_activation(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=_request("a1"), created_at=1.0)
         activates = results.end(current, "e1", _request("a1"), result=_result(0.8), error=None)
@@ -90,19 +89,21 @@ def test_fail_stopped_reconciles_persisted_pending_activation(tmp_path: Path, mo
     restarted.fail_stopped()
 
     assert activated == [("s", "a1", "weights")]
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
 
 def test_exhausted_activation_attempts_stay_pending_until_reconciled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req = _request("a1")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
         assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
@@ -124,23 +125,27 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
 
     assert len(calls) == ACTIVATION_ATTEMPTS
     assert results.activations.pending_activation_evaluations == {}
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert [row.evaluation_id for row in current.store.evaluations.pending_activations()] == ["e1"]
 
     blocked = False
     results.activations.reconcile_pending_activations()
     assert len(calls) == ACTIVATION_ATTEMPTS + 1
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
 
-def test_permanent_failure_clears_pending_activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+def test_permanent_failure_clears_pending_activation(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req = _request("a1")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
         assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
@@ -150,20 +155,22 @@ def test_permanent_failure_clears_pending_activation(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     results.activations.activate("s", req)
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
 
 def test_superseding_activation_clears_older_pending_activation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     older = _request("a1")
     later = _request("a2")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=older, created_at=1.0)
         current.store.evaluations.create(evaluation_id="e2", owner="u", request=later, created_at=2.0)
@@ -181,28 +188,24 @@ def test_superseding_activation_clears_older_pending_activation(
     results.activations.activate("s", older)
     results.activations.activate("s", later)
     assert calls == ["a1", "a2"]
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
 
-def test_end_persists_pending_activation_atomically_with_finish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+def test_end_persists_pending_activation_atomically_with_finish(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req_pass = _request("a-pass")
     req_skip = _request("a-skip")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e-pass", owner="u", request=req_pass, created_at=1.0)
         current.store.evaluations.create(evaluation_id="e-skip", owner="u", request=req_skip, created_at=2.0)
 
-        def fail_separate_mark(evaluation_id: str, finished_at: float) -> bool:
-            raise AssertionError("mark_activation_pending must not be called separately from finish()")
-
-        monkeypatch.setattr(current.store.evaluations, "mark_activation_pending", fail_separate_mark)
         assert results.end(current, "e-pass", req_pass, result=_result(0.8), error=None) is True
         assert results.end(current, "e-skip", req_skip, result=_result(0.2), error=None) is False
         pending = current.store.evaluations.pending_activations()
@@ -210,9 +213,11 @@ def test_end_persists_pending_activation_atomically_with_finish(
 
 
 def test_activation_rule_error_still_finishes_and_later_activation_clears_older_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req_err = _request("a-err")
@@ -223,7 +228,7 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
         def handle(self, event: object) -> object:
             raise RuntimeError("rule exploded")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(_BoomRule())  # type: ignore[arg-type]
         current.store.evaluations.create(evaluation_id="e-err", owner="u", request=req_err, created_at=1.0)
         assert results.end(current, "e-err", req_err, result=_result(0.9), error=None) is False
@@ -231,7 +236,7 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
         assert finished is not None and finished.state == "finished"
         assert current.store.evaluations.pending_activations() == ()
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e-old", owner="u", request=older, created_at=2.0)
         current.store.evaluations.create(evaluation_id="e-new", owner="u", request=newer, created_at=3.0)
@@ -242,17 +247,21 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
     results.activations.pending_activation_evaluations.pop(("s", older.component, older.artifact_id), None)
     monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: None)
     results.activations.activate("s", newer)
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         assert current.store.evaluations.pending_activations() == ()
 
 
-def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+def test_reopened_evaluation_drops_queued_activation_retry(
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req = _request("a1")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
         assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
@@ -270,7 +279,7 @@ def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monke
     retry = results.activations.due_activations.pop(activation_key)
 
     # Reopen the evaluation and finish it again with a non-activating score.
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.store.evaluations.reopen("e1")
         assert results.end(current, "e1", req, result=_result(0.2), error=None) is False
         assert current.store.evaluations.pending_activations() == ()
@@ -282,14 +291,16 @@ def test_reopened_evaluation_drops_queued_activation_retry(tmp_path: Path, monke
 
 
 def test_transient_marker_read_failure_requeues_activation_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
+    )
     dispatcher.create_scenario("s")
     results = EvaluationResults(dispatcher)
     req = _request("a1")
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=req, created_at=1.0)
         assert results.end(current, "e1", req, result=_result(0.8), error=None) is True
@@ -304,7 +315,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
     activation_key = ("s", req.component, req.artifact_id)
     retry = results.activations.due_activations.pop(activation_key)
 
-    with dispatcher.locked_scenario("s") as current:
+    with dispatcher.access.locked("s") as current:
         real_pending = current.store.evaluations.pending_activations
         monkeypatch.setattr(
             current.store.evaluations,

@@ -56,7 +56,7 @@ def copy_scenario_artifacts(
         return 0
     wanted = None if not artifact_ids else frozenset(artifact_ids)
     store = DataAccess.of(dispatcher).require_store()
-    with dispatcher.locked_scenario(scenario) as current:
+    with dispatcher.access.locked(scenario) as current:
         components = current.components
         # An artifact from an item has that item already (RFC #1218).
         rows = [

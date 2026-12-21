@@ -11,10 +11,11 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe import Recipe
-from reef.control.scenario.factory import FixedRecipe, ModelStart
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.core.serving import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
@@ -104,14 +105,14 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
     live = deployment_objects(settings, {}, runs_training=False)
     with closing(
-        Dispatcher(
+        assemble_dispatcher(
             InMemoryRepositoryBackend.factory(),
             live=live,
             scenario_storage=SQLiteScenarioStorage(),
             coordination=memory_coordination(),
-        )
+        ).start()
     ) as dispatcher:
-        scenario = dispatcher.get_or_create_scenario("math", ModelStart("Qwen/Qwen3.5-27B"))
+        scenario = dispatcher.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
 
         assert scenario.runtime is not None
         # The deployment names no model: each scenario names its own.
@@ -119,7 +120,7 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
 
 
 @pytest.mark.unit
-def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_path) -> None:
+def test_http_app_routes_scenarios_to_runtime_specific_inference_services(dispatcher_stack, tmp_path) -> None:
     async def run() -> None:
         class RoutingRuntime(InferenceRuntime):
             """The runtime of the recipe ``recipe``: its handler answers each call with the recipe's name.
@@ -159,12 +160,14 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
 
         backend_factory = InMemoryRepositoryBackend.factory()
         dispatchers = {
-            recipe: Dispatcher(
-                backend_factory,
-                live=LiveObjects(runtime=RoutingRuntime(recipe)),
-                scenario_storage=SQLiteScenarioStorage(),
-                coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name=recipe)),
+            recipe: dispatcher_stack.enter_context(
+                assemble_dispatcher(
+                    backend_factory,
+                    live=LiveObjects(runtime=RoutingRuntime(recipe)),
+                    scenario_storage=SQLiteScenarioStorage(),
+                    coordination=memory_coordination(),
+                    recipes=FixedRecipe(Recipe(name=recipe)),
+                ).start()
             )
             for recipe in ("qwen", "gemma")
         }
@@ -172,7 +175,7 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
         try:
             for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
                 dispatcher = dispatchers[recipe]
-                dispatcher.get_or_create_scenario(scenario)
+                dispatcher.registry.get_or_create(scenario)
                 client = TestClient(TestServer(create_app(dispatcher)))
                 await client.start_server()
                 try:
@@ -201,15 +204,15 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
         with closing(
-            Dispatcher(
+            assemble_dispatcher(
                 InMemoryRepositoryBackend.factory(),
                 live=LiveObjects(runtime=runtime),
                 scenario_storage=SQLiteScenarioStorage(),
                 coordination=memory_coordination(),
                 recipes=FixedRecipe(Recipe(name="sft")),
-            )
+            ).start()
         ) as dispatcher:
-            dispatcher.get_or_create_scenario("roleplay")
+            dispatcher.registry.get_or_create("roleplay")
             client = TestClient(TestServer(create_app(dispatcher)))
             await client.start_server()
             try:

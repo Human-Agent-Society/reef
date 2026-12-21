@@ -23,6 +23,7 @@ from reef.artifact.backend import ArtifactBackend, DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe import Recipe
@@ -163,14 +164,14 @@ def dispatcher_for(
     data = SQLiteDataStore(tmp_path / "data", task_files)
     coordination = memory_coordination()
     storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),
         scenario_storage=DataScenarioStorage(storage, data),
         record_storage=storage,
         coordination=coordination,
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(
         DataWorker(

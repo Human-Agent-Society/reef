@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import replace
 
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
@@ -28,6 +29,7 @@ from reef.samples.service import request_selection
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore
+from reef.storage.scenario.store import ScenarioSettings
 
 
 class StoreChanges(ABC):
@@ -69,6 +71,19 @@ class ScenarioWork(StoreChanges):
         self.queue = queue
         self.local_workers = local_workers
         self.data_store = data_store
+
+    def copy_loaded_owner(self, scenario: str, settings: ScenarioSettings) -> None:
+        """Under the scenario lock, request a copy for the loaded owner and retire its pending step.
+
+        A restart between enqueue and the final write can repeat the copy. The data service skips existing items.
+        """
+        storage = self.access.registry.storage
+        if settings.owner_change_step == "reload":
+            settings = replace(settings, owner_change_step="copy")
+            storage.write_settings(scenario, settings)
+        self.request_artifact_copy(scenario)
+        if settings.owner_change_step == "copy":
+            storage.write_settings(scenario, replace(settings, owner_change_step=None))
 
     def request_artifact_copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> None:
         """Ask the data service to copy artifacts of ``scenario`` to artifact items, when there is a data store."""

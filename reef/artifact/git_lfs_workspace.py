@@ -554,15 +554,16 @@ class GitWorkspace:
         self.client.git("commit", "-m", message)
         return self.client.git("rev-parse", "HEAD")
 
-    def push(self, *refs: str, uploads_lfs: bool = True) -> None:
-        """Push ``refs``. ``uploads_lfs=False`` skips the LFS pre push hook (``--no-verify``): the hook refuses a
-        commit whose LFS objects this clone does not hold, although the remote holds them. A caller passes it only
-        for a commit that points at LFS objects that an earlier push uploaded."""
-        self.client.git("push", *(() if uploads_lfs else ("--no-verify",)), "origin", *refs)
+    def push(self, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True) -> None:
+        """Push refs, optionally requiring a remote ref and revision pair. An empty revision requires absence.
 
-    def force_push_with_lease(self, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
-        """``push`` with the lease ``lease``."""
-        self.client.git("push", *(() if uploads_lfs else ("--no-verify",)), lease, "origin", *refs)
+        Skip the LFS hook only when an earlier push uploaded all objects.
+        """
+        options = [] if uploads_lfs else ["--no-verify"]
+        if expected is not None:
+            name, revision = expected
+            options.append(f"--force-with-lease={name}:{revision}")
+        self.client.git("push", *options, "origin", *refs)
 
     def fetch_version(self, version: str) -> str:
         """Fetch ``version`` from the remote and return its commit id.

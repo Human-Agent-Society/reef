@@ -242,7 +242,7 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     assert isinstance(recipe.activation_rule(), AlwaysActivate)
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "sft"
     # The job size and the buffer size come from the stage config.
-    assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 8)
+    assert (trainer.job_samples, trainer.pipeline.facts.buffer_size) == (2, 8)
 
 
 @pytest.mark.unit

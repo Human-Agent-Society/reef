@@ -207,7 +207,7 @@ def trained_jobs(pipeline: TrainingPipeline, records: list[AgentRecord], job_sam
         while pipeline.ready(job_samples):
             data = pipeline.build_job_data(job_samples)
             jobs.append((data.data_id, data.samples))
-            pipeline.acknowledge(data.data_id)
+            pipeline.job_data.acknowledge(data.data_id)
     return jobs
 
 

@@ -237,17 +237,8 @@ class SQLWorkQueue(SQLWorkQueueBase):
             raise WorkLeaseLostError(f"a later attempt holds {queue}/{item_id}")
         return item
 
-    @queue_operation
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
-        moment = clock(now)
-        payload = canonical_json(dict(work.payload))
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            existing = self.row(connection, work.queue, work.id)
-            if existing is not None:
-                if canonical_json(dict(existing.payload)) != payload:
-                    raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
-                return existing
-            return self.append_item(connection, work, counter.next(), moment)
+        return self.append_many((work,), now=now)[0]
 
     @queue_operation
     def append_many(self, works: Sequence[NewWork], *, now: float | None = None) -> tuple[WorkItem, ...]:
@@ -260,22 +251,18 @@ class SQLWorkQueue(SQLWorkQueueBase):
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
             for work, payload in zip(works, encoded, strict=True):
                 key = (work.queue, work.id)
-                if key in seen:
-                    prior_payload, prior_item = seen[key]
-                    if prior_payload != payload:
-                        raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
-                    results.append(prior_item)
-                    continue
-                existing = self.row(connection, work.queue, work.id)
-                if existing is not None:
-                    if canonical_json(dict(existing.payload)) != payload:
-                        raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
-                    seen[key] = (payload, existing)
-                    results.append(existing)
-                    continue
-                added = self.append_item(connection, work, counter.next(), moment)
-                seen[key] = (payload, added)
-                results.append(added)
+                prior = seen.get(key)
+                if prior is None:
+                    item = self.row(connection, work.queue, work.id)
+                    if item is None:
+                        item = self.append_item(connection, work, counter.next(), moment)
+                        prior = (payload, item)
+                    else:
+                        prior = (canonical_json(dict(item.payload)), item)
+                    seen[key] = prior
+                if prior[0] != payload:
+                    raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
+                results.append(prior[1])
         return tuple(results)
 
     @queue_operation

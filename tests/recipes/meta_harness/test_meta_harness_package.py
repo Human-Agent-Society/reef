@@ -100,7 +100,7 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     )
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.get_or_create_scenario("terminus-meta")
+        scenario = dispatcher.registry.get_or_create("terminus-meta")
         report_once(scenario, "1")
         assert drive_job(scenario).metrics["selected"] is True
         assert next((tmp_path / "repository").rglob("extensions/agent.py")).read_text() == code

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from threading import Lock
 
@@ -15,11 +15,10 @@ from reef.control.assembly import (
     GENERATION_SLOTS,
     AssembledWorkers,
     assemble_control_publisher,
+    assemble_dispatcher,
     assemble_service_workers,
     assemble_training_workers,
 )
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundActivation
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
@@ -297,7 +296,7 @@ def test_assemble_training_workers_only_when_training_enabled() -> None:
     assert worker_types(workers_on) == [TrainingJobWorker, TrainingCheckWorker]
 
 
-def test_assemble_control_workers_starts_publisher_immediately() -> None:
+def test_assembly_defers_publication_until_worker_start() -> None:
     context = build_assembly_context(
         frozenset({"control"}),
         training_manager=IdleTrainingManager(),
@@ -306,6 +305,8 @@ def test_assemble_control_workers_starts_publisher_immediately() -> None:
     assembled = call_assemble_service_workers(context)
     try:
         assert assembled.publisher is not None
+        assert assembled.publisher.thread is None
+        context.workers.start()
         assert assembled.publisher.thread is not None
         assert assembled.publisher.thread.is_alive()
         assert isinstance(assembled.sweeper, EndedWorkSweeper)
@@ -345,29 +346,31 @@ def test_assemble_inference_skips_serving_worker_when_runtime_cannot_serve() -> 
     assert worker_types(context.workers) == [DeletedScenarioFollower]
 
 
-def test_dispatcher_lease_loss_during_assembly_stops_the_local_cycles() -> None:
-    dispatcher = Dispatcher.__new__(Dispatcher)
-
-    class LeaseLosingRecipes(RecipeLoader):
-        """Triggers ``control_lease_lost`` while ``assemble_service_workers`` reads ``stage_environ``."""
-
-        def load(self, recipe: Mapping[str, object]) -> Recipe:
-            return Recipe()
-
-        def stage_environ(self) -> Mapping[str, str]:
-            dispatcher.control_lease_lost()
-            return {}
-
-    dispatcher.__init__(
-        InMemoryRepositoryBackend.factory(),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        components=frozenset({"control"}),
-        recipes=LeaseLosingRecipes(),
-    )
-    try:
-        assert dispatcher.lease_lost.is_set()
+def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
+    with assemble_dispatcher(
+        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination(), components=frozenset({"control"})
+    ).start() as dispatcher:
+        dispatcher.lifecycle.control_lease_lost()
+        assert dispatcher.lifecycle.lease_lost.is_set()
         assert not dispatcher.local_workers.cycles_run()
-        assert dispatcher.workers.started
+
+
+def test_failed_assembly_releases_control_before_retry() -> None:
+    class BrokenRecipes(RecipeLoader):
+        """A recipe loader whose stage environment is unavailable during assembly."""
+
+        def load(self, recipe):
+            raise ValueError("no mounted recipe")
+
+        def stage_environ(self):
+            raise ValueError("missing stage environment")
+
+    coordination = memory_coordination()
+    storage = SQLiteScenarioStorage()
+    try:
+        with pytest.raises(ValueError, match="missing stage environment"):
+            assemble_dispatcher(scenario_storage=storage, coordination=coordination, recipes=BrokenRecipes())
+        assert coordination.control_lease.acquire("replacement") is not None
     finally:
-        dispatcher.close()
+        storage.close()
+        coordination.close()

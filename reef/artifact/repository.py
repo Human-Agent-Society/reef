@@ -188,10 +188,6 @@ class Repository(ArtifactRepository):
             return Artifact(ref, self, local_path=materialized.local_path, metadata=materialized.storage_metadata)
         return self.backend.materialize(ref).with_repository(self)
 
-    def resolve(self, ref: SnapshotRef) -> Artifact:
-        """Keep the original plugin spelling for materialize(ref)."""
-        return self.materialize(ref)
-
     def materialize_stored(self, staged: Artifact) -> Artifact:
         """The staged snapshot ``staged`` of ``stored_trees`` with its files in a local directory.
 

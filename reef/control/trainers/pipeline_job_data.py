@@ -20,6 +20,7 @@ from reef.control.recipe.interface import (
     TrainingRequested,
 )
 from reef.control.trainers.pipeline_requests import PipelineRequests
+from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -103,8 +104,7 @@ class JobDataPipeline(ABC):
     """The pipeline whose job data a ``PipelineJobData`` builds.
 
     Values: ``scenario`` names the scenario and ``facts`` describes its trainer's recipe. ``store`` holds the
-    trainer's samples. ``held`` maps untrained sample IDs to their listings. ``trained_sample_ids`` contains
-    the IDs consumed by this process. Job data updates both collections in place. The trainer keeps queued
+    trainer's samples. The sample selection owns untrained listings and local acknowledgements. The trainer keeps queued
     requests in ``requests``.
 
     Purpose: ``TrainingPipeline`` implements it. Its ``PipelineJobData`` asks it for the recipe's plan of each job,
@@ -113,8 +113,7 @@ class JobDataPipeline(ABC):
 
     scenario: str
     facts: RecipeFacts
-    held: dict[str, ListedSample]
-    trained_sample_ids: set[str]
+    untrained: SampleSelection
     requests: PipelineRequests
 
     @property
@@ -226,8 +225,7 @@ class PipelineJobData:
             for sample_id in taken
             if sample_id in found and (found[sample_id].split != "train" or found[sample_id].stale)
         ]
-        for sample_id in (*missing, *untrainable):
-            self.pipeline.held.pop(sample_id, None)
+        self.pipeline.untrained.discard((*missing, *untrainable))
         if missing:
             raise RuntimeError(
                 f"scenario {self.pipeline.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
@@ -265,7 +263,7 @@ class PipelineJobData:
         else:
             if start.request_id is not None:
                 raise ValueError("the recipe planned a request's job for a free slot")
-            unknown = {sample_id for sample_id in taken if sample_id not in self.pipeline.held}
+            unknown = {sample_id for sample_id in taken if sample_id not in self.pipeline.untrained.held}
             unknown |= set(taken) & set(self.reserved_sample_ids)
         if unknown:
             raise ValueError(
@@ -349,9 +347,7 @@ class PipelineJobData:
         handed out data."""
         if self.pending is None or self.pending.data_id != data_id:
             raise ValueError(f"unknown data_id {data_id!r}")
-        for sample_id in self.reserved_sample_ids:
-            self.pipeline.held.pop(sample_id, None)
-            self.pipeline.trained_sample_ids.add(sample_id)
+        self.pipeline.untrained.consume(self.reserved_sample_ids)
         consumed = frozenset(consumed_sample_id(sample_id) for sample_id in self.reserved_sample_ids)
         self.reserved_sample_ids = ()
         if self.pending.request is not None:

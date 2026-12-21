@@ -212,8 +212,8 @@ def test_a_listing_pages_through_the_store(tmp_path):
         dispatcher.close()
 
 
-def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_details(tmp_path):
-    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_details(dispatcher_stack, tmp_path):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, UploadRecipe()))
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -339,8 +339,8 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     queue = dispatcher.queue
     try:
-        dispatcher.get_or_create_scenario("s")
-        with dispatcher.locked_scenario("s") as current:
+        dispatcher.registry.get_or_create("s")
+        with dispatcher.access.locked("s") as current:
             components = [component.component for component in current.trainers if component.trainer.trains]
             records = current.store.records
         assert list_processing(dispatcher, "s")["records_waiting"] is None, "no task says what a trainer read"
@@ -368,7 +368,7 @@ def test_a_scenario_whose_recipe_process_dies_starts_it_again_and_trains_on(tmp_
     dispatcher = dispatcher_for(tmp_path, recipe, live=live)
 
     def recipe_process() -> RecipeChannel:
-        channel = dispatcher.get_or_create_scenario("s").trainer.pipeline.recipe
+        channel = dispatcher.registry.get_or_create("s").trainer.pipeline.recipe
         assert isinstance(channel, RecipeChannel)
         return channel
 

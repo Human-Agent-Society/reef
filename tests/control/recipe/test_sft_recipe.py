@@ -539,7 +539,7 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
     data = pipeline.build_job_data(1)
     (item,) = _rendered(data, tokenizer).samples
     assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
-    assert pipeline.acknowledge(data.data_id) == {"sample:t1"}
+    assert pipeline.job_data.acknowledge(data.data_id) == {"sample:t1"}
 
 
 def test_sft_configures_trajectory_jobs_and_trains_imported_tasks_only_by_request() -> None:

@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -25,14 +25,14 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
     async def run():
         # The records are record items of the data store, which retention prunes.
         data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
-        dispatcher = Dispatcher(
+        dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records", data=data),
             live=LiveObjects(data_store=data),
             coordination=memory_coordination(),
-        )
-        scenario = dispatcher.get_or_create_scenario("one")
-        other = dispatcher.get_or_create_scenario("two")
+        ).start()
+        scenario = dispatcher.registry.get_or_create("one")
+        other = dispatcher.registry.get_or_create("two")
         for name in ("consumed", "retired", "waiting"):
             scenario.records.append(
                 AgentRecord.create(
@@ -149,11 +149,11 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
 
 def test_record_list_filters_by_request_type(tmp_path):
     async def run():
-        dispatcher = build_default_dispatcher(
+        dispatcher = assemble_dispatcher(
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
-        )
-        scenario = dispatcher.get_or_create_scenario("one")
+        ).start()
+        scenario = dispatcher.registry.get_or_create("one")
         for name, request_type in (
             ("turn-1", RequestType.INFERENCE),
             ("ask-1", RequestType.REPORT),

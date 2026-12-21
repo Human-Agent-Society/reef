@@ -465,7 +465,7 @@ def test_a_reload_leaves_the_harness_cycle_in_flight_its_instance(
     assert errors == [] and outcome == [True]
     # The original cycle closes its instance only after releasing it.
     assert became_true(lambda: closed_under_the_cycle == [False])
-    assert dispatcher.build_training_status()["error"] is None
+    assert dispatcher.training_status.build()["error"] is None
     # The rows the cycle held train on the rebuilt instance.
     drain(dispatcher, HARNESS)
     assert training_components(rebuilt) == [HARNESS]
@@ -594,13 +594,13 @@ def test_a_failing_local_cycle_runs_once_per_wake_and_keeps_its_error_in_the_sta
     # Both rows first, then one wake: an accept wakes the worker per row, which would be two wakes.
     loaded(dispatcher, 1)
     dispatcher.local_workers.start("agent", HARNESS)
-    assert became_true(lambda: dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away")
+    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: RuntimeError: proposer away")
     assert away.attempts == 1
     # Another wake: the worker looks again, once.
     dispatcher.local_workers.start("agent", HARNESS)
     assert became_true(
         lambda: (
-            away.attempts > 1 and dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away"
+            away.attempts > 1 and dispatcher.training_status.build()["error"] == "agent: RuntimeError: proposer away"
         )
     )
     assert away.attempts == 2
@@ -677,11 +677,11 @@ def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     snapshot."""
     factory = _repository(tmp_path)
     first, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=True), backend_factory=factory)
-    assert first.get_or_create_scenario("agent") is not None
+    assert first.registry.get_or_create("agent") is not None
     first.close()
     second, _ = dispatchers.open(recipe=Recipe(), live=declared_live(harness=False), backend_factory=factory)
     with pytest.raises(ReefError, match=r"registered with components \['weights', 'harness'\]"):
-        second.get_or_create_scenario("agent")
+        second.registry.get_or_create("agent")
 
 
 @pytest.mark.unit
@@ -698,7 +698,7 @@ def test_a_weights_job_commits_while_the_harness_cycle_fails(
     scenario = _scenario(dispatcher)
     for record in _records(1, scenario.serving_artifact_id()):
         dispatcher.records.accept_record(record)
-    assert became_true(lambda: dispatcher.build_training_status()["error"] == "agent: RuntimeError: proposer away")
+    assert became_true(lambda: dispatcher.training_status.build()["error"] == "agent: RuntimeError: proposer away")
     training.finish(submitted_jobs(training, 1)[0])
     assert became_true(
         lambda: "finished" in [job_event(row) for row in _scenario(dispatcher).store.history()],
@@ -1095,7 +1095,7 @@ def test_composite_recovery_refuses_a_registration_without_a_component_manifest(
     )
     dispatcher, _ = dispatchers.open(backend_factory=backend_factory)
     with pytest.raises(ReefError, match="registered without a component manifest"):
-        dispatcher.get_or_create_scenario("agent")
+        dispatcher.registry.get_or_create("agent")
 
 
 @pytest.mark.unit
@@ -1546,7 +1546,7 @@ def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
 
     # The record store is gone; the checkpoint is adopted from the head and belongs to the harness trainer.
     recovered, _ = dispatchers.open(records_dir=tmp_path / "records-2", backend_factory=backend_factory)
-    scenario = recovered.get_or_create_scenario("agent")
+    scenario = recovered.registry.get_or_create("agent")
     # The checkpoint restores the running job; its worker must commit the end before inspecting final state.
     assert became_true(lambda: scenario.commit_number == 3)
     harness = JobLoopState.from_dict(scenario.trainer_for(HARNESS).state)
@@ -1591,7 +1591,7 @@ def test_dispatcher_runs_one_worker_per_component(dispatchers: _Dispatchers) -> 
         WEIGHTS: "weights step 2",
         HARNESS: "harness step 2",
     }
-    assert dispatcher.build_training_status()["error"] is None
+    assert dispatcher.training_status.build()["error"] is None
 
 
 @pytest.mark.unit
@@ -1718,7 +1718,7 @@ def test_dispatcher_runs_the_weights_jobs_and_the_harness_on_their_own_workers(
     }
     first, second = training.submitted
     assert second.start == training.statuses[first.job_id].checkpoints[-1].path
-    assert dispatcher.build_training_status()["error"] is None
+    assert dispatcher.training_status.build()["error"] is None
 
 
 @pytest.mark.unit
@@ -1888,9 +1888,9 @@ def test_a_job_that_was_submitted_and_not_committed_is_cancelled_when_its_scenar
             dispatcher.lifecycle.delete_scenario("agent")
             # Control's sweep cancels the scenario's jobs. No training service answers the archive of the scenario
             # here, so the sweep stops at once after the cancel instead of waiting for that answer.
-            assert dispatcher.sweeper.deletions is not None
-            dispatcher.sweeper.deletions.answer_seconds = 0.0
-            dispatcher.sweeper.sweep()
+            assert dispatcher.lifecycle.sweeper.deletions is not None
+            dispatcher.lifecycle.sweeper.deletions.answer_seconds = 0.0
+            dispatcher.lifecycle.sweeper.sweep()
         else:
             # The delete ends while the cycle is about to add the job to the queue.
             queued = scenario.trainer_for(WEIGHTS).job_loop_required().component

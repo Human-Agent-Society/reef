@@ -50,7 +50,8 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage = open_storage()
     assert storage.read_settings("math") == ScenarioSettings()
     settings = ScenarioSettings(
-        training_mode="manual",
+        owner="acme",
+        owner_change_step="reload",
         artifact_evaluation=EVALUATION,
         activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
@@ -65,8 +66,22 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage.write_settings("math", settings)
     assert open_storage().read_settings("math") == settings
     assert open_storage().read_settings("code") == ScenarioSettings()
-    storage.write_settings("math", ScenarioSettings(training_mode="auto"))
-    assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    assert open_storage().read_settings("math") == ScenarioSettings(owner="acme")
+
+
+def test_replacing_settings_retires_the_old_scenario_training_mode(tmp_path):
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("INSERT INTO scenario_setting (name, value_json) VALUES ('training_mode', ?)", ('"auto"',))
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        settings = storage.read_settings("math")
+        assert settings == ScenarioSettings(owner="acme")
+        storage.write_settings("math", settings)
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT name FROM scenario_setting").fetchall() == [("owner",)]
 
 
 def test_opening_a_sqlite_database_moves_the_older_samples_config_name(tmp_path):
@@ -192,14 +207,14 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
     }
 
     with closing(open_storage()) as storage:
-        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=older_composite))
+        storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
         storage.write_settings("code", ScenarioSettings(recipe=dataset))
 
     for _ in range(2):
         # A store that opens again finds nothing more to move.
         with closing(open_storage()) as storage:
-            assert storage.read_settings("math") == ScenarioSettings(training_mode="manual", recipe=composite)
+            assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset
 
@@ -267,12 +282,17 @@ def test_settings_reject_values_of_the_wrong_type(value):
     with pytest.raises(ValueError):
         ScenarioSettings(artifact_evaluation=value)
     with pytest.raises(ValueError):
-        ScenarioSettings(training_mode=value)
+        ScenarioSettings(owner="acme", owner_change_step=value)
+
+
+def test_pending_owner_change_requires_an_owner():
+    with pytest.raises(ValueError, match="requires an owner"):
+        ScenarioSettings(owner_change_step="copy")
 
 
 def test_postgres_restart_on_an_empty_directory_finds_commits_and_settings(postgres_config, tmp_path):
     url, schema = postgres_config
-    settings = ScenarioSettings(artifact_evaluation=EVALUATION, training_mode="manual")
+    settings = ScenarioSettings(artifact_evaluation=EVALUATION, owner="acme", owner_change_step="copy")
     with closing(PostgresScenarioStorage(url, tmp_path / "first", schema=schema)) as storage:
         with closing(storage.open("math")) as store:
             store.append_commit(expected_commit_number=0, commit=committed())

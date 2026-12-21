@@ -59,7 +59,7 @@ class SQLTrainingState(TrainingState):
     """The training state of one scenario in its record database.
 
     Values: ``commits`` is the commit table and ``consumed`` the stage record table, both in the namespace of the
-    scenario. ``counts`` holds, for each sample ID, the number of commits of each trainer that list the sample
+    scenario. The consumed_log table tracks incremental reads after the first full read. ``counts`` holds, for each sample ID, the number of commits of each trainer that list the sample
     (``consumed_sample_id``), over the commits up to ``read_commit_number``; the trainer of a commit is its ``component``,
     or ``""`` when it names none.
     Purpose: a SQL scenario database makes it in ``training_state()``; ``SampleStore`` reads it. ``train_counts``
@@ -71,7 +71,7 @@ class SQLTrainingState(TrainingState):
         database: SQLScenarioDatabase,
         commits: ScopedTable,
         consumed: ScopedTable,
-        consumed_log: ScopedTable | None = None,
+        consumed_log: ScopedTable,
     ) -> None:
         self.database = database
         self.commits = commits
@@ -112,8 +112,6 @@ class SQLTrainingState(TrainingState):
             )
 
     def consumed_record_ids_after(self, trainer: str, *, after_sequence: int = 0) -> tuple[frozenset[str], int]:
-        if self.consumed_log is None:
-            return self.consumed_record_ids(trainer), after_sequence
         log_table = self.consumed_log.table
         with self.database._transaction(write=False) as connection:
             if after_sequence <= 0:
@@ -147,11 +145,7 @@ class SQLTrainingState(TrainingState):
         if not unique_ids:
             return
         table = self.consumed.table
-        rows = [{**self.consumed.scope, "trainer": trainer, "agent_record_id": record_id} for record_id in unique_ids]
         with self.database._transaction(write=True) as connection:
-            if self.consumed_log is None:
-                self.database._write_if_absent(connection, table, rows)
-                return
             existing: set[str] = set()
             for chunk in batched(unique_ids, 500):
                 existing.update(

@@ -302,10 +302,10 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
     batch = processor.build_job_data(1)
     assert processor.build_job_data(1) is batch
     assert [type(sample) for sample in batch.samples] == [TrajectorySample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-0:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:mixed.report-0:0"}
     batch = processor.build_job_data(1)
     assert [type(sample) for sample in batch.samples] == [TaskSample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:mixed.report-1:0"}
     assert not processor.ready(1)
 
 

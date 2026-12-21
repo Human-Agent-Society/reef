@@ -317,11 +317,6 @@ class EvaluationStore(ABC):
         """
         return tuple(stored for stored in self.newest_for_list(limit=10_000) if stored.state in ("queued", "running"))
 
-    def mark_activation_pending(self, evaluation_id: str, finished_at: float) -> bool:
-        """Record that the finished evaluation ``evaluation_id`` at ``finished_at`` still needs artifact activation.
-        Return whether the store kept the marker."""
-        return False
-
     def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:
         """Clear the pending activation marker of ``evaluation_id`` (matching ``finished_at`` when given).
         Return whether a marker was removed."""

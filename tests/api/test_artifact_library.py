@@ -19,6 +19,7 @@ from reef.artifact.files import directory_checksum
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.data_transfer import ArchiveWriters
@@ -63,7 +64,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     storage = SQLiteScenarioStorage(root / "records", task_files=task_files, data=data)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
@@ -71,7 +72,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
         record_storage=storage,
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     dispatcher.workers.add(
         DataWorker(
             dispatcher.queue,
@@ -231,7 +232,7 @@ def test_a_new_scenario_starts_from_an_artifact_item_of_its_owner(tmp_path: Path
                     "components": {imported["component"]: started},
                     "artifact_id": started,
                 }
-                scenario = cells[name].get_or_create_scenario(name)
+                scenario = cells[name].registry.get_or_create(name)
                 assert scenario is not None
                 assert (
                     directory_checksum(
@@ -280,7 +281,7 @@ def test_a_refused_start_leaves_no_scenario(tmp_path: Path) -> None:
                     "/reef/scenarios", json={"name": "refused", "owner": "acme", "artifact_id": item}
                 )
                 assert refused.status == status, await refused.text()
-                assert not dispatcher.has_scenario("refused")
+                assert not dispatcher.registry.has("refused")
                 assert (await (await client.get("/reef/scenarios")).json())["scenarios"] == []
             # The name is free again.
             assert (await client.post("/reef/scenarios", json={"name": "refused", "owner": "acme"})).status == 201
@@ -296,7 +297,7 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
     """The creation commit's copy can run before the scenario takes its owner; the owner's store still gets them."""
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
-        scenario = dispatcher.get_or_create_scenario("s")
+        scenario = dispatcher.registry.get_or_create("s")
         item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
@@ -314,7 +315,7 @@ def test_owner_retry_finishes_the_change_once(
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
-        current = dispatcher.get_or_create_scenario("s")
+        current = dispatcher.registry.get_or_create("s")
         item_id = f"s/{current.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
@@ -348,7 +349,7 @@ def test_owner_retry_finishes_the_change_once(
 def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
-        scenario = dispatcher.get_or_create_scenario("s")
+        scenario = dispatcher.registry.get_or_create("s")
         item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
         store = dispatcher.data_store
         assert store is not None
@@ -394,3 +395,30 @@ def test_an_artifact_item_without_a_source_uri_is_listed_but_not_imported(tmp_pa
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monkeypatch):
+    from reef.control.workers.store_changes import ScenarioWork
+
+    backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def unavailable(self, scenario):
+        raise OSError("copy queue unavailable")
+
+    with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as first:
+        current = first.registry.get_or_create("s")
+        item_id = f"s/{current.artifacts()[0]['artifact_id']}"
+        wait_until(lambda: first.data_store.read("s", item_id) is not None)
+        with monkeypatch.context() as failure:
+            failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
+            with pytest.raises(OSError, match="copy queue unavailable"):
+                first.settings.set_scenario_owner("s", "acme")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
+        with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as second:
+            second.registry.get_or_create("s")
+            failure.undo()
+            second.settings.set_scenario_owner("s", "acme")
+            wait_until(lambda: second.data_store.read("acme", item_id) is not None, timeout_seconds=3)

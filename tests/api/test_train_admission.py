@@ -46,7 +46,7 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
 
     async def run() -> None:
-        scenario = dispatcher.get_or_create_scenario("agents")
+        scenario = dispatcher.registry.get_or_create("agents")
         assert scenario is not None
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -103,8 +103,8 @@ def test_an_unknown_scenario_is_404_and_creates_nothing(tmp_path: Path) -> None:
         try:
             response = await _post(client, _request(), scenario="unknown")
             assert response.status == 404 and "unknown scenario 'unknown'" in await response.text()
-            assert not dispatcher.has_scenario("unknown")
-            assert dispatcher.list_scenarios() == ()
+            assert not dispatcher.registry.has("unknown")
+            assert dispatcher.registry.list() == ()
         finally:
             await client.close()
 
@@ -114,7 +114,7 @@ def test_an_unknown_scenario_is_404_and_creates_nothing(tmp_path: Path) -> None:
         dispatcher.records.accept_record(
             AgentRecord.create(scenario="implicit", request_type=RequestType.INFERENCE, payload={"messages": []})
         )
-        assert dispatcher.has_scenario("implicit")
+        assert dispatcher.registry.has("implicit")
     finally:
         dispatcher.close()
 
@@ -124,7 +124,7 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method, job_samples=3))
 
     async def run() -> None:
-        scenario = dispatcher.get_or_create_scenario("agents")
+        scenario = dispatcher.registry.get_or_create("agents")
         assert scenario is not None
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()

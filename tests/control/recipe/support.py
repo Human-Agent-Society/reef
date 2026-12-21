@@ -199,7 +199,7 @@ class CommittingPipeline(TrainingPipeline):
         super().advance()
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
-        consumed = super().acknowledge(data_id)
+        consumed = self.job_data.acknowledge(data_id)
         commit_number = len(self.session.history()) + 1
         commit = CommitRecord(
             scenario="tasks",
@@ -278,7 +278,7 @@ def rounds(
 
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
-    if p.training_mode == "auto":
+    if p.context.training_mode == "auto":
         entries = p.sample_reads.auto_entries()
     else:
         request = p.next_request()

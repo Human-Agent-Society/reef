@@ -24,7 +24,7 @@ from tests.support.trajectory_uploads import (
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe import Recipe
 from reef.core.tasks import write_harbor_task
 from reef.deploy.server.startup import data_credentials
@@ -421,11 +421,11 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
 
 def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) -> None:
     (tmp_path / "initial").mkdir()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-    )
+    ).start()
 
     async def check(client: TestClient) -> None:
         response = await client.get("/reef/namespaces/acme/data", headers=AUTH)
@@ -643,7 +643,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        with dispatcher.locked_scenario("math") as scenario:
+        with dispatcher.access.locked("math") as scenario:
             reads = scenario.trainer.pipeline.context.task_reads
         assert isinstance(reads, ServiceTaskReads)
         opened = reads.open("generated-tasks")

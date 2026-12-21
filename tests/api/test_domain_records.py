@@ -15,7 +15,7 @@ from tests.support.record_import import imported
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.settings import ServiceSettings
 from reef.control.api.request_handling import RequestHandling
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.http.web import service_application
@@ -42,14 +42,14 @@ def record_dispatchers(tmp_path):
         for component in ("control", "data"):
             storage = SQLiteScenarioStorage(tmp_path / "records")
             data = SQLiteDataStore(tmp_path / "data", storage.task_files)
-            dispatcher = Dispatcher(
+            dispatcher = assemble_dispatcher(
                 factory,
                 live=LiveObjects(data_store=data),
                 scenario_storage=DataScenarioStorage(storage, data),
                 record_storage=storage,
                 coordination=memory_coordination(),
                 components=frozenset({component}),
-            )
+            ).start()
             dispatchers.append(dispatcher)
         yield tuple(dispatchers)
     finally:
@@ -114,8 +114,8 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
 
 def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
-    assert data.publisher is None
+    control.registry.get_or_create("s")
+    assert data.lifecycle.publisher is None
 
     def unexpected_control_work(current):
         pytest.fail("Data must not schedule Control work after appending a record")
@@ -163,7 +163,7 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
                 json={"record": record("unknown", scenario="other").to_json()},
             )
             assert unknown.status == 404
-            assert not data.has_scenario("other")
+            assert not data.registry.has("other")
 
     asyncio.run(run())
 
@@ -174,8 +174,8 @@ def control_client(server: TestServer) -> DataClient:
 
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
-    control.get_or_create_scenario("other")
+    control.registry.get_or_create("s")
+    control.registry.get_or_create("other")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -227,7 +227,7 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
 @pytest.mark.parametrize("record_id", ("../opaque/记录", " first "))
 def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
+    control.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -242,7 +242,7 @@ def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id)
 
 def test_record_retry_after_lost_response_keeps_one_stored_record(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.get_or_create_scenario("s")
+    control.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -293,7 +293,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     first = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )
-                    assert data.has_scenario("s")
+                    assert data.registry.has("s")
                     retried = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )
@@ -322,14 +322,11 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
 
 
 def test_public_record_headers_and_receipts() -> None:
-    import reef
     from reef.core.http import wire
     from reef.core.http.records import record_from_json as decode
     from reef.protocol.records import AgentRecord, RequestType
 
-    assert wire.ReportPayload is reef.ReportPayload
-    assert wire.RequestHeaders is reef.RequestHeaders
-    parsed = reef.parse_request_headers(
+    parsed = wire.parse_request_headers(
         {"X-Reef-Scenario": " example ", "X-Reef-Parent": "parent"}, RequestType.INFERENCE
     )
     assert parsed.scenario == "example"

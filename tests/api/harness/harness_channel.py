@@ -61,7 +61,7 @@ def channel_dispatcher(
         pipeline_stages=PipelineSettings.from_setting(stages, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={}),
     )
     dispatcher = harness_dispatcher(tmp_path, recipe, live)
-    dispatcher.get_or_create_scenario("delivery")
+    dispatcher.registry.get_or_create("delivery")
     return dispatcher
 
 
@@ -83,6 +83,7 @@ async def served(dispatcher: Dispatcher) -> AsyncIterator[TestClient]:
         yield client
     finally:
         await client.close()
+        dispatcher.close()
 
 
 async def scored_exchange(client: TestClient) -> None:

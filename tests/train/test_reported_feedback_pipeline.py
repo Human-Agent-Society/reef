@@ -180,7 +180,7 @@ def test_operational_backlog_counts_the_reports_that_wait_in_the_stage() -> None
     processor.push(report("r2", "i2"))
     assert processor.operational_metrics()["waiting_reports"] == 0
     batch = processor.build_job_data(1)
-    processor.acknowledge(batch.data_id)
+    processor.job_data.acknowledge(batch.data_id)
     assert processor.operational_metrics()["waiting_reports"] == 0
 
 
@@ -266,11 +266,11 @@ def test_duplicate_reports_and_batch_polls_do_not_assemble_twice() -> None:
     batch = processor.build_job_data(1)
     assert processor.build_job_data(1) is batch
     assert processor.assembled == ["r1"]
-    processor.release_job_data(batch.data_id)
+    processor.job_data.release(batch.data_id)
     # Released job data trains nothing: the next one holds the same sample.
     batch = processor.build_job_data(1)
     assert reports(batch) == ("r1",)
-    assert processor.acknowledge(batch.data_id) == {"sample:math.r1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:math.r1:0"}
     assert {"i1", "r1"} <= processor.stage.releasable_record_ids()
     processor.push(report("late", "i1"))
     assert not processor.ready(1)
@@ -286,7 +286,10 @@ def test_a_second_report_on_the_inference_of_a_live_report_ends_without_training
     assert processor.stage.releasable_record_ids() == {"r2"}
     processor.push(inference("i3"))
     processor.push(report("r3", "i3"))
-    assert processor.acknowledge(processor.build_job_data(1).data_id) == {"sample:math.r1:0", "sample:math.r3:0"}
+    assert processor.job_data.acknowledge(processor.build_job_data(1).data_id) == {
+        "sample:math.r1:0",
+        "sample:math.r3:0",
+    }
     assert processor.assembled == ["r1", "r3"]
     assert not processor.ready(1)
     assert processor.stage.releasable_record_ids() == {"i1", "r1", "r2", "i3", "r3"}
@@ -349,7 +352,7 @@ def test_group_arrivals_after_reservation_are_left_for_the_next_batch() -> None:
     processor.push(inference("i3"))
     processor.push(report("r3", "i3"))
     assert processor.build_job_data(1) is first
-    assert processor.acknowledge(first.data_id) == {"sample:math.r1:0", "sample:math.r2:0"}
+    assert processor.job_data.acknowledge(first.data_id) == {"sample:math.r1:0", "sample:math.r2:0"}
     assert {"i1", "i2", "r1", "r2"} <= processor.stage.releasable_record_ids()
     assert processor.stage.releasable_record_ids().isdisjoint({"i3", "r3"})
     assert not processor.ready(1)
@@ -357,7 +360,7 @@ def test_group_arrivals_after_reservation_are_left_for_the_next_batch() -> None:
     processor.push(report("r4", "i4"))
     second = processor.build_job_data(1)
     assert reports(second) == ("r3", "r4")
-    assert processor.acknowledge(second.data_id) == {"sample:math.r3:0", "sample:math.r4:0"}
+    assert processor.job_data.acknowledge(second.data_id) == {"sample:math.r3:0", "sample:math.r4:0"}
     assert {"i3", "i4", "r3", "r4"} <= processor.stage.releasable_record_ids()
 
 
@@ -374,7 +377,7 @@ def test_recipe_receives_items_and_omitting_one_does_not_lose_consumption() -> N
     batch = processor.build_job_data(1)
     assert reports(batch) == ("r1",)
     # The omitted sample is consumed with the job data all the same.
-    assert processor.acknowledge(batch.data_id) == {"sample:math.r1:0", "sample:math.r2:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:math.r1:0", "sample:math.r2:0"}
     assert {"i1", "i2", "r1", "r2"} <= processor.stage.releasable_record_ids()
     assert not processor.ready(1)
 
@@ -392,5 +395,5 @@ def test_untyped_assembly_output_fails_and_keeps_report_retryable() -> None:
     assert processor.stage.releasable_record_ids().isdisjoint({"i1", "r1"})
     processor.fail_assembly = False
     processor.push(report("r1", "i1"))
-    assert processor.acknowledge(processor.build_job_data(1).data_id) == {"sample:math.r1:0"}
+    assert processor.job_data.acknowledge(processor.build_job_data(1).data_id) == {"sample:math.r1:0"}
     assert {"i1", "r1"} <= processor.stage.releasable_record_ids()

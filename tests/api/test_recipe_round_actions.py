@@ -61,7 +61,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
     component.checkpoint_root = tmp_path / "checkpoints"
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -132,7 +132,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
 @pytest.mark.integration
 def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -172,7 +172,7 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
 @pytest.mark.integration
 def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -197,7 +197,7 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
 @pytest.mark.integration
 def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_gone(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -238,7 +238,7 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
     dispatcher = dispatcher_for(
         tmp_path, Recipe(), live=live_objects(UploadComponent(batches, DefaultStart()), runtime)
     )
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -284,7 +284,7 @@ def test_the_built_in_samples_classes_are_those_of_the_plugin_catalog() -> None:
 @pytest.mark.integration
 def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -359,7 +359,7 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
 @pytest.mark.integration
 def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp_path: Path, monkeypatch) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -440,7 +440,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 @pytest.mark.integration
 def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -477,7 +477,7 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
 @pytest.mark.integration
 def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -555,7 +555,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
 @pytest.mark.integration
 def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -587,7 +587,7 @@ def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> Non
 @pytest.mark.integration
 def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_path: Path, monkeypatch) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -628,7 +628,7 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
 @pytest.mark.integration
 def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path, monkeypatch) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

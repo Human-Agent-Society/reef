@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,12 +20,10 @@ from reef.control.recipe.interface import (
     TrainingRequested,
 )
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_decisions import PipelineDecisions
-from reef.control.trainers.pipeline_job_data import PipelineJobData
-from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads
-from reef.control.trainers.pipeline_requests import PipelineRequests
+from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TrajectorySample
+from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import ListedSample
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -169,26 +167,14 @@ class RecordingStore:
 
 
 def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None) -> TrainingPipeline:
-    pipeline = TrainingPipeline.__new__(TrainingPipeline)
-    pipeline.context = SimpleNamespace(training_mode="auto")  # type: ignore[assignment]
-    pipeline.trainer_samples = store  # type: ignore[assignment]
-    pipeline.store_sequence = 0
-    pipeline.trained_sample_ids = set()
-    pipeline.held = {}
-    pipeline.scenario = "s"
-    pipeline.transitions = None
-    pipeline.requests = PipelineRequests()
-    pipeline.received_input = False
-    pipeline.facts = SimpleNamespace(accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)  # type: ignore[assignment]
+    pipeline = TrainingPipeline(PipelineContext("s"))
+    pipeline.trainer_samples = store
+    pipeline.facts = replace(pipeline.facts, accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)
     pipeline.recipe = SimpleNamespace(
         trains_upload=trains_upload or (lambda sample_id, sample: True),
         automatic_job_samples=lambda queries: list(auto_ids or []),
         status=dict,
     )
-    pipeline.job_data = PipelineJobData(pipeline)
-    pipeline.sample_reads = PipelineReads(pipeline)
-    pipeline.decisions = PipelineDecisions(pipeline)
-    pipeline.queries = PipelineQueries(pipeline)
     return pipeline
 
 
@@ -212,8 +198,8 @@ def test_read_store_and_has_unread_samples_hold_listings_without_reading_content
     pipeline.sample_reads.read_store()
     assert store.page_calls == 0
     assert store.read_calls == []
-    assert list(pipeline.held) == ["s1", "t1"]
-    assert all(isinstance(value, ListedSample) for value in pipeline.held.values())
+    assert list(pipeline.untrained.held) == ["s1", "t1"]
+    assert all(isinstance(value, ListedSample) for value in pipeline.untrained.held.values())
 
     # status() and next_job_listing() use held metadata without reading content.
     assert pipeline.status() == {"ready_samples": 1, "buffer_size": None}
@@ -250,8 +236,8 @@ def test_read_store_filters_uploads_and_keeps_only_listings_in_store_order() -> 
 
     pipeline.sample_reads.read_store()
     assert store.read_calls == [["up-ok", "up-no"]]
-    assert list(pipeline.held) == ["own-1", "up-ok", "own-2"]
-    assert all(isinstance(value, ListedSample) for value in pipeline.held.values())
+    assert list(pipeline.untrained.held) == ["own-1", "up-ok", "own-2"]
+    assert all(isinstance(value, ListedSample) for value in pipeline.untrained.held.values())
 
 
 @pytest.mark.unit
@@ -261,14 +247,14 @@ def test_untrainable_recheck_uses_listed_without_reading_content() -> None:
     store = RecordingStore([first], {})
     pipeline = make_pipeline(store)
     pipeline.sample_reads.read_store()
-    assert list(pipeline.held) == ["t1"]
+    assert list(pipeline.untrained.held) == ["t1"]
 
     # Simulate a second use of the same item on the eval split; listed() confirms the item no longer trains.
     store.replace_listings([eval_use])
     pipeline.sample_reads.read_store()
     assert store.read_calls == []
     assert store.listed_calls == [["t1"]]
-    assert pipeline.held == {}
+    assert pipeline.untrained.held == {}
 
 
 @pytest.mark.unit
@@ -282,13 +268,13 @@ def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_
     store = RecordingStore([kept, deleted], contents)
     pipeline = make_pipeline(store)
     pipeline.sample_reads.read_store()
-    assert list(pipeline.held) == ["s1", "s2"]
+    assert list(pipeline.untrained.held) == ["s1", "s2"]
 
     # Delete s2 from listings without advancing the sequence cursor; untrained() must prune s2 before reading content.
     store.replace_listings([kept])
     summaries = pipeline.queries.untrained()
     assert [summary.sample_id for summary in summaries] == ["s1"]
-    assert list(pipeline.held) == ["s1"]
+    assert list(pipeline.untrained.held) == ["s1"]
     assert store.read_calls == []
     assert store.listed_calls == [["s1", "s2"]]
 
@@ -365,7 +351,7 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
 
     with pytest.raises(RuntimeError, match="no longer trainable"):
         pipeline.build_job_data(1)
-    assert pipeline.held == {}
+    assert pipeline.untrained.held == {}
     assert pipeline.job_data.pending is None
     assert pipeline.job_data.reserved_sample_ids == ()
     assert pipeline.job_data.planned_samples is None
@@ -399,7 +385,7 @@ def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> Non
 
     with pytest.raises(RuntimeError, match="missing samples"):
         pipeline.build_job_data(1)
-    assert pipeline.held == {}
+    assert pipeline.untrained.held == {}
     assert pipeline.job_data.pending is None
     assert pipeline.job_data.reserved_sample_ids == ()
     assert pipeline.job_data.planned_samples is None

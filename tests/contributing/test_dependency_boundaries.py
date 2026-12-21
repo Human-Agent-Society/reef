@@ -8,6 +8,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,6 +82,24 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         assert not _imports_of(imports, "reef.control.dispatcher"), path
+        assert not _imports_of(imports, "reef.control.assembly"), path
+
+
+@pytest.mark.parametrize(
+    ("operation", "orchestrator"),
+    [
+        ("control.scenario.registration", "control.scenario.factory"),
+        ("control.scenario.factory_recovery", "control.scenario.factory"),
+        ("control.trainers.sample_selection", "control.trainers.pipeline"),
+        ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
+        ("evaluation.service.rollout_results", "evaluation.service.worker"),
+    ],
+)
+def test_operations_do_not_import_their_orchestrator(operation: str, orchestrator: str) -> None:
+    path = (REPO_ROOT / "reef").joinpath(*operation.split(".")).with_suffix(".py")
+    package = "reef." + operation.rpartition(".")[0]
+    imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
+    assert not _imports_of(imports, "reef." + orchestrator)
 
 
 def test_routing_never_imports_the_entry_layer() -> None:
@@ -277,9 +296,11 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
     for dependency in ("sqlite3", "sqlalchemy", "psycopg"):
         assert _imports_of(imported, dependency) == []
 
-    for constructor in (module.Dispatcher, module.build_default_dispatcher):
-        parameter = inspect.signature(constructor).parameters["scenario_storage"]
-        assert parameter.default is inspect.Parameter.empty
+    assembly = importlib.import_module("reef.control.assembly")
+    parameter = inspect.signature(assembly.assemble_dispatcher).parameters["scenario_storage"]
+    assert parameter.default is inspect.Parameter.empty
+    dependencies = _imported_modules(ast.parse(inspect.getsource(module)), package="reef.control")
+    assert not _imports_of(dependencies, "reef.control.assembly")
 
 
 def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
@@ -289,7 +310,7 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
         target == "reef.storage.scenario.records" or target.startswith("reef.storage.scenario.records.")
         for target in _imports_of(imported, "reef.storage")
     )
-    assert _imports_of(imported, "reef.control.dispatcher.build_default_dispatcher") == []
+    assert _imports_of(imported, "reef.control.assembly.assemble_dispatcher") == []
     assert _imports_of(imported, "reef.deploy.server.startup") == []
     assert inspect.signature(module.create_app).parameters["dispatcher"].default is inspect.Parameter.empty
 
@@ -674,14 +695,11 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-S",
             "-c",
             "import importlib, pkgutil, reef.protocol, sys; "
-            "from reef import AgentRecord, ReefError, Report, ReportValidationError, RequestType; "
-            "from reef.protocol.records import AgentRecord as Record; "
-            "from reef.protocol.reports import Report as Feedback; "
             "from reef.protocol.samples import SampleKind, SampleResult, TaskSample, TrajectorySample; "
             "from reef.protocol.samples.generator import TaskGenerationRequest; "
             "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
             "from reef.protocol.evaluation import Evaluation, VersionScores; "
-            "assert Record is AgentRecord and Feedback is Report and JobDataKind is SampleKind; "
+            "assert JobDataKind is SampleKind; "
             "job = JobData('demo', request=TrainingRequest('fit', '', '')); "
             "assert JobData.from_dict(job.to_dict()) == job; "
             "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
@@ -1211,11 +1229,10 @@ def test_only_configuration_writes_a_default_start() -> None:
     assert others == []
 
 
-def test_core_import_does_not_initialize_the_public_service_facade() -> None:
+def test_package_exports_only_the_version_without_loading_services() -> None:
     _assert_isolated_import(
         "import sys; import reef.core.config; "
         "assert not any(name in sys.modules for name in ('reef.control', 'reef.train', 'reef.storage')); "
-        "from reef import Dispatcher; from reef.control.dispatcher import Dispatcher as implementation; "
-        "assert Dispatcher is implementation; assert set(reef.__all__) <= set(dir(reef)); "
-        "from reef import *; assert set(reef.__all__) <= globals().keys()"
+        "assert reef.__all__ == ['__version__']; assert isinstance(reef.__version__, str); "
+        "assert not any(name in sys.modules for name in ('reef.control', 'reef.train', 'reef.storage'))"
     )

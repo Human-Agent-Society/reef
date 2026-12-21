@@ -3,12 +3,8 @@
 ``scenario`` holds one scenario: its state, its commit ordering and its recovery. The modules at the package root
 hold the dispatcher, the process-wide owner of every scenario:
 
-- ``dispatcher`` holds :class:`Dispatcher`: the public scenario API, scenario
-  deletion and idle unload, inline consumption, and the lifecycle of the
-  background threads. It delegates scenario table management (creation, resolution,
-  per-scenario locking) to :class:`reef.control.scenario.registry.ScenarioRegistry`, then layers
-  record acceptance and the training workers on top.
-- ``dispatcher_lifecycle`` manages deletion, idle unload, archive pruning and preload.
+- ``dispatcher`` exposes the scenario operations and owns worker startup and shutdown.
+- ``dispatcher_lifecycle`` manages lease loss, deletion, idle unload and preload.
 - ``dispatcher_records`` reads records, accepts records and requests, and lists samples.
 - ``dispatcher_settings`` manages scenario settings, ownership, item sync and contracts.
 - ``dispatcher_manager`` builds training manager views and applies actions.

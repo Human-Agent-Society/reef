@@ -13,6 +13,7 @@ own builds them the same way. A plugin does not need this module: it needs the m
   URL of a PostgreSQL database in the form that the stores take.
 - The application: ``build_app`` gives the HTTP application of the services that a process runs, and
   ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``).
+  Use ``assemble_dispatcher`` with open stores to get an idle dispatcher. Call ``start()`` before serving.
   ``service_application`` is an application with Reef's middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
   ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
   that failed.
@@ -28,6 +29,7 @@ from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
 from reef.control.api.routes.data import download_seconds
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.host import recipe_host
 from reef.control.recipe.sources import recipe_sources
 from reef.core.config import config_metadata, config_option
@@ -60,6 +62,7 @@ __all__ = [
     "ServiceSettings",
     "ServiceWorkers",
     "StoredEvaluation",
+    "assemble_dispatcher",
     "build_app",
     "build_artifact_backend",
     "build_data_store",

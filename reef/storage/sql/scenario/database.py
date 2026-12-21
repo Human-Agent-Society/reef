@@ -17,7 +17,6 @@ from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE, ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
 
-
 #: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
 OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
 
@@ -169,7 +168,7 @@ class SQLScenarioDatabase(Closeable):
             rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
             values = {name: json.loads(value_json) for name, value_json in rows}
         return ScenarioSettings(
-            training_mode=values.get("training_mode"),
+            owner_change_step=values.get("owner_change_step"),
             artifact_evaluation=values.get("artifact_evaluation"),
             activation=values.get("activation"),
             owner=values.get("owner"),
@@ -184,7 +183,7 @@ class SQLScenarioDatabase(Closeable):
         ``samples_config`` are not stored."""
         table = self._settings.table
         values = {
-            "training_mode": settings.training_mode,
+            "owner_change_step": settings.owner_change_step,
             "artifact_evaluation": (
                 None if settings.artifact_evaluation is None else dict(settings.artifact_evaluation)
             ),

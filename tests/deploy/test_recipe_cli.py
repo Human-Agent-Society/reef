@@ -82,7 +82,7 @@ def test_run_uploads_the_directory_creates_the_scenario_and_starts_a_run(tmp_pat
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     live = live_objects(UploadComponent([], DefaultStart()), runtime)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=replace(live, recipe_sources=sources))
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def scenario() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN))

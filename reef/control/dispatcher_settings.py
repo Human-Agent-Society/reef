@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from typing import Any, Literal
+from typing import Any
 
 from reef.control import ingest
 from reef.control.serving import ScenarioServing
@@ -23,10 +23,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
     Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
     Both must use one registry, so ``work.access.registry is serving.registry``.
-    Under each scenario's lock, pending_owner_steps maps its name to the first unfinished step
-    after storing a new owner. The step is "reload" until the new instance loads, then "copy"
-    until the copy request succeeds. Completed changes have no entry. This map starts empty
-    because control loads the stored owner and requests a copy on first load after restart.
+    The stored owner_change_step identifies the next unfinished operation across restarts.
 
     Scenario routes use this service for settings. The data sync worker calls sync_items after a write.
     """
@@ -36,7 +33,6 @@ class DispatcherSettings(ItemSync, ScenarioUses):
             raise ValueError("settings and serving must use the same scenario registry")
         self.work = work
         self.serving = serving
-        self.pending_owner_steps: dict[str, Literal["reload", "copy"]] = {}
 
     def scenario_contract(self, scenario: str) -> dict[str, Any]:
         """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
@@ -55,9 +51,9 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "scenario": scenario,
                 # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
                 "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
-                "training_mode": current.trainer.pipeline.training_mode,
+                "training_mode": current.trainer.pipeline.context.training_mode,
                 "status": dict(current.trainer.pipeline_status()),
-                "required_request_types": sorted(rt.value for rt in pipeline.required_request_types),
+                "required_request_types": sorted(rt.value for rt in pipeline.facts.request_types),
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
                 "report_schema": None if current.report_type is None else current.report_type.json_schema(),
             }
@@ -89,16 +85,13 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 samples = access.registry.storage.sample_store(scenario, current.store)
                 if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
                     raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
-                access.registry.storage.write_settings(scenario, replace(settings, owner=owner))
-                self.pending_owner_steps[scenario] = "reload"
-
-            if self.pending_owner_steps.get(scenario) == "reload":
+                settings = replace(settings, owner=owner, owner_change_step="reload")
+                access.registry.storage.write_settings(scenario, settings)
+            if settings.owner_change_step == "reload":
                 access.registry.reload(scenario)
-                self.pending_owner_steps[scenario] = "copy"
-            if self.pending_owner_steps.get(scenario) == "copy":
-                # The creation commit may already have copied the artifacts to the default owner.
-                self.work.request_artifact_copy(scenario)
-                self.pending_owner_steps.pop(scenario)
+                settings = access.registry.storage.read_settings(scenario)
+            if settings.owner_change_step is not None:
+                self.work.copy_loaded_owner(scenario, settings)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
         """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""

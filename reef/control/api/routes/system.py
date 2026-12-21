@@ -68,7 +68,7 @@ def register_system_routes(app: web.Application, *, request_handling: RequestHan
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def status(request: web.Request) -> web.Response:
-        value = await asyncio.to_thread(lambda: dispatcher.build_training_status())
+        value = await asyncio.to_thread(lambda: dispatcher.training_status.build())
         return web.json_response(value)
 
     # One to nine digits: a step that is no number, or longer than any catalog, is no row; the router's own 404 answers it.

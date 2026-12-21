@@ -81,7 +81,7 @@ def test_training_pipeline_is_the_no_update_default() -> None:
     with pytest.raises(RuntimeError, match="no job data ready"):
         processor.build_job_data(1)
     with pytest.raises(ValueError, match="unknown data_id"):
-        processor.acknowledge("math:whatever:1")
+        processor.job_data.acknowledge("math:whatever:1")
 
 
 @pytest.mark.unit

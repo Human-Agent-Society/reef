@@ -8,7 +8,7 @@ from tests.support.artifact_backend_plugin import FixedArtifactBackend
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import RepositoryBackend, StoredFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.core.snapshot import SnapshotRef
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -70,13 +70,13 @@ def test_backend_requires_a_commit_implementation():
 def test_custom_backend_can_create_and_recover_scenario_with_commit_log(tmp_path):
     backend = DelegatingBackend(InMemoryRepositoryBackend("math"))
     for _ in range(2):
-        dispatcher = build_default_dispatcher(
+        dispatcher = assemble_dispatcher(
             backend_factory=FixedArtifactBackend(backend),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
-        )
+        ).start()
         try:
-            scenario = dispatcher.get_or_create_scenario("math")
+            scenario = dispatcher.registry.get_or_create("math")
             assert scenario.store.durable
             assert scenario.current_snapshot() == backend.current()
         finally:

@@ -30,6 +30,7 @@ from tests.support.stored_checkpoints import store_checkpoints
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
@@ -150,7 +151,7 @@ def test_sao_recipe_defaults_are_reef_side_only() -> None:
     assert (stages.samples.plugin_class, stages.jobs.plugin_class) == (ScoredRolloutSamples, DistillJobData)
     # Without a configured buffer_size the buffer holds the data of one job.
     sized = sao_recipe({"jobs": {"config": {"job_samples": 128}}})
-    assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).buffer_size == 128
+    assert TrainingPipeline.of(sized.stages(), PipelineContext("math")).facts.buffer_size == 128
 
 
 @pytest.mark.unit
@@ -177,7 +178,7 @@ def test_example_pipeline_section_builds_the_sao_stages(example: str) -> None:
     assert isinstance(pipeline.samples, ScoredRolloutSamples)
     assert pipeline.samples.exclusive_sources, "every rollout owns its inference records"
     assert isinstance(pipeline.jobs, DistillJobData)
-    assert pipeline.buffer_size is not None and pipeline.buffer_size >= global_batch_size
+    assert pipeline.facts.buffer_size is not None and pipeline.facts.buffer_size >= global_batch_size
 
 
 @pytest.mark.unit
@@ -266,34 +267,34 @@ def _sao_dispatcher(
     repository: ArtifactBackend | None = None,
     agent_dir: Path | None = None,
 ) -> Dispatcher:
-    return Dispatcher(
+    return assemble_dispatcher(
         _repository(tmp_path) if repository is None else repository,
         live=live,
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(agent_dir),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 def _rollout(dispatcher: Dispatcher, index: int, score: float) -> None:
     """Accept rollout ``i<index>`` as served by the scenario's served artifact, and its report."""
-    served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
     dispatcher.records.accept_record(_sao_inference(f"i{index}", artifact_id=served))
     dispatcher.records.accept_record(report(f"r{index}", f"i{index}", score=score))
 
 
 def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:
     if not became_true(
-        lambda: JobLoopState.from_dict(dispatcher.get_or_create_scenario("math").trainer.state).finished_jobs == count,
+        lambda: JobLoopState.from_dict(dispatcher.registry.get_or_create("math").trainer.state).finished_jobs == count,
         timeout_seconds=5.0,
         interval_seconds=0.01,
     ):
-        pytest.fail(f"scenario did not finish {count} jobs: {dispatcher.build_training_status()}")
+        pytest.fail(f"scenario did not finish {count} jobs: {dispatcher.training_status.build()}")
 
 
 def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:
-    history = dispatcher.get_or_create_scenario("math").store.history()
+    history = dispatcher.registry.get_or_create("math").store.history()
     return [
         record for record in history if (record.metrics or {}).get("training_job", {}).get("event") == "checkpoint"
     ]
@@ -335,7 +336,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
     recipe = sao_recipe({"jobs": {"config": {"job_samples": 1}}}, activation={"module": "never"})
     dispatcher = _sao_dispatcher(tmp_path, recipe, live_objects(component, inference))
     try:
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         wait_for_serving(dispatcher)
         base = inference.activated[:]
         served = scenario.current_snapshot()
@@ -373,7 +374,7 @@ def test_sao_train_step_swaps_the_served_artifact(tmp_path) -> None:
         agent_dir=tmp_path / "records",
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         wait_for_serving(dispatcher)
         pre_head = scenario.repository.require_current_artifact()
         pre_served = scenario.serving_artifact_id()
@@ -420,7 +421,7 @@ def test_sao_recovers_its_job_state_from_the_commit_log_after_restart(tmp_path) 
     del first
     second = _make_dispatcher()
     try:
-        recovered = second.get_or_create_scenario("math")
+        recovered = second.registry.get_or_create("math")
 
         state = JobLoopState.from_dict(recovered.trainer.state)
         assert (state.finished_jobs, state.jobs) == (1, ())  # from the commit history

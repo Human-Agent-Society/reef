@@ -53,7 +53,7 @@ class ServedReef:
         component.checkpoint_root = tmp_path / "checkpoints"
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
-        self.dispatcher.round_loop.stop()
+        self.dispatcher.lifecycle.round_loop.stop()
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
 
     def close(self) -> None:
@@ -78,7 +78,7 @@ def run_round(
     dispatcher, served = reef.dispatcher, reef.served
     directory = REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
-    current = dispatcher.get_or_create_scenario("s")
+    current = dispatcher.registry.get_or_create("s")
     target = next(row["component"] for row in current.artifacts() if row["active"])
     with dispatcher.registry.lock_for("s"):
         run = scenario_runs(dispatcher, "s").start(

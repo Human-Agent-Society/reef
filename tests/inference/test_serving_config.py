@@ -13,6 +13,7 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from reef.artifact.artifact import Artifact
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.serving import ServingWorker
@@ -78,7 +79,7 @@ def serving(tmp_path):
     storage = SQLiteScenarioStorage(tmp_path / "records")
 
     def control(coordination=coordination, storage=storage) -> Dispatcher:
-        return Dispatcher(
+        return assemble_dispatcher(
             backends,
             live=live,
             scenario_storage=storage,
@@ -86,7 +87,7 @@ def serving(tmp_path):
             components=frozenset({"control"}),
             local_artifact_dir=tmp_path / "control",
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
 
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"

@@ -2622,17 +2622,17 @@ async def public_app(
     """
     # The dispatcher and the public app load only for the lifecycle profile.
     from reef.control.api.app import create_app
-    from reef.control.dispatcher import Dispatcher
+    from reef.control.assembly import assemble_dispatcher
 
     coordination = memory_coordination()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=phase / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
         async with serving(run, app) as client:
@@ -2907,7 +2907,7 @@ def routing_policy(run: Run, engines: Engines) -> tuple[dict[str, Any], str, str
 async def qualify_routing(run: Run) -> None:
     # The routed one-process app, its dispatcher and the router's deployment code load only for this profile.
     from reef.control.api.app import create_app
-    from reef.control.dispatcher import build_default_dispatcher
+    from reef.control.assembly import assemble_dispatcher
     from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
     from reef.routing.managed.renderer import (
         MANAGEMENT_TOKEN_ENV,
@@ -3008,11 +3008,11 @@ async def qualify_routing(run: Run) -> None:
         credential_environment={COMPONENT_TOKEN_ENV: run.credentials.inference},
         timeout_s=INFERENCE_TIMEOUT_S,
     )
-    dispatcher = build_default_dispatcher(
+    dispatcher = assemble_dispatcher(
         local_artifact_dir=run.layout.dispatcher,
         scenario_storage=SQLiteScenarioStorage(run.layout.records),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
         app = create_app(
             dispatcher,

@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
+from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError
 from reef.control.scenario.committer_artifacts import ComponentArtifact
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -14,7 +16,7 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 
 
-class ScenarioServing:
+class ScenarioServing(RoundActivation):
     """Read and change what the loaded scenarios of a process serve.
 
     Values: ``registry`` holds the loaded scenarios and their locks. The ServedModels in routes supplies
@@ -34,6 +36,16 @@ class ScenarioServing:
         self.registry = registry
         self.routes = routes
         self.publisher = publisher
+
+    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of
+        ``Scenario.resolve_artifact`` refuse the choice before anything changes; they become ``RoundChoiceError``."""
+        with self.registry.lock_for(scenario):
+            try:
+                self.registry.require(scenario).resolve_artifact(artifact_id, component)
+            except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
+                raise RoundChoiceError(str(exc)) from exc
+            self.activate(scenario, artifact_id, component)
 
     def activate(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Make ``artifact_id`` the active artifact of ``component`` in ``scenario``; no training start moves."""

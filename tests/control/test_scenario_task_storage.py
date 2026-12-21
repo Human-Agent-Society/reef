@@ -12,7 +12,7 @@ from tests.support.samples import data_storage, sample_store
 
 from reef.artifact.components import ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import read_trainer_specs
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers
 from reef.storage.sql.coordination.store import memory_coordination
@@ -23,14 +23,14 @@ def test_a_scenario_pipeline_opens_the_task_stores_of_its_session(tmp_path: Path
     initial = tmp_path / "initial"
     initial.mkdir()
     (initial / "model.txt").write_text("initial", encoding="utf-8")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("math")
+        scenario = dispatcher.registry.get_or_create("math")
         task_storage = scenario.trainer.pipeline.stores.task_storage
         assert task_storage is not None
         task_storage.open("tasks").begin_generation(generation=0, source_record_ids=("record-1",))

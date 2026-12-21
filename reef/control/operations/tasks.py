@@ -111,7 +111,7 @@ def opened_task_store(dispatcher: Dispatcher, scenario: str, name: str) -> Itera
     if not name:
         raise ValueError("name the task store, such as generated-tasks")
     check_task_store_name(name)
-    if not dispatcher.has_scenario(scenario):
+    if not dispatcher.registry.has(scenario):
         raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
     session = dispatcher.storage.open(scenario)
     try:
@@ -160,7 +160,7 @@ def read_trainer_records(dispatcher: Dispatcher, scenario: str, record_ids: Sequ
     for an unknown scenario, and ``ValueError`` for no ID or more than ``MAX_RECORD_READS``."""
     if not record_ids or len(record_ids) > MAX_RECORD_READS:
         raise ValueError(f"name 1 to {MAX_RECORD_READS} record IDs")
-    if not dispatcher.has_scenario(scenario):
+    if not dispatcher.registry.has(scenario):
         raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
     session = dispatcher.storage.open(scenario)
     try:

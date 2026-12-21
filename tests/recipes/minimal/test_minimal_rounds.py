@@ -103,7 +103,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
     runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
     # The test steps the rounds itself, with its own loop over the recipe's source.
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
     served = Served(create_app(dispatcher, tokens=TOKEN))
     host = os.environ.get("REEF_HARBOR_E2E_HOST", "host.docker.internal")
     worker = RoundTrialWorker(
@@ -119,7 +119,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
     )
     loop = RoundLoop(dispatcher.registry, dispatcher.queue, sources, dispatcher)
     try:
-        current = dispatcher.get_or_create_scenario("s")
+        current = dispatcher.registry.get_or_create("s")
         assert current is not None
         first = current.serving_artifact_id()
         # Four runs pass the client's check, and one fails it.
@@ -163,7 +163,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
             (summary,) = [item for item in rounds.summaries() if item.round == 1]
         assert decided.round == 1 and summary.outcome == "served" and summary.served_artifact is not None
         assert summary.served_artifact != first
-        assert dispatcher.get_or_create_scenario("s").serving_artifact_id() == summary.served_artifact
+        assert dispatcher.registry.get_or_create("s").serving_artifact_id() == summary.served_artifact
         # Round 2 waits for four more reports after the last that round 0 read.
         with dispatcher.registry.lock_for("s"):
             assert decided.resume is not None

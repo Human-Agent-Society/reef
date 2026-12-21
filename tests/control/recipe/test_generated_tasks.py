@@ -1141,7 +1141,7 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     built = TrainingPipeline.of(recipe.stages(), PipelineContext("one"))
     assert isinstance(built.samples, GeneratedTaskSamples) and built.stage.generations is None, "no round runs"
     assert isinstance(built.jobs, GeneratedTaskJobData)
-    assert (built.jobs.job_samples, built.buffer_size) == (1, 4), "a job takes one to four tasks"
+    assert (built.jobs.job_samples, built.facts.buffer_size) == (1, 4), "a job takes one to four tasks"
     built.close()
 
 
@@ -1603,7 +1603,7 @@ def test_a_task_whose_submission_did_not_commit_is_handed_out_again_after_a_rest
     first, _ = rounds(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), rounds=1)
     assert looked(first) and handed_out_names(first) == ["harbor-00000-000", "harbor-00000-001"]
     # The process stops before the submission's commit, so no commit counts the tasks trained.
-    TrainingPipeline.acknowledge(first, first.build_job_data(BATCH_SIZE).data_id)
+    first.job_data.acknowledge(first.build_job_data(BATCH_SIZE).data_id)
     first.close()
     restarted, _ = rounds(tmp_path, ScriptedGenerator(), rounds=1)
     assert looked(restarted) and handed_out_names(restarted) == ["harbor-00000-000", "harbor-00000-001"]

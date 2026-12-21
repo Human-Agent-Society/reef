@@ -1283,7 +1283,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
                             json={"score": 1, "references": [receipt]},
                         )
                         assert report.status == 200
-                    records = dispatcher.get_or_create_scenario("coding").records.replay("coding")
+                    records = dispatcher.registry.get_or_create("coding").records.replay("coding")
                     selections = [
                         (routing["snapshot_version"], routing["router_config_hash"], routing["rule_name"])
                         for routing in (
@@ -1308,7 +1308,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
 
 
 def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_full_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     built: list[tuple[str, float, bool]] = []
 
@@ -1332,7 +1332,7 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
     # A variable set after startup never reaches the running child.
     environment["LATE_KEY"] = "late-secret"
     built.clear()
-    with contextlib.closing(routing_dispatcher(tmp_path)) as dispatcher:
+    with contextlib.closing(dispatcher_stack.enter_context(routing_dispatcher(tmp_path))) as dispatcher:
         publication = RoutingPublication(RequestHandling(dispatcher, routing=old))
         moved = write_source(tmp_path / "moved.json", url="http://127.0.0.1:12", api_key_env="SPARE_KEY")
         publication.publish(str(moved), RoutingSnapshot.load(moved).version, "5" * 64)

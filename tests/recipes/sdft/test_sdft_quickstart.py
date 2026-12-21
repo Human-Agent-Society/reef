@@ -69,7 +69,7 @@ def registered(tmp_path: Path, records, manifest, run_config) -> list[dict]:
     calls ``register_set``."""
     config = {**manifest.config, **run_config}
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> list[dict]:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
+from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
@@ -16,7 +17,7 @@ from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors
 from reef.control.workers.scenario_deletes import request_cleanup
-from reef.control.workers.served_models import ServedModelsPublisher
+from reef.control.workers.served_models import ControlInstance, ServedModelsPublisher
 from reef.control.workers.store_changes import ScenarioWork
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
@@ -32,18 +33,19 @@ logger = logging.getLogger(__name__)
 PRELOAD_RETRY_SECONDS = 30.0
 
 
-class DispatcherLifecycle(ScenarioLifecycle):
+class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
     """Own scenario loading, replacement, deletion and training workers for one process.
 
-    Dispatcher builds this service as the lifecycle listener of its ScenarioRegistry (registry).
+    Service assembly builds this service as the lifecycle listener of its ScenarioRegistry (registry).
     The registry uses the supplied scenario factory, admission policy and implicit creation setting.
     ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
     report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
     access and the optional data store. Work also uses local_workers and the deployment queue.
 
     The record_retention_lock serializes archive pruning with deletion. The ServedModelsPublisher
-    (publisher) and EndedWorkSweeper (sweeper) start as None. Dispatcher assigns each available
-    service when assembling control.
+    (publisher) and EndedWorkSweeper (sweeper) start as None. Assembly assigns each available
+    service when assembling control. A control process also holds its round_loop. Loss of the control lease
+    sets lease_lost permanently and stops the local workers and any round loop.
     """
 
     def __init__(
@@ -71,6 +73,17 @@ class DispatcherLifecycle(ScenarioLifecycle):
         self.record_retention_lock = Lock()
         self.publisher: ServedModelsPublisher | None = None
         self.sweeper: EndedWorkSweeper | None = None
+
+        self.lease_lost = Event()
+        self.round_loop: RoundLoop | None = None
+
+    def control_lease_lost(self) -> None:
+        """Another control instance took the lease: no local cycle of this instance runs or commits any more, and
+        ``lease_lost`` is set for the process that owns the dispatcher."""
+        self.lease_lost.set()
+        self.local_workers.stop()
+        if self.round_loop is not None:
+            self.round_loop.begin_stop()
 
     def prune_record_archives(self, retention: RecordRetention) -> int:
         """Apply deployment-wide retention to the record items of the data store (``RecordRetentionStore.prune``)
@@ -146,7 +159,11 @@ class DispatcherLifecycle(ScenarioLifecycle):
         if not self.access.runs_control:
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
-        self.scenario_committed(instance)
+        self.publish_and_select(instance)
+        try:
+            self.work.copy_loaded_owner(instance.name, self.registry.storage.read_settings(instance.name))
+        except Exception:
+            logger.exception("scenario %r: could not request the artifact copy on load", instance.name)
         self.local_workers.resume(instance)
         if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
             self.local_workers.wake(instance)
@@ -160,10 +177,17 @@ class DispatcherLifecycle(ScenarioLifecycle):
         again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
+        self.publish_and_select(instance)
+        try:
+            self.work.request_artifact_copy(instance.name)
+        except Exception:
+            logger.exception("scenario %r: could not request the committed artifacts", instance.name)
+
+    def publish_and_select(self, instance: Scenario) -> None:
+        """Publish routes and resume selection independently of the data service's artifact copy."""
         try:
             if self.publisher is not None:
                 self.publisher.publish(instance)
-            self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception(
                 "scenario %r: the commit is durable, but its served models were not written", instance.name

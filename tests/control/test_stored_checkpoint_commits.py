@@ -79,7 +79,7 @@ def control(
         components=frozenset({"control"}),
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
         yield scenario
     finally:

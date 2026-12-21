@@ -8,7 +8,7 @@ from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInf
 from tests.support.samples import made_task
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
@@ -78,10 +78,10 @@ def dispatcher_for(tmp_path, recipe, live=None):
             LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
             training=component,
         )
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()

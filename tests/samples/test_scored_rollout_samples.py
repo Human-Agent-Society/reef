@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 from tests.support.conversations import conversation
-
 from tests.support.records import report
+
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
@@ -115,5 +115,5 @@ def test_invalid_eligibility_report_does_not_block_valid_feedback(dead_report_fi
 
     batch = processor.build_job_data(1)
     assert [source_record_id(sample) for sample in batch.samples] == ["i1"]
-    processor.acknowledge(batch.data_id)
+    processor.job_data.acknowledge(batch.data_id)
     assert processor.stage.releasable_record_ids() == frozenset({"retry", "i1"})

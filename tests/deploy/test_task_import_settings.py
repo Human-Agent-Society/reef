@@ -42,7 +42,7 @@ def test_the_deployment_imports_its_tasks_into_each_scenario(tmp_path: Path) -> 
     )
     dispatcher = build_dispatcher(settings)
     try:
-        samples = dispatcher.storage.sample_store("math", dispatcher.get_or_create_scenario("math").store)
+        samples = dispatcher.storage.sample_store("math", dispatcher.registry.get_or_create("math").store)
         assert [(task.sample_id, task.split) for task in samples.imported_tasks()] == [("a-task", "eval")]
     finally:
         dispatcher.close()

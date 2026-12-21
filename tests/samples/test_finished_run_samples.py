@@ -6,8 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from tests.support.harness_jobs import PI_SEED
-
 from tests.support.records import recorded_call
+
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -38,7 +38,7 @@ def test_each_call_that_ends_a_run_is_one_sample_and_one_job_as_the_method_reads
     while processor.ready(1):
         data = processor.build_job_data(1)
         made.append([source_record_id(sample) for sample in data.samples])
-        processor.acknowledge(data.data_id)
+        processor.job_data.acknowledge(data.data_id)
     assert made == [["i2"], ["i4"]]
     # The built-in reasoning_bank reads the same calls as runs when a job holds every call, as with
     # InferenceSamples.

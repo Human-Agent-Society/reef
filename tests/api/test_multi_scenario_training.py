@@ -10,6 +10,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import VERSION_FILE, StubInferenceRuntime, StubTrainingComponent
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
@@ -24,20 +25,20 @@ def training_dispatcher(
     tmp_path, runtime: StubInferenceRuntime, *, shares_scenarios: bool = False
 ) -> tuple[Dispatcher, StubTrainingComponent]:
     component = StubTrainingComponent(tmp_path / "checkpoints", shares_scenarios=shares_scenarios)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(runtime=runtime, training=component),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     return dispatcher, component
 
 
 def train(dispatcher: Dispatcher, scenario: str) -> None:
     """Feed one scored exchange of ``scenario``, answered by the artifact it serves, and wait until its job ends."""
-    served = dispatcher.get_or_create_scenario(scenario).serving_artifact_id()
+    served = dispatcher.registry.get_or_create(scenario).serving_artifact_id()
     inference = f"{scenario}-i1"
     dispatcher.records.accept_record(
         AgentRecord.create(
@@ -62,7 +63,7 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
         )
     )
     deadline = time.monotonic() + 10
-    while dispatcher.build_training_status()["scenarios"][scenario]["finished_jobs"] < 1:
+    while dispatcher.training_status.build()["scenarios"][scenario]["finished_jobs"] < 1:
         if time.monotonic() > deadline:
             raise AssertionError(f"the job of {scenario!r} did not end")
         time.sleep(0.05)
@@ -72,10 +73,10 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
 def test_a_runtime_that_serves_one_model_binds_training_to_one_scenario(tmp_path) -> None:
     dispatcher, _ = training_dispatcher(tmp_path, StubInferenceRuntime())
     try:
-        dispatcher.get_or_create_scenario("math")
+        dispatcher.registry.get_or_create("math")
         with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
-            dispatcher.get_or_create_scenario("code")
-        assert dispatcher.get_or_create_scenario("math").training_component is not None
+            dispatcher.registry.get_or_create("code")
+        assert dispatcher.registry.get_or_create("math").training_component is not None
     finally:
         dispatcher.close()
 
@@ -86,9 +87,9 @@ def test_a_shared_runtime_binds_one_scenario_when_the_training_component_does_no
         tmp_path, StubInferenceRuntime(shared_by_training_scenarios=True), shares_scenarios=False
     )
     try:
-        dispatcher.get_or_create_scenario("math")
+        dispatcher.registry.get_or_create("math")
         with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
-            dispatcher.get_or_create_scenario("code")
+            dispatcher.registry.get_or_create("code")
     finally:
         dispatcher.close()
 

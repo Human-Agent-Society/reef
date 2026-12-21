@@ -20,7 +20,7 @@ from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioC
 from reef.artifact.composite import compose_snapshot
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
@@ -273,16 +273,16 @@ def two_component_live(
 def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp_path: Path) -> None:
     runtime = StubInferenceRuntime()
     recipe = two_component_recipe()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
         components = scenario.components
         base = scenario.repository.materialize(scenario.current_snapshot())
@@ -658,16 +658,16 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
 @pytest.mark.unit
 def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: Path) -> None:
     """An activation reads the active selection and the artifact's snapshot only: the creation's bytes may be gone."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
         components = scenario.components
         assert components.files_component is not None
@@ -695,16 +695,16 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
 @pytest.mark.unit
 def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tmp_path: Path) -> None:
     """The tree a rejected step served is the last one named; activating the served artifact changes nothing."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
         scenario.commit(
             TrainingCommit(
@@ -735,16 +735,16 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
 def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: Any) -> None:
     """A stored artifact was admitted when it was stored and does not change, so selecting it checks nothing: no
     process fetches files to check them again."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.registry.get_or_create("agent")
         assert scenario is not None
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
         scenario.commit(

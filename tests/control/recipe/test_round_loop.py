@@ -63,8 +63,8 @@ def open_loop(tmp_path: Path, manifest: bytes):
     """A dispatcher with the scenario ``s``, a loop over it, and the started run of the recipe of ``manifest``."""
     dispatcher = dispatcher_for(tmp_path, Recipe())
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
-    dispatcher.round_loop.stop()
-    dispatcher.get_or_create_scenario("s")
+    dispatcher.lifecycle.round_loop.stop()
+    dispatcher.registry.get_or_create("s")
     sources, digest = recipe_source(tmp_path, manifest)
     activation = RecordedActivation()
     loop = RoundLoop(dispatcher.registry, dispatcher.queue, sources, activation)
@@ -94,7 +94,7 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
         rounds = rounds_of(dispatcher, run)
         record = rounds.current()
         assert record is not None and (record.round, record.attempt, record.stage) == (0, 1, "src")
-        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
         with dispatcher.registry.lock_for("s"):
             rounds.propose(record, candidate)
         # The trial still runs: the loop waits.
@@ -152,7 +152,7 @@ def test_a_recipe_without_tests_serves_its_last_candidate(tmp_path: Path) -> Non
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
         record = rounds.current()
-        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
         with dispatcher.registry.lock_for("s"):
             rounds.propose(record, candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
@@ -237,7 +237,7 @@ def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
     try:
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
-        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
         with dispatcher.registry.lock_for("s"):
             rounds.propose(rounds.current(), candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
@@ -262,7 +262,7 @@ def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_
     try:
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
-        candidate = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
         with dispatcher.registry.lock_for("s"):
             rounds.propose(rounds.current(), candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
@@ -282,11 +282,11 @@ def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_
 def test_the_dispatcher_refuses_a_choice_that_the_scenario_does_not_list(tmp_path: Path) -> None:
     dispatcher, _, _, _ = open_loop(tmp_path, SRC_ONLY)
     try:
-        before = dispatcher.get_or_create_scenario("s").serving_artifact_id()
+        before = dispatcher.registry.get_or_create("s").serving_artifact_id()
         with pytest.raises(RoundChoiceError):
-            dispatcher.activate_round_artifact("s", "artifact:" + "0" * 32, None)
-        assert dispatcher.get_or_create_scenario("s").serving_artifact_id() == before
-        dispatcher.activate_round_artifact("s", before, None)
+            dispatcher.serving.activate_round_artifact("s", "artifact:" + "0" * 32, None)
+        assert dispatcher.registry.get_or_create("s").serving_artifact_id() == before
+        dispatcher.serving.activate_round_artifact("s", before, None)
     finally:
         dispatcher.close()
 

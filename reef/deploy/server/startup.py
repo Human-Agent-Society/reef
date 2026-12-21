@@ -24,6 +24,7 @@ from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
@@ -387,7 +388,7 @@ def build_dispatcher(
             if settings.training_manager is None
             else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
         )
-        dispatcher = Dispatcher(
+        dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
@@ -406,7 +407,6 @@ def build_dispatcher(
             training_max_jobs=settings.training_max_jobs,
             training_manager=training_manager,
             recipes=DeploymentRecipes(settings, env),
-            start=False,
         )
         add_server_workers(dispatcher, settings, live, env)
         return dispatcher.start()
@@ -652,6 +652,6 @@ class EndOnLeaseLoss:
             await task
 
     async def watch(self) -> None:
-        while not self.dispatcher.lease_lost.is_set():
+        while not self.dispatcher.lifecycle.lease_lost.is_set():
             await asyncio.sleep(self.poll_seconds)
         signal.raise_signal(signal.SIGTERM)

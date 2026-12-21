@@ -16,6 +16,7 @@ from tests.support.serving import wait_for_serving
 from reef.artifact.artifact import Artifact, ArtifactPublicationError
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.factory import FixedRecipe
@@ -158,7 +159,7 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def start(backend_type=None, *, experiment_tracker=None, max_artifact_lag=0, **component_options):
         component = DurableComponent(tmp_path / "checkpoints", **component_options)
         factory = (backend_type or InMemoryRepositoryBackend).factory(directory=tmp_path / "repository")
-        dispatcher = Dispatcher(
+        dispatcher = assemble_dispatcher(
             factory,
             live=live_objects(component, component.inference),
             local_artifact_dir=tmp_path / "staged",
@@ -166,7 +167,7 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
             coordination=memory_coordination(),
             recipes=FixedRecipe(TestPolicyRecipe(max_artifact_lag=max_artifact_lag)),
-        )
+        ).start()
         opened.append((component, dispatcher))
         return component, dispatcher
 
@@ -178,7 +179,7 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _submit_pair(dispatcher: Dispatcher, suffix: str = "1") -> None:
     """Accept an inference, answered by the artifact that scenario ``math`` serves, and its report."""
-    served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
+    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
     inference_id = f"inference-{suffix}"
     records = (
         AgentRecord.create(
@@ -206,11 +207,11 @@ def _wait_for_jobs(dispatcher: Dispatcher, finished_jobs: int) -> None:
     """Wait until ``finished_jobs`` jobs ended; each job commits its submission, its checkpoint and its end."""
 
     def done() -> bool:
-        status = dispatcher.build_training_status()["scenarios"]["math"]
+        status = dispatcher.training_status.build()["scenarios"]["math"]
         return status["finished_jobs"] == finished_jobs and not status["training_jobs"]
 
     if not became_true(done, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S, interval_seconds=_ASYNC_WAIT_POLL_S):
-        pytest.fail(f"scenario did not finish {finished_jobs} jobs: {dispatcher.build_training_status()}")
+        pytest.fail(f"scenario did not finish {finished_jobs} jobs: {dispatcher.training_status.build()}")
 
 
 def _hold_job_submission(monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event]:
@@ -284,7 +285,7 @@ class SamplesHold:
 @pytest.mark.unit
 def test_report_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     expected = scenario.current_snapshot()
     _submit_pair(dispatcher)
     assert component.started.wait(_ASYNC_WAIT_TIMEOUT_S)
@@ -317,7 +318,7 @@ def test_lost_submission_acknowledgement_resubmits_the_same_job(start_dispatcher
     while dispatcher.errors.failure_count("math") == 0 and time.monotonic() < deadline:
         time.sleep(_ASYNC_WAIT_POLL_S)
     assert dispatcher.errors.failure_count("math") == 1
-    dispatcher.local_workers.wake(dispatcher.get_or_create_scenario("math"))
+    dispatcher.local_workers.wake(dispatcher.registry.get_or_create("math"))
     _wait_for_jobs(dispatcher, 1)
 
     # The retry names the same job, so the component trains it once.
@@ -339,7 +340,7 @@ def test_backend_failure_reaches_reef_status(start_dispatcher, monkeypatch) -> N
     # The training service runs the job on the component: the component's failure ends the job, and the job's
     # end reaches the status.
     _wait_for_jobs(dispatcher, 1)
-    status = dispatcher.build_training_status()["scenarios"]["math"]["last_training_commit"]
+    status = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert status["metrics"]["training_job"]["event"] == "failed"
     assert status["metrics"]["training_job"]["error"] == "RuntimeError: backend submission failed"
 
@@ -365,11 +366,11 @@ def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> N
 @pytest.mark.unit
 def test_weight_inference_does_not_materialize_its_checkpoint(start_dispatcher, monkeypatch) -> None:
     _, dispatcher = start_dispatcher()
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     monkeypatch.setattr(
         scenario.repository,
-        "resolve",
+        "materialize",
         lambda ref: pytest.fail(f"unexpected inference materialization: {ref.revision}"),
     )
 
@@ -391,7 +392,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     component, dispatcher = start_dispatcher()
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     first = scenario.current_snapshot()
     _submit_pair(dispatcher, "2")
     _wait_for_jobs(dispatcher, 2)
@@ -405,20 +406,20 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     assert component.calls[1].start == str(component.checkpoint_root / "1")
     assert scenario.current_snapshot().parent_revision == first.revision
     with pytest.raises(ReefError, match="already bound"):
-        dispatcher.get_or_create_scenario("other")
+        dispatcher.registry.get_or_create("other")
 
 
 @pytest.mark.unit
 def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> None:
     metrics = {"train/loss": 0.25, "train/grad_norm": 1.5}
     _, dispatcher = start_dispatcher(complete_metrics=metrics)
-    dispatcher.get_or_create_scenario("math")
+    dispatcher.registry.get_or_create("math")
 
-    assert dispatcher.build_training_status()["scenarios"]["math"]["last_training_commit"] is None
+    assert dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"] is None
 
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
 
     # The checkpoint's commit publishes the snapshot and carries the job's training metrics.
     committed = next(record.metrics for record in scenario.store.history() if record.checkpoint)
@@ -430,12 +431,12 @@ def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> N
     [checkpoint] = [record for record in scenario.store.history() if record.checkpoint]
     assert checkpoint.activated and scenario.current_snapshot() == checkpoint.snapshot
     # The last commit is the job's end.
-    status = dispatcher.build_training_status()["scenarios"]["math"]["last_training_commit"]
+    status = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert status["commit_number"] == 3
     assert isinstance(status["recorded_at"], float)
     assert status["metrics"]["training_job"]["event"] == "finished"
     status["metrics"]["training_job"]["event"] = "failed"
-    refreshed = dispatcher.build_training_status()["scenarios"]["math"]["last_training_commit"]
+    refreshed = dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"]
     assert refreshed["metrics"]["training_job"]["event"] == "finished"
 
 
@@ -449,7 +450,7 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
 
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     produced = scenario.current_snapshot()
     committed = next(
         record.metrics
@@ -481,8 +482,8 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert event.produced_artifacts.components == {"weights": scenario.repository.materialize(produced).artifact_id}
     assert event.metrics["train/loss"] == pytest.approx(0.25)
     assert event.training_job_id == tracker.events[0].training_job_id
-    assert scenario.trainer.pipeline.experiment_logger is tracker.loggers["math"]
-    scenario.trainer.pipeline.experiment_logger.log({"accepted": 1}, namespace="processor")
+    assert scenario.trainer.pipeline.context.experiment_logger is tracker.loggers["math"]
+    scenario.trainer.pipeline.context.experiment_logger.log({"accepted": 1}, namespace="processor")
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
@@ -553,7 +554,7 @@ def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher
     assert sample["training/error"] == 1
     assert not tracker.events
     monkeypatch.setattr(JobQueueComponent, "submit", submit)
-    dispatcher.local_workers.wake(dispatcher.get_or_create_scenario("math"))
+    dispatcher.local_workers.wake(dispatcher.registry.get_or_create("math"))
     _wait_for_jobs(dispatcher, 1)
     dispatcher.operational_metrics.record()
     final = [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
@@ -574,7 +575,7 @@ def test_processor_lock_does_not_hide_execution_metrics(start_dispatcher, monkey
     try:
         _submit_pair(dispatcher)
         assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-        trainer = dispatcher.get_or_create_scenario("math").trainer
+        trainer = dispatcher.registry.get_or_create("math").trainer
         with trainer._lock:
             sample = trainer.operational_metrics()
     finally:

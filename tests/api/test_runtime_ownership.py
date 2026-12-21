@@ -12,6 +12,7 @@ from reef.artifact.git_lfs import GitLFSArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe import Recipe
 from reef.control.scenario.factory import FixedRecipe
@@ -53,14 +54,14 @@ def dispatcher_for(recipe: Recipe, live: LiveObjects, tmp_path) -> Dispatcher:
     """Exercise dispatcher ownership without the inference worker's separate runtime lifecycle."""
     initial = tmp_path / "initial"
     initial.mkdir()
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         components=frozenset({"control", "training"}),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not_on_reload(tmp_path):
@@ -71,8 +72,8 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
         LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    dispatcher.get_or_create_scenario("math")
-    dispatcher.get_or_create_scenario("code")
+    dispatcher.registry.get_or_create("math")
+    dispatcher.registry.get_or_create("code")
     dispatcher.registry.reload("math")
     assert events == []
 
@@ -85,8 +86,8 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
 
         scenario.close = close
 
-    track_close(dispatcher.get_or_create_scenario("math"))
-    track_close(dispatcher.get_or_create_scenario("code"))
+    track_close(dispatcher.registry.get_or_create("math"))
+    track_close(dispatcher.registry.get_or_create("code"))
     dispatcher.close()
     dispatcher.close()
     # The training worker owns the component and closes it when the dispatcher stops its workers, before the
@@ -103,7 +104,7 @@ def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
         LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.registry.get_or_create("math")
     original_close = scenario.close
 
     def failed_close():

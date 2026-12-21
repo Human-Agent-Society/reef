@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.records import memory_records
 
 from reef.control.api.app import create_app
-from reef.control.dispatcher import build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.coordination.store import memory_coordination
@@ -28,13 +28,15 @@ def _report(**extra):
 
 
 @pytest.mark.unit
-def test_report_accepts_and_echoes_client_agent_record_id() -> None:
+def test_report_accepts_and_echoes_client_agent_record_id(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )
@@ -62,13 +64,15 @@ def test_report_accepts_and_echoes_client_agent_record_id() -> None:
 
 
 @pytest.mark.unit
-def test_report_rejects_non_string_agent_record_id_without_storing() -> None:
+def test_report_rejects_non_string_agent_record_id_without_storing(dispatcher_stack) -> None:
     async def run() -> None:
         client = TestClient(
             TestServer(
                 create_app(
-                    build_default_dispatcher(
-                        scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                    dispatcher_stack.enter_context(
+                        assemble_dispatcher(
+                            scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
+                        ).start()
                     )
                 )
             )

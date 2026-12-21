@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
+
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.config.loading import load_config
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -116,7 +118,7 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
     # The data store keeps the jobs' data directories on disk too, so a restarted campaign reads the job's data.
     data_store = SQLiteDataStore(directory / "reef-data", LocalTaskFileStore(directory / "task-files"))
     try:
-        return Dispatcher(
+        return assemble_dispatcher(
             GitLFSRepositoryBackend.factory(
                 directory / "artifacts.git",
                 work_dir=directory / "artifact-work",
@@ -130,7 +132,7 @@ def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: 
                 "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
             ),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
     except BaseException:
         data_store.close()
         raise
@@ -280,7 +282,7 @@ def main() -> None:
     recipe, live = load_recipe(sections, directory)
     dispatcher = open_campaign(recipe, live, directory)
     try:
-        scenario = dispatcher.get_or_create_scenario(SCENARIO)
+        scenario = dispatcher.registry.get_or_create(SCENARIO)
         if scenario is None:
             raise RuntimeError("Reef did not create the campaign scenario")
         search(dispatcher, scenario, recipe, directory, args.iterations)

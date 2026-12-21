@@ -348,7 +348,7 @@ def register_set(
     scenario, run_id = credential.scenario, credential.run_id
     permitted_run(dispatcher, credential, "register_set")
     data = dispatcher.data_store
-    owner = dispatcher.scenario_owner(scenario)
+    owner = dispatcher.settings.scenario_owner(scenario)
     if data is None or owner is None:
         raise ValueError("this deployment has no data store to write a trajectory set to")
     source_key = f"recipe-round:{scenario}:{run_id}:{key}"

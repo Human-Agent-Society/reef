@@ -324,7 +324,7 @@ def test_a_reported_run_grows_the_playbook_through_the_recipe(tmp_path: Path) ->
     recipe, live = rebuilt_recipe(recipe, configured_live(recipe, harness=harness), models={"reflector": chat})
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.get_or_create_scenario("sessions")
+        scenario = dispatcher.registry.get_or_create("sessions")
         # samples and control: one report is one trace, and one trace starts one job.
         report_once(scenario, "1", prompt="Fix the failing test.", score=1.0)
         result = drive_job(scenario)

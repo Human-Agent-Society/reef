@@ -78,20 +78,6 @@ def test_sql_training_state_consumed_cursor_and_pre_log_backfill(tmp_path: Path)
         database.close()
 
 
-def test_sql_training_state_without_log_falls_back_to_full_read(tmp_path: Path) -> None:
-    database = SQLiteScenarioDatabase(tmp_path / "scenario.db")
-    try:
-        from reef.storage.sql.scenario.samples import SQLTrainingState
-        from reef.storage.sql.scenario.sqlite import COMMIT_TABLE, STAGE_RECORD_TABLE
-
-        state = SQLTrainingState(database, COMMIT_TABLE, STAGE_RECORD_TABLE)
-        state.consume_records("t1", ["r1", "r2"])
-        ids, cursor = state.consumed_record_ids_after("t1", after_sequence=7)
-        assert ids == frozenset({"r1", "r2"}) and cursor == 7
-    finally:
-        database.close()
-
-
 def test_item_record_store_has_records_uses_limit_one_metadata_query(tmp_path: Path) -> None:
     data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(tmp_path / "tasks"))
     try:

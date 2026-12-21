@@ -369,7 +369,7 @@ def test_a_batch_holds_the_tasks_of_every_report_in_a_group_in_arrival_order() -
     assert task_names(batch) == ["r2", "r1"]
     # The ready group's records are consumed when its samples are stored; the job data consumes the samples.
     assert {"i1", "i2", "r1", "r2"} <= processor.stage.releasable_record_ids()
-    assert processor.acknowledge(batch.data_id) == {
+    assert processor.job_data.acknowledge(batch.data_id) == {
         consumed_sample_id(stage_item_id("s", "r2:0")),
         consumed_sample_id(stage_item_id("s", "r1:0")),
     }
@@ -546,19 +546,19 @@ def test_uploaded_trajectories_train_in_store_order_and_count_as_one_sample_each
 
     batch = processor.build_job_data(2)
     assert batch.samples == (TRAJECTORY, TRAJECTORY)
-    processor.release_job_data(batch.data_id)
+    processor.job_data.release(batch.data_id)
     batch = processor.build_job_data(2)
     assert batch.samples == (TRAJECTORY, TRAJECTORY)
-    assert processor.acknowledge(batch.data_id) == {"sample:t1", "sample:t2"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:t1", "sample:t2"}
 
     # A trained trajectory that is uploaded again does not queue again; job data takes the samples in store order.
     upload(processor.store.store, "t1", "t3")
     batch = processor.build_job_data(1)
     assert task_names(batch) == ["i1"] and batch.samples[0].source_agent_record_ids == ("i1",)
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i1:0"}
     batch = processor.build_job_data(1)
     assert batch.samples == (TRAJECTORY,)
-    assert processor.acknowledge(batch.data_id) == {"sample:t3"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:t3"}
     assert "i1" in processor.stage.releasable_record_ids()
     assert not processor.ready(1)
 
@@ -633,7 +633,7 @@ def test_producing_collects_later_results_without_reserving_or_replacing_a_batch
     processor.produce()
     processor.advance()
     assert processor.build_job_data(2) is batch
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i1:0", "sample:s.i1:1"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i1:0", "sample:s.i1:1"}
     assert processor.status()["ready_samples"] == 1
     assert task_names(processor.build_job_data(1)) == ["c"]
 
@@ -716,7 +716,7 @@ def test_a_batch_takes_the_buffer_size_in_store_order_and_the_rest_of_each_unit_
     # Units go to the store in the order they became ready. The second unit passes the buffer size; the batch
     # keeps it whole and leaves the third unit held.
     assert task_names(batch) == ["c", "b1", "b2"]
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i3:0", "sample:s.i2:0", "sample:s.i2:1"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i3:0", "sample:s.i2:0", "sample:s.i2:1"}
     assert processor.status()["ready_samples"] == 2
     assert task_names(processor.build_job_data(2)) == ["a1", "a2"]
 
@@ -740,12 +740,12 @@ def test_samples_beyond_the_buffer_size_wait_for_the_next_job_data() -> None:
     assert processor.build_job_data(1) is reserved
     assert {"i1", "i2", "i3", "i4", "i5"} <= processor.stage.releasable_record_ids()
     assert processor.status()["ready_samples"] == 2
-    assert processor.acknowledge(reserved.data_id) == {"sample:s.i1:0"}
+    assert processor.job_data.acknowledge(reserved.data_id) == {"sample:s.i1:0"}
     # Each later job data takes the next buffer_size samples in store order; the uploads wait for their own kind.
     jobs = []
     while processor.ready(1):
         batch = processor.build_job_data(1)
-        jobs.append(sorted(processor.acknowledge(batch.data_id)))
+        jobs.append(sorted(processor.job_data.acknowledge(batch.data_id)))
     assert jobs == [
         ["sample:s.i2:0", "sample:s.i3:0"],
         ["sample:s.i4:0", "sample:s.i5:0"],
@@ -836,7 +836,7 @@ def test_samples_that_a_stage_made_from_no_record_set_are_stored_and_train() -> 
     assert stored.sample.source_agent_record_ids == ()
     built = processor.build_job_data(1)
     assert task_names(built) == ["a"]
-    assert processor.acknowledge(built.data_id) == {consumed_sample_id("s.made.a")}
+    assert processor.job_data.acknowledge(built.data_id) == {consumed_sample_id("s.made.a")}
     assert not processor.ready(1)
     outcome = JobOutcome("job", "stub", "finished")
     processor.job_ended(outcome)
@@ -1049,7 +1049,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    processor.release_job_data(first.data_id)
+    processor.job_data.release(first.data_id)
     again = processor.build_job_data(None)
 
     assert reads == [], "the poll reads no sample content again"
@@ -1058,7 +1058,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     assert processor.job_data.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
-    processor.release_job_data(again.data_id)
+    processor.job_data.release(again.data_id)
     store = processor.store.store
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
     changed = processor.build_job_data(None)
@@ -1067,7 +1067,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
 
     # A refresh may omit a reserved request before acknowledgement, then return a stale list.
     processor.queue_requests([])
-    assert request.id in processor.acknowledge(changed.data_id)
+    assert request.id in processor.job_data.acknowledge(changed.data_id)
     processor.queue_requests([request, other])
     assert not processor.holds_job_data(None)
 
@@ -1089,7 +1089,7 @@ def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch
     data = processor.build_job_data(None)
     assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
     # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
-    processor.release_job_data(data.data_id)
+    processor.job_data.release(data.data_id)
     assert processor.job_data.discard_request(request.id) == frozenset({request.id})
     assert not processor.holds_job_data(None)
 

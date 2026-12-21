@@ -43,7 +43,7 @@ async def create_scenario(client: TestClient) -> None:
 def sample_ids(dispatcher: Dispatcher) -> list[str]:
     return [
         stored.sample_id
-        for stored in dispatcher.storage.sample_store("s", dispatcher.get_or_create_scenario("s").store).page()
+        for stored in dispatcher.storage.sample_store("s", dispatcher.registry.get_or_create("s").store).page()
     ]
 
 
@@ -79,7 +79,7 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
     dispatcher = dispatcher_for(tmp_path, recipe, factory)
     try:
         asyncio.run(create_and_train(dispatcher))
-        assert dispatcher.get_or_create_scenario("s").records.count("s") == 0
+        assert dispatcher.registry.get_or_create("s").records.count("s") == 0
     finally:
         dispatcher.close()
     dispatcher = dispatcher_for(tmp_path, recipe, factory)

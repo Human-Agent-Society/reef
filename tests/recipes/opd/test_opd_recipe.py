@@ -53,7 +53,7 @@ def registered(tmp_path: Path, records, config) -> dict:
     ``records``, through the round routes, as its script calls ``register_set``."""
     manifest = read_recipe_manifest(RECIPE)
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.round_loop.stop()
+    dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> dict:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:

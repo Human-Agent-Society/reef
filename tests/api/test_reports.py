@@ -16,6 +16,7 @@ import pytest
 from recipes.sdpo.report import GridRolloutReport
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
@@ -366,12 +367,12 @@ def test_json_schema_agrees_with_control_for_each_shipped_report_type() -> None:
 
 def _dispatcher(recipe: Recipe, name: str, *, record_dir: Path | None = None) -> Dispatcher:
     root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=root / "repository"),
         scenario_storage=SQLiteScenarioStorage(record_dir),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 def _report_record(agent_record_id: str, payload: dict) -> AgentRecord:
@@ -383,25 +384,25 @@ def _report_record(agent_record_id: str, payload: dict) -> AgentRecord:
     )
 
 
-def test_declared_schema_is_enforced_at_ingress() -> None:
+def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
     class _ScoredRecipe(Recipe):
         @property
         def report_type(self) -> type[Report]:
             return ScoredRolloutReport
 
-    dispatcher = _dispatcher(_ScoredRecipe(name="scored"), "scored")
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(_ScoredRecipe(name="scored"), "scored"))
     with pytest.raises(ReportValidationError, match="score must be a number"):
         dispatcher.records.accept_record(_report_record("bad", {"score": "high"}))
     # A compliant report on the same scenario still lands.
     stored = dispatcher.records.accept_record(_report_record("good", {"score": 1.0}))
     assert stored.agent_record_id == "good"
-    scenario = dispatcher.get_or_create_scenario("workload")
+    scenario = dispatcher.registry.get_or_create("workload")
     assert scenario is not None
     assert scenario.trainer.pipeline.context.report_type is ScoredRolloutReport
 
 
-def test_undeclared_recipe_keeps_open_ingress_via_anyreport() -> None:
-    dispatcher = _dispatcher(Recipe(), "recipe")
+def test_undeclared_recipe_keeps_open_ingress_via_anyreport(dispatcher_stack) -> None:
+    dispatcher = dispatcher_stack.enter_context(_dispatcher(Recipe(), "recipe"))
     stored = dispatcher.records.accept_record(_report_record("open", {"feedback": "no score at all"}))
     assert stored.agent_record_id == "open"
 
@@ -461,7 +462,7 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
 def test_report_references_are_checked_against_storage_not_processor_cache() -> None:
     dispatcher = _dispatcher(Recipe(), "recipe")
     try:
-        scenario = dispatcher.get_or_create_scenario("workload")
+        scenario = dispatcher.registry.get_or_create("workload")
         source = AgentRecord.create(
             scenario="workload",
             request_type=RequestType.INFERENCE,
@@ -492,7 +493,7 @@ def test_invalid_report_references_are_not_persisted(references: list[str]) -> N
                     payload={},
                 )
             )
-        scenario = dispatcher.get_or_create_scenario("workload")
+        scenario = dispatcher.registry.get_or_create("workload")
         with pytest.raises(ReportValidationError, match="reference"):
             dispatcher.records.accept_record(_report_record("invalid", {"references": references, "score": 1.0}))
         assert scenario.records.read_for_audit("workload", "invalid") is None
@@ -514,7 +515,7 @@ def test_missing_reference_rejection_does_not_queue_or_reserve_the_report_id() -
                 payload={},
             )
         )
-        scenario = dispatcher.get_or_create_scenario("workload")
+        scenario = dispatcher.registry.get_or_create("workload")
         assert scenario.records.read("workload", "feedback") is None
         assert dispatcher.records.accept_record(record).agent_record_id == "feedback"
     finally:
@@ -529,7 +530,7 @@ def test_report_eligibility_flag_is_rejected_at_ingress(eligible: bool) -> None:
             dispatcher.records.accept_record(
                 _report_record("invalid", {"metadata": {"training": {"eligible": eligible}}})
             )
-        scenario = dispatcher.get_or_create_scenario("workload")
+        scenario = dispatcher.registry.get_or_create("workload")
         assert scenario.records.read_for_audit("workload", "invalid") is None
     finally:
         dispatcher.close()

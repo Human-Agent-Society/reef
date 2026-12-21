@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -26,7 +25,7 @@ from reef.artifact.sources import (
     read_reference,
 )
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
@@ -69,8 +68,8 @@ def store(tmp_path: Path) -> Path:
 def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
     """RFC #1263: an artifact that training makes names its training start, then that start's own starts."""
     value, _, _ = dispatcher(tmp_path)
-    with closing(value):
-        scenario = value.get_or_create_scenario("math")
+    with value:
+        scenario = value.registry.get_or_create("math")
         files = weights(tmp_path / "qwen")
         imported = value.artifacts.import_artifact(
             "math",
@@ -98,8 +97,8 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
 @pytest.mark.unit
 def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it_names(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    with closing(value):
-        scenario = value.get_or_create_scenario("math")
+    with value:
+        scenario = value.registry.get_or_create("math")
         for name, model in (("same", "stub"), ("other", "qwen")):
             (tmp_path / name).mkdir()
             (tmp_path / name / BASE_FILE).write_text(BaseRoot({"model": model}).to_text())
@@ -122,11 +121,11 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     value, runtime, backend_factory = dispatcher(tmp_path)
     train(value, 1)
     wait_for_serving(value)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     served = scenario.current_snapshot()
     checkpoint = scenario.repository.checkpoint_artifact
     trainer_state = dict(scenario.trainer.state)
-    status = value.build_training_status()["scenarios"]["math"]["artifacts"]
+    status = value.training_status.build()["scenarios"]["math"]["artifacts"]
     served_before = len(runtime.activated)
     runtime.restore_order.clear()
     imported = value.artifacts.import_artifact(
@@ -137,7 +136,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     assert scenario.current_snapshot() == served
     assert scenario.repository.checkpoint_artifact == checkpoint
     assert scenario.trainer.state == trainer_state
-    assert value.build_training_status()["scenarios"]["math"]["artifacts"] == status
+    assert value.training_status.build()["scenarios"]["math"]["artifacts"] == status
     assert runtime.activated[served_before:] == [] and runtime.restore_order == []
     record = scenario.store.history()[-1]
     assert (record.operation, record.checkpoint, record.component, record.metrics) == (
@@ -176,16 +175,16 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
 
     # A restart keeps the chain tip at the last training step and lists the imports.
     component = ImportingComponent(tmp_path / "restarted-export")
-    restarted = Dispatcher(
+    restarted = assemble_dispatcher(
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "restarted-staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
-        scenario = restarted.get_or_create_scenario("math")
+        scenario = restarted.registry.get_or_create("math")
         assert scenario.repository.checkpoint_artifact == checkpoint
         assert scenario.serving_artifact_id() == imported.artifact_id
         assert [row["operation"] for row in restarted.list_artifacts("math")] == [
@@ -207,7 +206,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
 def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
-    scenario = value.get_or_create_scenario("math")
+    scenario = value.registry.get_or_create("math")
     steps = len(scenario.store.history())
     rows = value.list_artifacts("math")
     missing_config = weights(tmp_path / "bad")
@@ -255,7 +254,7 @@ class CountingReader(ArtifactSourceReader):
 @pytest.mark.unit
 def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    value.get_or_create_scenario("math")
+    value.registry.get_or_create("math")
     reader = CountingReader(tmp_path / "mem")
     imports = ArtifactImports(ArtifactSources((reader,)), tmp_path / "imports")
     try:
@@ -274,7 +273,7 @@ def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
 def test_the_import_http_api_takes_a_uri(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        value.get_or_create_scenario("math")
+        value.registry.get_or_create("math")
         imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
         client = TestClient(TestServer(create_app(value, artifact_imports=imports)))
         await client.start_server()
@@ -326,7 +325,7 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
 
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        value.get_or_create_scenario("math")
+        value.registry.get_or_create("math")
         imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
         client = TestClient(TestServer(create_app(value, artifact_imports=imports)))
         await client.start_server()
@@ -340,13 +339,13 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
             copy.mkdir()
             for path, data in hub.files.items():
                 (copy / path).write_bytes(data)
-            selected, _ = value.get_or_create_scenario("math").resolve_artifact(receipt["artifact_id"])
+            selected, _ = value.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
             assert selected.artifact_id == receipt["artifact_id"]
             assert "model.safetensors" not in hub.downloads
             listed = (await (await client.get("/reef/scenarios/math/artifacts")).json())["artifacts"]
             assert listed[0]["source"] == {"uri": uri, "version": COMMIT}
             # Reef stores the reference only.
-            _, artifact = value.get_or_create_scenario("math").resolve_artifact(receipt["artifact_id"])
+            _, artifact = value.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
             stored = artifact.materialize().local_path
             assert read_reference(stored) is not None and (stored / REFERENCE_FILE).is_file()
             assert not (stored / "model.safetensors").exists()

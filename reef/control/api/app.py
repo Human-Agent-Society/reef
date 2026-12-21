@@ -416,7 +416,7 @@ def create_app(
 
     ``open_local_cycles_at``: the address this app answers at; once it accepts
     a connection, the dispatcher's held local cycles open (see
-    ``Dispatcher(hold_local_cycles=True)``). ``evaluation_tokens`` open the
+    ``assemble_dispatcher(hold_local_cycles=True).start()``). ``evaluation_tokens`` open the
     evaluation routes only (see ``create_authentication_middleware``).
     ``routing`` serves chat completions through scenario-scoped targets; its
     automatic requests are selected by the Semantic Router's routing preview
@@ -454,7 +454,7 @@ def create_app(
     check_routing_settings(dispatcher, accepted_tokens, routing, lifecycle, preview)
     writes = None if lifecycle is None else PendingWrites()
     selector = None if preview is None else RoutingPreviewClient(preview)
-    if dispatcher.publisher is None:
+    if dispatcher.lifecycle.publisher is None:
         raise ValueError("the Reef app runs control: build its dispatcher with the control service")
     request_handling = RequestHandling(
         dispatcher,

@@ -73,7 +73,7 @@ def take_control_lease(lease: ControlLease, instance_id: str) -> ControlLeaseSta
 class ControlInstance(ABC):
     """What a control instance does when it loses the control lease.
 
-    Purpose: the dispatcher implements it; ``ServedModelsPublisher`` calls it.
+    Purpose: DispatcherLifecycle implements it; ``ServedModelsPublisher`` calls it.
     """
 
     @abstractmethod

@@ -14,6 +14,7 @@ from tests.support.harness_jobs import COMPONENT, PI_SEED, changed_rules, harnes
 from tests.support.harness_service import harness_repository, run_step
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
@@ -31,7 +32,7 @@ MARKED = PI_SEED.apply(MARKER)
 
 def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) -> tuple[Dispatcher, Scenario]:
     recipe, live = harness_recipe(tmp_path, method, **fields)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         harness_repository(tmp_path),
         live=live,
         local_artifact_dir=tmp_path / "staged",
@@ -40,8 +41,8 @@ def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) 
         hold_local_cycles=True,
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
-    scenario = dispatcher.get_or_create_scenario("demo")
+    ).start()
+    scenario = dispatcher.registry.get_or_create("demo")
     assert scenario is not None
     return dispatcher, scenario
 

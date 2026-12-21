@@ -30,6 +30,7 @@ from tests.support.samples import made_task
 from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
@@ -368,7 +369,7 @@ def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubT
     initial.mkdir()
     component = StubTrainingComponent(tmp_path / "checkpoints")
     BackgroundStep.finished = Event()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
@@ -377,7 +378,7 @@ def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubT
         recipes=FixedRecipe(
             BackgroundStepRecipe(pipeline_stages=job_sized_stages(BackgroundStepRecipe.pipeline_spec()))
         ),
-    )
+    ).start()
     return dispatcher, BackgroundStep.finished, component
 
 
@@ -401,7 +402,7 @@ def test_a_scenario_created_after_start_trains_the_job_data_its_pipeline_makes_w
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     dispatcher, step_finished, component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.get_or_create_scenario("generated", allow_implicit_creation=True)
+        dispatcher.registry.get_or_create("generated", allow_implicit_creation=True)
         step_finished.set()
         assert_trains_the_generated_task(component)
     finally:
@@ -427,13 +428,13 @@ def test_a_status_read_leaves_a_finished_step_to_the_worker_which_trains_its_job
             # The worker ran its first step, which found the step running; no record wakes it again.
             ready.clear()
             step_finished.set()
-            read_ready.append(dispatcher.build_training_status()["scenarios"][scenario]["job_data_ready"])
+            read_ready.append(dispatcher.training_status.build()["scenarios"][scenario]["job_data_ready"])
         return wait(self, scenario, component, ready)
 
     monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_after_a_status_read)
     dispatcher, step_finished, training_component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.get_or_create_scenario("generated", allow_implicit_creation=True)
+        dispatcher.registry.get_or_create("generated", allow_implicit_creation=True)
         assert_trains_the_generated_task(training_component)
         assert read_ready == [False]
     finally:

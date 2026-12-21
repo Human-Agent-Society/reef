@@ -41,14 +41,14 @@ def register_scenario_file_routes(app: web.Application, *, request_handling: Req
 
     async def jobs(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
+        if not await asyncio.to_thread(dispatcher.registry.has, scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         listing = await asyncio.to_thread(scenario_jobs, dispatcher.queue, scenario)
         return web.json_response({"scenario": scenario, "jobs": listing}, headers={"Cache-Control": "no-store"})
 
     async def requests(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        if not await asyncio.to_thread(dispatcher.has_scenario, scenario):
+        if not await asyncio.to_thread(dispatcher.registry.has, scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         listing = await asyncio.to_thread(scenario_requests, dispatcher.queue, scenario)
         return web.json_response({"scenario": scenario, "requests": listing}, headers={"Cache-Control": "no-store"})
