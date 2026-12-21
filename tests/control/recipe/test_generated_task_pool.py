@@ -235,6 +235,25 @@ def test_invalid_rollout_rewards_do_not_block_the_next_job(tmp_path: Path) -> No
 
 
 @pytest.mark.unit
+def test_a_malformed_committed_reward_map_does_not_block_replay(tmp_path: Path) -> None:
+    session, _ = scenario_session(tmp_path)
+    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0)]), job_samples=1)
+    assert submit(stages) == [TASK_A]
+    trainer = Trainer(scenario="tasks", records=session.records, pipeline=stages, state={})
+    (submission,) = session.history()
+    trainer.data.read_commits([], committed_jobs([replace(submission, training_job_id="a")]))
+    invalid = JobOutcome("a", "tinker", "failed", {"rollout_rewards": []}, error="invalid rewards")
+    state = JobLoopState("base", (), 1, invalid)
+    with pytest.raises(TypeError, match="rollout_rewards"):
+        trainer.data.read_job_end(state)
+    # The commit is immutable. Reading it again must not retry a permanent validation error.
+    trainer.data.read_job_end(state)
+    assert not rollout_results(task_store(stages))
+    stages.close()
+    session.close()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("capacity", [0, 2])
 def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capacity: int) -> None:
     session, _ = scenario_session(tmp_path)
@@ -249,10 +268,6 @@ def test_a_rewardless_end_uses_only_its_own_committed_tasks(tmp_path: Path, capa
     first, second = session.history()
     jobs = committed_jobs([replace(first, training_job_id="a"), replace(second, training_job_id="b")])
     trainer.data.read_commits([], jobs)
-    invalid = JobOutcome("a", "tinker", "failed", {"rollout_rewards": []}, error="invalid rewards")
-    with pytest.raises(TypeError, match="rollout_rewards"):
-        trainer.data.read_job_end(JobLoopState("base", (), 1, invalid))
-    assert not rollout_results(task_store(stages))
     failed = JobOutcome("a", "tinker", "failed", {"rollout_rewards": {}}, error="sampler stopped")
     reads.failing[0] = True
     trainer.data.read_job_end(JobLoopState("base", (), 1, failed))

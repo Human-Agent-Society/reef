@@ -211,13 +211,10 @@ class TrainerData:
             job = self.trainer.committed_jobs.get(state.last_job.job_id, CommittedJob())
             outcome = state.last_job
             # A job can fail before the sampler reports rewards. Its submission still identifies its tasks.
-            if job.generated_tasks:
-                reported = outcome.metrics.get("rollout_rewards", {})
-                if not isinstance(reported, Mapping):
-                    raise TypeError("a task job's rollout_rewards metric must map task names to rewards")
-                if not reported:
-                    rewards: dict[str, list[float]] = {name: [] for name in sorted(job.generated_tasks)}
-                    outcome = replace(outcome, metrics={**outcome.metrics, "rollout_rewards": rewards})
+            reported = outcome.metrics.get("rollout_rewards", {})
+            if job.generated_tasks and isinstance(reported, Mapping) and not reported:
+                rewards: dict[str, list[float]] = {name: [] for name in sorted(job.generated_tasks)}
+                outcome = replace(outcome, metrics={**outcome.metrics, "rollout_rewards": rewards})
             self.trainer.job_ends_read = state.finished_jobs
             self.trainer._pipeline.job_ended(outcome, job.request_id, job.artifact_id)
 
