@@ -165,6 +165,9 @@ def test_dispatcher_start_failure_after_preload_stops_started_threads(
     assert dispatcher.lifecycle.publisher is not None
 
     def fail_workers() -> None:
+        assert dispatcher.coordination.control_lease.current() is not None
+        dispatcher.open_local_cycles()
+        assert not dispatcher.local_workers.cycles_run()
         raise RuntimeError("worker start failed")
 
     monkeypatch.setattr(dispatcher.workers, "start", fail_workers)

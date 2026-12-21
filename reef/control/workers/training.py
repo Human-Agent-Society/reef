@@ -189,9 +189,13 @@ class LocalTrainingWorkers:
             return self.phase != "closed" and worker is not None and worker.ready is ready
 
     def open(self) -> None:
+        """Release held cycles once and wake trainers loaded while start requests were held."""
         with self.lock:
-            if self.phase == "held":
-                self.phase = "running"
+            if self.phase != "held":
+                return
+            self.phase = "running"
+        for current in self.registry.loaded_scenarios():
+            self.wake(current)
 
     def stop(self) -> None:
         with self.lock:

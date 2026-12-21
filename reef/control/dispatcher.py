@@ -162,8 +162,9 @@ class Dispatcher:
                 self.idle_unload_check_seconds,
             )
         self.workers.start()
-        if self.services.runs_control and not self.hold_local_cycles:
-            self.open_local_cycles()
+        publisher = self.lifecycle.publisher
+        if not self.hold_local_cycles and publisher is not None and publisher.held:
+            self.local_workers.open()
 
     def __enter__(self) -> Self:
         return self
@@ -234,12 +235,13 @@ class Dispatcher:
     # -- Lifecycle -------------------------------------------------------
 
     def open_local_cycles(self) -> None:
-        """Let local cycles run, and wake every loaded scenario's workers for the rows they hold."""
-        if self.lifecycle.publisher is None or not self.lifecycle.publisher.held:
+        """Release held training only after control startup succeeds. Ignore earlier calls."""
+        if not self.started:
             return
-        self.local_workers.open()
-        for current in self.registry.loaded_scenarios():
-            self.local_workers.wake(current)
+        with self.lifecycle_lock:
+            publisher = self.lifecycle.publisher
+            if not self.closed and publisher is not None and publisher.held:
+                self.local_workers.open()
 
     def stop_local_cycles(self) -> None:
         """Start no more local cycles, and commit nothing from a cycle that ends from now on.

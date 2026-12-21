@@ -102,7 +102,7 @@ def test_a_local_cycle_clears_only_the_errors_it_recorded(tmp_path: Path, monkey
     dispatcher = _dispatcher(tmp_path)
     # The test runs each cycle itself; a wake starts no competing worker.
     monkeypatch.setattr(dispatcher.local_workers, "start", lambda scenario, component=None: None)
-    dispatcher.local_workers.open()
+    dispatcher.open_local_cycles()
     try:
         scenario = _scenario(dispatcher)
         for record in _records(1, scenario.serving_artifact_id()):
