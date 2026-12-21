@@ -40,8 +40,9 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
     its scenario generation and result. The result contains the set name and the counts of
     rollouts read, rollouts kept and trajectories written.
 
-    Operations: ``start`` finishes the run before returning. A repeat in the same scenario generation
-    returns without rewriting completed conversations. After restart, the same run reuses its set.
+    Operations: ``start`` requires an ended evaluation on every attempt. A repeat in the same
+    scenario generation returns without rewriting completed conversations. After restart, the
+    same run reuses its set by source key, independent of edits to its title or source description.
     A recreated scenario gets a separate set when its run ID was used before. ``end`` returns the
     result or raises ``ReefError`` for a run absent from the current generation in this process.
 
@@ -58,10 +59,6 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
         if store is None:
             raise ValueError("this deployment has no data store to write a trajectory set to")
         generation = store.scenario_generation(owner, scenario)
-        key = (scenario, owner, run_id)
-        cached = self.results.get(key)
-        if cached is not None and cached[0] == generation:
-            return
         if not set(request) <= REQUEST_KEYS:
             raise ValueError("a trajectory processing request is {evaluation_id, name, min_score?}")
         evaluation_id, name, min_score = request.get("evaluation_id"), request.get("name"), request.get("min_score")
@@ -76,21 +73,26 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             raise ValueError(f"scenario {scenario!r} has no evaluation {evaluation_id!r}")
         if evaluation.finished_at is None:
             raise ValueError(f"evaluation {evaluation_id!r} is {evaluation.state}")
+        key = (scenario, owner, run_id)
+        cached = self.results.get(key)
+        if cached is not None and cached[0] == generation:
+            return
         source = {"kind": "recipe_run", "scenario": scenario, "evaluation_id": evaluation_id}
-        # Older sets identify the evaluation but omit the generation. Keep their source key on replay.
-        attributes = {"title": name, "source": source, "generation": generation}
-        source_key = f"recipe-run:{scenario}:{run_id}"
-        written, _ = store.stored_sets.create(owner, TRAJECTORY_SET, source_key=source_key, attributes=attributes)
-        if (
-            written.attributes.get("generation", generation) != generation
-            or written.attributes.get("source") != source
-        ):
-            written, _ = store.stored_sets.create(
-                owner,
-                TRAJECTORY_SET,
-                source_key=f"recipe-generation:{generation}:{scenario}:{run_id}",
-                attributes=attributes,
-            )
+        # Use the immutable key for identity. A set's owner can replace all its display attributes.
+        source_key = f"recipe-generation:{generation}:{scenario}:{run_id}"
+        sets = store.stored_sets
+        existing = sets.read(owner, TRAJECTORY_SET, source_key=source_key)
+        if existing:
+            (written,) = existing
+        else:
+            # Before generation keys, only the evaluation ID distinguished an older scenario's run.
+            legacy = sets.read(owner, TRAJECTORY_SET, source_key=f"recipe-run:{scenario}:{run_id}")
+            if legacy and legacy[0].attributes.get("source") == source:
+                (written,) = legacy
+            else:
+                written, _ = sets.create(
+                    owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": name, "source": source}
+                )
         read = kept = trajectory_count = 0
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
