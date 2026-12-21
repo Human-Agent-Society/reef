@@ -285,11 +285,12 @@ class JobLoop:
 
     def accepts_job(self, state: JobLoopState, *, continues: bool) -> bool:
         """Whether ``submit`` takes one more job now; ``continues`` is whether the job continues the training start.
-        Such jobs run one at a time, since each begins where the one before ended. So does every job of a component
-        without ``TrainingBackendFacts.concurrent_jobs``."""
+        Such jobs run one at a time, since each begins where the one before ended; a cancelled one counts until its
+        end is committed. So does every job of a component without ``TrainingBackendFacts.concurrent_jobs``."""
         if not self.component.facts.concurrent_jobs:
             return not state.jobs
-        return not continues or state.continuing_job is None
+        # A cancelled job that continued the start before runs until its end is committed: the next such job waits.
+        return not continues or not any(job.train_from is None for job in state.jobs)
 
     def submit(
         self,

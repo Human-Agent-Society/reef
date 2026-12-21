@@ -45,7 +45,6 @@ from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.work.data import MAX_QUERY_LIMIT
-from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import RequestType
 from reef.storage.data.items import NewItem
@@ -269,7 +268,8 @@ class TrainingFiling(KeyedAction[None]):
     The objective is ``parameters.objective``, one of the run's ``objectives``, or none for the backend's default.
     The text defaults to one of the run and the key, the same in every round, so a later round can repeat the call.
     The request's ID comes from the run and the key (``round_request_id``). A training request is queued or refused as
-    a whole (``accept_request``), so the action is atomic: ``publish`` raises only when no request was queued.
+    a whole (``DispatcherRecords.file_request``), so the action is atomic: ``publish`` raises only when no request was
+    queued, and a failed wake of the trainer after the queue write is only logged.
     """
 
     kind: ClassVar[ActionKind] = "train"
@@ -307,17 +307,14 @@ class TrainingFiling(KeyedAction[None]):
 
     def publish(self, prepared: None) -> dict[str, JsonValue]:
         request_id = round_request_id(self.credential.run_id, self.key)
+        scenario = self.credential.scenario
+        # A raise here means no request was queued, so the key is new again.
+        self.dispatcher.records.file_request(scenario, self.training_request, request_id=request_id)
         try:
-            self.dispatcher.records.accept_request(
-                self.credential.scenario, self.training_request, request_id=request_id
-            )
+            self.dispatcher.records.wake_trainers(scenario)
         except Exception:
-            # ``accept_request`` wakes the trainer after it queued the request. When the wake fails, the request is
-            # queued all the same: the action took place and keeps its key, and the trainer takes the request at
+            # The request is queued: the action took place and keeps its key, and the trainer takes the request at
             # its next wake.
-            queued = self.dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, request_id)
-            if queued is None or queued.scenario != self.credential.scenario:
-                raise
             logger.exception(
                 "recipe run %s queued training request %s; its trainer did not wake",
                 self.credential.run_id,

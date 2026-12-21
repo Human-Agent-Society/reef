@@ -121,19 +121,31 @@ class DispatcherRecords:
         *,
         request_id: str | None = None,
     ) -> WorkItem:
-        """Queue a training request of ``scenario`` (``ingest.file_request``) and wake its workers.
+        """Queue a training request of ``scenario`` (``file_request``) and wake its workers (``wake_trainers``).
 
         The scenario must exist. ``request_id`` makes the request retry-safe; without it the request gets a new
         ID. Return the request's queue item.
         """
+        item = self.file_request(scenario, payload, request_id=request_id or uuid.uuid4().hex)
+        self.wake_trainers(scenario)
+        return item
+
+    def file_request(self, scenario: str, payload: Mapping[str, Any], *, request_id: str) -> WorkItem:
+        """Queue the training request ``request_id`` of ``scenario`` (``ingest.file_request``), and wake no worker.
+        The scenario must exist. A raise means that no request was queued: the queue write is the last step."""
         with self.dispatcher.registry.lock_for(scenario):
             current = self.dispatcher.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             samples = self.dispatcher.storage.sample_store(scenario, current.store)
-            item = ingest.file_request(current, request_id or uuid.uuid4().hex, payload, samples)
-            self.dispatcher.local_workers.wake(current)
-            return item
+            return ingest.file_request(current, request_id, payload, samples)
+
+    def wake_trainers(self, scenario: str) -> None:
+        """Wake the workers of ``scenario`` when it is loaded, so its trainers take its queued requests now."""
+        with self.dispatcher.registry.lock_for(scenario):
+            current = self.dispatcher.registry.get_optional(scenario)
+            if current is not None:
+                self.dispatcher.local_workers.wake(current)
 
     def cancel_request(self, scenario: str, request_id: str) -> RequestCancel | None:
         """Cancel the training request ``request_id`` of ``scenario``, so that it trains no job, or no further.

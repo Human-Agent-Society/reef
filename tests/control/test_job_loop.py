@@ -324,6 +324,15 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
 
 
 @pytest.mark.unit
+def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
+    loop = loop_with(FakeComponent(runs_concurrent_jobs=True))
+    state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
+    # The cancelled job still runs: a job with its own start goes, one that continues the start waits.
+    assert loop.accepts_job(state, continues=False) and not loop.accepts_job(state, continues=True)
+    assert loop.accepts_job(JobLoopState("fake:new"), continues=True)
+
+
+@pytest.mark.unit
 def test_a_cancelled_job_publishes_no_checkpoint_and_its_end_is_committed_as_failed(component, tmp_path):
     loop = loop_with(component)
     state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
