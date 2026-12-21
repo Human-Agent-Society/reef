@@ -21,8 +21,7 @@ from reef.inference.contracts import InferenceBackend, InferenceHandler, Inferen
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
 from reef.protocol.base import JsonValue, ReefError
-from reef.protocol.samples import Sample
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import Sample, SampleKind
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent
@@ -91,7 +90,7 @@ class StubTrainingComponent(TrainingComponent):
         any directory. A subclass overrides it to start its scenarios from other files."""
         return DefaultStart(inputs={"model": self.backend_name})
 
-    def stub_parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def stub_parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         """The parameters schema that the stub's facts state (``StubFacts``): none. A subclass overrides it to
         declare one."""
         return None
@@ -322,10 +321,10 @@ class StubFacts(TrainingBackendFacts):
     def default_start(self) -> DefaultStart:
         return self.component.stub_default_start()
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         return self.component.stub_parameters_schema(kind)
 
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+    def job_defaults(self, kind: SampleKind) -> Mapping[str, Any]:
         return self.component.job_parameter_defaults
 
     def check_root_start(self, root: ScenarioRoot) -> None:
@@ -363,7 +362,7 @@ class DeclaredFacts(TrainingBackendFacts):
     def default_start(self) -> DefaultStart:
         return self.start
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         return None
 
     def component_spec(self) -> ComponentSpec:

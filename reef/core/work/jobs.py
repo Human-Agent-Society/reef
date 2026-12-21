@@ -15,7 +15,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Generic, Self, TypeVar, get_args
+from typing import Any, ClassVar, Generic, Self, TypeVar
 
 from reef.core.messages import (
     DeclarativeMessage,
@@ -32,7 +32,8 @@ from reef.core.messages import (
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import SourceCounts, source_fields
 from reef.protocol.base import JsonValue, MessageError
-from reef.protocol.training import JobDataKind, TrainingSource
+from reef.protocol.samples import SAMPLE_KINDS
+from reef.protocol.training import TrainingSource
 
 
 def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
@@ -183,7 +184,7 @@ class JobPayload(Message):
         for key in ("data_id", "uri", "key"):
             read_text(self.data, key)
         read_int(self.data, "sample_count")
-        if "kind" not in self.data or self.data["kind"] not in (None, *get_args(JobDataKind)):
+        if "kind" not in self.data or self.data["kind"] not in (None, *SAMPLE_KINDS):
             raise MessageError("the kind of a job's data must be trajectory, task or null")
         if not isinstance(self.parameters, Mapping):
             raise MessageError("parameters must be a JSON object")

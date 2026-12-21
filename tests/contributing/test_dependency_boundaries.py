@@ -340,11 +340,10 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.data.job_data": (
             "reef.core",
             "reef.protocol.samples",
-            "reef.protocol.training.JobDataKind",
             "reef.protocol.training.job_data",
         ),
         "reef.storage.data.training_job": (
-            "reef.protocol.training.JobDataKind",
+            "reef.protocol.samples.SampleKind",
             "reef.protocol.training.job_data",
             "reef.core.training_request.SourceCounts",
             "reef.core.work.jobs",
@@ -709,11 +708,11 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "from reef import AgentRecord, ReefError, Report, ReportValidationError, RequestType; "
             "from reef.protocol.records import AgentRecord as Record; "
             "from reef.protocol.reports import Report as Feedback; "
-            "from reef.protocol.samples import SampleResult, TaskSample, TrajectorySample; "
+            "from reef.protocol.samples import SampleKind, SampleResult, TaskSample, TrajectorySample; "
             "from reef.protocol.samples.generator import TaskGenerationRequest; "
-            "from reef.protocol.training import JobData, JobOutcome, TrainingRequest, trajectories; "
+            "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
             "from reef.protocol.evaluation import Evaluation, VersionScores; "
-            "assert Record is AgentRecord and Feedback is Report; "
+            "assert Record is AgentRecord and Feedback is Report and JobDataKind is SampleKind; "
             "job = JobData('demo', request=TrainingRequest('fit', '', '')); "
             "assert JobData.from_dict(job.to_dict()) == job; "
             "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
@@ -763,7 +762,6 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.base",
             "reef.protocol.records",
             "reef.protocol.samples",
-            "reef.protocol.training.JobDataKind",
             "reef.protocol.training.job_data",
             "reef.storage",
         ),

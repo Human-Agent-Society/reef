@@ -25,7 +25,6 @@ from reef.storage.data.job_data import (
     JobDataRef,
     SampleBatches,
     job_data_key,
-    job_data_kind,
     job_task_files,
     write_job_data,
     write_job_data_batches,
@@ -105,7 +104,7 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
                     directory = Path(staging) / key
                     write_job_data(data, directory)
                     uri = self.directories.write_directory(name, directory)
-        return JobDataRef(uri, key, data.data_id, data.sample_count, job_data_kind(data), self)
+        return JobDataRef(uri, key, data.data_id, data.sample_count, data.sample_kind, self)
 
     def write_batches(self, data_id: str, batches: SampleBatches, workers: int | None = None) -> JobDataRef:
         """The reference of the job data directory of ``batches``, under the data ID ``data_id``.
