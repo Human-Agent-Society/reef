@@ -125,9 +125,9 @@ class LocalTrainingWorkers:
         return worker
 
     def start(self, scenario: str, component: str | None = None) -> None:
-        """Start the worker of ``scenario``'s ``component``, or wake it if it runs already."""
+        """Start or wake this component only while cycles run. Opening wakes all loaded trainers."""
         with self.lock:
-            if self.phase == "closed":
+            if self.phase != "running":
                 return
             key = (scenario, component)
             worker = self.workers.get(key)
@@ -141,17 +141,6 @@ class LocalTrainingWorkers:
         """Wake the worker of each trainer of ``current`` that trains."""
         for component_trainer in current.trainers:
             if component_trainer.trainer.trains:
-                self.start(current.name, component_trainer.component)
-
-    def resume(self, current: Scenario) -> None:
-        """Start the worker of each weight trainer of ``current``.
-
-        The worker's first cycle resumes the job a restart left running, trains the records that arrived before
-        the load, and starts the pipeline's own work, such as a round of generated tasks. No record would wake
-        the worker for these.
-        """
-        for component_trainer in current.trainers:
-            if component_trainer.trainer.job_loop is not None:
                 self.start(current.name, component_trainer.component)
 
     def remove(self, scenario: str) -> None:

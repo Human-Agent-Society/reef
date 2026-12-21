@@ -7,12 +7,15 @@ from pathlib import Path
 from threading import Lock, Thread
 
 import pytest
+from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.evaluation_activations import EvaluationActivations
+from reef.control.scenario.factory import FixedRecipe
 from reef.control.workers.store_changes import ScenarioWork
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -25,6 +28,31 @@ def make_dispatcher(tmp_path: Path) -> Dispatcher:
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("hold_local_cycles", [False, True])
+def test_preloaded_training_waits_for_control_start(tmp_path: Path, hold_local_cycles: bool) -> None:
+    with assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(),
+        live=live_objects(StubTrainingComponent()),
+        local_artifact_dir=tmp_path / "artifacts",
+        scenario_storage=SQLiteScenarioStorage(),
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+        hold_local_cycles=hold_local_cycles,
+    ) as dispatcher:
+        dispatcher.registry.get_or_create("math")
+        assert not dispatcher.local_workers.workers
+        dispatcher.open_local_cycles()
+        assert not dispatcher.local_workers.cycles_run()
+        dispatcher.start()
+        assert dispatcher.coordination.control_lease.current() is not None
+        if hold_local_cycles:
+            assert not dispatcher.local_workers.cycles_run()
+            dispatcher.open_local_cycles()
+        assert dispatcher.local_workers.cycles_run()
+        assert dispatcher.local_workers.workers
 
 
 @pytest.mark.unit

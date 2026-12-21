@@ -39,7 +39,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
     Service assembly builds this service as the lifecycle listener of its ScenarioRegistry (registry).
     The registry uses the supplied scenario factory, admission policy and implicit creation setting.
     ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
-    report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
+    start held and report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
     access and the optional data store. Work also uses local_workers and the deployment queue.
 
     The record_retention_lock serializes archive pruning with deletion. The ServedModelsPublisher
@@ -57,7 +57,6 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         admission: ScenarioAdmission | None,
         allow_implicit_creation: bool,
         runs_control: bool,
-        hold_local_cycles: bool,
         automatic_jobs: bool,
     ) -> None:
         self.registry = ScenarioRegistry(
@@ -66,9 +65,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.access = ScenarioAccess(self.registry, runs_control=runs_control)
         self.candidates = ScenarioCandidates(self.access, data_store)
         self.errors = TrainingErrors()
-        self.local_workers = LocalTrainingWorkers(
-            self.registry, self.errors, held=hold_local_cycles, automatic_jobs=automatic_jobs
-        )
+        self.local_workers = LocalTrainingWorkers(self.registry, self.errors, held=True, automatic_jobs=automatic_jobs)
         self.work = ScenarioWork(self.access, queue, self.local_workers, data_store)
         self.record_retention_lock = Lock()
         self.publisher: ServedModelsPublisher | None = None
@@ -151,19 +148,13 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         return {"scenario": scenario, "archived": list(archived)}
 
     def scenario_loaded(self, instance: Scenario) -> None:
-        """The registry calls this when it loads a scenario: its weight trainers resume their jobs and records.
-
-        The scenario's items can wait untrained when it opens, and no record wakes a worker for them, so the
-        workers wake when a trainer holds untrained samples.
-        """
+        """Wake trainers for unfinished jobs and unread records when control loads a scenario."""
         if not self.access.runs_control:
             # Another process runs control: this one loaded the scenario only to make its samples.
             return
         self.publish_and_select(instance)
         self.work.copy_for_owner(instance.name, just_loaded=True)
-        self.local_workers.resume(instance)
-        if any(component_trainer.trainer.holds_untrained_records() for component_trainer in instance.trainers):
-            self.local_workers.wake(instance)
+        self.local_workers.wake(instance)
 
     def scenario_committed(self, instance: Scenario) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask

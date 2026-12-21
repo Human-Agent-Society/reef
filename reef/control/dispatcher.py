@@ -54,7 +54,8 @@ class Dispatcher:
     Assembly supplies the services, workers, stores, backend and live resources for one process.
     The lifecycle owns the scenario registry, access and local workers shared by all operations.
     Stage builders share the environment read at assembly, empty when no loader supplies one.
-    Hosted sample workers are present only when configured.
+    Hosted sample workers are present only when configured. Local training waits for control startup.
+    When hold_local_cycles is true, it also waits for the service to call open_local_cycles.
     Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
     Start transitions an idle dispatcher to running. Close is terminal, including after a failed start.
     """
@@ -77,6 +78,7 @@ class Dispatcher:
     manager: DispatcherManager
     settings: DispatcherSettings
     sample_workers: HostedSampleWorkers | None
+    hold_local_cycles: bool
     work_retention_seconds: float
     scenario_idle_unload_seconds: float | None
     idle_unload_check_seconds: ClassVar[float] = 30.0
@@ -160,6 +162,8 @@ class Dispatcher:
                 self.idle_unload_check_seconds,
             )
         self.workers.start()
+        if self.services.runs_control and not self.hold_local_cycles:
+            self.open_local_cycles()
 
     def __enter__(self) -> Self:
         return self
@@ -231,6 +235,8 @@ class Dispatcher:
 
     def open_local_cycles(self) -> None:
         """Let local cycles run, and wake every loaded scenario's workers for the rows they hold."""
+        if self.lifecycle.publisher is None or not self.lifecycle.publisher.held:
+            return
         self.local_workers.open()
         for current in self.registry.loaded_scenarios():
             self.local_workers.wake(current)

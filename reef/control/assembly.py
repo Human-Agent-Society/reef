@@ -367,7 +367,6 @@ def assemble_dispatcher(
         admission=scenario_admission,
         allow_implicit_creation=allow_implicit_creation,
         runs_control=services.runs_control,
-        hold_local_cycles=hold_local_cycles,
         automatic_jobs=training_manager is None,
     )
     registry = lifecycle.registry
@@ -439,6 +438,7 @@ def assemble_dispatcher(
         manager=manager,
         settings=settings,
         sample_workers=assembled.sample_workers,
+        hold_local_cycles=hold_local_cycles,
         work_retention_seconds=work_retention_seconds,
         scenario_idle_unload_seconds=scenario_idle_unload_seconds,
     )
