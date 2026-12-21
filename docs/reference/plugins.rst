@@ -197,7 +197,7 @@ Import from ``reef.plugins.evaluation``.
 harness
 -------
 
-Reef builds the harness of an agent from a tree of files (``HarnessTree``) with the adapter of the agent (``get_adapter``, ``AdapterDescriptor``), and runs a rollout of a Harbor task with it in a ``TaskLab``. The model calls of the run go through an ``AgentGateway``, which keeps their budget and their record (``ModelCalls``, ``RunCalls``). A deployment that runs agents of its own, or its own sessions with an agent, uses these parts.
+Reef builds the harness of an agent from a tree of files (``HarnessTree``) with the adapter of the agent (``get_adapter``, ``AdapterDescriptor``), and runs a rollout of a Harbor task with it in a ``TaskLab``. The model calls of the run go through an ``AgentGateway``, which keeps their budget and their record (``ModelCalls``, ``RunCalls``). Use ``with_skills(tree, descriptor, bundles)`` to add independent skill trees before a run. Each bundle holds only ``skills/<name>/SKILL.md`` files. Use ``merge_mcp_servers(task, toolsets)`` to add lists of Harbor MCP servers to a copy of the task's ``environment.mcp_servers``. Both operations refuse duplicates and leave the inputs intact. Treat the server commands as task code. Run them only inside the task environment.
 
 Import from ``reef.plugins.harness``.
 
@@ -210,7 +210,7 @@ Import from ``reef.plugins.harness``.
 
 **Functions**
 
-``get_adapter``, ``headless_argv``, ``headless_env``, ``render_tree``, ``trial_directory``, ``trial_exception_type``, ``validate_tree``, ``write_rendered``.
+``get_adapter``, ``headless_argv``, ``headless_env``, ``merge_mcp_servers``, ``render_tree``, ``trial_directory``, ``trial_exception_type``, ``validate_tree``, ``with_skills``, ``write_rendered``.
 
 **Other classes and values**
 

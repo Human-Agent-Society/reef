@@ -679,6 +679,36 @@ class TreeAgent(AdapterAgent):
         super().__init__(logs_dir, files_dir=files_dir, **kwargs)
 
 
+def merge_mcp_servers(
+    task: Sequence[Mapping[str, Any]], toolsets: Sequence[Sequence[Mapping[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Combine Harbor MCP server entries in task order, then toolset order, for a copy of a task.
+
+    Each toolset contains at least one entry. Raise ``ValueError`` for invalid server entries, unknown fields,
+    unsupported headers and empty or repeated names. The caller must trust the commands as it trusts task code.
+    The adapter checks transport support after the caller applies any transport conversions.
+    """
+    if any(not servers for servers in toolsets):
+        raise ValueError("A toolset needs at least one MCP server")
+    result: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for servers in (task, *toolsets):
+        for entry in servers:
+            if not isinstance(entry, Mapping) or not set(entry) <= MCPServerConfig.model_fields.keys():
+                raise ValueError("Expected a Harbor MCP server entry")
+            try:
+                server = MCPServerConfig.model_validate(entry)
+            except ValueError:
+                raise ValueError("Invalid MCP server configuration") from None
+            if server.headers:
+                raise ValueError("Harness adapters do not support MCP headers")
+            if not server.name.strip() or server.name in names:
+                raise ValueError(f"Empty or duplicate MCP server name: {server.name!r}")
+            names.add(server.name)
+            result.append(server.model_dump(exclude_none=True, exclude={"headers"}))
+    return result
+
+
 def task_mcp_overlays(
     descriptor: AdapterDescriptor, servers: Sequence[MCPServerConfig]
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
@@ -709,5 +739,6 @@ __all__ = [
     "AdapterAgent",
     "TreeAgent",
     "can_run_in_task_container",
+    "merge_mcp_servers",
     "task_mcp_overlays",
 ]

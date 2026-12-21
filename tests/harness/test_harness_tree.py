@@ -301,3 +301,20 @@ def test_a_validation_result_holds_distinct_non_empty_messages() -> None:
         ValidationResult(("",))
     with pytest.raises(ValueError):
         ValidationResult(("a", "a"))
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "pi", "opencode", "hermes"])
+def test_skill_bundles_render_with_the_selected_adapter(adapter: str) -> None:
+    from reef.plugins.harness import render_tree, with_skills
+
+    base = HarnessTree({"skills/first/SKILL.md": "Check the result."})
+    extra = HarnessTree({"skills/second/SKILL.md": "Summarize the result."})
+    descriptor = get_adapter(adapter)
+    merged = with_skills(base, descriptor, [extra])
+    rendered = render_tree(merged, descriptor)
+    assert any("Summarize the result." in text for text in rendered.values())
+    assert set(merged.files) == set(base.files) | set(extra.files)
+    assert len(base.files) == 1
+    for bundles in ([base], [extra, extra], [HarnessTree({})], [HarnessTree({"rules.md": "Replace"})]):
+        with pytest.raises(ValueError):
+            with_skills(base, descriptor, bundles)
