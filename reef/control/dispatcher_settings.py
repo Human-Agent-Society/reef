@@ -53,7 +53,14 @@ class DispatcherSettingsHost(ABC):
 
 
 class DispatcherSettings(ItemSync, ScenarioUses):
-    """Scenario settings, ownership, item sync, and contract queries."""
+    """Apply scenario settings within one deployment.
+
+    Values: ``dispatcher`` is the single ``DispatcherSettingsHost`` whose registry, storage and workers
+    serve the same scenarios. All reads and changes use that host. This object keeps no copy of the settings.
+
+    Purpose: the dispatcher uses this object to report and change scenario settings. Data writes use
+    ``ScenarioUses`` to check ownership and item use. The sync worker calls ``sync_items`` after a write.
+    """
 
     def __init__(self, dispatcher: DispatcherSettingsHost) -> None:
         self.dispatcher = dispatcher
