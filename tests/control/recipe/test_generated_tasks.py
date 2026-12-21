@@ -1084,10 +1084,12 @@ def decoded_bytes(records: RecordStore, scenario: str) -> int:
 
 
 @pytest.mark.integration
-def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path: Path) -> None:
-    # Twelve pages of calls (``TrainerData.read_records`` reads 256 records at a time). Each call resends its session's
-    # calls before it, so a call body is about 20 KB in memory.
-    session_count, call_count = 384, 8
+def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep twelve pages of calls plus their reports. Short pages limit the cost of tracing decoded bodies.
+    page_size, call_count = 64, 8
+    session_count = 12 * page_size // call_count
     scenario_store, _ = scenario_session(tmp_path)
     for index in range(session_count):
         calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
@@ -1095,6 +1097,7 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(tmp_path:
     all_bodies = decoded_bytes(scenario_store.records, "tasks")
     worker = DeferredGenerations()
     trainer, _ = replaying_trainer(tmp_path, ScriptedGenerator(), worker, **SOURCES)
+    monkeypatch.setattr(trainer, "_DATA_READ_BATCH_SIZE", page_size)
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
@@ -1850,6 +1853,11 @@ def test_a_stage_whose_store_cannot_be_read_loads_waits_and_starts_when_the_read
     reads.failing[0] = True
     p.job_ended(finished_job("job", dict.fromkeys(names, (1.0, 0.0))))
     assert unfinished(p) == 2
+    # A status read recovers before the job can finish. A second outage must leave it pending.
+    reads.failing[0] = False
+    assert p.status()["task_generation"]["last_error"] == ""
+    reads.failing[0] = True
+    p.ready(BATCH_SIZE)
     reads.failing[0] = False
     looked(p)
     assert unfinished(p) == 0

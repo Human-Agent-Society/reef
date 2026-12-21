@@ -178,7 +178,7 @@ def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_s
     work = GENERATE_TASKS_KIND_CONTRACT.payload_of(item)
     assert (work.generation, item.serial_key) == (0, "generate_tasks:tasks:weights")
     # A delivery that the stage asks for while the round runs waits for it.
-    pipeline.stage.round_runner.deliver_later()
+    pipeline.stage.deliver_later()
     assert len(generate_items(queue)) == 1
     assert not pipeline.ready(1), "the stage made nothing itself"
 
