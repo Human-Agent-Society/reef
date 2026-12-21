@@ -21,8 +21,8 @@ from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import CompositeRecipe, Recipe
-from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.composite import CompositeRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
@@ -32,22 +32,22 @@ from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
 from reef.evaluation.activation import activation_reference
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.observability import ExperimentTracker, NullExperimentLogger
+from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 from reef.train.service.job_queue import JobQueueComponent
 
 WEIGHTS = "weights"
 HARNESS = "harness"
 
 from reef.execution.workers import SERVICE_NAMES
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 class ComponentJobs(StubTrainingComponent):

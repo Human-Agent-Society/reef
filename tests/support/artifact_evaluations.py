@@ -26,7 +26,7 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.data import DataAccess
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.evaluation.activation import EvaluatedActivation
@@ -35,7 +35,7 @@ from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.agent import TreeAgent
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.startup import serving_evaluation
 from reef.storage.coordination.work_queue import WorkQueue

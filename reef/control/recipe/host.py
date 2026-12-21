@@ -64,13 +64,8 @@ from reef.control.recipe.channel import (
     write_frame,
 )
 from reef.control.recipe.classic import ClassicRecipe
-from reef.control.recipe.interface import (
-    ControlQueries,
-    RecipeAlgorithm,
-    RecordArrived,
-    SampleSummary,
-    event_from_json,
-)
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleSummary
+from reef.control.recipe.interface.events import RecordArrived, event_from_json
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import NoSettings, Plugin, PluginConfigError, import_plugin_class
@@ -79,7 +74,7 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.reports import Report
 from reef.protocol.samples import TrajectorySample, sample_from_dict
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.making import SampleWorkers, made_set
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError

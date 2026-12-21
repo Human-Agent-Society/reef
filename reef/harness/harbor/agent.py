@@ -10,7 +10,7 @@ back, and the adapter's trajectory reader reads them.
 
 The run's trajectory starts with one ``verifier`` event that holds the
 task and its rewards, so
-``reef.evaluation.harness.VerifierRewardScorer`` reads the reward of every
+``reef.evaluation.harness.scoring.VerifierRewardScorer`` reads the reward of every
 task run the same way. The adapter needs no section for this: it uses
 the adapter's ``install``, ``dirs``, ``run.task`` and ``sessions``.
 """
@@ -59,7 +59,8 @@ from reef.harness.harbor.uv_runtime import relay_python_archive, uv_archive, uv_
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
 from reef.harness.runs.trajectory import reader_for
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 logger = logging.getLogger(__name__)
 

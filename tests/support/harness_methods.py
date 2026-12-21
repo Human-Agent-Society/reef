@@ -20,10 +20,10 @@ from tests.support.harness_jobs import configured_live, make_pi_binary, rebuilt_
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.evaluation.harness import TaskScorer
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 
 #: What the scorer looks for in the rules a run completed with.

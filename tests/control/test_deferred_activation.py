@@ -18,7 +18,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
 from reef.core.work.inference import ScenarioModel
-from reef.observability import NullExperimentTracker
+from reef.observability.base import NullExperimentTracker
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot

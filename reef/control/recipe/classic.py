@@ -19,44 +19,46 @@ from typing import Any
 
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.interface import (
-    ArtifactEvaluated,
-    ArtifactMade,
-    CallFinished,
+from reef.control.recipe.interface.algorithm import (
     ControlQueries,
+    RecipeAlgorithm,
+    RecipeFacts,
+    RecipeProgress,
+    SampleSummary,
+)
+from reef.control.recipe.interface.decisions import (
     GenerateTasks,
-    JobEnded,
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
     LogMetrics,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
-    RecipeAlgorithm,
     RecipeDecision,
-    RecipeEvent,
-    RecipeFacts,
-    RecipeProgress,
-    RecordArrived,
-    RecordsConsumed,
     RequestSamples,
-    SamplePatch,
-    SampleServiceStarted,
     SampleSet,
-    SamplesMade,
-    SampleSummary,
     SaveTaskResults,
-    ServedChanged,
     SkipRecords,
     StartJob,
     StorePublishedTasks,
-    TimePassed,
-    TrainingModeChanged,
-    TrainingRequested,
     WithdrawSamples,
     WriteTaskDocuments,
 )
+from reef.control.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    JobEnded,
+    JobSlotFree,
+    RecipeEvent,
+    RecordArrived,
+    RecordsConsumed,
+    SampleServiceStarted,
+    SamplesMade,
+    ServedChanged,
+    TimePassed,
+    TrainingModeChanged,
+    TrainingRequested,
+)
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
 from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
 from reef.core.plugins import PluginConfigError, class_reference
@@ -65,15 +67,14 @@ from reef.execution.jobs import Failed
 from reef.protocol.base import JsonValue
 from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleResult, TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData
-from reef.samples import Samples
-from reef.samples.base import LaterSampleRequests, SetResult
+from reef.samples.base import LaterSampleRequests, Samples, SetResult
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
 from reef.storage.data.job_data import StoredJobData, WrittenSamples
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 logger = logging.getLogger(__name__)
 

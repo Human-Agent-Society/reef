@@ -22,8 +22,9 @@ from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, bui
 from reef.protocol.evaluation.selection import Evaluation
 from reef.protocol.reports import Report
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
-from reef.samples import NoSamples, Samples
-from reef.train.jobs import DistillJobData, Jobs, NoJobData
+from reef.samples.base import NoSamples, Samples
+from reef.train.jobs.base import Jobs, NoJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
 
 

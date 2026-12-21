@@ -14,7 +14,7 @@ from reef.core.errors import DeployConfigError
 from reef.deploy.execution import process_executor_config, validate_processes
 from reef.deploy.process import ProcessWorker, RayProcessWorker
 from reef.deploy.stack import _Stack
-from reef.execution.executor import ExecutorLaunch
+from reef.execution.executor.base import ExecutorLaunch
 from reef.execution.executor.config import executor_settings, role_executor_settings
 from reef.execution.executor.uniproc import UniProcExecutor
 from reef.execution.listener import bind_listener

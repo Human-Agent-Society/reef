@@ -59,22 +59,23 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.http.wire import SCENARIO_HEADER
-from reef.evaluation.harness import History, evaluation_selection
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.runner import evaluation_selection
 from reef.execution.executor.config import role_executor_settings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.sync import HARNESS_COMPONENT
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, ProviderRequestHeaders
 from reef.protocol.records import RequestType
 from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
-from reef.train.harness_backend.methods.gepa import GEPA
-from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, archive_for_job
+from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, GEPA, archive_for_job
 from reef.train.harness_backend.methods.gepa.archive import Archive
 from reef.train.harness_backend.methods.gepa.components import texts_of
 from reef.train.harness_backend.settings import HarnessDeploymentSettings

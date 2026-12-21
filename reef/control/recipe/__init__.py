@@ -52,7 +52,7 @@ events (``activation``), whether an artifact serves. The contract lives in
 ``reef.core.activation``; the built-in rules live in ``reef.evaluation``.
 
 A recipe file can make a method of the classes that Reef ships, with no class of its own: it mounts
-``reef.control.recipe:WeightTrainingRecipe`` and names the report type, the samples class of ``reef.samples``, the
+``reef.plugins.samples:WeightTrainingRecipe`` and names the report type, the samples class of ``reef.samples``, the
 jobs class of ``reef.train.jobs`` and the job parameters, such as the ``objective``. Other learning methods live
 outside the core package. The repository's sibling
 ``recipes`` tree contains cookbook implementations, but Reef neither imports
@@ -72,23 +72,3 @@ one it trains (``Recipe.trained_component``). Scenario coordination
 consumes recipes. Recipes depend on ``train``, ``harness``, ``artifact`` and
 ``storage`` for the types of their values; none imports this package.
 """
-
-from reef.control.recipe.base import Recipe, WeightTrainingRecipe
-from reef.control.recipe.composite import CompositeRecipe
-from reef.control.recipe.config import load_recipe_config
-from reef.control.recipe.config_fields import config_field
-from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.loading import build_recipe, load_recipe
-from reef.control.recipe.registry import recipe_class_for
-
-__all__ = [
-    "CompositeRecipe",
-    "Recipe",
-    "RecipeConfigError",
-    "WeightTrainingRecipe",
-    "build_recipe",
-    "config_field",
-    "load_recipe",
-    "load_recipe_config",
-    "recipe_class_for",
-]

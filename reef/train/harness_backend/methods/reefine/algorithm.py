@@ -24,7 +24,7 @@ from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.reefine.agent import ReefineAgent, answer_with_agent
 from reef.train.harness_backend.methods.reefine.answer import answer_request, learn_from_failures
 from reef.train.harness_backend.methods.reefine.answer_formatting import EXTENSION_ADAPTER

@@ -27,7 +27,7 @@ from reef.core.trajectory.atif import trajectory_reward
 from reef.core.trajectory.rendering import TeacherRequest
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import Jobs, JobsSettings
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from reef.core.tasks import primary_reward
-from reef.evaluation.harness import TaskScorer, VerifierRewardScorer, verifier_reward
+from reef.core.tasks.harbor import primary_reward
+from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer, verifier_reward
 from reef.harness.runs.run import TaskResult
 
 TASK = "/tasks/openenv-00012-003-deduction"
@@ -73,7 +73,7 @@ def test_an_older_row_without_the_rewards_mapping_still_scores() -> None:
 
 def test_the_scorer_resolves_from_its_class_reference() -> None:
     scorer = TaskScorer.from_setting(
-        "reef.evaluation.harness:VerifierRewardScorer", setting="evolution.evaluation.scorer"
+        "reef.plugins.evaluation:VerifierRewardScorer", setting="evolution.evaluation.scorer"
     )
     assert isinstance(scorer, VerifierRewardScorer)
     assert scorer.score(TASK, task_run(verifier({"reward": 0.5}))) == 0.5

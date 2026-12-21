@@ -32,7 +32,7 @@ from reef.core.evaluation.selection import CandidateEvaluator, EvaluationResult,
 from reef.evaluation.harness.history import History, RunRecord
 from reef.evaluation.harness.runner import BatchRuns, EvaluationWorkerPool, TaskEvaluationWorker, TaskRun
 from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
-from reef.execution.executor import WorkerSpec
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSelection
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.execution.sandbox.process import ProgramExecutor
@@ -41,8 +41,9 @@ from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TrajectoryKeepError
 from reef.harness.runs.trajectory import sum_agents
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import clip_record_text
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
 from reef.storage.data.local_tasks import files_digest

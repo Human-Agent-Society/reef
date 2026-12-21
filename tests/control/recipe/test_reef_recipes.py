@@ -23,15 +23,16 @@ from tests.support.trajectories import policy_trajectory
 from recipes.openclawrl import OpenClawRLJobData, OpenClawRLRecipe
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDRecipe
 from reef.config.parsing import service_config_from_mapping
-from reef.control.recipe import Recipe, RecipeConfigError, WeightTrainingRecipe, load_recipe_config
-from reef.control.recipe.config import recipe_config_from_mapping
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.config import load_recipe_config, recipe_config_from_mapping
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import build_recipe, load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects, check_recipe_objects
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 from reef.inference.http import InferenceProxyRuntime
@@ -40,7 +41,8 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.train.component import TrainingBackendFacts
-from reef.train.jobs import DistillJobData, NoJobData
+from reef.train.jobs.base import NoJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.facts import SlimeFacts
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
@@ -377,7 +379,7 @@ class SlimeOnlyRecipe(WeightTrainingRecipe):
         # A recipe that names no algorithm class runs on such a backend: TTTD names the built-in tttd.
         ("recipes.tttd.recipe:TTTDRecipe", "tinker", None),
         ("recipes.tttd.recipe:TTTDRecipe", None, None),
-        ("reef.control.recipe:WeightTrainingRecipe", None, None),
+        ("reef.plugins.samples:WeightTrainingRecipe", None, None),
     ],
 )
 def test_a_recipe_whose_algorithm_has_no_class_for_the_backend_is_refused_at_mount(
@@ -481,7 +483,7 @@ def deployment_settings(tmp_path, inference):
 
 def test_a_weight_recipe_on_a_deployment_that_trains_no_weights_requires_a_training_backend(tmp_path) -> None:
     settings = deployment_settings(tmp_path, {"upstream-url": "http://127.0.0.1:30000"})
-    recipe = DeploymentRecipes(settings, {}).load({"implementation": "reef.control.recipe:WeightTrainingRecipe"})
+    recipe = DeploymentRecipes(settings, {}).load({"implementation": "reef.plugins.samples:WeightTrainingRecipe"})
     live = deployment_objects(settings, {}, runs_training=False)
 
     with pytest.raises(RecipeConfigError, match="requires the facts of its training backend"):

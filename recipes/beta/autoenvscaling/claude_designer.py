@@ -60,8 +60,8 @@ from reef.execution.sandbox.process import (
 )
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree
 from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 logger = logging.getLogger(__name__)
 

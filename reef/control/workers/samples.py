@@ -2,7 +2,7 @@
 
 ``LocalSampleProducers`` runs the step of a trainer with control's loaded scenario: the trainer's stage reads the new
 records, forms record sets, and takes in their samples, which the samples service makes when it runs in another
-process (``reef.samples.service.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
+process (``reef.samples.service.making.QueuedSampleSets``). Then it wakes the trainer's worker, which builds the next job
 from the sample store.
 """
 
@@ -13,7 +13,7 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.core.work.samples import ProducedSamples
 from reef.execution.workers import ItemFailedError
-from reef.samples.service import SampleProducers, Selection
+from reef.samples.service.worker import SampleProducers, Selection
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR
 
 

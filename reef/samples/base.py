@@ -109,7 +109,7 @@ class SampleRequests(ABC):
 
     Purpose: ``SampleStage.form`` sends each set, and ``SampleStage.advance`` takes the results. ``LocalSampleRequests``
     makes the samples in the stage's process. ``LaterSampleRequests`` keeps the sets: the recipe asks control for
-    their samples (``reef.control.recipe.interface.RequestSamples``), control queues them for the samples service, and
+    their samples (``reef.control.recipe.interface.decisions.RequestSamples``), control queues them for the samples service, and
     gives the results back (``SamplesMade``).
     """
 

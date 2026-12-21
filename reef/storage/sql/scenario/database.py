@@ -45,11 +45,36 @@ RECIPE_MODULE_PREFIX = "reef.control.recipe."
 MAX_ARTIFACT_LAG_OPTION = "max-artifact-lag"
 
 
+# Stored recipe files can name a class through a package that no longer imports it.
+OLDER_RECIPE_CLASSES = {
+    "reef.control.recipe:CompositeRecipe": "reef.plugins.recipe_host:CompositeRecipe",
+    "reef.control.recipe:Recipe": "reef.control.recipe.base:Recipe",
+    "reef.control.recipe:WeightTrainingRecipe": "reef.plugins.samples:WeightTrainingRecipe",
+    "reef.core.reports:ScoredRolloutReport": "reef.plugins.samples:ScoredRolloutReport",
+    "reef.core.reports:TeacherContextReport": "reef.plugins.samples:TeacherContextReport",
+    "reef.evaluation.harness:VerifierRewardScorer": "reef.plugins.evaluation:VerifierRewardScorer",
+    "reef.samples.generated_tasks:GeneratedTaskSamples": "reef.plugins.samples:GeneratedTaskSamples",
+    "reef.samples:NoSamples": "reef.plugins.samples:NoSamples",
+    "reef.samples:ReportSamples": "reef.plugins.samples:ReportSamples",
+    "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
+    "reef.train.harness_backend.methods.ace:ACE": "reef.train.harness_backend.methods.ace.algorithm:ACE",
+    "reef.train.harness_backend.methods.gepa:GEPA": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
+    "reef.train.harness_backend.methods.gepa:ScoreFeedback": "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback",
+    "reef.train.harness_backend.methods.meta_harness:MetaHarness": "reef.train.harness_backend.methods.meta_harness.algorithm:MetaHarness",
+    "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
+    "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
+    "reef.train.harness_backend:AgentMethod": "reef.plugins.training_backend:AgentMethod",
+    "reef.train.jobs:DistillJobData": "reef.plugins.samples:DistillJobData",
+    "reef.train.jobs:NoJobData": "reef.plugins.samples:NoJobData",
+}
+
+
 def move_older_recipes(connection: Connection, table: Table) -> None:
     """Rewrite each stored mount of the ``recipe`` rows of the settings ``table`` that a Reef before the removal of
     the built-in recipes wrote, so that it loads with the same values.
 
     - A string value, at any depth, that starts with ``reef.recipe.`` starts with ``reef.control.recipe.`` instead.
+    - Class references in implementation, report and plugin settings use the current module.
     - A mount, or a component of a composite mount (``config.components.<name>``), whose ``implementation`` is a key
       of ``OLDER_BUILTIN_RECIPES`` names ``WEIGHT_TRAINING_RECIPE`` instead, with the class's values. A component
       holds its ``pipeline`` and ``algorithm`` sections in its ``config``. A value that
@@ -63,13 +88,17 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
     next record schema version.
     """
 
-    def moved(value: JsonValue) -> JsonValue:
-        if isinstance(value, str) and value.startswith(OLDER_RECIPE_MODULE_PREFIX):
-            return RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
+    def moved(value: JsonValue, key: str = "") -> JsonValue:
+        if isinstance(value, str):
+            if value.startswith(OLDER_RECIPE_MODULE_PREFIX):
+                value = RECIPE_MODULE_PREFIX + value.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
+            if key in ("implementation", "report", "module", "method", "feedback", "scorer", "samples", "jobs"):
+                return OLDER_RECIPE_CLASSES.get(value, value)
+            return value
         if isinstance(value, list):
             return [moved(item) for item in value]
         if isinstance(value, dict):
-            return {key: moved(item) for key, item in value.items()}
+            return {name: moved(item, name) for name, item in value.items()}
         return value
 
     def expanded(mount: dict[str, JsonValue], component: bool) -> dict[str, JsonValue]:

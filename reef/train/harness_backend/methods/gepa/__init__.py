@@ -10,8 +10,3 @@ which the method requires (``GEPA.check_recipe``).
 - ``feedback`` — the examples and the ``Feedback`` plugin that reflection reads; ``archive`` — the candidates and
   the Pareto fronts; ``reflection`` — the upstream prompt; ``components`` — the tree's evolvable texts.
 """
-
-from reef.train.harness_backend.methods.gepa.algorithm import GEPA, GEPASettings
-from reef.train.harness_backend.methods.gepa.feedback import Feedback, ScoreFeedback
-
-__all__ = ["GEPA", "Feedback", "GEPASettings", "ScoreFeedback"]

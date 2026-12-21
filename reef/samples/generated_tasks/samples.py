@@ -49,7 +49,7 @@ from reef.execution.jobs import Failed
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobOutcome
-from reef.samples import ReportSamples, ReportStage, SampleStage
+from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     DELIVERY_RECEIPT,
@@ -89,6 +89,7 @@ from reef.samples.generated_tasks.training import (
     task_items,
 )
 from reef.samples.generator.client import Generator, HttpGenerator
+from reef.samples.reports import ReportSamples, ReportStage
 from reef.storage.data.tasks import TaskStore, TaskStoreError, TaskStoreReads
 
 logger = logging.getLogger(__name__)

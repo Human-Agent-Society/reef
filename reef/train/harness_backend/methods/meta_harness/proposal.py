@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.harness.adapters.parts import TreeLayout
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 #: The fields of a proposer reply.
 REPLY_FIELDS = ("parent_id", "hypothesis", "changes", "files")

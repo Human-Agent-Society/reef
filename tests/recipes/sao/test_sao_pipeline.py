@@ -32,7 +32,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
@@ -42,7 +42,7 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
@@ -56,7 +56,7 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
 

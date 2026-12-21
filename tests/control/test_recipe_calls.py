@@ -5,17 +5,9 @@ from collections.abc import Mapping
 import pytest
 from tests.support.threshold_pipeline import threshold_pipeline
 
-from reef.control.recipe.interface import (
-    CallFinished,
-    ControlQueries,
-    JobEnded,
-    RecipeAlgorithm,
-    RecipeDecision,
-    RecipeEvent,
-    RecipeProgress,
-    RequestTraining,
-    StartEvaluation,
-)
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, RecipeProgress
+from reef.control.recipe.interface.decisions import RecipeDecision, RequestTraining, StartEvaluation
+from reef.control.recipe.interface.events import CallFinished, JobEnded, RecipeEvent
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls

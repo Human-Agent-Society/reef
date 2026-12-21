@@ -34,7 +34,7 @@ from reef.control.operations.harness import before_artifact_id, result_of
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import AlwaysActivate
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

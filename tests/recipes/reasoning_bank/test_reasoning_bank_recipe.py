@@ -20,11 +20,11 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import FinishedRunSamples
-from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
+from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
 from reef.train.jobs.traces import TraceJobData
 
 # The recipe file of the example deployment, which the clients' scenario mounts.
@@ -64,7 +64,9 @@ def test_a_deployment_may_name_the_stage_of_reported_runs_and_the_method_by_its_
     assert load_recipe(HarnessEvolutionRecipe, reported, {}).stages().samples.plugin_class is ReportSamples
     # The method's class, by its reference, is the same method as its built-in name.
     named = recipe_config_from_file_layout(example_file())
-    named["evolution"]["method"]["module"] = "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank"
+    named["evolution"]["method"][
+        "module"
+    ] = "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank"
     assert type(configured_objects(load_recipe(HarnessEvolutionRecipe, named, {})).method) is ReasoningBank
 
 

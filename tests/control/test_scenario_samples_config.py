@@ -13,14 +13,14 @@ from tests.support.harness_service import harness_dispatcher
 from tests.support.runtime_stubs import StubTrainingComponent
 
 from reef.control.api.app import create_app
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SampleResult
-from reef.samples import NoStage, Samples, SampleStage
+from reef.samples.base import NoStage, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet
 

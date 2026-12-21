@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.config.loading import load_config
 from reef.control.assembly import assemble_dispatcher
@@ -27,16 +26,17 @@ from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.control.trainers.job_loop import JobLoopState
-from reef.evaluation.harness import History
+from reef.evaluation.harness.history import History
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
-from reef.train.harness_backend.methods.meta_harness import MetaHarness
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
 from reef.train.harness_backend.methods.meta_harness.population import search_population
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 

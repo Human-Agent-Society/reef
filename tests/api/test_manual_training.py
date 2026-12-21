@@ -51,10 +51,10 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_calls import RecipeCallRunner
-from reef.control.recipe import Recipe
-from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.control.recipe.interface import CallFinished, RequestTraining
+from reef.control.recipe.interface.decisions import RequestTraining
+from reef.control.recipe.interface.events import CallFinished
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
@@ -65,7 +65,7 @@ from reef.control.trainers.trainer import Trainer
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import source_record_id
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample
 from reef.protocol.training import TrainingSource
@@ -79,7 +79,7 @@ from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.job_values import ArtifactTextFiles, ComponentArtifacts
 from reef.train.harness_backend.state import HarnessState
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 from reef.train.manager import MANAGER_REQUEST_PREFIX, MANAGER_SESSION, Train, TrainFrom, TrainingManager
 from reef.train.service.job_queue import scenario_jobs
 

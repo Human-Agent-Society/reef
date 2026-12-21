@@ -75,7 +75,8 @@ from reef.harness.runners.native.serve_types import (
     tree_of,
 )
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, TreePatch, validate_patch
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_patch
 
 
 class _ServeLoop(_Loop):

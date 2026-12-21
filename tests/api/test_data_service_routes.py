@@ -32,7 +32,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
 from reef.control.operations import data_transfer
 from reef.core.snapshot import SnapshotRef
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork

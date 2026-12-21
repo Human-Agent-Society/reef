@@ -14,7 +14,7 @@ from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.deploy.server import startup as assembly

@@ -21,7 +21,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.testing import OfflinePipeline

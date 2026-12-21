@@ -6,7 +6,7 @@ import pytest
 from tests.support.samples import data_storage
 from tests.support.threshold_pipeline import threshold_pipeline
 
-from reef.control.recipe.interface import PutState
+from reef.control.recipe.interface.decisions import PutState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.samples.context import PipelineContext

@@ -8,7 +8,13 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import (
+    HarborTask,
+    HarborTaskConflictError,
+    HarborTaskError,
+    read_harbor_task,
+    write_harbor_task,
+)
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, RolloutTurn, TaskRollout
 from reef.samples.generated_tasks.settings import StoredGeneratorState
 from reef.samples.generated_tasks.training import TASK_STORE_NAME

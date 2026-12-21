@@ -8,10 +8,10 @@ import pytest
 import yaml
 from tests.support.harness_jobs import configured_component, objects_of
 
-from reef.control.recipe import load_recipe_config
+from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
-from reef.train.harness_backend.methods.ace import ACE, ACESettings
+from reef.train.harness_backend.methods.ace.algorithm import ACE, ACESettings
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "recipes" / "ace" / "examples" / "serve.yaml"
 

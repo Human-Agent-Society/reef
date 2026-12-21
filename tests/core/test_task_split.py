@@ -6,8 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import TaskSplit, TaskSplitError, manifest_task_paths, read_split_manifest, write_split_manifest
-from reef.core.tasks.split import TaskSplitConflictError, extend_split_by_source
+from reef.core.tasks.split import (
+    TaskSplit,
+    TaskSplitConflictError,
+    TaskSplitError,
+    extend_split_by_source,
+    manifest_task_paths,
+    read_split_manifest,
+    write_split_manifest,
+)
 
 SPLIT = TaskSplit(train=("t1", "t2", "t6"), eval=("t3", "t4", "t5"), seed=11, eval_fraction=0.5)
 
@@ -213,7 +220,7 @@ def test_a_manifest_keeps_its_mode_and_its_symlink_when_replaced(tmp_path: Path)
 
 
 def written_tasks(root: Path, names: tuple[str, ...]) -> None:
-    from reef.core.tasks import HarborTask, write_harbor_task
+    from reef.core.tasks.harbor import HarborTask, write_harbor_task
 
     for name in names:
         write_harbor_task(

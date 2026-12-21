@@ -23,7 +23,7 @@ from recipes.sdpo.jobs import SiblingDemonstrationJobData, SiblingDemonstrationS
 from recipes.sdpo.report import GridRolloutReport
 from recipes.sdpo.samples import GridGrouping, GridSamples, GridSettings
 from reef.config.training import training_recipe_config
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer

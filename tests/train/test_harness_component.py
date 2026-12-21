@@ -19,7 +19,7 @@ from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.files import DirectoryFiles
 from reef.core.training_jobs import JobStatus
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import TrainingArtifactLayout

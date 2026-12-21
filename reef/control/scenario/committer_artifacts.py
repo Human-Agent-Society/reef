@@ -28,7 +28,8 @@ from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.types import PreparedCommit, SavedArtifactPublication
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import SavedArtifactPublication
 
 
 @dataclass(frozen=True)

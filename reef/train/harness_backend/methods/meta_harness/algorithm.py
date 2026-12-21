@@ -25,15 +25,16 @@ from typing import Any, Self
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
 from reef.core.prompts import untrusted_text
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import TreeLayout
-from reef.harness.tree import HarnessTree
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Services, Workspace
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.methods.meta_harness.excerpts import run_excerpts
 from reef.train.harness_backend.methods.meta_harness.population import member_json, search_population, uncommitted
 from reef.train.harness_backend.methods.meta_harness.proposal import fixed_files, parse_proposal
+from reef.train.harness_backend.workspace import Workspace
 
 #: ``full_history`` branches from any candidate; ``incumbent_only``, the greedy control, from the served one.
 MODES = ("full_history", "incumbent_only")

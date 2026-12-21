@@ -11,7 +11,8 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactPublicationError
 from reef.artifact.repository import Repository
 from reef.control.recipe.activation import ScenarioActivation
-from reef.control.recipe.interface import Activate, ArtifactMade
+from reef.control.recipe.interface.decisions import Activate
+from reef.control.recipe.interface.events import ArtifactMade
 from reef.control.scenario.committer_artifacts import ArtifactHeadSync, CommitterArtifacts
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
@@ -22,7 +23,8 @@ from reef.observability.base import TrainingExperimentContext
 from reef.observability.commits import CommitExperimentObserver
 from reef.storage.scenario.commits import CommitOperation, CommitRecord, active_snapshot, to_json_value
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
-from reef.train.types import NoArtifactPublication, PreparedCommit, SavedArtifactPublication, TrainingCommit
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import NoArtifactPublication, SavedArtifactPublication, TrainingCommit
 
 logger = logging.getLogger("reef.control.scenario.committer")
 

@@ -7,7 +7,7 @@ from recipes.openclawrl import OpenClawRLRecipe
 from reef.artifact.backend import RepositoryBackend
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 
 
 def test_local_interfaces_are_abstract_bases_with_explicit_implementations() -> None:

@@ -17,16 +17,16 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.protocol.training.job_data import JobData
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.storage.data.item_kinds import task_partition
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 TOKEN = "task-upload-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

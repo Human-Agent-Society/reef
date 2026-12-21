@@ -16,11 +16,11 @@ from dataclasses import dataclass
 
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
 from reef.protocol.samples import TrajectorySample
-from reef.samples import ReportContext, ReportSamples
+from reef.samples.reports import ReportContext, ReportSamples
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.
 SFT_TARGETS = ("demonstration", "response")

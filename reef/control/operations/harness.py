@@ -31,8 +31,9 @@ from reef.core.work.harness import HarnessImportAnswer
 from reef.core.work.training_requests import request_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
-from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_value
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.base import ReefError
 from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.records import read_job_records

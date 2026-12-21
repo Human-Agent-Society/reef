@@ -26,7 +26,8 @@ from reef.harness.runs.model_binding import (
     ModelBindings,
     writes_model_metadata,
 )
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 

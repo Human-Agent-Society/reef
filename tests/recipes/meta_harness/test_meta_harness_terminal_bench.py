@@ -17,8 +17,8 @@ from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
-from reef.train.harness_backend.methods.meta_harness import MetaHarness
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
 
 __all__ = ["fake_git_lfs"]
 

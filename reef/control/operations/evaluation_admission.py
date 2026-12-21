@@ -38,7 +38,8 @@ from reef.harness.adapters.parts import PLACEHOLDER
 from reef.harness.deps import DEP_MANIFEST, artifact_deps
 from reef.harness.harbor.agent import can_run_in_task_container
 from reef.harness.harbor.releases import PACKAGE, catalog
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.evaluations import (

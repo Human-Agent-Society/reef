@@ -35,7 +35,7 @@ from recipes.beta.autoenvscaling import designer as designer_module
 from recipes.beta.autoenvscaling import load_sources, task_check, workspace_reply
 from recipes.beta.autoenvscaling.checks import PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, ModelCalls, RecordingGateway, TaskVariant
-from reef.core.tasks import HarborTask
+from reef.core.tasks.harbor import HarborTask
 from reef.execution.sandbox.e2b import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import (
     ProcessOutcome,

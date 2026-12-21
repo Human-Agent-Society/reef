@@ -38,8 +38,8 @@ from reef.control.workers.training_manager import ManagedTraining, TrainingManag
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.inference.null import NullInferenceRuntime
-from reef.observability import NullExperimentTracker
-from reef.samples.service import SamplesWorker
+from reef.observability.base import NullExperimentTracker
+from reef.samples.service.worker import SamplesWorker
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore

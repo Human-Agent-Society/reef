@@ -25,7 +25,9 @@ from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
 from reef.harness.runs.run import headless_argv
-from reef.harness.tree import HarnessTree, render_tree, validate_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
 

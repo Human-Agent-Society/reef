@@ -20,7 +20,8 @@ from reef.harness.adapters.descriptor import (
 )
 from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.matchers import ABSENT, parse_matcher
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 OPENCODE = "plugin/config.json"
 

@@ -8,16 +8,17 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from reef.control.recipe import RecipeConfigError, load_recipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.core.plugins import PluginConfigError
-from reef.train.harness_backend import HarnessAlgorithm
+from reef.train.harness_backend.contract import HarnessAlgorithm
 from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, method_reference
-from reef.train.harness_backend.methods.ace import ACE
-from reef.train.harness_backend.methods.gepa import GEPA
-from reef.train.harness_backend.methods.meta_harness import MetaHarness
-from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.ace.algorithm import ACE
+from reef.train.harness_backend.methods.gepa.algorithm import GEPA
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
+from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"

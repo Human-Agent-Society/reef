@@ -34,13 +34,3 @@ lives in its backend training objective, not here. The package depends only
 on ``reef.core``, ``reef.observability`` and ``reef.samples``, the stage before it, whose samples class
 ``Jobs.from_config`` receives.
 """
-
-from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
-from reef.train.jobs.distill import DistillJobData
-
-__all__ = [
-    "DistillJobData",
-    "Jobs",
-    "JobsSettings",
-    "NoJobData",
-]

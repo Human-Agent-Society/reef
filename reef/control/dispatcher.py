@@ -23,7 +23,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.execution.workers import ServiceSet, ServiceWorkers
-from reef.observability import ExperimentTracker
+from reef.observability.base import ExperimentTracker
 from reef.storage.coordination.store import Coordination
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.store import ScenarioStorage

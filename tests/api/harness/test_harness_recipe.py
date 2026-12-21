@@ -65,7 +65,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import RecipeConfigError
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.registry import recipe_class_for
@@ -79,21 +79,15 @@ from reef.core.errors import ConfigError
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
-from reef.core.reports import ScoredRolloutReport
-from reef.core.tasks import HarborTask, TaskSplit, write_harbor_task, write_split_manifest
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.core.tasks.harbor import HarborTask, write_harbor_task
+from reef.core.tasks.split import TaskSplit, write_split_manifest
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
-from reef.evaluation.harness import (
-    ComparePolicy,
-    EvaluationSettings,
-    FloorPolicy,
-    HarnessCandidateEvaluator,
-    NoEvaluationPolicy,
-    TaskEvaluationWorker,
-    evaluation_selection,
-    verifier_reward,
-)
-from reef.evaluation.harness.runner import BatchRuns
-from reef.evaluation.harness.scoring import ScoredRun
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
+from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker, evaluation_selection
+from reef.evaluation.harness.scoring import ScoredRun, verifier_reward
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor
@@ -101,7 +95,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings
 from reef.harness.runs.run import TaskResult, TrajectoryKeepError, run_task
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.inference.contracts import InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime, resolve_proxy_runtime
 from reef.protocol.evaluation.scores import RolloutScore
@@ -120,7 +114,7 @@ from reef.train.harness_backend.job_values import ComponentArtifacts
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings, HarnessJobSettings
 from reef.train.harness_backend.state import HarnessState
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
 #: The models a scorer receives in a run worker's tests: the deployment's served model alone.

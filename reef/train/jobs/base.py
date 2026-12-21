@@ -24,7 +24,7 @@ from reef.core.values import deep_merge
 from reef.protocol.records import RequestType
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 
 
@@ -207,7 +207,7 @@ class Jobs(ABC, Plugin):
     def log_metrics(self, values: Mapping[str, float], *, namespace: str) -> None:
         """Ask control to log the finite numbers ``values``, by name, to experiment tracking under the non-empty
         ``namespace``. The class writes to no tracker itself: control logs the values after the event during which
-        the class made them (``take_metrics``, ``reef.control.recipe.interface.LogMetrics``)."""
+        the class made them (``take_metrics``, ``reef.control.recipe.interface.decisions.LogMetrics``)."""
         self.pending_metrics.append((namespace, dict(values)))
 
     def take_metrics(self) -> tuple[tuple[str, dict[str, float]], ...]:

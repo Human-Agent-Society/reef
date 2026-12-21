@@ -50,7 +50,7 @@ from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 
 def sample_record(

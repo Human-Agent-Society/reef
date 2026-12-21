@@ -26,20 +26,19 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.recipe import Recipe
-from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.data.worker import DataWorker, data_jobs
 from reef.protocol.training.job_data import JobData
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 TOKEN = "upload-test-token"
 HEADERS = {"x-reef-scenario": "s", "Authorization": f"Bearer {TOKEN}"}

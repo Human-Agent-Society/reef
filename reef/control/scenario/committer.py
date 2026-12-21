@@ -38,7 +38,7 @@ from reef.observability.commits import CommitExperimentObserver
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.types import SavedArtifactPublication, TrainingCommit
+from reef.train.types.results import SavedArtifactPublication, TrainingCommit
 
 logger = logging.getLogger(__name__)
 

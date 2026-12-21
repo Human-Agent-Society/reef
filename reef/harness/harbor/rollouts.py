@@ -36,7 +36,8 @@ from reef_client.client import ReefClient, ReefClientError
 
 from reef.core.errors import InternalError, inference_aborted
 from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
-from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths, primary_reward, read_harbor_task
+from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
+from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config

@@ -20,13 +20,13 @@ from tests.support.trajectories import recorded_trajectory
 from reef.core.plugins import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, TreePatch, validate_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.samples import TrajectorySample
-from reef.train.harness_backend import HarnessJob, Workspace
-from reef.train.harness_backend.methods.reasoning_bank import ReasoningBank
-from reef.train.harness_backend.methods.reasoning_bank.algorithm import FOCUS
+from reef.train.harness_backend.contract import HarnessJob
+from reef.train.harness_backend.methods.reasoning_bank.algorithm import FOCUS, ReasoningBank
 from reef.train.harness_backend.methods.reasoning_bank.memory import slug_of
-from reef.train.harness_backend.workspace import JobOutput
+from reef.train.harness_backend.workspace import JobOutput, Workspace
 
 PI = get_adapter("pi")
 # The recipe file of the example deployment, which the clients' scenario mounts.

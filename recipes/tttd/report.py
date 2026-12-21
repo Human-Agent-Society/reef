@@ -11,7 +11,7 @@ checks that the announced grid is the grid of the scenario (``samples.py``).
 
 from dataclasses import dataclass
 
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.protocol.reports import ReportValidationError
 
 __all__ = ["TTTDGroupedRolloutReport"]

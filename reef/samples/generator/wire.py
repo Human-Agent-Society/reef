@@ -1,7 +1,7 @@
 """Build Harbor tasks at the service boundary from the generator wire format."""
 
 from reef.core.http.generator import WireError, task_fields
-from reef.core.tasks import HarborTask, HarborTaskError
+from reef.core.tasks.harbor import HarborTask, HarborTaskError
 
 
 def task_document(task: HarborTask) -> dict[str, object]:

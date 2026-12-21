@@ -30,7 +30,8 @@ from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import DescriptorError
 from reef.harness.adapters.descriptor_parser import load_descriptor
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 TREE_V1 = HarnessTree(changed_rules("marker rules\n"))
 TREE_V2 = HarnessTree(changed_rules("marker marker rules\n"))

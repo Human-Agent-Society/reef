@@ -28,7 +28,7 @@ from reef.deploy.orchestrator import load_service_settings, resolve_deployment_c
 from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
-RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
 def deployment():
@@ -138,7 +138,7 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
-    from reef.control.recipe import WeightTrainingRecipe
+    from reef.control.recipe.base import WeightTrainingRecipe
 
     config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(config)

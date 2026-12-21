@@ -8,7 +8,8 @@ process answers the same events.
 
 from __future__ import annotations
 
-from reef.control.recipe.interface import Activate, ArtifactEvaluated, ArtifactMade, KeepInactive
+from reef.control.recipe.interface.decisions import Activate, KeepInactive
+from reef.control.recipe.interface.events import ArtifactEvaluated, ArtifactMade
 from reef.core.activation import ActivationRule
 from reef.evaluation.activation import EvaluatedActivation
 

@@ -17,7 +17,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
 from reef.protocol.records import AgentRecord, RequestType
@@ -27,7 +27,7 @@ from reef.samples.context import PipelineContext
 from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.items import NewItem
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.sft import SFTJobData
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -361,7 +361,7 @@ def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_key
 @pytest.mark.unit
 def test_the_removed_sft_class_names_the_recipe_file_values() -> None:
     with pytest.raises(
-        RecipeConfigError, match=r"SFTRecipe was removed: mount reef\.control\.recipe:WeightTrainingRecipe"
+        RecipeConfigError, match=r"SFTRecipe was removed: mount reef\.plugins\.samples:WeightTrainingRecipe"
     ):
         recipe_class_for("reef.control.recipe.sft:SFTRecipe")
 

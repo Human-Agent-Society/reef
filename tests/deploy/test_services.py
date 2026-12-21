@@ -89,7 +89,7 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
-from reef.samples.service import SamplesWorker, request_selection
+from reef.samples.service.worker import SamplesWorker, request_selection
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination, open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -537,7 +537,7 @@ def test_the_inference_service_alone_answers_the_model_routes_of_a_split_deploym
 
 #: The recipe that the scenarios of a weight deployment mount: SAO's built-in algorithm, with jobs of one sample.
 SAO_RECIPE = {
-    "implementation": "reef.control.recipe:WeightTrainingRecipe",
+    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
     "config": {"job-parameters": {"objective": "sao"}},
     "jobs": {"job-samples": 1},
 }

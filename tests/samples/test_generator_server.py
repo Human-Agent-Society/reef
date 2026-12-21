@@ -32,7 +32,7 @@ from reef.core.http.generator import (
     rollout_from_document,
     source_records_from_document,
 )
-from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task
 from reef.core.work.inference import ACTIVE
 from reef.deploy.generator import GeneratorSettings
 from reef.deploy.generator_process import generator_server

@@ -37,7 +37,8 @@ from reef.artifact.files import DirectoryFiles
 from reef.core.snapshot import RootSource
 from reef.core.trajectory.atif import trajectory_reward
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.execution.executor import ExecutorFuture, base
+from reef.execution.executor import base
+from reef.execution.executor.base import ExecutorFuture
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData, trajectories
 from reef.storage.data.training_job import TrainingJob

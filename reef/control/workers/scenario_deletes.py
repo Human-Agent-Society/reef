@@ -30,7 +30,7 @@ from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupR
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import IntervalWorker
 from reef.protocol.base import ReefError
-from reef.samples.service import request_selection
+from reef.samples.service.worker import request_selection
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue
 from reef.train.component import TrainingComponent
 from reef.train.service.job_queue import SCENARIO_DELETED_ERROR, archive_item_id, cancel_scenario_jobs

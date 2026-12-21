@@ -26,11 +26,11 @@ from reef.train.harness_backend.contract import HarnessAlgorithm
 #: The built-in methods by name, as references.
 BUILTIN_METHODS: Mapping[str, str] = MappingProxyType(
     {
-        "ace": "reef.train.harness_backend.methods.ace:ACE",
-        "gepa": "reef.train.harness_backend.methods.gepa:GEPA",
-        "meta_harness": "reef.train.harness_backend.methods.meta_harness:MetaHarness",
-        "reasoning_bank": "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank",
-        "reefine": "reef.train.harness_backend.methods.reefine:ReefineMethod",
+        "ace": "reef.train.harness_backend.methods.ace.algorithm:ACE",
+        "gepa": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
+        "meta_harness": "reef.train.harness_backend.methods.meta_harness.algorithm:MetaHarness",
+        "reasoning_bank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
+        "reefine": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
     }
 )
 

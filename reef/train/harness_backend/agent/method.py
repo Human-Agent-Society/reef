@@ -27,7 +27,7 @@ from typing import Any, Self
 
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.agent.run import fill
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.workspace import NOTES_FILE, SUMMARY_FILE, json_object, output_text
@@ -64,7 +64,7 @@ class AgentMethod(HarnessAlgorithm):
     Values: ``start`` is the prompt of a job and ``resume`` the prompt of a
     job that continues from ``state/``, ``None`` to use ``start``. ``tree``
     is the agent's own harness tree, and ``model`` the binding it runs on.
-    Purpose: a deployment names ``reef.train.harness_backend:AgentMethod``
+    Purpose: a deployment names ``reef.plugins.training_backend:AgentMethod``
     in ``evolution.method`` with the folder in its config.
     """
 

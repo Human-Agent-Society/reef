@@ -30,8 +30,8 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 #: The package of the tests' source. The test process never imports it.
 PACKAGE = "uploaded_recipe_source_pkg"
 STAGES = '''
-from reef.samples import ReportSamples
-from reef.train.jobs import NoJobData
+from reef.samples.reports import ReportSamples
+from reef.train.jobs.base import NoJobData
 
 
 class UploadedSamples(ReportSamples):

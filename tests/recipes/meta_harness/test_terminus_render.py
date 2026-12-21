@@ -11,7 +11,8 @@ import pytest
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 GOLDEN = Path(__file__).parent / "data" / "terminus_golden"
 TERMINUS = get_adapter("terminus")

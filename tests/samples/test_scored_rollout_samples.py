@@ -13,7 +13,7 @@ from reef.protocol.reports import ReportValidationError
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 
 def rollout_pipeline(context: PipelineContext) -> TrainingPipeline:

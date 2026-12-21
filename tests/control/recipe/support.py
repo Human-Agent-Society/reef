@@ -15,7 +15,7 @@ from tests.support.task_service_stubs import StandInGenerator, task_for
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.core.snapshot import SnapshotRef
-from reef.core.tasks import HarborTask
+from reef.core.tasks.harbor import HarborTask
 from reef.execution.jobs import Failed
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.protocol.training.job_data import JobOutcome
@@ -40,7 +40,7 @@ from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, Task
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.jobs import JobsSettings
+from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"

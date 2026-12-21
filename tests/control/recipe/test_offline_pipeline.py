@@ -9,14 +9,15 @@ from typing import Any
 
 import pytest
 
-from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
+from reef.control.recipe.loading import load_recipe
 from reef.core.trajectory.atif import trajectory_reward
 from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData, trajectories
-from reef.samples import ReportContext, ReportSamples, SkippedReport
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 from reef.testing import OfflineJob, OfflinePipeline
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 

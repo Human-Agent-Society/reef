@@ -10,7 +10,3 @@ skill list, by the description of each skill.
   bank and writes it as skills. ``prompts/`` holds the judge's and the extractor's prompts.
 - ``memory`` — the memory item, the bank's file, and the skill that serves an item.
 """
-
-from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank, ReasoningBankSettings
-
-__all__ = ["ReasoningBank", "ReasoningBankSettings"]

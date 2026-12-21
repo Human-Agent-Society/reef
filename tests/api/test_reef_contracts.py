@@ -22,7 +22,7 @@ from reef.control.api.app import create_app
 from reef.control.api.request_handling import RequestHandling
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
@@ -34,10 +34,10 @@ from reef.inference.contracts import InferenceArtifact, InferenceHandler, Infere
 from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: The longest wait for a part of a proxied stream. It only ends a test that would hang: the order in which the
 #: upstream writes and the test reads proves when the proxy forwards. On a busy machine one frame can take more

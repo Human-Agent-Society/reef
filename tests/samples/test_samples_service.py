@@ -20,7 +20,7 @@ from reef.core.work.samples import (
     selection_triggers,
 )
 from reef.protocol.base import MessageError
-from reef.samples.service import BACKGROUND_POLL_SECONDS, SampleProducers, SamplesWorker, request_selection
+from reef.samples.service.worker import BACKGROUND_POLL_SECONDS, SampleProducers, SamplesWorker, request_selection
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue

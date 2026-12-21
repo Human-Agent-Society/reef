@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from reef.config.parsing import service_config_from_mapping
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.evaluation.activation import NeverActivate
 from reef.testing.recipes import mounted_recipe

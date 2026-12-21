@@ -18,7 +18,7 @@ from typing import Any
 
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
-from reef.execution.executor import resolve
+from reef.execution.executor.base import resolve
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json

@@ -341,11 +341,13 @@ def test_http_app_requires_dispatcher_without_selecting_storage() -> None:
 
 
 def test_implementation_modules_export_only_their_own_names() -> None:
-    # Package entry points and plugin catalogs deliberately collect names for callers.
+    # Only the public catalogs collect names for callers outside Reef.
     root = REPO_ROOT / "reef"
     forwarded = []
     for path in root.rglob("*.py"):
-        if path.name == "__init__.py" or path.parent == root / "plugins":
+        if path.parent == root / "plugins" or (
+            path.name == "__init__.py" and path.relative_to(root).parts[0] in {"assembly", "protocol", "testing"}
+        ):
             continue
         source = path.read_text(encoding="utf-8")
         if "__all__" not in unicodedata.normalize("NFKC", source):

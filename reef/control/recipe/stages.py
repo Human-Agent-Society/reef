@@ -22,8 +22,8 @@ from typing import Any
 
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, class_reference
-from reef.samples import NoSamples, Samples
-from reef.train.jobs import Jobs, NoJobData
+from reef.samples.base import NoSamples, Samples
+from reef.train.jobs.base import Jobs, NoJobData
 
 logger = logging.getLogger(__name__)
 

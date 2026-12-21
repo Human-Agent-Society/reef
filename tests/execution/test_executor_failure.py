@@ -4,8 +4,8 @@ from concurrent.futures import Future
 
 import pytest
 
-from reef.execution.executor import Executor, ExecutorFailedError, ExecutorFailure, ExecutorLaunch, WorkerSpec
-from reef.execution.executor.failure import ExecutorFailureListener, FailureState
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.failure import ExecutorFailedError, ExecutorFailure, ExecutorFailureListener, FailureState
 
 
 class Listener(ExecutorFailureListener):

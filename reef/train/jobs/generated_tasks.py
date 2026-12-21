@@ -10,10 +10,10 @@ from collections.abc import Mapping
 from typing import Any, Self
 
 from reef.core.plugins import PluginConfigError
-from reef.samples import Samples
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
-from reef.train.jobs import DistillJobData
+from reef.train.jobs.distill import DistillJobData
 
 DEFAULT_BUFFER_SIZE = 4
 

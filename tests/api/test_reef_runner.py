@@ -7,7 +7,7 @@ import urllib.request
 import pytest
 
 from reef_client import ReefClient
-from reef.deploy import build_parser
+from reef.deploy.cli import build_parser
 
 
 class Response:

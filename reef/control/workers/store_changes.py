@@ -26,7 +26,7 @@ from reef.core.work.samples import RECORD_SELECTION_KIND, RECORD_SELECTION_KIND_
 from reef.core.work.training import JOBS_QUEUE
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.execution.workers import IntervalWorker
-from reef.samples.service import request_selection
+from reef.samples.service.worker import request_selection
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import request_artifact_copy
 from reef.storage.data.store import DataStore

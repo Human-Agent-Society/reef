@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 import pytest
 
-from reef.control.recipe import RecipeConfigError, WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.errors import RecipeConfigError
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation import Evaluation, RolloutScore, RolloutScores, VersionScores
 

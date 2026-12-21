@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from reef.deploy.execution import process_executor_config, process_executor_selection
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.config import ExecutorSettings, WorkerResources, executor_settings, select_executor
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.requirements import ExecutionRequirements
@@ -146,7 +146,8 @@ def test_unsupported_component_launcher_is_rejected():
 
 
 def test_scorer_can_declare_gpu_needs_without_yaml(monkeypatch):
-    from reef.evaluation.harness import TaskScorer, evaluation_selection
+    from reef.evaluation.harness.runner import evaluation_selection
+    from reef.evaluation.harness.scoring import TaskScorer
 
     class GPUScorer(TaskScorer):
         def execution_requirements(self):

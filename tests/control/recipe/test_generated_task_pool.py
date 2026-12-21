@@ -22,7 +22,7 @@ from tests.control.recipe.support import (
     train_job,
 )
 
-from reef.control.recipe.interface import SaveTaskResults, WriteTaskDocuments
+from reef.control.recipe.interface.decisions import SaveTaskResults, WriteTaskDocuments
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer

@@ -47,7 +47,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import, harness_manifest, harness_step_records, step_progress
 from reef.control.operations.scenario_files import artifact_directory
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, deployment_checks
@@ -59,7 +59,7 @@ from reef.core.work.samples import MAKE_SAMPLES_KIND, SAMPLES_QUEUE
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.execution.workers import SERVICE_NAMES
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
 from reef.train.component import TrainingComponent

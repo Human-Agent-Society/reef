@@ -23,7 +23,7 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
     path = write(
         tmp_path / "recipe.yaml",
         "recipe:\n"
-        "  implementation: reef.control.recipe:WeightTrainingRecipe\n"
+        "  implementation: reef.plugins.samples:WeightTrainingRecipe\n"
         "  jobs:\n"
         "    job-samples: ${JOB_SAMPLES}\n"
         "pipeline:\n"
@@ -32,7 +32,7 @@ def test_a_recipe_file_is_one_recipe_object(tmp_path: Path, monkeypatch: pytest.
         "  module: never\n",
     )
     assert recipe_object(path) == {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         # A reference expands to text; the recipe's checks read the number.
         "jobs": {"job-samples": "4"},
         "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}},
@@ -83,10 +83,10 @@ def test_mount_sends_the_recipe_object_with_the_service_token(
     tmp_path: Path, reef: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     Reef.status = 201
-    path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.control.recipe:WeightTrainingRecipe}\n")
+    path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.plugins.samples:WeightTrainingRecipe}\n")
     main(["mount", "math", str(path), "--url", reef, "--token", "secret"])
     assert Reef.received == [
-        ({"name": "math", "recipe": {"implementation": "reef.control.recipe:WeightTrainingRecipe"}}, "Bearer secret")
+        ({"name": "math", "recipe": {"implementation": "reef.plugins.samples:WeightTrainingRecipe"}}, "Bearer secret")
     ]
     assert json.loads(capsys.readouterr().out)["scenario"] == "math"
 
@@ -95,11 +95,11 @@ def test_mount_sends_the_model_of_the_recipe_file_or_of_the_option(tmp_path: Pat
     Reef.status = 201
     path = write(
         tmp_path / "recipe.yaml",
-        "model: ' code-student '\nrecipe: {implementation: reef.control.recipe:WeightTrainingRecipe}\n",
+        "model: ' code-student '\nrecipe: {implementation: reef.plugins.samples:WeightTrainingRecipe}\n",
     )
     assert read_recipe_file(path).model == "code-student"
     # The model is the scenario's, not the recipe's: the recipe object holds no model.
-    assert recipe_object(path) == {"implementation": "reef.control.recipe:WeightTrainingRecipe"}
+    assert recipe_object(path) == {"implementation": "reef.plugins.samples:WeightTrainingRecipe"}
     main(["mount", "math", str(path), "--url", reef, "--token", "secret"])
     main(["mount", "code", str(path), "--url", reef, "--token", "secret", "--model", "code-teacher"])
     assert [(body["name"], body["model"]) for body, _ in Reef.received] == [
@@ -112,6 +112,6 @@ def test_mount_sends_the_model_of_the_recipe_file_or_of_the_option(tmp_path: Pat
 
 def test_mount_raises_reef_s_refusal(tmp_path: Path, reef: str) -> None:
     Reef.status = 400
-    path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.control.recipe:WeightTrainingRecipe}\n")
+    path = write(tmp_path / "recipe.yaml", "recipe: {implementation: reef.plugins.samples:WeightTrainingRecipe}\n")
     with pytest.raises(DeployConfigError, match=r"Reef refused the recipe \(400\)"):
         main(["mount", "math", str(path), "--url", reef, "--token", "secret"])

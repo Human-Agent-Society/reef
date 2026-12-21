@@ -21,7 +21,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.sources import source_digest
 from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
@@ -363,7 +363,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
 @pytest.mark.parametrize(
     "section",
     [
-        pytest.param({**MOUNTED, "report": "reef.core.reports:TeacherContextReport"}, id="sft"),
+        pytest.param({**MOUNTED, "report": "reef.plugins.samples:TeacherContextReport"}, id="sft"),
         # The cookbook's SAO recipe file, with a job size in place of its reference to the training config.
         pytest.param(
             {**yaml.safe_load(SAO_EXAMPLE.read_text())["recipe"], "jobs": {"job-samples": 1}},
@@ -531,7 +531,7 @@ def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imp
 
 @pytest.mark.integration
 def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from reef.samples.service import SamplesWorker
+    from reef.samples.service.worker import SamplesWorker
 
     monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
     recipe = dict(MOUNTED)

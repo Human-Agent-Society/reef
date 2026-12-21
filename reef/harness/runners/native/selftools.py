@@ -22,7 +22,7 @@ from reef.harness.runners.native.artifact_client import ArtifactClient
 from reef.harness.runners.native.enforce import ToolFailedError
 from reef.harness.runners.native.graph import SEED_GRAPH
 from reef.harness.runners.native.loader import ToolModule, ToolRunner
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 #: How many catalog rows ``harness_inspect("results")`` returns, newest first.
 RESULT_ROWS = 20

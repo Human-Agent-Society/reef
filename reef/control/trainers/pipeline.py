@@ -57,11 +57,11 @@ from typing import Any
 
 from reef.control.recipe.classic import ClassicRecipe
 from reef.control.recipe.host import InProcessHost, RecipeHost
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import RecipeAlgorithm
+from reef.control.recipe.interface.decisions import RecipeDecision
+from reef.control.recipe.interface.events import (
     CallFinished,
     JobEnded,
-    RecipeAlgorithm,
-    RecipeDecision,
     RecipeEvent,
     RecordArrived,
     RecordsConsumed,
@@ -87,7 +87,7 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData, JobOutcome
-from reef.samples import NoSamples, Samples, SampleStage
+from reef.samples.base import NoSamples, Samples, SampleStage
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     GenerationRequests,
@@ -98,12 +98,13 @@ from reef.samples.generated_tasks.generation import (
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import generation_runner_of
 from reef.samples.generated_tasks.training import TASK_STORE_NAME
-from reef.samples.service import QueuedSampleSets, Selection
+from reef.samples.service.making import QueuedSampleSets
+from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.data_service import DataServiceReads
 from reef.storage.scenario.samples import TrainerSamples, memory_samples
-from reef.train.jobs import Jobs, NoJobData
+from reef.train.jobs.base import Jobs, NoJobData
 
 logger = logging.getLogger(__name__)
 
@@ -580,7 +581,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
-        such as ``reef.samples.service.QueuedGenerations``. Call it before the pipeline gives a record."""
+        such as ``reef.samples.service.generating.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
 
     def use_recipe_calls(self, recipe_calls: RecipeCalls) -> None:

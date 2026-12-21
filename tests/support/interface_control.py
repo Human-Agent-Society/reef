@@ -5,22 +5,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleSummary
+from reef.control.recipe.interface.decisions import (
     Activate,
-    ControlQueries,
-    JobSlotFree,
     KeepInactive,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
     PutState,
-    RecipeAlgorithm,
-    RecipeEvent,
-    RecordArrived,
-    SampleSummary,
     SkipRecords,
     StartJob,
 )
+from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, RecordArrived
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample, TrajectorySample

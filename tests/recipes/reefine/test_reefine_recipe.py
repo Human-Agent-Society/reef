@@ -19,15 +19,15 @@ from reef.control.recipe.registry import recipe_class_for
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ScoredRolloutReport
+from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
-from reef.evaluation.harness import ComparePolicy, FloorPolicy
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
 from reef.samples.reports import ReportSamples
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.methods.reefine.multimodal import MultimodalSettings
 from reef.train.jobs.traces import TraceJobData
 
@@ -81,7 +81,7 @@ def test_the_recipe_class_names_one_class_for_each_service() -> None:
     other = evolution(method="tests.support.harness_jobs:IdleMethod")
     with pytest.raises(RecipeConfigError, match="ReefineRecipe runs the method ReefineMethod"):
         load_recipe(ReefineRecipe, {"evolution": other}, {})
-    named = evolution(method={"module": "reef.train.harness_backend.methods.reefine:ReefineMethod"})
+    named = evolution(method={"module": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod"})
     assert isinstance(load_recipe(ReefineRecipe, {"evolution": named}, {}), ReefineRecipe)
 
 

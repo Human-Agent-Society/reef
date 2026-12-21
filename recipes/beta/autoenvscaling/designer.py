@@ -44,7 +44,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.gateway import AgentGateway, AgentTool, refuse
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.samples.generator.designer import (
     HARBOR_OUTPUT_TEXT,
     SYSTEM_PROMPT,

@@ -27,9 +27,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
 
-from reef.evaluation.harness import TaskScorer
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.harness.runs.run import TaskResult
-from reef.train.harness_backend.methods.gepa import Feedback
+from reef.train.harness_backend.methods.gepa.feedback import Feedback
 
 # The Pi release the retained record ran and the example still targets; run.py
 # refuses any other binary version before it spends anything.

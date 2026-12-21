@@ -17,7 +17,7 @@ from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import fingerprint_of
 from reef.control.recipe.round_training import round_request_id
 from reef.core.http.auth import RoundCredential, round_token_for

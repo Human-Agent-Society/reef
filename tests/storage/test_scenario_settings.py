@@ -75,7 +75,7 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
         samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
         recipe={
-            "implementation": "reef.control.recipe:WeightTrainingRecipe",
+            "implementation": "reef.plugins.samples:WeightTrainingRecipe",
             "config": {"job_parameters": {"marker": "mounted"}},
             "jobs": {"job_samples": 2},
             "activation": {"module": "never"},
@@ -188,8 +188,8 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
-                    "report": "reef.core.reports:TeacherContextReport",
+                    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+                    "report": "reef.plugins.samples:TeacherContextReport",
                     "config": {
                         "job_parameters": {"save_interval": 50, "objective": "sft"},
                         "job_parameter_kinds": ["trajectory"],
@@ -211,7 +211,7 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         "algorithm": {"eps-clip": "0.2", "max-artifact-lag": 2},
     }
     dataset = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         "config": {
             "training-mode": "manual",
             # The class gave its algorithm's options to each job; the staleness bound stays for control.
@@ -219,12 +219,19 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         },
         "algorithm": {"max-artifact-lag": 2},
         "pipeline": {
-            "samples": {"module": "reef.samples:NoSamples"},
+            "samples": {"module": "reef.plugins.samples:NoSamples"},
             "jobs": {"module": "reef.train.jobs.dataset:DatasetJobData"},
         },
     }
 
+    previous = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "report": "reef.core.reports:TeacherContextReport",
+        "config": {"note": "reef.samples:NoSamples"},
+        "pipeline": {"samples": {"module": "reef.samples:NoSamples"}},
+    }
     with closing(open_storage()) as storage:
+        storage.write_settings("previous", ScenarioSettings(recipe=previous))
         storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
         storage.write_settings("code", ScenarioSettings(recipe=dataset))
@@ -235,6 +242,12 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
             assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset
+            assert storage.read_settings("previous").recipe == {
+                "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+                "report": "reef.plugins.samples:TeacherContextReport",
+                "config": {"note": "reef.samples:NoSamples"},
+                "pipeline": {"samples": {"module": "reef.plugins.samples:NoSamples"}},
+            }
 
 
 @pytest.mark.parametrize(

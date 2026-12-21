@@ -10,25 +10,28 @@ from typing import Any
 import pytest
 
 from reef.config.layout import default_activation
-from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import Evaluation, VersionScores
 from reef.protocol.reports import Report
 from reef.protocol.samples import Sample, SampleKind
 from reef.protocol.training.job_data import JobData
-from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
-from reef.train.jobs import DistillJobData, Jobs, JobsSettings, NoJobData
+from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.objectives import TrainingSignal, declared_classes, job_objective
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -197,10 +200,10 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
 @pytest.mark.unit
 def test_the_report_setting_replaces_the_declared_report_type() -> None:
     settings = {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}
-    reference = "reef.core.reports:TeacherContextReport"
+    reference = "reef.plugins.samples:TeacherContextReport"
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
-        load_recipe(DeclaredRecipe, {**settings, "report": "reef.control.recipe:Recipe"}, {})
+        load_recipe(DeclaredRecipe, {**settings, "report": "reef.control.recipe.base:Recipe"}, {})
     with pytest.raises(RecipeConfigError, match=r"must be 'package\.module:ClassName'"):
         load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 

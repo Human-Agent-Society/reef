@@ -37,16 +37,17 @@ from typing import Any, Self
 
 from reef.core.config import config_option
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.evaluation.harness import EvaluationSettings, History
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tree import HarnessTree
-from reef.train.harness_backend import HarnessAlgorithm, HarnessJob, Services, Trace, Workspace
-
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob, Services
 from reef.train.harness_backend.methods.gepa.archive import Archive
 from reef.train.harness_backend.methods.gepa.components import candidate_tree, texts_of
 from reef.train.harness_backend.methods.gepa.feedback import Example, Feedback, ScoreFeedback, reflective_dataset
 from reef.train.harness_backend.methods.gepa.reflection import extract_new_text, render_prompt
+from reef.train.harness_backend.workspace import Trace, Workspace
 
 #: The archive's file in the method's ``state/`` directory.
 ARCHIVE_FILE = "archive.json"

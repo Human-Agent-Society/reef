@@ -30,7 +30,7 @@ from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
@@ -39,7 +39,7 @@ from reef.control.scenario.scenario_artifacts import SNAPSHOT_ROW_KEYS
 from reef.control.trainers.trainer import Trainer
 from reef.core.evaluation.selection import CandidateEvaluationPlugin
 from reef.core.snapshot import RootSource
-from reef.evaluation.harness import ComparePolicy
+from reef.evaluation.harness.policy import ComparePolicy
 from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
@@ -48,7 +48,7 @@ from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.manager import TrainingManager
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: The repository of each test directory, so that a dispatcher that a test opens again finds its snapshots, as a
 #: restarted service finds its artifact store.

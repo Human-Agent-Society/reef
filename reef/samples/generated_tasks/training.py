@@ -20,7 +20,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.tasks import HarborTaskError, read_harbor_task
+from reef.core.tasks.harbor import HarborTaskError, read_harbor_task
 from reef.protocol.base import canonical_json, require_integer, require_text
 from reef.protocol.samples import TaskSample
 from reef.samples.generated_tasks.generator import check_rewards
@@ -74,7 +74,7 @@ class TaskToStore:
     Values: ``generation`` is the non-negative generation that published ``task``, a ``StoredTask`` of the ``train``
     split, and ``use_index`` the non-negative use of the task that the sample trains (``task_item``). Purpose: the
     stage and its ``TaskTraining`` name the samples that come next; control reads the task's files and stores the
-    sample under ``sample_name`` (``reef.control.recipe.interface.StorePublishedTasks``).
+    sample under ``sample_name`` (``reef.control.recipe.interface.decisions.StorePublishedTasks``).
     """
 
     generation: int

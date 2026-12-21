@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reef.core.errors import InternalError
-from reef.core.tasks import HarborTask, primary_reward
+from reef.core.tasks.harbor import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages

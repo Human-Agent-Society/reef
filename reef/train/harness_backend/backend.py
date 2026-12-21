@@ -48,19 +48,14 @@ from typing import Any
 from reef.artifact.artifact import Artifact
 from reef.core.evaluation.selection import EvaluationResult, SelectionDecision, UpdateCandidate
 from reef.core.requirements import merge_requires
-from reef.evaluation.harness import (
-    DecisionRecord,
-    EvaluationTasks,
-    HarnessCandidate,
-    HarnessCandidateEvaluator,
-    HarnessTaskEvaluator,
-    History,
-    RunRecord,
-)
+from reef.evaluation.harness.evaluator import HarnessCandidate, HarnessCandidateEvaluator, HarnessTaskEvaluator
+from reef.evaluation.harness.history import DecisionRecord, History, RunRecord
+from reef.evaluation.harness.tasks import EvaluationTasks
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import clip_record_text, clip_record_value, directive_shaped, secret_shaped
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 from reef.protocol.evaluation.selection import EVALUATION_SIDES
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -73,7 +68,7 @@ from reef.train.harness_backend.services import JobServices
 from reef.train.harness_backend.settings import JobLimits
 from reef.train.harness_backend.state import HarnessState
 from reef.train.harness_backend.workspace import JobOutput, Workspace
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 #: The phases of a running job, in order; only an offline job, which rolls out train tasks, has the first.
 JOB_PHASES = ("running tasks", "proposing", "evaluating")

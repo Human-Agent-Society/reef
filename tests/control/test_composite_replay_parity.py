@@ -47,14 +47,14 @@ from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.scenario import Scenario
-from reef.evaluation.harness import EvaluationSettings
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
-from reef.samples import GroupDecision, ReportContext, ReportGrouping
 from reef.samples.context import PipelineContext
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping
 from reef.train.harness_backend.settings import EvolutionSettings
 
 

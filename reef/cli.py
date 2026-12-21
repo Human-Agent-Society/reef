@@ -66,8 +66,8 @@ def main(argv=None):
         sys.exit(2)
 
     from reef.core.errors import DeployConfigError
-    from reef.deploy import DeployStartupError
-    from reef.deploy import main as _serve_main
+    from reef.deploy.orchestrator import DeployStartupError
+    from reef.deploy.orchestrator import main as _serve_main
     from reef.deploy.recipe_cli import main as _recipe_main
     from reef.deploy.scenario_cli import main as _scenario_main
 

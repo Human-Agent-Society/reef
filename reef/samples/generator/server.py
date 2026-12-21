@@ -58,8 +58,14 @@ from reef.core.http.generator import (
     oracle_document,
     rollout_document,
 )
-from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
-from reef.core.tasks.harbor import TASK_NAME_PATTERN
+from reef.core.tasks.harbor import (
+    TASK_NAME_PATTERN,
+    HarborTask,
+    HarborTaskConflictError,
+    HarborTaskError,
+    read_harbor_task,
+    write_harbor_task,
+)
 from reef.core.work.inference import ACTIVE
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
 from reef.execution.processes import CURRENT_PROCESS_SCOPE

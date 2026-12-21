@@ -17,7 +17,7 @@ from typing import Any
 
 from harbor.models.task.config import TaskConfig
 
-from reef.core.tasks import HarborTaskError, primary_reward, task_instruction
+from reef.core.tasks.harbor import HarborTaskError, primary_reward, task_instruction
 from reef.execution.sandbox.environment import run_sync
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec

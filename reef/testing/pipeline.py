@@ -11,7 +11,7 @@ from typing import Any
 
 from reef.config.parsing import mounted_recipe_settings, service_config_from_mapping
 from reef.config.training import training_deployment_for
-from reef.control.recipe import Recipe, WeightTrainingRecipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.http.records import normalize_request_payload
 from reef.core.trajectory.index import TrajectoryIndex

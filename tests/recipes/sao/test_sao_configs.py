@@ -549,7 +549,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
 @pytest.mark.parametrize("config_path", EXAMPLE_DEPLOYMENTS, ids=_config_id)
 def test_user_facing_example_deployment_resolves(config_path: Path) -> None:
     from reef.config.parsing import service_config_from_mapping
-    from reef.control.recipe import WeightTrainingRecipe
+    from reef.control.recipe.base import WeightTrainingRecipe
     from reef.deploy.execution import validate_processes
     from reef.deploy.scenario_cli import recipe_object
     from reef.deploy.server.serving import inference_handler_factory_for

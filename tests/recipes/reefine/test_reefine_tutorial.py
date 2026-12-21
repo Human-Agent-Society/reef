@@ -27,10 +27,10 @@ from reef.config.parsing import service_config_from_mapping
 from reef.control.ingest import training_request_refusal
 from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.activation import AlwaysActivate
-from reef.harness.tree import HarnessTree
 from reef.harness.tree.checks import directive_shaped, secret_shaped
-from reef.train.harness_backend.methods.reefine import ReefineMethod
+from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TUTORIAL = REPO_ROOT / "recipes" / "beta" / "reefine" / "examples"

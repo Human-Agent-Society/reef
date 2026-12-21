@@ -14,8 +14,10 @@ from tests.support.trajectories import policy_trajectory
 from reef.core.plugins import NoSettings, PluginConfigError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import SampleResult, SampleStatus, TaskSample
-from reef.samples import RecordSet, RecordSetUnit, ReportSamples, SampleStage, SingleRecordSet, SingleSetUnit
+from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportSamples
+from reef.samples.sets import RecordSet, RecordSetUnit, SingleRecordSet, SingleSetUnit
 from reef.samples.staleness import ServedArtifacts, lags_behind
 
 inference = partial(records.inference, scenario="s")

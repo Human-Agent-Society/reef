@@ -19,19 +19,19 @@ from tests.support.trainers import recipe_trainer
 
 from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
-from reef.control.recipe import RecipeConfigError, config_field
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
-from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.config_fields import config_field, resolve_config_field_values
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
 from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm

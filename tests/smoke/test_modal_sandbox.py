@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.execution.sandbox.modal import ModalExecutor, ModalSession
+from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramTimeoutError, SandboxProgram
 from reef.execution.sandbox.remote import deployment_owner
 

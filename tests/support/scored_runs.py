@@ -13,7 +13,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.protocol.reports import Report
 from reef.protocol.samples import Sample
-from reef.samples import ReportContext, ReportSamples, SkippedReport
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 
 @dataclass(frozen=True)

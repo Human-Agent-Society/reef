@@ -12,7 +12,3 @@ keep a proposed tree whose mean score is above the head tree's (``evolution.eval
 - ``excerpts`` — what a prompt shows of the candidates' evaluation runs.
 - ``proposal`` — the fields of the proposer's reply, and the files that a proposal must keep.
 """
-
-from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness, MetaHarnessSettings
-
-__all__ = ["MetaHarness", "MetaHarnessSettings"]

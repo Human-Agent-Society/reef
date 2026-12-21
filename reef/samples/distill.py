@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import atif_messages, make_trajectory
 from reef.core.trajectory.rendering import (
     TeacherRequest,

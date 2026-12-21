@@ -8,9 +8,10 @@ import pytest
 from tests.support.conversations import conversation
 
 from reef.protocol.records import AgentRecord, RequestType
-from reef.samples import ReportContext, ReportSamples, TrajectorySamples
 from reef.samples.context import PipelineContext
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.trajectories import TrajectorySamples
 
 
 def test_a_trajectory_becomes_one_atif_sample_of_its_calls(monkeypatch) -> None:

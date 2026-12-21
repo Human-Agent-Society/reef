@@ -25,21 +25,22 @@ from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData, JobOutcome
-from reef.samples import ReportStage, SampleStage
+from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
+from reef.samples.reports import ReportStage
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import ScenarioRoot, TrainingComponent
-from reef.train.jobs import Jobs
+from reef.train.jobs.base import Jobs
 
 
 class FakeFacts(LocalFacts):

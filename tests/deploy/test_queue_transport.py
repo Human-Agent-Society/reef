@@ -18,7 +18,7 @@ from tests.support.serving import serve_payload
 from reef.artifact.artifact import Artifact
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.control.workers.serving import ServingWorker
@@ -34,7 +34,7 @@ from reef.deploy.server import startup_recipes
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorkers
 from reef.protocol.base import ReefError
 from reef.protocol.training.job_data import JobData
-from reef.samples.service import request_selection
+from reef.samples.service.worker import request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination

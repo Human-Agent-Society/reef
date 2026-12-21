@@ -10,8 +10,8 @@ left it). It says what the job did with ``workspace.write_output``. A scorer fun
 
 import inspect
 
-from reef.evaluation.harness import TaskScorer
-from reef.train.harness_backend import HarnessAlgorithm
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.train.harness_backend.contract import HarnessAlgorithm
 
 
 def accepts(fn, name):
