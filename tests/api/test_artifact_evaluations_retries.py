@@ -48,7 +48,8 @@ from reef.control.operations.evaluation_progress import (
     rollout_work,
 )
 from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import FAILURE_CHECK_ROLLOUTS, EvaluationResults
+from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.operations.evaluation_settlement import FAILURE_CHECK_ROLLOUTS
 from reef.control.recipe import Recipe
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.errors import UpstreamLimit, UpstreamStatusError

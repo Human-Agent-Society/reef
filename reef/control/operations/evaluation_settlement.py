@@ -1,0 +1,227 @@
+"""Decide evaluation progress from a queue snapshot, without opening stores or scheduling work."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Literal, NamedTuple, cast
+
+from reef.control.operations.evaluation_progress import (
+    CANCELLED_ERROR,
+    DECIDED_ERROR,
+    DECIDED_STOP_PREFIX,
+    FAILURE_STOP_PREFIX,
+    FAILURES_ERROR,
+    ROLLOUTS_LOST_ERROR,
+    rollout_cancelled,
+    rollout_ended,
+    rollout_failed,
+    rollout_result,
+    rollout_waits,
+)
+from reef.core.activation import ActivationRule
+from reef.core.evaluation.policy import PolicyEvaluation
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.work.evaluation import (
+    DECIDED_STOP_BYPASS_METADATA,
+    RETRY_STOP_METADATA,
+    RETRY_STOP_REASON_METADATA,
+    item_position,
+    rollout_item_id,
+    rollout_of,
+)
+from reef.core.work.queue import WorkItem
+from reef.evaluation.activation import EvaluatedActivation
+from reef.evaluation.service.harnesses import rollout_harness
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.storage.scenario.evaluations import StoredEvaluation
+
+#: The rollouts that must end before Reef checks ``max_failed_fraction``; a smaller evaluation checks at its end.
+FAILURE_CHECK_ROLLOUTS = 10
+
+
+class PendingRollouts(NamedTuple):
+    """Work to consider before the next settle.
+
+    Missing holds eligible first-run offsets in task and repeat order. Retries holds final items
+    marked to run again in queue order. Both tuples can be empty while other work is active.
+    """
+
+    missing: tuple[int, ...]
+    retries: tuple[WorkItem, ...]
+
+
+class EvaluationFailure(NamedTuple):
+    """A terminal error and its stored reason. With an item error, cancel outstanding work first.
+
+    The error describes the evaluation. The optional item error is the reason each cancelled
+    queue item receives. Without it all held rollouts have already ended.
+    """
+
+    error: str
+    reason: Literal["cancelled", "failure_stop", "decided_stop", "rollouts_lost"]
+    item_error: str | None = None
+
+
+def plan_prefix(stored: StoredEvaluation, counts: Mapping[str, tuple[int, str, bool]]) -> tuple[bool, range] | None:
+    """Return whether a worker started and which offsets to admit, or None to inspect individual rows."""
+    request = stored.request
+    per_task = request.rollouts_per_task
+    evaluation_id = stored.evaluation_id
+    if not counts or "failed" in counts or any(marked for _, _, marked in counts.values()):
+        return None
+    held = sum(count for count, _, _ in counts.values())
+    finished = counts.get("finished", (0, "", False))[0]
+    active = held - finished
+    total = len(request.task_names) * per_task
+    # A finished item can hold a failed score. Read its result once the failure check can stop the evaluation.
+    if request.max_failed_fraction is not None and finished >= min(FAILURE_CHECK_ROLLOUTS, total):
+        return None
+    if request.stop_when_decided and finished > 0:
+        return None
+    started = bool(counts.keys() & {"assigned", "running"})
+    if held == total and active and (request.sandbox != "e2b" or started or stored.state == "running"):
+        return started, range(0)
+    if held == total or request.sandbox == "e2b":
+        return None
+    # A retained prefix has exactly one item per position through the largest ID.
+    if held > total or max(largest for _, largest, _ in counts.values()) != rollout_item_id(
+        evaluation_id, *divmod(held - 1, per_task)
+    ):
+        return None
+    free = total - held if request.max_concurrent_rollouts is None else request.max_concurrent_rollouts - active
+    positions = range(held, min(total, held + free))
+    return started, positions
+
+
+def plan_settlement(
+    request: ArtifactEvaluationRequest,
+    rule: ActivationRule,
+    seed: WorkItem | None,
+    items: Sequence[WorkItem],
+    templates: Mapping[int, WorkItem],
+) -> PendingRollouts | EvaluationFailure | PolicyEvaluation:
+    """Choose work, failure or final scores from rows in rollout order and templates by task.
+
+    The seed supplies shared inputs when the rows omit payloads. Check missing rows before
+    failure limits and early rejection. A stopped run can admit retries but no new positions.
+    """
+    per_task = request.rollouts_per_task
+    total = len(request.task_names) * per_task
+
+    # Stop the evaluation when the queue lost rollouts, when too many ended rollouts failed, or when the
+    # activation rule already decided that the artifact fails.
+    # Settle adds the rollouts of a task in repeat order and, off e2b, the tasks in order. A rollout that the
+    # queue does not hold below the highest held one of its run (the task on e2b, else the evaluation) was
+    # added and lost. Retention keeps the items of an evaluation that has not ended, so only a store that
+    # lost items gets here. The evaluation fails rather than run the rollout again (issue #1888).
+    offsets: dict[int, list[int]] = {}
+    for item in items:
+        index, repeat = item_position(item.id)[1:]
+        if request.sandbox == "e2b":
+            offsets.setdefault(index, []).append(repeat)
+        else:
+            offsets.setdefault(0, []).append(index * per_task + repeat)
+    if any(max(held) + 1 != len(held) for held in offsets.values()):
+        return EvaluationFailure(ROLLOUTS_LOST_ERROR, "rollouts_lost", ROLLOUTS_LOST_ERROR)
+    ended = [item for item in items if rollout_ended(item) and not rollout_cancelled(item)]
+    failed = sum(rollout_failed(item) for item in ended)
+    limit = request.max_failed_fraction
+    if limit is not None and len(ended) >= min(FAILURE_CHECK_ROLLOUTS, total) and failed > limit * len(ended):
+        error = (
+            f"{FAILURE_STOP_PREFIX} {failed} of {len(ended)} ended ({failed / len(ended):.0%}), "
+            f"over the limit of {limit:.0%}"
+        )
+        return EvaluationFailure(error, "failure_stop", FAILURES_ERROR)
+    decided_stop_bypassed = any(
+        item.metadata.get(DECIDED_STOP_BYPASS_METADATA) for item in (*items, *templates.values())
+    )
+    if (
+        not decided_stop_bypassed
+        and request.stop_when_decided
+        and 0 < len(ended) < total
+        and type(rule) is EvaluatedActivation
+        and rule.decided_outcome(
+            total,
+            [None if rollout_failed(item) else rollout_result(item).score.value for item in ended],
+            score_bounds=None,
+        )
+        == "fail"
+    ):
+        error = f"{DECIDED_STOP_PREFIX} cannot reach activation threshold after {len(ended)} of {total} rollouts"
+        return EvaluationFailure(error, "decided_stop", DECIDED_ERROR)
+
+    # A stop keeps unstarted positions out of the queue until a resume.
+    cancelled = [item for item in items if rollout_cancelled(item)]
+    unstarted_at_stop = next(
+        (cast(int, item.metadata[RETRY_STOP_METADATA]) for item in items if item.metadata.get(RETRY_STOP_METADATA)),
+        0,
+    )
+    # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
+    # queue does not hold, in task and repeat order.
+    held = {item_position(item.id)[1:] for item in items}
+    missing = tuple(position for position in range(total) if divmod(position, per_task) not in held)
+    waiting = () if cancelled or unstarted_at_stop else missing
+    retry_waiting = tuple(item for item in items if rollout_waits(item))
+    if waiting or retry_waiting or not all(item.final for item in items):
+        return PendingRollouts(waiting, retry_waiting)
+
+    unstarted_stop_reason = next(
+        (
+            cast(str, item.metadata[RETRY_STOP_REASON_METADATA])
+            for item in items
+            if item.metadata.get(RETRY_STOP_REASON_METADATA)
+        ),
+        "failure_stop",
+    )
+    return evaluation_end(request, seed, items, cancelled, len(missing), unstarted_at_stop, unstarted_stop_reason)
+
+
+def evaluation_end(
+    request: ArtifactEvaluationRequest,
+    seed: WorkItem | None,
+    items: Sequence[WorkItem],
+    cancelled: Sequence[WorkItem],
+    missing_count: int,
+    unstarted_at_stop: int,
+    unstarted_stop_reason: str,
+) -> PolicyEvaluation | EvaluationFailure:
+    """Return the end of an evaluation whose rollout ``items`` in the queue all ended: its result or failure.
+
+    ``seed`` is the first rollout item with its payload, or None when ``items`` hold their payloads. ``cancelled``
+    are the rollouts that a cancel or a stop ended, and ``missing_count`` the count of rollouts that the queue does
+    not hold. ``unstarted_at_stop`` is the count of unstarted rollouts that a retry of a stopped evaluation kept
+    (``RETRY_STOP_METADATA``, or True from an older marker), or 0, and ``unstarted_stop_reason`` the reason of that
+    stop.
+
+    An evaluation with cancelled rollouts, or with unstarted rollouts that a stop kept, fails with an error that
+    says again what ended it: a cancel, a decided stop, or the failure check. Any other evaluation finishes with
+    the scores of its rollouts by task.
+    """
+    if cancelled:
+        if any(item.error == CANCELLED_ERROR for item in cancelled):
+            return EvaluationFailure(CANCELLED_ERROR, "cancelled")
+        if any(item.error == DECIDED_ERROR for item in cancelled):
+            return EvaluationFailure(
+                f"{DECIDED_STOP_PREFIX} {len(cancelled)} rollouts stopped and wait for a resume",
+                "decided_stop",
+            )
+        return EvaluationFailure(
+            f"{FAILURE_STOP_PREFIX} the stop ended {len(cancelled)} rollouts, which wait for a resume",
+            "failure_stop",
+        )
+    if unstarted_at_stop:
+        # An older marker was true and kept no count.
+        count = missing_count if unstarted_at_stop is True else unstarted_at_stop
+        if unstarted_stop_reason == "decided_stop":
+            return EvaluationFailure(
+                f"{DECIDED_STOP_PREFIX} {count} unstarted rollouts wait for a resume", "decided_stop"
+            )
+        return EvaluationFailure(f"{FAILURE_STOP_PREFIX} {count} unstarted rollouts wait for a resume", "failure_stop")
+    first = rollout_of(seed or items[0])
+    if request.task_names:
+        names = list(dict.fromkeys(request.task_names[item_position(item.id)[1]] for item in items))
+    else:
+        # An evaluation without accepted task names gets them from the retained rollout payloads.
+        names = list(dict.fromkeys(rollout_of(item).task_name for item in items))
+    scores = [rollout_result(item).score if item.state == "finished" else RolloutScore(None) for item in items]
+    return PolicyEvaluation(rollout_harness(first), first.model, RolloutScores.by_task(names, scores))
