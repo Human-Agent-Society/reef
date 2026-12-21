@@ -295,8 +295,10 @@ def test_close_drains_the_active_name_and_rejects_waiting_and_new_work(postgres_
     started = Event()
 
     def read_settings():
-        started.set()
-        return factory.read_settings("math")
+        # Close cannot take this condition until the blocked reader releases it in wait().
+        with factory.condition:
+            started.set()
+            return factory.read_settings("math")
 
     with (
         closing(PostgresScenarioStorage(url, tmp_path, schema=schema, task_files=files)) as factory,
