@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
@@ -81,6 +82,9 @@ class Dispatcher:
     idle_unload_check_seconds: ClassVar[float] = 30.0
 
     def __post_init__(self) -> None:
+        timeout = self.scenario_idle_unload_seconds
+        if timeout is not None and (isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("scenario_idle_unload_seconds must be positive and finite")
         if self.serving.registry is not self.lifecycle.registry:
             raise ValueError("serving and lifecycle must use the same scenario registry")
         self.queue = self.coordination.work_queue

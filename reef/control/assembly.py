@@ -312,9 +312,6 @@ def assemble_dispatcher(
     """
     if backend_factory is None:
         backend_factory = InMemoryRepositoryBackend.factory()
-    if scenario_idle_unload_seconds is not None and scenario_idle_unload_seconds <= 0:
-        raise ValueError("scenario_idle_unload_seconds must be positive")
-
     services = ServiceSet.of(components)
     queue = coordination.work_queue
     workers = ServiceWorkers()

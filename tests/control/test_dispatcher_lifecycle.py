@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock, Thread
 
@@ -24,6 +25,13 @@ def make_dispatcher(tmp_path: Path) -> Dispatcher:
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_dispatcher_rejects_invalid_idle_intervals_before_start(idle_dispatcher: Dispatcher, timeout: float) -> None:
+    with pytest.raises(ValueError, match="scenario_idle_unload_seconds"):
+        replace(idle_dispatcher, scenario_idle_unload_seconds=timeout)
 
 
 @pytest.mark.unit

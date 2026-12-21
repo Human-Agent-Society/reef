@@ -245,6 +245,27 @@ def test_sql_record_implementations_do_not_depend_on_scenario_or_training() -> N
         assert _imports_of(imported, "reef.train") == [], module_name
 
 
+def test_only_database_adapters_manage_sql_transactions() -> None:
+    """Shared operations use the connection and transaction supplied by their database."""
+    root = REPO_ROOT / "reef/storage/sql"
+    adapters = {"coordination/database.py", "data/store.py", "scenario/postgres.py", "scenario/sqlite.py"}
+    for path in root.rglob("*.py"):
+        if path.relative_to(root).as_posix() in adapters:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
+        assert not _imports_of(_imported_modules(tree, package=package), "sqlalchemy.create_engine"), path
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in {
+                    "begin",
+                    "begin_nested",
+                    "commit",
+                    "rollback",
+                    "create_engine",
+                }, f"{path}:{node.lineno} manages a transaction outside its database adapter"
+
+
 def test_shared_sql_operations_do_not_select_sqlite() -> None:
     for module_name in (
         "reef.storage.sql.tables",

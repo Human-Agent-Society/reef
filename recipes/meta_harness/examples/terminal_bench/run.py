@@ -176,7 +176,7 @@ def commit_job(scenario: Scenario) -> bool:
 
 def served_tree(scenario: Scenario) -> HarnessTree:
     """The head snapshot's source tree: the tree the next step builds on."""
-    artifact = scenario.repository.resolve(scenario.repository.require_current_artifact())
+    artifact = scenario.repository.materialize(scenario.repository.require_current_artifact())
     return HarnessTree(
         component_files(scenario.components, artifact, scenario.components.files_component or "harness")
     )
