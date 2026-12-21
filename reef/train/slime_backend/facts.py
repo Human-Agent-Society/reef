@@ -16,7 +16,7 @@ from typing import Any, Self
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot
 from reef.core.weight_layout import ArtifactFormat
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
@@ -204,7 +204,7 @@ class SlimeFacts(TrainingBackendFacts):
         inputs = {**self.default_start_inputs, MODEL_INPUT: named}
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any]:
         return slime_parameters_schema(kind)
 
     def check_root_start(self, root: ScenarioRoot) -> None:

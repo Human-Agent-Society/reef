@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import RolloutSettings, harbor_values
@@ -133,7 +133,7 @@ class TinkerJobParameters:
         )
 
 
-def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
+def tinker_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Tinker job's parameters, for a job of ``kind`` samples: a task job requires ``rollout``."""
     rollout: dict[str, Any] = {
         "type": "object",

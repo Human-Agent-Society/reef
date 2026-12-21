@@ -10,7 +10,7 @@ from typing import Any
 
 from reef.core.training_request import SourceCounts
 from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import JobDataRef
 
@@ -98,7 +98,7 @@ class TrainingJob(JobSource):
         return self.data.sample_count
 
     @property
-    def kind(self) -> JobDataKind | None:
+    def kind(self) -> SampleKind | None:
         """The kind of the job's samples, or None for a job without samples."""
         return self.data.kind
 

@@ -41,11 +41,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Condition
-from typing import IO, Any, get_args
+from typing import IO, Any
 
 from reef.core.training_request import TrainingRequest
-from reef.protocol.samples import Sample, TaskFiles, TaskSample, sample_from_dict, sample_to_dict
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import (
+    SAMPLE_KINDS,
+    Sample,
+    SampleKind,
+    TaskFiles,
+    TaskSample,
+    sample_from_dict,
+    sample_to_dict,
+)
 from reef.protocol.training.job_data import JobData
 
 JOB_DATA_FORMAT = 2
@@ -65,12 +72,12 @@ class WrittenSamples:
     from it, since it cannot read the samples.
     """
 
-    kind: JobDataKind | None
+    kind: SampleKind | None
     count: int
 
     def __post_init__(self) -> None:
-        if self.kind is not None and self.kind not in get_args(JobDataKind):
-            raise ValueError(f"WrittenSamples.kind must be one of {get_args(JobDataKind)} or None")
+        if self.kind is not None and self.kind not in SAMPLE_KINDS:
+            raise ValueError(f"WrittenSamples.kind must be one of {SAMPLE_KINDS} or None")
         if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 0:
             raise ValueError("WrittenSamples.count must be a non-negative int")
         if (self.count == 0) != (self.kind is None):
@@ -103,7 +110,7 @@ class StoredJobData(JobData):
         return self.written_samples.count
 
     @property
-    def sample_kind(self) -> JobDataKind | None:
+    def sample_kind(self) -> SampleKind | None:
         return self.written_samples.kind
 
     def to_dict(self) -> dict[str, Any]:
@@ -126,7 +133,7 @@ class StoredJobData(JobData):
             raise ValueError(f"malformed job data: {exc!r}") from exc
 
 
-def job_data_kind(data: JobData) -> JobDataKind | None:
+def job_data_kind(data: JobData) -> SampleKind | None:
     """The kind of the samples of ``data``, or None for data without samples; ``ValueError`` for mixed kinds."""
     return data.sample_kind
 
@@ -178,14 +185,14 @@ class WrittenJobData:
 
     key: str
     sample_count: int
-    kind: JobDataKind | None
+    kind: SampleKind | None
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or len(self.key) != 64:
             raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 characters")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
             raise ValueError("WrittenJobData.sample_count must be a non-negative int")
-        if self.kind is not None and self.kind not in get_args(JobDataKind):
+        if self.kind is not None and self.kind not in SAMPLE_KINDS:
             raise ValueError("WrittenJobData.kind must be trajectory, task or None")
 
 
@@ -259,11 +266,11 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
     try:
         digest = hashlib.sha256()
         sample_count = 0
-        kind: JobDataKind | None = None
+        kind: SampleKind | None = None
         # One line at a time: the lines of a job of many trajectories are gigabytes.
         with (staged / SAMPLES_FILE).open("w", encoding="utf-8") as lines:
             for sample in rows:
-                row_kind: JobDataKind = "task" if isinstance(sample, TaskSample) else "trajectory"
+                row_kind: SampleKind = "task" if isinstance(sample, TaskSample) else "trajectory"
                 if kind is not None and row_kind != kind:
                     raise ValueError(f"job data at {directory} holds both trajectories and tasks")
                 kind = row_kind
@@ -322,7 +329,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     turn = Condition()
     next_index = 0
     sample_count = 0
-    kind: JobDataKind | None = None
+    kind: SampleKind | None = None
     failed = False
 
     def write(index: int, lines_file: IO[bytes]) -> None:
@@ -331,7 +338,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
             if failed:
                 return
             lines: list[bytes] = []
-            kinds: set[JobDataKind] = set()
+            kinds: set[SampleKind] = set()
             for sample in batches.read_batch(index):
                 kinds.add("task" if isinstance(sample, TaskSample) else "trajectory")
                 entry = sample_line(sample)
@@ -488,7 +495,7 @@ class JobDataRef:
     key: str
     data_id: str
     sample_count: int
-    kind: JobDataKind | None
+    kind: SampleKind | None
     reader: JobDataReader = field(compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -502,7 +509,7 @@ class JobDataRef:
             raise ValueError("JobDataRef.data_id must be a non-empty string")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
             raise ValueError("JobDataRef.sample_count must be a non-negative int")
-        if self.kind is not None and self.kind not in get_args(JobDataKind):
+        if self.kind is not None and self.kind not in SAMPLE_KINDS:
             raise ValueError("JobDataRef.kind must be trajectory, task or None")
 
     @property

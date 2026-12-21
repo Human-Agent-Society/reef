@@ -120,7 +120,7 @@ The normal asynchronous flow
      D-->>W: Committed execution and task revisions
      C->>D: GET /changes after saved cursor
      D-->>C: Finished task change
-     C->>D: Read result; commit or schedule next work
+     C->>D: Read result, then commit or schedule next work
 
 1. Control builds the existing typed message. It gives the task a stable ID
    derived from its business inputs and sends an idempotency key.

@@ -372,7 +372,6 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         catalog = ScenarioArtifactCatalog(
             store=session,  # type: ignore[arg-type]
             components=SimpleNamespace(),  # type: ignore[arg-type]
-            repository=SimpleNamespace(),  # type: ignore[arg-type]
             committer=SimpleNamespace(commit_number=4),  # type: ignore[arg-type]
             snapshot_queries=SimpleNamespace(
                 creation_components=lambda commit_number: {"weights": "w0", "harness": "h0"},

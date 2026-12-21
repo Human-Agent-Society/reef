@@ -3,7 +3,9 @@
 For each loaded scenario with a running recipe run, one step of the loop does the next thing that the run needs:
 
 - No round is open, or the current round is decided: open the next round and queue its trial (``recipe_round``),
-  with the history of the decided rounds and the files that the last one carried.
+  with the history of the decided rounds and the files that the last one carried. A decided round whose script
+  finished the run ends it as ``finished`` instead; one whose script set a resume condition (``RoundResume``) waits
+  until it holds.
 - The current round's trial runs: wait.
 - The trial ended with an error, or its item failed: run the round again as its next attempt, up to
   ``MAX_ATTEMPTS``; then the run fails.
@@ -29,11 +31,13 @@ from pathlib import Path
 from reef.control.recipe.round_store import (
     RecipeRun,
     RoundRecord,
+    RoundResume,
     ScenarioRecipeRuns,
     ScenarioRounds,
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
+from reef.control.recipe.round_training import train_action_progress
 from reef.control.recipe.sources import RecipeSourceError, RecipeSourceNotFoundError, RecipeSources, unpack_source
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -178,6 +182,12 @@ class RoundLoop(IntervalWorker):
                 return
             rounds = scenario_recipe_rounds(current, run.run_id)
             record = rounds.current()
+            if record is not None and record.stage == "decided":
+                if record.finish_reason is not None:
+                    runs.end(run, "finished", record.finish_reason)
+                    return
+                if record.resume is not None and not self.resumes(current, rounds, record.resume):
+                    return
             if record is None or record.stage == "decided":
                 self.open(current, run, manifest, rounds, 0 if record is None else record.round + 1, 1)
                 return
@@ -194,6 +204,27 @@ class RoundLoop(IntervalWorker):
                 self.retry(current, run, manifest, runs, rounds, record, str(error))
                 return
             self.decide(current, run, manifest, runs, rounds, record, result)
+
+    def resumes(self, current: Scenario, rounds: ScenarioRounds, resume: RoundResume) -> bool:
+        """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
+        if resume.at is not None:
+            return time.time() >= resume.at
+        if (
+            resume.new_records is not None
+            and resume.after_sequence is not None
+            and resume.retained_before is not None
+            and resume.lost_before is not None
+        ):
+            records = current.records
+            # Retention removes the oldest records first: of those it removed since the call, the ones beyond the
+            # records kept then came after the call. The loss is read before the count, so a record that retention
+            # removes between the two reads counts in neither, never in both.
+            removed = records.loss(current.name).record_count - resume.lost_before
+            kept = records.count(current.name, after_sequence=resume.after_sequence)
+            return kept + max(0, removed - resume.retained_before) >= resume.new_records
+        progress = train_action_progress(current, self.queue, rounds.run_id, str(resume.done))
+        # The resume route checked the key, so a missing action holds back no round.
+        return progress is None or progress.ended
 
     def close(self, current: Scenario, run: RecipeRun) -> None:
         """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the

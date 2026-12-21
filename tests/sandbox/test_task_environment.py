@@ -139,14 +139,16 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
     reef, harbor = environments["reef"], environments["harbor"]
     assert type(reef) is E2BTrialEnvironment and type(harbor) is E2BEnvironment
     assert reef.type() == harbor.type() == "e2b"
-    # Harbor's private names: the same template, so one that Harbor's class built is used and none is built again.
-    assert reef.environment_id == harbor.environment_id and reef._template_name == harbor._template_name
+    # Template preparation must continue to find the untagged alias of existing jobs.
+    assert reef.environment_id == harbor.environment_id
+    assert reef._template_name == f"task__{reef.environment_id[:12]}"
+    assert reef._renew_interval_sec == 0
     # The lifetime is the task's build, agent and verifier limits plus an hour. The task's resources stay its own.
-    assert reef._sandbox_timeout == harbor._sandbox_timeout == 120 + 900 + 300 + 3600
+    assert reef._sandbox_timeout_sec == harbor._sandbox_timeout_sec == 120 + 900 + 300 + 3600
     assert (reef.task_env_config.cpus, reef.task_env_config.memory_mb) == (2, 4096)
     # A time limit of the trial's own agent config replaces the task's 900 s in the lifetime that the class gets.
     longer = harbor_e2b_environments(tmp_path / "longer", {"override_timeout_sec": 7200})["reef"]
-    assert type(longer) is E2BTrialEnvironment and longer._sandbox_timeout == 120 + 7200 + 300 + 3600
+    assert type(longer) is E2BTrialEnvironment and longer._sandbox_timeout_sec == 120 + 7200 + 300 + 3600
     # Harbor's job checks read the class's resource capabilities through the import path: E2B's.
     config = EnvironmentConfig.model_validate(environment_config("e2b", tmp_path / "task"))
     resources = EnvironmentFactory.resource_capabilities(config.type, config.import_path)
@@ -164,7 +166,7 @@ def test_saved_e2b_trial_paths_and_executor_imports() -> None:
 
     assert import_class(HARBOR_E2B_ENVIRONMENT) is trial.E2BTrialEnvironment
     # A trial config that Reef saved before the class got its own name still loads it.
-    assert import_class("reef.execution.sandbox.e2b:E2BTrialEnvironment") is trial.E2BTrialEnvironment
+    assert import_class("reef.execution.sandbox.e2b:KillOnTimeoutE2BEnvironment") is trial.E2BTrialEnvironment
     assert (e2b.E2BExecutor, e2b.SANDBOX_MAX_TIMEOUT_S) == (executor.E2BExecutor, 3600)
 
 
@@ -182,7 +184,7 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
         async def create(**options: object) -> object:
             made.append(options)
             # The first try fails, as a create can for a moment, and the retry policy tries once more.
-            if len(made) == 1:
+            if made is calls["reef"] and len(made) == 1:
                 raise RuntimeError("the service did not answer")
             return created
 
@@ -193,21 +195,19 @@ def test_reefs_e2b_sandbox_is_created_as_harbors_and_asks_to_be_deleted_at_its_t
         # The private Harbor method that Reef's class overrides; ``start`` calls it.
         asyncio.run(environment._create_sandbox())
         assert environment._sandbox is created
-    assert len(calls["reef"]) == len(calls["harbor"]) == 2
+    assert len(calls["reef"]) == 2
     harbor_call = calls["harbor"][-1]
-    assert harbor_call["metadata"] == {"environment_name": "task", "session_id": "t__env"}
     assert harbor_call["envs"] == {"TASK_SETTING": "from-the-task", "TRIAL_SETTING": "from-the-trial"}
     assert harbor_call["network"] == {"allow_out": ["pypi.org"], "deny_out": [e2b.ALL_TRAFFIC]}
-    assert harbor_call["timeout"] == 120 + 900 + 300 + 3600 and "lifecycle" not in harbor_call
-    # Every argument of Harbor's call, and two more: delete the sandbox at its timeout, never pause it; and the
-    # idempotency key of the session, which the retry after an unknown outcome keeps.
+    assert harbor_call["timeout"] == 120 + 900 + 300 + 3600
     from reef.execution.sandbox.e2b.trial import sandbox_create_key
 
     key = sandbox_create_key("t__env")
     assert calls["reef"][0]["idempotency_key"] == key and re.fullmatch(r"[a-z0-9-]{1,255}", key)
     assert calls["reef"][-1] == {
-        **harbor_call,
-        "metadata": {**harbor_call["metadata"], "reef": "trial"},
+        **{k: harbor_call[k] for k in ("envs", "network", "timeout", "allow_internet_access")},
+        "template": environments["reef"]._template_name,
+        "metadata": {"environment_name": "task", "session_id": "t__env", "reef": "trial"},
         "lifecycle": {"on_timeout": "kill"},
         "idempotency_key": key,
     }
@@ -501,7 +501,7 @@ def harbor_modal_environment(tmp_path: Path) -> object:
         session_id="t__env",
         trial_paths=TrialPaths(tmp_path / "trial"),
         task_env_config=task.config.environment.model_copy(deep=True),
-        network_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC),
+        network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK),
     )
 
 
@@ -564,9 +564,7 @@ def test_reefs_modal_sandbox_creation_raises_reefs_error_for_modals_refusal(
 
     monkeypatch.setattr(modal.Sandbox, "create", SimpleNamespace(aio=create_sandbox))
     environment = harbor_modal_environment(tmp_path)
-    creation = environment._create_sandbox(
-        entrypoint=["sleep", "60"], block_network=True, experimental_options={"probe": 1}
-    )
+    creation = environment._create_sandbox(entrypoint=["sleep", "60"], experimental_options={"probe": 1})
     assert asyncio.run(creation) is created
     entrypoint, options = calls[0]
     assert entrypoint == ("sleep", "60")
@@ -630,7 +628,7 @@ def test_reefs_modal_start_names_only_the_refusals_of_the_sandbox_creation(
 
 
 @pytest.mark.unit
-def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_harbors_start(
+def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("e2b")
@@ -641,18 +639,33 @@ def test_reefs_e2b_start_waits_for_the_tmp_cleanup_of_systemd_after_harbors_star
 
     steps: list[tuple[object, ...]] = []
 
-    async def harbor_start(environment: E2BEnvironment, force_build: bool) -> None:
-        steps.append(("harbor start", force_build))
+    async def create() -> None:
+        steps.append(("create",))
+        environment._sandbox = object()
+
+    async def ensure_dirs(paths: object) -> None:
+        steps.append(("directories",))
+
+    async def upload() -> None:
+        steps.append(("upload",))
 
     async def run(environment: E2BEnvironment, command: str, **options: object) -> ExecResult:
         steps.append((command, options))
         return ExecResult(stdout="", stderr="", return_code=0)
 
-    monkeypatch.setattr(E2BEnvironment, "start", harbor_start)
+    from unittest.mock import AsyncMock
+
+    environment = harbor_e2b_environments(tmp_path)["reef"]
+    monkeypatch.setattr(environment, "_does_template_exist", AsyncMock(return_value=True))
+    monkeypatch.setattr(environment, "_create_sandbox", create)
+    monkeypatch.setattr(environment, "ensure_dirs", ensure_dirs)
+    monkeypatch.setattr(environment, "_upload_environment_dir_after_start", upload)
     monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "exec", run)
-    asyncio.run(harbor_e2b_environments(tmp_path)["reef"].start(force_build=False))
+    asyncio.run(environment.start(force_build=False))
     assert steps == [
-        ("harbor start", False),
+        ("create",),
+        ("directories",),
+        ("upload",),
         (
             reef_e2b.SYSTEMD_TMP_CLEANUP_WAIT,
             {"timeout_sec": reef_e2b.SYSTEMD_TMP_CLEANUP_WAIT_SECONDS, "user": "root"},
@@ -737,7 +750,7 @@ def test_a_dockerfile_for_e2b_sets_the_modes_of_copy_chmod_with_chmod(tmp_path: 
 
 
 @pytest.mark.unit
-def test_reefs_e2b_template_is_harbors_and_keeps_the_modes_of_copy_chmod(
+def test_reefs_e2b_template_keeps_task_resources_and_the_modes_of_copy_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     e2b = pytest.importorskip("e2b")
@@ -752,22 +765,19 @@ def test_reefs_e2b_template_is_harbors_and_keeps_the_modes_of_copy_chmod(
 
     def built(environments: dict[str, object]) -> dict[str, dict[str, object]]:
         builds: dict[str, dict[str, object]] = {}
-        for name, environment in environments.items():
-            monkeypatch.setattr(e2b.AsyncTemplate, "build", recording(builds, name))
-            # The private Harbor method that Reef's class overrides; ``start`` calls it for a missing template.
-            asyncio.run(environment._create_template())
+        monkeypatch.setattr(e2b.AsyncTemplate, "build", recording(builds, "reef"))
+        asyncio.run(environments["reef"]._create_template())
         return builds
 
-    # Without --chmod, Reef's class builds Harbor's template, with the task's resources, under Harbor's alias.
     plain = built(harbor_e2b_environments(tmp_path / "plain"))
-    assert plain["reef"] == plain["harbor"]
+    assert ("WORKDIR", ["/app"]) in [(step["type"], step["args"]) for step in plain["reef"]["steps"]]
     assert (plain["reef"]["cpu_count"], plain["reef"]["memory_mb"]) == (2, 4096)
 
     dockerfile = "FROM python:3.12-slim\nUSER solver\nCOPY --chmod=0500 tool /opt/tool\n"
     environments = harbor_e2b_environments(tmp_path / "modes", dockerfile=dockerfile)
     modes = built(environments)
-    # Harbor's class drops the mode. Reef's class sets it as root, under an alias of its own.
-    assert modes["reef"]["alias"] == modes["harbor"]["alias"] + COPY_MODES_TEMPLATE_SUFFIX
+    # A template with corrected COPY modes must use its own alias.
+    assert modes["reef"]["alias"].endswith(COPY_MODES_TEMPLATE_SUFFIX)
     assert environments["reef"]._template_name == modes["reef"]["alias"]
     steps = [(step["type"], step["args"]) for step in modes["reef"]["steps"]]
     assert steps[steps.index(("USER", ["solver"])) + 1 :] == [
@@ -778,7 +788,6 @@ def test_reefs_e2b_template_is_harbors_and_keeps_the_modes_of_copy_chmod(
         # E2B's default directory for a Dockerfile without WORKDIR.
         ("WORKDIR", ["/home/user"]),
     ]
-    assert not any(step["type"] == "RUN" for step in modes["harbor"]["steps"])
 
 
 @pytest.mark.unit
@@ -795,7 +804,7 @@ def test_a_task_template_that_exists_is_not_built_again(tmp_path: Path, monkeypa
     async def create(environment: reef_e2b.E2BTrialEnvironment) -> None:
         built.append(environment._template_name)
 
-    monkeypatch.setattr(reef_e2b.E2BEnvironment, "_does_template_exist", exists)
+    monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_does_template_exist", exists)
     monkeypatch.setattr(reef_e2b.E2BTrialEnvironment, "_create_template", create)
     assert asyncio.run(reef_e2b.build_task_template(tmp_path / "task")) == trial._template_name
     assert built == []

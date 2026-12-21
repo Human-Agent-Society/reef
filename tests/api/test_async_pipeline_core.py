@@ -474,11 +474,11 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
         "job_parameters": {kind: {"objective": "sft"} for kind in ("trajectory", "task")},
     }
     assert event.context.source_artifacts.components == {
-        "weights": scenario.repository.resolve(
+        "weights": scenario.repository.materialize(
             scenario.repository.backend.resolve_snapshot(produced.parent_revision)
         ).artifact_id
     }
-    assert event.produced_artifacts.components == {"weights": scenario.repository.resolve(produced).artifact_id}
+    assert event.produced_artifacts.components == {"weights": scenario.repository.materialize(produced).artifact_id}
     assert event.metrics["train/loss"] == pytest.approx(0.25)
     assert event.training_job_id == tracker.events[0].training_job_id
     assert scenario.trainer.pipeline.experiment_logger is tracker.loggers["math"]

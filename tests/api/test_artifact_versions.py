@@ -101,7 +101,7 @@ def test_the_status_names_each_components_active_artifact_and_training_start(tmp
     value, _, _ = dispatcher(tmp_path)
     with closing(value):
         scenario = value.get_or_create_scenario("math")
-        base = scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        base = scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         (component,) = scenario.artifact_status()
 
         def artifacts() -> dict:
@@ -133,7 +133,10 @@ def test_activate_serves_an_existing_artifact_and_writes_no_new_one(tmp_path) ->
         # Each snapshot made its own artifact: a training step's, and the creation's, the scenario's root snapshot.
         assert all(row["artifact_id"] and row["component"] for row in before)
         assert all(not {"release_id", "content_id", "parent_release_id"} & row.keys() for row in before)
-        assert before[-1]["artifact_id"] == scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+        assert (
+            before[-1]["artifact_id"]
+            == scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
+        )
         target = before[-2]
         target_ref = scenario.artifact_snapshot(target["artifact_id"])[1]
         last_training_commit = value.build_training_status()["scenarios"]["math"]["last_training_commit"]
@@ -199,7 +202,7 @@ def test_train_from_sets_the_next_job_start_and_leaves_serving_alone(tmp_path) -
             None,
         )
         assert [row["artifact_id"] for row in value.list_artifacts("math") if row["active"]] == [
-            scenario.repository.resolve(served).artifact_id
+            scenario.repository.materialize(served).artifact_id
         ]
         named = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
         assert named is not None and named.root is None
@@ -348,7 +351,7 @@ def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
 
         version_one = scenario.artifacts()[-2]
         version_one_ref = scenario.artifact_snapshot(version_one["artifact_id"])[1]
-        assert scenario.repository.resolve(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
+        assert scenario.repository.materialize(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
 
         restarted, _ = restart(tmp_path, backend_factory)
         recovered = restarted.get_or_create_scenario("math")
@@ -598,7 +601,9 @@ def test_experiment_events_follow_durable_commits_and_a_new_training_start(
         assert observed[-1] == (3, 3)
         observed.clear()
         # The creation's artifact is the scenario's root snapshot.
-        value.settings.train_from("math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id)
+        value.settings.train_from(
+            "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
+        )
         value.registry.experiment_reports.flush()
         # A new start leaves serving alone: the trained snapshot still serves.
         assert observed == [(4, 4), True]
@@ -627,7 +632,7 @@ def test_a_slow_tracker_holds_up_neither_the_training_start_nor_scenario_resolut
         train(value, 1)
         monkeypatch.setattr(tracker, "record_train_from", record)
         start = value.settings.train_from(
-            "math", scenario.repository.resolve(scenario.repository.start_artifact).artifact_id
+            "math", scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         )
         assert entered.wait(5), "the tracker was not called"
         assert runtime.inference.inference_admission_status["open"]
@@ -682,7 +687,7 @@ def test_slow_correlation_tracker_does_not_block_published_artifact_reads(
         assert event.metrics == commit.metrics
         assert event.context.commit_number == commit.commit_number == 1
         assert event.context.source_artifacts.components == {
-            "weights": scenario.repository.resolve(initial).artifact_id
+            "weights": scenario.repository.materialize(initial).artifact_id
         }
     finally:
         release.set()

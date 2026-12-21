@@ -20,7 +20,7 @@ from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot, base_root_
 from reef.artifact.files import ArtifactFiles
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.base import JsonValue
-from reef.protocol.training import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS
@@ -57,10 +57,10 @@ class TinkerServiceFacts(TrainingBackendFacts):
     builtin_algorithms = frozenset(BUILTIN_ALGORITHMS)
     algorithm_backend = TinkerAlgorithm.backend
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any]:
         return tinker_parameters_schema(kind)
 
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+    def job_defaults(self, kind: SampleKind) -> Mapping[str, Any]:
         return self.defaults.parameters
 
     @abstractmethod
