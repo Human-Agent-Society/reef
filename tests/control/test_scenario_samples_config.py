@@ -100,7 +100,7 @@ def test_a_scenario_builds_its_stage_with_its_own_keys_over_the_deployment_confi
                 response = await client.post(url, json={"samples_config": refused})
                 assert response.status == 400, refused
                 assert dispatcher.registry.require("s") is loaded
-            assert dispatcher.settings.stored_settings("s").samples_config == {"records": {"window": 3}}
+            assert dispatcher.storage.read_settings("s").samples_config == {"records": {"window": 3}}
 
             # An empty mapping goes back to the deployment's config.
             response = await client.post(url, json={"samples_config": {}})
@@ -119,7 +119,7 @@ def test_the_setter_repairs_a_stored_config_that_no_longer_loads(dispatcher):
 
     with pytest.raises(ValueError, match="refused samples_config"):
         dispatcher.settings.set_samples_config("s", {"records": {"window": -1}})
-    assert dispatcher.settings.stored_settings("s").samples_config == {"records": {"max_staleness": 1}}
+    assert dispatcher.storage.read_settings("s").samples_config == {"records": {"max_staleness": 1}}
 
     assert dispatcher.settings.set_samples_config("s", {"records": {"window": 2}}) == {
         "samples_config": {"records": {"window": 2}}
@@ -151,7 +151,7 @@ def test_repair_rolls_back_stored_config_on_non_config_error(dispatcher, monkeyp
     with pytest.raises(RuntimeError, match="transient load failure"):
         dispatcher.settings.set_samples_config("s", {"records": {"window": 2}})
     assert calls == 2
-    assert dispatcher.settings.stored_settings("s").samples_config == broken
+    assert dispatcher.storage.read_settings("s").samples_config == broken
 
 
 def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher, monkeypatch):
@@ -177,7 +177,7 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
     with pytest.raises(RuntimeError, match="lifecycle hook failed"):
         dispatcher.settings.set_samples_config("s", {"records": {"window": 2}})
-    assert dispatcher.settings.stored_settings("s").samples_config == broken
+    assert dispatcher.storage.read_settings("s").samples_config == broken
     assert dispatcher.registry.get_optional("s") is None
     with pytest.raises(ReefError, match="already bound to scenario 's'"):
         slot.check("other", weights)
@@ -186,7 +186,7 @@ def test_repair_removes_published_instance_when_scenario_loaded_fails(dispatcher
     assert dispatcher.settings.set_samples_config("s", {"records": {"window": 2}}) == {
         "samples_config": {"records": {"window": 2}}
     }
-    assert dispatcher.settings.stored_settings("s").samples_config == {"records": {"window": 2}}
+    assert dispatcher.storage.read_settings("s").samples_config == {"records": {"window": 2}}
     assert window(dispatcher) == 2
 
 
@@ -244,7 +244,7 @@ def test_repair_preserves_load_error_when_close_fails(dispatcher, monkeypatch):
     try:
         with pytest.raises(RuntimeError, match="lifecycle hook failed"):
             dispatcher.settings.set_samples_config("s", {"records": {"window": 2}})
-        assert dispatcher.settings.stored_settings("s").samples_config == broken
+        assert dispatcher.storage.read_settings("s").samples_config == broken
         assert dispatcher.registry.get_optional("s") is None
     finally:
         for _, real_close in published:
@@ -265,7 +265,7 @@ def test_set_samples_config_unloads_published_instance_when_scenario_reloaded_fa
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
     with pytest.raises(RuntimeError, match="reload hook failed"):
         dispatcher.settings.set_samples_config("s", {"records": {"window": 2}})
-    assert dispatcher.settings.stored_settings("s").samples_config == {}
+    assert dispatcher.storage.read_settings("s").samples_config == {}
     assert dispatcher.registry.get_optional("s") is None
     with pytest.raises(ReefError, match="already bound to scenario 's'"):
         slot.check("other", weights)
@@ -274,7 +274,7 @@ def test_set_samples_config_unloads_published_instance_when_scenario_reloaded_fa
     assert dispatcher.settings.set_samples_config("s", {"records": {"window": 2}}) == {
         "samples_config": {"records": {"window": 2}}
     }
-    assert dispatcher.settings.stored_settings("s").samples_config == {"records": {"window": 2}}
+    assert dispatcher.storage.read_settings("s").samples_config == {"records": {"window": 2}}
     assert window(dispatcher) == 2
 
 
@@ -287,7 +287,7 @@ def test_set_samples_config_keeps_previous_instance_when_reload_fails_before_pub
     monkeypatch.setattr(dispatcher.registry, "bind_loaded_training", fail_before_publish)
     with pytest.raises(RuntimeError, match="binding failed"):
         dispatcher.settings.set_samples_config("s", {"records": {"window": 2}})
-    assert dispatcher.settings.stored_settings("s").samples_config == {}
+    assert dispatcher.storage.read_settings("s").samples_config == {}
     assert dispatcher.registry.get_optional("s") is before
 
 

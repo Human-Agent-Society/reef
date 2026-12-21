@@ -130,7 +130,7 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
     # Unmount: the scenario runs the deployment's recipe again, from the same training start.
     start = training_start(dispatcher)
     assert dispatcher.set_recipe("math", None) == {"recipe": None}
-    assert dispatcher.settings.stored_settings("math").recipe is None
+    assert dispatcher.storage.read_settings("math").recipe is None
     assert training_start(dispatcher) == start
     assert dispatcher.settings.scenario_settings("math")["job_parameters"]["trajectory"] == {"objective": "sft"}
 
@@ -180,12 +180,12 @@ def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
     with pytest.raises(RuntimeError, match="reload hook failed"):
         dispatcher.set_recipe("math", mounted)
-    assert dispatcher.settings.stored_settings("math").recipe is None
+    assert dispatcher.storage.read_settings("math").recipe is None
     assert dispatcher.registry.get_optional("math") is None
 
     monkeypatch.undo()
     assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
-    assert dispatcher.settings.stored_settings("math").recipe == mounted
+    assert dispatcher.storage.read_settings("math").recipe == mounted
     assert dispatcher.registry.require("math").recipe_setting == mounted
 
 
@@ -206,10 +206,10 @@ def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenari
     monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
     with pytest.raises(RuntimeError, match="load hook failed"):
         dispatcher.set_recipe("math", mounted)
-    assert dispatcher.settings.stored_settings("math").recipe is None
+    assert dispatcher.storage.read_settings("math").recipe is None
     assert dispatcher.registry.get_optional("math") is None
 
     monkeypatch.undo()
     assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
-    assert dispatcher.settings.stored_settings("math").recipe == mounted
+    assert dispatcher.storage.read_settings("math").recipe == mounted
     assert dispatcher.registry.require("math").recipe_setting == mounted

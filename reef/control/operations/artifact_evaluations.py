@@ -654,7 +654,7 @@ class ArtifactEvaluations:
         ``ReefError`` for settings that the scenario cannot run.
         """
         with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.settings.stored_settings(scenario)
+            stored = self.dispatcher.storage.read_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:

@@ -24,7 +24,7 @@ from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
+from reef.storage.scenario.store import ScenarioStorage
 
 
 class DispatcherSettingsHost(ABC):
@@ -210,10 +210,6 @@ class DispatcherSettings(ItemSync, ScenarioUses):
             raise ValueError("samples_config must map component names to objects")
         current = self.dispatcher.registry.set_samples_config(scenario, config)
         return {"samples_config": current.samples_config}
-
-    def stored_settings(self, scenario: str) -> ScenarioSettings:
-        """The settings stored for ``scenario``; defaults when none are stored."""
-        return self.dispatcher.storage.read_settings(scenario)
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.

@@ -119,8 +119,8 @@ class StubDispatcher:
         self.scenario = scenario
         self.evaluation_settings = evaluation_settings
         self.queue = queue
-        self.settings = SimpleNamespace(
-            stored_settings=lambda name: SimpleNamespace(artifact_evaluation=self.evaluation_settings)
+        self.storage = SimpleNamespace(
+            read_settings=lambda name: SimpleNamespace(artifact_evaluation=self.evaluation_settings)
         )
 
     @contextlib.contextmanager
