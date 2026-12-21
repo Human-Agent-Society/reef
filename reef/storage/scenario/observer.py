@@ -182,7 +182,13 @@ class ObservedScenarioStore(ScenarioStore):
 
 
 class ObservedScenarioStorage(ScenarioStorage):
-    """Open sessions that report to the supplied observers. Close each observer after storage closes."""
+    """Open sessions on ``inner``, the scenario storage this wrapper owns.
+
+    ``observers`` is an ordered tuple of zero or more commit observers shared by all sessions.
+    Each entry receives notifications in order. Closing the storage closes the inner storage first,
+    then calls close once per entry, even if an earlier close failed. Repeated or shared observers
+    must tolerate repeated notifications and close calls.
+    """
 
     def __init__(self, inner: ScenarioStorage, *observers: CommitObserver) -> None:
         self.inner = inner
