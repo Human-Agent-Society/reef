@@ -22,6 +22,7 @@ from typing import Any
 
 from reef.control.recipe.sources import RecipeSourceError, check_source_digest
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference, class_reference
+from reef.core.recipe_references import current_class
 from reef.samples.base import NoSamples, Samples
 from reef.train.jobs.base import Jobs, NoJobData
 
@@ -158,6 +159,14 @@ class PipelineSettings:
                 environ=dict(environ),
                 source=source,
             )
+        # Uploaded modules belong to the recipe source. Only installed stages use Reef class paths.
+        for stage in PIPELINE_STAGES:
+            selection = section.get(stage)
+            if isinstance(selection, str):
+                section[stage] = current_class(selection)
+            elif isinstance(selection, Mapping) and isinstance(selection.get("module"), str):
+                section[stage] = {**selection, "module": current_class(selection["module"])}
+        samples, jobs = section.get("samples"), section.get("jobs")
         return cls(
             samples=stage_reference(spec.samples, samples, "samples")
             or Samples.reference(samples, setting="pipeline.samples"),

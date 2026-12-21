@@ -52,7 +52,7 @@ def test_queued_harness_jobs_resolve_retired_references_without_changing_the_pay
     scorer = "reef.evaluation.harness:VerifierRewardScorer"
 
     class CustomRecipe(HarnessEvolutionRecipe):
-        algorithm = "gepa"
+        algorithm = method
 
     evolution = {
         "method": {"module": method, "config": {"feedback": feedback}},

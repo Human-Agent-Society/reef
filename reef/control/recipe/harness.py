@@ -54,7 +54,7 @@ from reef.core.activation import ActivationRule
 from reef.core.config import Settings
 from reef.core.errors import ConfigError
 from reef.core.plugins import PluginConfigError, PluginReference, class_reference
-from reef.core.recipe_references import move_harness_method
+from reef.core.recipe_references import current_class, move_harness_method
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.values import deep_merge
 from reef.evaluation.activation import AlwaysActivate
@@ -263,7 +263,9 @@ class HarnessEvolutionRecipe(Recipe):
         method_class = self.method_reference().plugin_class
         if isinstance(algorithm, str):
             try:
-                algorithm_class = method_reference(algorithm, setting=f"{type(self).__name__}.algorithm").plugin_class
+                algorithm_class = method_reference(
+                    current_class(algorithm), setting=f"{type(self).__name__}.algorithm"
+                ).plugin_class
             except PluginConfigError as exc:
                 raise RecipeConfigError(str(exc)) from exc
         else:

@@ -67,6 +67,7 @@ from reef.inference.contracts import InferenceHandler
 from reef.inference.http import resolve_proxy_runtime
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import ReportValidationError
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
@@ -384,6 +385,25 @@ def test_composite_recipe_builds_from_config() -> None:
         build_recipe(
             COMPOSITE, {}, config=composite_config({"implementation": TREE, "config": {"training_mode": "manual"}})
         )
+
+
+@pytest.mark.unit
+def test_stored_composite_resolves_retired_component_classes() -> None:
+    options = {"feedback": "reef.samples:NoSamples", "module": "reef.train.jobs:NoJobData"}
+    component = {
+        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "report": "reef.core.reports:TeacherContextReport",
+        "config": {"pipeline": {"samples": {"module": "reef.samples:NoSamples", "config": dict(options)}}},
+    }
+    config = composite_config({"implementation": TREE})
+    config["components"]["weights"] = component
+    recipe = build_recipe("reef.control.recipe:CompositeRecipe", {}, config=config)
+    child = recipe.components["weights"]
+    assert isinstance(child, WeightTrainingRecipe)
+    assert child.report_type is TeacherContextReport
+    assert child.stages().samples.plugin_class is NoSamples
+    assert child.stages().samples.config == options
+    assert component["config"]["pipeline"]["samples"]["module"] == "reef.samples:NoSamples"
 
 
 @pytest.mark.unit

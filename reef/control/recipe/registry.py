@@ -11,6 +11,7 @@ import importlib
 
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.errors import RecipeConfigError
+from reef.core.recipe_references import current_class
 from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE
 
 RecipeType = type[Recipe]
@@ -29,6 +30,7 @@ def recipe_class_for(reference: str) -> RecipeType | None:
         return Recipe
     if ":" not in reference:
         return None
+    reference = current_class(reference)
     removed = OLDER_BUILTIN_RECIPES.get(reference)
     if removed is not None:
         values = [f"pipeline.samples.module {removed.samples}", f"pipeline.jobs.module {removed.jobs}"]

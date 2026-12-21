@@ -1,16 +1,12 @@
 """Upgrade stored class selections in scenario recipes and queued harness jobs.
 
-SQL upgrades mount and pipeline references. Control and training resolve harness selections on
-private copies so retries keep the original job parameters. No operation here imports a plugin.
+Control and training resolve retired paths only where they load a class. They leave the stored
+selections intact so retries keep the original job parameters. No operation here imports a plugin.
 """
 
 from __future__ import annotations
 
 from reef.protocol.base import JsonValue
-
-#: The module prefix of a recipe class reference before the recipe package moved into ``reef.control``, and after.
-OLDER_RECIPE_MODULE_PREFIX = "reef.recipe."
-RECIPE_MODULE_PREFIX = "reef.control.recipe."
 
 # Stored recipe files can name a class through a package that no longer imports it.
 OLDER_RECIPE_CLASSES = {
@@ -42,8 +38,6 @@ OLDER_RECIPE_CLASSES = {
 
 def current_class(reference: str) -> str:
     """Return the class path that replaces a retired reference, leaving other names unchanged."""
-    if reference.startswith(OLDER_RECIPE_MODULE_PREFIX):
-        reference = RECIPE_MODULE_PREFIX + reference.removeprefix(OLDER_RECIPE_MODULE_PREFIX)
     return OLDER_RECIPE_CLASSES.get(reference, reference)
 
 
