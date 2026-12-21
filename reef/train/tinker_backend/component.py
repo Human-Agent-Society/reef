@@ -108,8 +108,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     job from such a start trains (``training_start``), which snapshots it imports, and what it looks up on the
     service for an import (``check_remote_artifact``).
 
-    ``facts`` are the backend's facts of the same model and settings (``TinkerServiceFacts``); the component
-    answers ``validated`` from them. ``clients`` train and sample each job's model: the base model of the job's start.
+    ``facts`` check checkpoints against the backend's model and settings.
+    ``clients`` train and sample the base model of each job's start.
     """
 
     facts: TinkerServiceFacts
@@ -152,18 +152,14 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         self._state_lock = lock
         super().start_jobs()
 
-    def validated(self, checkpoint: TinkerCheckpoint) -> TinkerCheckpoint:
-        """``checkpoint`` when this component trains it (``facts.validated``); else ``ValueError``."""
-        return self.facts.validated(checkpoint)
-
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
-        """The start that ``directory`` holds: a checkpoint manifest that ``validated`` takes; else ``ValueError``.
+        """The start that ``directory`` holds: a checkpoint manifest that ``facts.validated`` takes; else ``ValueError``.
 
         A subclass also reads its default start, which gives ``FreshStart``. The method calls no service.
         """
         if not (directory / MANIFEST).is_file():
             raise ValueError(f"the start {directory} holds no Tinker checkpoint manifest")
-        return self.validated(TinkerCheckpoint.read(directory))
+        return self.facts.validated(TinkerCheckpoint.read(directory))
 
     def job_start(self, job: TrainingJob) -> TinkerCheckpoint | FreshStart:
         """The start that ``job.start`` holds (``start_at``). A job from ``base/`` reads the directory as this
@@ -188,11 +184,11 @@ class TinkerJobComponent(LocalJobComponent, ABC):
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         """Raise ``ValueError`` unless the state path of ``names["manifest"]``, a manifest that the facts took
-        from an import (``check_artifact``), resolves on the service as a checkpoint that ``validated`` takes."""
+        from an import (``check_artifact``), resolves on the service as a checkpoint that ``facts.validated`` takes."""
         manifest = names.get("manifest")
         if not isinstance(manifest, Mapping):
             raise ValueError("the check of a Tinker artifact names its manifest")
-        checkpoint = self.validated(TinkerCheckpoint.from_dict(manifest))
+        checkpoint = self.facts.validated(TinkerCheckpoint.from_dict(manifest))
         self.clients.client(checkpoint.base_model).check_remote(checkpoint)
 
     def import_manifest(self, artifact_dir: Path) -> str:
@@ -419,7 +415,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
             # Only the job's last checkpoint has trained all the data that the objective's next state is for.
             final = last == len(steps)
             current = replace(
-                self.validated(checkpoint),
+                self.facts.validated(checkpoint),
                 learning_rate_schedule_state=schedule_state,
                 algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
                 objective=(
@@ -483,7 +479,7 @@ class TinkerTrainingComponent(TinkerJobComponent):
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
         """A base root of this configuration, which starts a new LoRA of its model; else a manifest that
-        ``validated`` takes; else ``ValueError``."""
+        ``facts.validated`` takes; else ``ValueError``."""
         base = self.facts.base_root_in(directory)
         if base is not None:
             return FreshStart(base.model)
@@ -499,7 +495,7 @@ class TinkerTrainingComponent(TinkerJobComponent):
         with self._base_lock:
             if not (directory / MANIFEST).is_file():
                 self.clients.client(start.base_model).initialize().write(directory)
-            return self.validated(TinkerCheckpoint.read(directory))
+            return self.facts.validated(TinkerCheckpoint.read(directory))
 
     def import_start(self, artifact_dir: Path) -> str:
         """The base start of the model of a base root of this configuration (``model_base_start``), else the

@@ -43,7 +43,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
 
     So every snapshot refers to its weights on the Hub (``artifact_format`` ``"full"``): Spindle's sampler serves a
     manifest's ``sampler_path``, and any other runtime loads the referenced weights. An import takes exactly these
-    forms: a manifest that ``validated`` takes beside a reference that resolves to full weights, or files that are
+    forms: a manifest that ``facts.validated`` takes beside a reference that resolves to full weights, or files that are
     the base's files (equal content ID), whether Reef keeps them by reference or as a copy. Any other full weights
     are refused, since the engine trains its base only. So every artifact without a manifest has the base's
     weights: ``train-from`` starts it fresh, and Spindle's sampler serves it as the base model.
@@ -81,7 +81,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
         (directory / REFERENCE_FILE).write_text(json.dumps(revision.to_dict()) + "\n", encoding="utf-8")
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
-        """A manifest that ``validated`` takes, whatever it refers to; else a reference to the base, which starts
+        """A manifest that ``facts.validated`` takes, whatever it refers to; else a reference to the base, which starts
         fresh; else ``ValueError``."""
         if (directory / MANIFEST).is_file():
             return super().start_at(directory)
