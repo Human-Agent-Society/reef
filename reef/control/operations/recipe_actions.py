@@ -189,7 +189,8 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     The request's ID follows from the run and the key (``round_request_id``). The training request queue keeps one
     request for each ID: the same request finds it, and another request is refused (``ActionConflictError``). The
     queue write is the last step of the filing, so a refused filing queued nothing. The trainer is woken after it; a
-    failed wake is only logged, and the trainer takes the request at its next wake. ``training`` reads where the
+    failed wake is only logged, and the trainer takes the request at its next wake. The check of the round, the run
+    and its permissions, the filing and the wake hold the scenario's lock once: a run that ended files no request. ``training`` reads where the
     request stands.
     """
     unknown = sorted(set(body) - {"key", "sets", "objective", "parameters", "train_from", "text"})
@@ -212,21 +213,24 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
         "text": body.get("text") or f"recipe run {credential.run_id}: {key}",
         **({"train_from": body["train_from"]} if body.get("train_from") is not None else {}),
     }
-    run = permitted_run(dispatcher, credential, "train")
-    named = parameters.get("objective")
-    if named is not None and named not in run.objectives:
-        raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
     request_id = round_request_id(credential.run_id, key)
-    try:
-        dispatcher.records.file_request(credential.scenario, request, request_id=request_id)
-    except RecordConflictError as exc:
-        raise ActionConflictError(f"the run used the key {key!r} for another train request") from exc
-    try:
-        dispatcher.records.wake_trainers(credential.scenario)
-    except Exception:
-        logger.exception(
-            "recipe run %s queued training request %s; its trainer did not wake", credential.run_id, request_id
-        )
+    # One hold of the lock: the run cannot end, and the scenario cannot unload as idle, between the check, the filing
+    # and the wake.
+    with dispatcher.registry.lock_for(credential.scenario):
+        run = permitted_run(dispatcher, credential, "train")
+        named = parameters.get("objective")
+        if named is not None and named not in run.objectives:
+            raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
+        try:
+            dispatcher.records.file_request(credential.scenario, request, request_id=request_id)
+        except RecordConflictError as exc:
+            raise ActionConflictError(f"the run used the key {key!r} for another train request") from exc
+        try:
+            dispatcher.records.wake_trainers(credential.scenario)
+        except Exception:
+            logger.exception(
+                "recipe run %s queued training request %s; its trainer did not wake", credential.run_id, request_id
+            )
     return {"request_id": request_id}
 
 

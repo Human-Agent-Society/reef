@@ -126,13 +126,17 @@ class DispatcherRecords:
         The scenario must exist. ``request_id`` makes the request retry-safe; without it the request gets a new
         ID. Return the request's queue item.
         """
-        item = self.file_request(scenario, payload, request_id=request_id or uuid.uuid4().hex)
-        self.wake_trainers(scenario)
-        return item
+        # One hold of the lock: the scenario cannot unload as idle between the filing and the wake.
+        with self.dispatcher.registry.lock_for(scenario):
+            item = self.file_request(scenario, payload, request_id=request_id or uuid.uuid4().hex)
+            self.wake_trainers(scenario)
+            return item
 
     def file_request(self, scenario: str, payload: Mapping[str, Any], *, request_id: str) -> WorkItem:
         """Queue the training request ``request_id`` of ``scenario`` (``ingest.file_request``), and wake no worker.
-        The scenario must exist. A raise means that no request was queued: the queue write is the last step."""
+        The scenario must exist. A raise means that no request was queued: the queue write is the last step. A caller
+        that wakes the workers after it holds the scenario's lock around both, so the scenario cannot unload as idle
+        in between (``accept_request``)."""
         with self.dispatcher.registry.lock_for(scenario):
             current = self.dispatcher.get_or_create_scenario(scenario, allow_implicit_creation=False)
             if current is None:
