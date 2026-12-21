@@ -477,7 +477,9 @@ def test_a_reefs_e2b_create_with_an_unknown_outcome_takes_the_sessions_sandbox(
     assert api.listed == [{"session_id": "t__env"}]
 
 
-def harbor_modal_environment(tmp_path: Path) -> object:
+def harbor_modal_environment(
+    tmp_path: Path, *, offline_agent: bool = False, services: bool = False, gpus: int = 0
+) -> object:
     """Reef's Modal environment, made by Harbor's factory as a trial makes it, from the config of
     ``environment_config`` for one task with a Dockerfile."""
     from harbor.environments.factory import EnvironmentFactory
@@ -494,14 +496,19 @@ def harbor_modal_environment(tmp_path: Path) -> object:
     (task_path / "instruction.md").write_text("Write nothing.\n")
     (task_path / "task.toml").write_text(E2B_TASK_TOML)
     task = Task(task_path)
+    config = EnvironmentConfig.model_validate(environment_config("modal", task_path, offline_agent=offline_agent))
+    if services:
+        overlay = tmp_path / "services.yaml"
+        overlay.write_text("services: {index: {image: example}}")
+        config.extra_docker_compose = [overlay]
     return EnvironmentFactory.create_environment_from_config(
-        config=EnvironmentConfig.model_validate(environment_config("modal", task_path)),
+        config=config,
         environment_dir=task.paths.environment_dir,
         environment_name=task.short_name,
         session_id="t__env",
         trial_paths=TrialPaths(tmp_path / "trial"),
-        task_env_config=task.config.environment.model_copy(deep=True),
-        network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK),
+        task_env_config=task.config.environment.model_copy(update={"gpus": gpus}),
+        network_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC if offline_agent else NetworkMode.NO_NETWORK),
     )
 
 
@@ -520,6 +527,22 @@ def test_a_modal_trial_gets_reefs_class_on_harbors_modal_environment(tmp_path: P
     # A trial config names the class by its module, and Harbor resolves that path.
     assert HARBOR_MODAL_ENVIRONMENT == "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
     assert import_class(HARBOR_MODAL_ENVIRONMENT) is ModalTrialEnvironment
+
+
+@pytest.mark.unit
+def test_a_standalone_acp_agent_can_switch_a_public_modal_sandbox_offline(tmp_path: Path) -> None:
+    pytest.importorskip("modal")
+    environment = harbor_modal_environment(tmp_path, offline_agent=True)
+    assert environment.capabilities.dynamic_network_policy
+    assert not environment.extra_docker_compose_paths
+
+
+@pytest.mark.unit
+def test_modal_services_require_network_namespace_isolation(tmp_path: Path) -> None:
+    pytest.importorskip("modal")
+    assert harbor_modal_environment(tmp_path / "cpu", services=True).capabilities.docker_compose
+    with pytest.raises(ValueError, match="VM network isolation"):
+        harbor_modal_environment(tmp_path / "gpu", services=True, gpus=1)
 
 
 def modal_errors() -> dict[str, Exception]:

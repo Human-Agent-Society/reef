@@ -1325,6 +1325,8 @@ def test_harbor_package_evaluation(
                 assert environment["kwargs"]["builds_templates"] is False
             if source == "workspace":
                 assert directory_checksum(release_root(scope_of("s"), digest, isolated=True)) == digest
+            if sandbox == "modal":
+                assert environment.get("kwargs", {}).get("offline_agent", False) is (not compose)
             if compose or sandbox == "docker":
                 [path] = environment["extra_docker_compose"]
                 overlay = json.loads(Path(path).read_text())

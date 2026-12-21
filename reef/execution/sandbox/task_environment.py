@@ -373,6 +373,7 @@ def environment_config(
     agent: Mapping[str, object] | None = None,
     *,
     builds_templates: bool = True,
+    offline_agent: bool = False,
     prepared_images: Sequence[PreparedImage] = (),
 ) -> HarborEnvironmentConfig:
     """The Harbor environment config of a trial of the task ``task_path`` in the Harbor environment type
@@ -394,6 +395,7 @@ def environment_config(
     - ``import_path`` on ``modal``: ``HARBOR_MODAL_ENVIRONMENT``, Harbor's Modal environment whose sandbox creation
       raises Reef's sandbox errors for Modal's refusals (:mod:`reef.execution.sandbox.modal.trial`). That
       class is a ``modal`` environment too.
+    - ``kwargs.offline_agent`` on ``modal`` enables network policy changes for standalone ACP.
     - ``kwargs.builds_templates`` on ``e2b``: False when ``builds_templates`` is false. Harbor gives it to the class of
       the trial's environment and of each of its separate verifier environments.
     - ``kwargs.prepared_images`` and ``kwargs.task_directory`` on ``e2b``, when ``prepared_images`` is not empty: the
@@ -456,6 +458,8 @@ def environment_config(
             kwargs["prepared_images"] = [image.to_json() for image in prepared_images]
             kwargs["task_directory"] = os.path.abspath(task_path)
     else:
+        if offline_agent:
+            kwargs["offline_agent"] = True
         if (task_path / "environment" / "docker-compose.yaml").is_file() and task_environment.get("gpus", 0) == 0:
             kwargs["modal_vm_runtime"] = True
     # Harbor 0.30.0 (``Trial._compute_agent_timeout_sec``): the override, or the task's limit; None is no limit.

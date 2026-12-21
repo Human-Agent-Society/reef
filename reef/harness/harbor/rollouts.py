@@ -366,6 +366,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError("agent must carry a Harbor agent name or an import_path")
         self.agent_host = agent_host
         self.application_overlay: Path | None = None
+        self.offline_agent = False
         self.environment = environment
         self.labels = checked_labels(dict(labels or {}))
         for path in extra_instruction_paths:
@@ -496,6 +497,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             task_path,
             self.agent,
             builds_templates=self.builds_templates,
+            offline_agent=self.offline_agent,
             prepared_images=() if self.task_images is None else self.task_images.for_task(task_path),
         )
 

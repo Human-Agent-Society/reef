@@ -578,6 +578,8 @@ class EvaluationRolloutWorker(QueueWorker):
                     overlay_path = Path(work) / "services.yaml"
                     overlay_path.write_text(json.dumps(services), encoding="utf-8")
                     runner.application_overlay = overlay_path
+                elif rollout.agent is not None and rollout.agent.get("name") == PACKAGE:
+                    runner.offline_agent = True
                 request = RolloutRequest(runner.harness, runner.policy_model, str(task_directory))
                 try:
                     [result] = asyncio.run(

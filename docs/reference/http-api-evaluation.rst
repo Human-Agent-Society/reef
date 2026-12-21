@@ -86,7 +86,9 @@ Starts an evaluation.
        agent only. Harbor checks the environment's Compose capability and clears this list for a separate
        verifier. Standalone ACP requests no network before installation and execution. Docker keeps its
        internal network overlay even for a standalone agent. Other environments must support offline
-       execution through Harbor's network policy. Keep application services and host secrets out of grading.
+       execution through Harbor's network policy. Modal uses dynamic network policies for standalone ACP.
+       Modal service projects require a VM with an isolated network and cannot request GPUs.
+       Keep application services and host secrets out of grading.
 
        To upgrade a workspace deployment, update its environment to accept Harbor's overlay files in place
        of the former application keyword. Configure the source map on every process. Roll out the workers
