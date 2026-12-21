@@ -257,3 +257,12 @@ def test_first_open_reuses_generation_inserted_without_an_advisory_lock(postgres
             opening = pool.submit(database.storage_id, "math")
             wait_for_blocked_session(connection, connection.scalar(select(func.pg_backend_pid())))
         assert opening.result(timeout=5) == storage_id
+
+
+def test_open_can_read_the_active_generation_during_a_record_write(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresRecordDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        storage_id = database.storage_id("math")
+        with database.transaction() as connection:
+            database.check_store(connection, storage_id, write=True)
+            assert pool.submit(database.storage_id, "math").result(timeout=5) == storage_id
