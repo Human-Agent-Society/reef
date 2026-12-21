@@ -461,7 +461,14 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
     )
 
     class RequestStore(RecordingStore):
-        """A store whose first sample read fails before any job data can be written."""
+        """A recording store for a training request that retries a failed sample read.
+
+        The two ordered listings and their matching samples satisfy the checks in ``RecordingStore``.
+        ``data`` is the open SQLite store that writes the job directory. The samples never change,
+        so ``identity_digest`` returns the same string for every read of the request.
+        While ``read_calls`` is empty, ``read`` records the requested IDs and raises ``ConnectionError``.
+        Later reads record the IDs and return their stored samples in request order.
+        """
 
         def __init__(self, data: SQLiteDataStore) -> None:
             super().__init__(
