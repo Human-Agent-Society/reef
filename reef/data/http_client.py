@@ -42,9 +42,10 @@ class DataClient:
     """Send authenticated JSON requests to one Data deployment.
 
     The origin and optional base path contain no credentials, query or fragment. Only loopback
-    hosts may use HTTP. Each request has a positive timeout in seconds and at most retries
-    additional attempts. Mutations keep their idempotency key across attempts. The owner closes
-    the connection pool after all adapters finish using it.
+    hosts may use HTTP. Both ``token`` and ``deployment`` are nonempty strings. Each attempt has a
+    finite positive ``timeout_seconds``. The maximum number of additional attempts, ``retries``,
+    is a nonnegative integer excluding booleans. Mutations keep their idempotency key across attempts.
+    The owner closes the connection pool after all adapters finish using it.
     """
 
     def __init__(
