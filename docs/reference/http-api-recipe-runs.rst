@@ -268,14 +268,16 @@ trajectories that it references, in reference order, then the report. ``samples`
 - ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
   ``{"max_teacher_tokens": 2048}``.
 - ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport``,
-  ``ScoredRolloutReport`` or ``GridRolloutReport``. The distillation classes need ``TeacherContextReport``.
+  ``ScoredRolloutReport`` or ``GridRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and
+  ``StudentSequenceSamples`` need ``TeacherContextReport`` or ``GridRolloutReport``: without it, the request returns
+  400.
 
 Control runs no other class. Each trajectory is in the scenario's train split, with its sample's group when it has
 one.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
-new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and the reports of which the samples
-class made no sample. A record that the scenario does not keep, a record that is no report when ``samples`` is given,
+new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and the records that gave no
+trajectory, such as the reports of which the samples class made no sample. A record that the scenario does not keep, a record that is no report when ``samples`` is given,
 and a class or config that is not one of the above return 400.
 
 Train

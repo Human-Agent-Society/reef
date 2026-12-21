@@ -37,7 +37,14 @@ from reef.control.operations.recipe_rounds import (
     scenario_rounds,
     scenario_runs,
 )
-from reef.control.recipe.round_store import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
+from reef.control.recipe.round_store import (
+    STATE_KEY_PATTERN,
+    RecipeRun,
+    RoundResume,
+    SetPlan,
+    check_reason,
+    fingerprint_of,
+)
 from reef.control.recipe.round_training import round_request_id, train_action_progress
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
@@ -240,20 +247,20 @@ def register_set(
     for a recipe class: the report's set holds the calls of the trajectories that it references, in reference order,
     then the report. Each trajectory is in the scenario's train split, with the sample's group when it has one. The
     result is ``{set, records, trajectory_count, skipped}``: the set's name, to pass to ``train``, the counts, and the
-    reports of which the samples class made no sample.
+    records that gave no trajectory, such as the reports of which the samples class made no sample.
 
     The set is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``. Its ``source.request``
     is the fingerprint of the request (``fingerprint_of``), and its ``source.result`` the result, once every item is
-    written. Each item's ID comes from the set, the record and the trajectory's place in it. So a call with a key
-    whose set exists:
+    written. The first call reads every record, so a refused request writes nothing, and keeps the request's plan in
+    the run (``SetPlan``): the name of each item, ``<record>.<index>``, and the records that gave none. A call with a
+    key whose set exists:
 
     - with another fingerprint, is refused before it writes anything (``ActionConflictError``);
     - with a result, answers it, and reads no record: the records may be gone by then;
-    - without one, finishes the call that stopped: it writes the items that the set does not hold yet, and reads only
-      the records whose items are missing.
+    - without one, finishes the call that stopped: it writes the items of the plan that the set does not hold, and
+      reads only their records.
 
-    A new key reads and checks every record before it writes anything, so a refused request writes nothing. The
-    scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
+    The scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
     """
     unknown = sorted(set(body) - {"key", "records", "title", "samples"})
     if unknown:
@@ -287,76 +294,90 @@ def register_set(
         return source
 
     found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
-    written: StoredSet | None = found[0] if found else None
-    held: set[str] = set()
-    if written is not None:
-        source = request_of(written)
-        result = source.get("result")
-        if isinstance(result, dict):
-            return result
-        held = set_item_ids(data, owner, written.name)
-
+    if found:
+        kept = request_of(found[0]).get("result")
+        if isinstance(kept, dict):
+            return kept
     records = dispatcher.registry.require(scenario).records
     made = None if built_in is None else built_in.build(scenario, dispatcher.stage_environ())
-    trajectories: list[tuple[str, Mapping[str, Any], str | None]] = []
-    skipped: list[str] = []
-    for record_id in record_ids:
-        prefix = None if written is None else f"recipe-round/{written.name}/{record_id}."
+
+    def trajectories_of(record_id: str) -> list[tuple[str, Mapping[str, Any], str | None]]:
+        """The trajectories of ``record_id``, each with the name of its item in the set and its group."""
         stored = records.read_for_audit(scenario, record_id)
         if stored is None:
-            # A stopped call wrote this record's items already when the set holds one: the record may be gone since.
-            if prefix is not None and any(item.startswith(prefix) for item in held):
-                continue
             raise ValueError(f"scenario {scenario!r} keeps no record {record_id!r}")
         record = stored.item
         if made is not None and built_in is not None:
-            if prefix is not None and any(item.startswith(prefix) for item in held):
-                continue
             samples = report_samples(records, scenario, record, made, built_in.report_type)
-            if not samples:
-                skipped.append(record_id)
-            trajectories += [
+            return [
                 (f"{record_id}.{index}", sample.trajectory, sample.group_id) for index, sample in enumerate(samples)
             ]
-            continue
         score = record.payload.get("score") if record.request_type is RequestType.REPORT else None
         reward = float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else None
         ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
+        made_here: list[tuple[str, Mapping[str, Any], str | None]] = []
         for index, end in enumerate(ends):
-            name = f"{record_id}.{index}"
-            if written is not None and f"recipe-round/{written.name}/{name}" in held:
-                continue
             calls = records.trajectory(scenario, end)
             if not calls:
                 raise ValueError(f"scenario {scenario!r} keeps no record {end!r}, which {record_id!r} references")
             read = records.read_many(scenario, calls)
             trajectory = make_trajectory((read[call] for call in calls if call in read), reward).trajectory
-            trajectories.append((name, trajectory, None))
+            made_here.append((f"{record_id}.{index}", trajectory, None))
+        return made_here
+
+    with dispatcher.registry.lock_for(scenario):
+        plan = scenario_rounds(dispatcher, scenario, run_id).set_plan(key)
+    made_now: dict[str, tuple[Mapping[str, Any], str | None]] = {}
+    if plan is None:
+        # The first call reads every record before anything is written, so a refused request writes nothing.
+        names: list[str] = []
+        skipped: list[str] = []
+        for record_id in record_ids:
+            made_of_record = trajectories_of(record_id)
+            if not made_of_record:
+                skipped.append(record_id)
+            for name, trajectory, group_id in made_of_record:
+                made_now[name] = (trajectory, group_id)
+                names.append(name)
+        with dispatcher.registry.lock_for(scenario):
+            rounds = scenario_rounds(dispatcher, scenario, run_id)
+            plan = rounds.set_plan(key)
+            if plan is None:
+                plan = SetPlan(tuple(names), tuple(skipped))
+                rounds.write_set_plan(key, plan)
 
     source = {"kind": "recipe_round", "scenario": scenario, "run_id": run_id, "key": key, "request": fingerprint}
-    if written is None:
-        written, _ = data.stored_sets.create(
-            owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": title, "source": source}
-        )
-        # Another call made the set first: it must be of the same request.
-        request_of(written)
+    written, _ = data.stored_sets.create(
+        owner, TRAJECTORY_SET, source_key=source_key, attributes={"title": title, "source": source}
+    )
+    # Another call made the set first: it must be of the same request.
+    request_of(written)
+    held = set_item_ids(data, owner, written.name)
+    missing = [name for name in plan.items if f"recipe-round/{written.name}/{name}" not in held]
+    # A call that stopped left these items unwritten: only their records are read again.
+    for record_id in dict.fromkeys(name.rsplit(".", 1)[0] for name in missing if name not in made_now):
+        for name, trajectory, group_id in trajectories_of(record_id):
+            made_now[name] = (trajectory, group_id)
+    absent = [name for name in missing if name not in made_now]
+    if absent:
+        raise ValueError(f"the records of the set no longer make its trajectories {absent[:5]}")
     # The scenario trains on the items: its train split holds them.
     metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [written.name]}
     items = [
         NewItem(
             f"recipe-round/{written.name}/{name}",
-            trajectory,
-            metadata if group_id is None else {**metadata, "group_id": group_id},
+            made_now[name][0],
+            metadata if made_now[name][1] is None else {**metadata, "group_id": made_now[name][1]},
         )
-        for name, trajectory, group_id in trajectories
+        for name in missing
     ]
     for chunk in batched(items, MAX_QUERY_LIMIT):
         data.create(owner, list(chunk))
-    result = {
+    result: dict[str, JsonValue] = {
         "set": written.name,
         "records": len(record_ids),
-        "trajectory_count": len(held | {item.item_id for item in items}),
-        "skipped": list(skipped),
+        "trajectory_count": len(plan.items),
+        "skipped": list(plan.skipped),
     }
     data.stored_sets.update(
         owner, TRAJECTORY_SET, written.name, {"title": title, "source": {**source, "result": result}}

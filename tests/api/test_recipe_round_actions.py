@@ -18,7 +18,7 @@ from reef.control.api.app import create_app
 from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
-from reef.control.recipe.round_store import fingerprint_of
+from reef.control.recipe.round_store import SetPlan, fingerprint_of
 from reef.control.recipe.round_training import round_request_id
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.trajectory.atif import make_trajectory
@@ -211,8 +211,11 @@ def test_a_repeated_set_registration_survives_the_loss_of_its_records(tmp_path: 
             records = dispatcher.registry.require("s").records
             kept = records.read_for_audit
 
-            # A first call made the set and wrote the item of i1, then stopped.
+            # A first call kept its plan, made the set and wrote the item of i1, then stopped.
             body = {"key": "k", "records": ["i1", "i2"], "title": "k"}
+            with dispatcher.registry.lock_for("s"):
+                plan = SetPlan(("i1.0", "i2.0"), ())
+                scenario_rounds(dispatcher, "s", started.run_id).write_set_plan("k", plan)
             source = {"kind": "recipe_round", "scenario": "s", "run_id": started.run_id, "key": "k"}
             made, _ = dispatcher.data_store.stored_sets.create(
                 "s",
@@ -380,6 +383,56 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
                 body = {"key": f"bad-{number}", "records": [record], "samples": samples}
                 refused = await client.post(f"{ROUND}/sets", headers=src, json=body)
                 assert refused.status == 400 and reason in await refused.text(), await refused.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_stopped_set_is_finished_from_its_plan_alone(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            # The record "r" is a prefix of the record "r.extra"; "gone" gave no trajectory.
+            for record_id in ("r", "r.extra", "gone"):
+                dispatcher.records.accept_record(call(record_id, record_id))
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+                rounds.open(0, 1, None, None)
+                rounds.write_set_plan("k", SetPlan(("r.extra.0", "r.0"), ("gone",)))
+            # The first call made the set and wrote the item of "r.extra" alone, then stopped.
+            body = {"key": "k", "records": ["r", "r.extra", "gone"], "title": "k"}
+            source = {"kind": "recipe_round", "scenario": "s", "run_id": started.run_id, "key": "k"}
+            made, _ = dispatcher.data_store.stored_sets.create(
+                "s",
+                "trajectory_set",
+                source_key=f"recipe-round:s:{started.run_id}:k",
+                attributes={"title": "k", "source": {**source, "request": fingerprint_of(body)}},
+            )
+            records = dispatcher.registry.require("s").records
+            kept = records.read_for_audit
+            written = make_trajectory(records.read_many("s", ["r.extra"]).values()).trajectory
+            metadata = {"kind": "trajectory", "scenarios": {"s": "train"}, "trajectory_sets": [made.name]}
+            dispatcher.data_store.create("s", [NewItem(f"recipe-round/{made.name}/r.extra.0", written, metadata)])
+            # Retention removed the record that gave no trajectory: the plan says it is done.
+            monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "gone" else kept(s, r))
+            src = bearer(started.run_id, "src")
+            finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": body["records"]})
+            assert finished.status == 200, await finished.text()
+            assert await finished.json() == {
+                "set": made.name,
+                "records": 3,
+                "trajectory_count": 2,
+                "skipped": ["gone"],
+            }
+            held = {item.item_id for item in dispatcher.data_store.query("s", kind="trajectory", content=False)}
+            assert held == {f"recipe-round/{made.name}/r.0", f"recipe-round/{made.name}/r.extra.0"}
 
     try:
         asyncio.run(run())
