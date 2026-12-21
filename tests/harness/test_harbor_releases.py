@@ -1,0 +1,73 @@
+"""The upload describes an approved release. It cannot supply a path or unchecked Compose input."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from reef.artifact.files import DirectoryFiles, directory_checksum
+from reef.evaluation.service.harnesses import RELEASE_AGENT, harbor_agent, package_agent, resolve_package
+from reef.harness.harbor.releases import PACKAGE, overlay, package_digest, scope_of
+
+IMAGE = "index@sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        {"image": "index:latest"},
+        {"image": IMAGE, "privileged": True},
+        {"image": IMAGE, "volumes": ["/tmp:/tmp"]},
+        {"image": IMAGE, "network_mode": "host"},
+        {"image": IMAGE, "environment": {"NAME": "${NAME}"}},
+        {"image": IMAGE, "command": "serve"},
+    ],
+)
+def test_service_configuration_is_closed(tmp_path: Path, service: dict) -> None:
+    (tmp_path / "compose.yml").write_text(json.dumps({"services": {"index": service}}))
+    with pytest.raises(ValueError):
+        overlay(tmp_path)
+
+
+@pytest.mark.parametrize("member", ["../agent.json", "root/../agent.json", "/agent.json", "a\\b"])
+def test_archive_paths_are_checked_without_extraction(tmp_path: Path, member: str) -> None:
+    with zipfile.ZipFile(tmp_path / "upload.zip", "w") as archive:
+        archive.writestr(member, "{}")
+    with pytest.raises(ValueError):
+        package_digest(DirectoryFiles(tmp_path))
+
+
+def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REEF_HARBOR_RELEASES", str(tmp_path))
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "agent.json").write_text('{"name":"terminus-2"}')
+    (root / "compose.yaml").write_text(json.dumps({"services": {"index": {"image": IMAGE}}}))
+    release = tmp_path / scope_of("owner") / directory_checksum(root)[7:]
+    shutil.copytree(root, release)
+    agent = package_agent(DirectoryFiles(root), "owner")
+    task = tmp_path / "task.toml"
+    task.write_text('schema_version = "1.4"')
+    with pytest.raises(ValueError, match="separate verifier"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    task.write_text('schema_version = "1.4"\n[verifier]\nenvironment_mode = "separate"')
+    with pytest.raises(ValueError, match="workspace"):
+        resolve_package(agent, "another", "docker", tmp_path)
+    with pytest.raises(ValueError, match="Docker"):
+        resolve_package(agent, "owner", "modal", tmp_path)
+    (release / "agent.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+    shutil.rmtree(release)
+    with pytest.raises(ValueError, match="not approved"):
+        resolve_package(agent, "owner", "docker", tmp_path)
+
+
+def test_inline_config_cannot_select_the_internal_release_agent() -> None:
+    for config in ({"name": PACKAGE}, {"import_path": RELEASE_AGENT}):
+        with pytest.raises(ValueError, match="requires a harness item"):
+            harbor_agent(config)

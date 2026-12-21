@@ -169,7 +169,161 @@ async def retry_bridge[T](attempt: Callable[[], Awaitable[T]], action: str, conc
     raise failure
 
 
-class AdapterAgent(BaseInstalledAgent):
+class BridgedAgent(BaseInstalledAgent):
+    """An installed agent with a loopback tunnel to the trial's capture proxy.
+
+    Values: ``bridge_port`` is the proxy port on the worker or None for direct access.
+    Purpose: share the relay and its lifetime between adapter trees and local ACP releases.
+    """
+
+    bridge_port: int | None
+
+    async def relay_python(self, environment: BaseEnvironment) -> str:
+        """Return the sandbox Python for the relay. An agent that installs Python can override this."""
+        return "python3"
+
+    @contextlib.asynccontextmanager
+    async def bridged(self, environment: BaseEnvironment) -> AsyncIterator[None]:
+        """Forward calls from the container's loopback port to the same port on this host while the command runs.
+
+        Without ``bridge_port``, the command runs directly. Otherwise, one poller waits for the first call.
+        The other pollers start when that poller receives a call or encounters an error. If the relay fails
+        to start or a poller exhausts its retries, the command cannot continue.
+        """
+        if self.bridge_port is None:
+            yield
+            return
+        tunnel_port = RELAY_TUNNEL_PORT + 1 if self.bridge_port == RELAY_TUNNEL_PORT else RELAY_TUNNEL_PORT
+        await self.exec_as_agent(environment, command=f"mkdir -p {RELAY_DIR}/replies && chmod 700 {RELAY_DIR}")
+        await environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py")
+        await environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py")
+        with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
+            secret_file = Path(staging) / "secret"
+            secret_file.write_text(secrets.token_hex(16), encoding="utf-8")
+            await environment.upload_file(secret_file, f"{RELAY_DIR}/secret")
+        python = await self.relay_python(environment)
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f"nohup {python} {RELAY_DIR}/relay.py --port {self.bridge_port} --tunnel-port {tunnel_port} "
+                f"--tunnel-host 127.0.0.1 --secret-file {RELAY_DIR}/secret >{RELAY_DIR}/relay.log 2>&1 &"
+            ),
+        )
+        client = f"{python} {RELAY_DIR}/client.py {tunnel_port} {RELAY_DIR}/secret"
+        deadline = asyncio.get_running_loop().time() + RELAY_READY_SECONDS
+        while (await environment.exec(command=f"{client} ready")).return_code != 0:
+            if asyncio.get_running_loop().time() > deadline:
+                raise ProgramLaunchError(f"the bridge's relay did not answer in {RELAY_READY_SECONDS:.0f} s")
+            await asyncio.sleep(0.5)
+        async with aiohttp.ClientSession(auto_decompress=False) as local:
+            # An idle exchange uses a Python process in the agent's container.
+            concurrent_polls = asyncio.Event()
+            taken: set[str] = set()
+            command_error: Exception | None = None
+            failure: Exception | None = None
+            try:
+                async with asyncio.TaskGroup() as loops:
+                    pollers = [
+                        loops.create_task(
+                            self.relay_calls(environment, client, local, concurrent_polls, taken, primary=index == 0)
+                        )
+                        for index in range(BRIDGE_POLLERS)
+                    ]
+                    try:
+                        yield
+                    except Exception as error:
+                        command_error = error
+                        raise
+                    finally:
+                        for poller in pollers:
+                            poller.cancel()
+            except* Exception as failed:
+                # Prefer the command's own error when it fails alongside a poller.
+                failure = command_error if command_error is not None else failed.exceptions[0]
+            if failure is not None:
+                # Raised outside the handler, so that the error keeps its own context.
+                raise failure
+
+    async def relay_calls(
+        self,
+        environment: BaseEnvironment,
+        client: str,
+        local: aiohttp.ClientSession,
+        concurrent_polls: asyncio.Event,
+        taken: set[str],
+        *,
+        primary: bool,
+    ) -> None:
+        """Return the previous answer and fetch the next call through Harbor's exec.
+
+        Pollers share ``taken`` so a repeated call ID never triggers a second model request.
+        If an upload or exchange fails, retry with the same answer.
+        """
+        if not primary:
+            await concurrent_polls.wait()
+        reply = ""
+        while True:
+            exchange = functools.partial(exchange_with_relay, environment, f"{client} {reply}".rstrip())
+            request = await retry_bridge(exchange, "a bridge exchange", concurrent_polls)
+            reply = ""
+            if not request:
+                continue
+            concurrent_polls.set()
+            if request["id"] in taken:
+                continue
+            taken.add(request["id"])
+            piece = await self.answer(local, request)
+            path = f"{RELAY_DIR}/replies/{request['id']}.json"
+            with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
+                staged = Path(staging) / "piece.json"
+                staged.write_text(json.dumps(piece), encoding="utf-8")
+                upload = functools.partial(environment.upload_file, staged, path)
+                await retry_bridge(upload, "bridge answer upload", concurrent_polls)
+            reply = f"{request['id']} {path}"
+
+    async def answer(self, local: aiohttp.ClientSession, request: Mapping[str, Any]) -> dict[str, Any]:
+        """The relay's one piece that answers ``request`` from this host's ``bridge_port``: the whole answer. A
+        request whose target is not a path of that port gets the status 400, and no request leaves this host
+        (``loopback_url``)."""
+        headers = {
+            name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
+        }
+        body = base64.b64decode(request.get("body") or "")
+        if self.bridge_port is None:
+            raise ProgramLaunchError("an agent without a bridge port answers no relayed call")
+        try:
+            url = loopback_url(self.bridge_port, request.get("path") or "/")
+        except ValueError as refused:
+            data = str(refused).encode()
+            return {
+                "status": 400,
+                "headers": {"Content-Type": "text/plain"},
+                "data": base64.b64encode(data).decode(),
+                "end": True,
+                "sequence": 0,
+            }
+        try:
+            async with local.request(
+                str(request.get("method") or "GET"),
+                url,
+                headers=headers,
+                data=body or None,
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=3600),
+            ) as response:
+                data = await response.read()
+                answer = {
+                    "status": response.status,
+                    "headers": {
+                        name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP
+                    },
+                }
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            data = f"the Reef host did not answer: {exc}".encode()
+            answer = {"status": 502, "headers": {"Content-Type": "text/plain"}}
+        return {**answer, "data": base64.b64encode(data).decode(), "end": True, "sequence": 0}
+
+
+class AdapterAgent(BridgedAgent):
     """A Harbor agent that runs one Reef adapter's binary in a task's container.
 
     Values: ``package`` and ``version`` name the package to install, and
@@ -404,146 +558,7 @@ class AdapterAgent(BaseInstalledAgent):
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
         await self.exec_as_root(environment, command=f"rm -f {planted}")
 
-    @contextlib.asynccontextmanager
-    async def bridged(self, environment: BaseEnvironment) -> AsyncIterator[None]:
-        """Forward calls from the container's loopback port to the same port on this host while the command runs.
-
-        Without ``bridge_port``, the command runs directly. Otherwise, one poller waits for the first call.
-        The other pollers start when that poller receives a call or encounters an error. If the relay fails
-        to start or a poller exhausts its retries, the command cannot continue.
-        """
-        if self.bridge_port is None:
-            yield
-            return
-        tunnel_port = RELAY_TUNNEL_PORT + 1 if self.bridge_port == RELAY_TUNNEL_PORT else RELAY_TUNNEL_PORT
-        await self.exec_as_agent(environment, command=f"mkdir -p {RELAY_DIR}/replies && chmod 700 {RELAY_DIR}")
-        await environment.upload_file(Path(sandbox_relay.__file__), f"{RELAY_DIR}/relay.py")
-        await environment.upload_file(Path(bridge_client.__file__), f"{RELAY_DIR}/client.py")
-        with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
-            secret_file = Path(staging) / "secret"
-            secret_file.write_text(secrets.token_hex(16), encoding="utf-8")
-            await environment.upload_file(secret_file, f"{RELAY_DIR}/secret")
-        python = await self.relay_python(environment)
-        await self.exec_as_agent(
-            environment,
-            command=(
-                f"nohup {python} {RELAY_DIR}/relay.py --port {self.bridge_port} --tunnel-port {tunnel_port} "
-                f"--tunnel-host 127.0.0.1 --secret-file {RELAY_DIR}/secret >{RELAY_DIR}/relay.log 2>&1 &"
-            ),
-        )
-        client = f"{python} {RELAY_DIR}/client.py {tunnel_port} {RELAY_DIR}/secret"
-        deadline = asyncio.get_running_loop().time() + RELAY_READY_SECONDS
-        while (await environment.exec(command=f"{client} ready")).return_code != 0:
-            if asyncio.get_running_loop().time() > deadline:
-                raise ProgramLaunchError(f"the bridge's relay did not answer in {RELAY_READY_SECONDS:.0f} s")
-            await asyncio.sleep(0.5)
-        async with aiohttp.ClientSession(auto_decompress=False) as local:
-            # An idle exchange uses a Python process in the agent's container.
-            concurrent_polls = asyncio.Event()
-            taken: set[str] = set()
-            command_error: Exception | None = None
-            failure: Exception | None = None
-            try:
-                async with asyncio.TaskGroup() as loops:
-                    pollers = [
-                        loops.create_task(
-                            self.relay_calls(environment, client, local, concurrent_polls, taken, primary=index == 0)
-                        )
-                        for index in range(BRIDGE_POLLERS)
-                    ]
-                    try:
-                        yield
-                    except Exception as error:
-                        command_error = error
-                        raise
-                    finally:
-                        for poller in pollers:
-                            poller.cancel()
-            except* Exception as failed:
-                # Prefer the command's own error when it fails alongside a poller.
-                failure = command_error if command_error is not None else failed.exceptions[0]
-            if failure is not None:
-                # Raised outside the handler, so that the error keeps its own context.
-                raise failure
-
-    async def relay_calls(
-        self,
-        environment: BaseEnvironment,
-        client: str,
-        local: aiohttp.ClientSession,
-        concurrent_polls: asyncio.Event,
-        taken: set[str],
-        *,
-        primary: bool,
-    ) -> None:
-        """Return the previous answer and fetch the next call through Harbor's exec.
-
-        Pollers share ``taken`` so a repeated call ID never triggers a second model request.
-        If an upload or exchange fails, retry with the same answer.
-        """
-        if not primary:
-            await concurrent_polls.wait()
-        reply = ""
-        while True:
-            exchange = functools.partial(exchange_with_relay, environment, f"{client} {reply}".rstrip())
-            request = await retry_bridge(exchange, "a bridge exchange", concurrent_polls)
-            reply = ""
-            if not request:
-                continue
-            concurrent_polls.set()
-            if request["id"] in taken:
-                continue
-            taken.add(request["id"])
-            piece = await self.answer(local, request)
-            path = f"{RELAY_DIR}/replies/{request['id']}.json"
-            with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
-                staged = Path(staging) / "piece.json"
-                staged.write_text(json.dumps(piece), encoding="utf-8")
-                upload = functools.partial(environment.upload_file, staged, path)
-                await retry_bridge(upload, "bridge answer upload", concurrent_polls)
-            reply = f"{request['id']} {path}"
-
-    async def answer(self, local: aiohttp.ClientSession, request: Mapping[str, Any]) -> dict[str, Any]:
-        """The relay's one piece that answers ``request`` from this host's ``bridge_port``: the whole answer. A
-        request whose target is not a path of that port gets the status 400, and no request leaves this host
-        (``loopback_url``)."""
-        headers = {
-            name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
-        }
-        body = base64.b64decode(request.get("body") or "")
-        if self.bridge_port is None:
-            raise ProgramLaunchError("an agent without a bridge port answers no relayed call")
-        try:
-            url = loopback_url(self.bridge_port, request.get("path") or "/")
-        except ValueError as refused:
-            data = str(refused).encode()
-            return {
-                "status": 400,
-                "headers": {"Content-Type": "text/plain"},
-                "data": base64.b64encode(data).decode(),
-                "end": True,
-                "sequence": 0,
-            }
-        try:
-            async with local.request(
-                str(request.get("method") or "GET"),
-                url,
-                headers=headers,
-                data=body or None,
-                timeout=aiohttp.ClientTimeout(total=None, sock_read=3600),
-            ) as response:
-                data = await response.read()
-                answer = {
-                    "status": response.status,
-                    "headers": {
-                        name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP
-                    },
-                }
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            data = f"the Reef host did not answer: {exc}".encode()
-            answer = {"status": 502, "headers": {"Content-Type": "text/plain"}}
-        return {**answer, "data": base64.b64encode(data).decode(), "end": True, "sequence": 0}
-
+    @override
     async def relay_python(self, environment: BaseEnvironment) -> str:
         """The command that runs the relay: the container's ``python3`` when it is Python 3.7 or later, which the
         relay needs, else the path of a Python 3.12 that uv installs. The agent installs uv at the python adapter's

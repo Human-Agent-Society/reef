@@ -38,14 +38,35 @@ Starts an evaluation.
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 
-       With ``metadata.adapter`` set to ``harbor``, the source holds only ``agent.json`` (up to 16 KiB).
+       For a profile with ``metadata.adapter`` set to ``harbor``, the source holds only ``agent.json`` (up to 16 KiB).
        Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
        The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` accept ``max_turns``
        (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
        model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
-       Uploaded code, imports, credentials and service definitions are unsupported.
-       Items marked with ``metadata.harbor_package`` store source files for inspection only. Reef refuses
-       evaluation and runtime import of those items before it opens their files, even if an adapter is set.
+       Alternatively, mark a Harbor item with ``metadata.harbor_package`` (an object). Submit the same
+       ``{"harness":{"item":"..."}}`` request. The source is a directory or one ZIP with an optional
+       enclosing folder. Include a Harbor v1 ``harbor-agent.json`` with a python-uv project, Python 3.12,
+       ``pyproject.toml`` and ``uv.lock``. The ACP application receives ``OPENAI_MODEL``,
+       ``OPENAI_BASE_URL`` and a placeholder ``OPENAI_API_KEY``. Harbor runs the ACP session and records
+       its trajectory. Use Chat Completions through this endpoint so Reef attributes calls to the candidate.
+
+       A package can include a root ``compose.yaml``. With Compose, the profile above can replace the
+       ACP project. Declare only ``services``, with 1 to 8 services. Each takes an image pinned by digest,
+       an optional literal command array and an optional map of literal environment strings. Reserve
+       ``main`` for Harbor. Services run read-only as UID 65534 on the trial's internal Docker network.
+       Agents should wait for their dependencies to become ready. Use a single-container task without
+       Compose and set ``[verifier].environment_mode = "separate"``. Preinstall Python 3.12 for ACP
+       or tmux and asciinema for Terminus in the task image. Packages cannot initialize runtimes.
+
+       Operators enable this path by mounting a read-only ``REEF_HARBOR_RELEASES`` directory on control
+       and workers. Each approved release is a reviewed directory at
+       ``<mount>/<sha256(owner)>/<directory_checksum without sha256:>``. Use the UTF-8 workspace owner
+       and ``reef.artifact.files.directory_checksum`` of the package root. Never auto-promote uploads.
+       Both sides verify the grant and contents. Remove a release to refuse new attempts. Workers also
+       need ``<mount>/runner/`` with Linux wheels for ``agent-client-protocol==0.12.1`` and its dependencies
+       matching the task architecture. The project's frozen sync runs offline, so vendor dependencies.
+       Reef supplies its checked uv archive. Unconfigured deployments and non-Docker sandboxes reject
+       packages. Existing profile and tree items need no release catalog.
 
        For a tree item, the adapter installs with npm, uv or git and fits the runtime's dialect. Optional
        ``env`` holds shell variables without ``${`` (``REEF_CONTEXT_WINDOW``,

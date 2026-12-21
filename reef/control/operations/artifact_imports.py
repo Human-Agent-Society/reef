@@ -134,7 +134,7 @@ def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> Stored
 def source_uri_of(item: StoredItem) -> str:
     """The import URI of the artifact item. Refuse a storage-only package or a missing URI."""
     if "harbor_package" in item.metadata:
-        raise ValueError("a Harbor source package is for storage only and cannot initialize a runtime")
+        raise ValueError("a Harbor evaluation package cannot initialize a runtime")
     uri = (item.content or {}).get("source_uri")
     if uri is None:
         raise ValueError(
