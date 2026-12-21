@@ -96,9 +96,10 @@ def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mappi
 class SQLDataStore(DataStore, SQLDataDatabase):
     """A data store in the tables of ``data_tables``, whose operations are objects that share its database.
 
-    Values: the store is its own database (``SQLDataDatabase``): a subclass gives the tables, ``transaction`` (one
-    database transaction on one connection), ``write_new_items`` (an insert that leaves an existing ID alone) and,
-    where transactions run at once, ``lock_scenarios``. Each operation of ``DataStore`` is a method of one object of
+    Values: the store is its own database (``SQLDataDatabase``): a subclass sets ``sqlite`` (``True`` for SQLite,
+    ``False`` for PostgreSQL) and gives the tables, ``transaction`` (one database transaction on one connection),
+    ``metadata_string`` and, where transactions run at once, ``lock_scenarios``. The store builds the dialect's
+    insert of new items (``write_new_items``) and its JSON expressions from ``sqlite``. Each operation of ``DataStore`` is a method of one object of
     the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``item_deletes``,
     ``item_uses``, ``item_sets``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
     ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
@@ -115,6 +116,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
 
     Purpose: the deployment's data store, in SQLite (``SQLiteDataStore``) or PostgreSQL (``PostgresDataStore``).
     """
+
+    #: Whether the database is SQLite; else it is PostgreSQL. Each subclass sets it.
+    sqlite: bool
 
     def __init__(
         self,
@@ -271,12 +275,41 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def record_links(self, owner: str, item_ids: Sequence[str]) -> dict[str, RecordLink]:
         return self.item_reads.record_links(owner, item_ids)
 
+    def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+        written: dict[str, int] = {}
+        # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
+        insert = sqlite_insert if self.sqlite else postgresql_insert
+        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
+        for rows in item_row_batches(values):
+            statement = (
+                insert(self.items_table)
+                .values(rows)
+                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+            )
+            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
+        return written
+
+    def is_inference(self) -> ColumnElement[bool]:
+        return item_is_inference(self.items_table, sqlite=self.sqlite)
+
+    def evaluation_id(self) -> ColumnElement[Any]:
+        return item_evaluation_id(self.items_table, sqlite=self.sqlite)
+
+    def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
+        return item_id_prefix(self.items_table, prefix, sqlite=self.sqlite)
+
+    def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
+        return use_id_prefix(self.uses_table, prefix, sqlite=self.sqlite)
+
 
 class SQLiteDataStore(SQLDataStore):
     """The data store in a SQLite file, ``<directory>/data-store.sqlite3``, or in memory without a directory.
 
     It holds one connection for its lifetime and serializes its use with a lock, as the SQLite record store does.
     """
+
+    sqlite = True
 
     def __init__(
         self,
@@ -288,7 +321,7 @@ class SQLiteDataStore(SQLDataStore):
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
         metadata = MetaData()
-        tables = data_tables(metadata, sqlite=True)
+        tables = data_tables(metadata, sqlite=self.sqlite)
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalDirectoryStore(directory / "job-directories" / "directories")
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
@@ -334,35 +367,10 @@ class SQLiteDataStore(SQLDataStore):
                 self.connection.exec_driver_sql(begin)
                 yield self.connection
 
-    def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        written: dict[str, int] = {}
-        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
-        for rows in item_row_batches(values):
-            statement = (
-                sqlite_insert(self.items_table)
-                .values(rows)
-                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-            )
-            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
-        return written
-
     def metadata_string(self, key: str) -> ColumnElement[str]:
         path = f"$.{key}"
         metadata = self.items_table.c.metadata_json
         return case((func.json_type(metadata, path) == "text", func.json_extract(metadata, path)))
-
-    def is_inference(self) -> ColumnElement[bool]:
-        return item_is_inference(self.items_table, sqlite=True)
-
-    def evaluation_id(self) -> ColumnElement[Any]:
-        return item_evaluation_id(self.items_table, sqlite=True)
-
-    def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return item_id_prefix(self.items_table, prefix, sqlite=True)
-
-    def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return use_id_prefix(self.uses_table, prefix, sqlite=True)
 
     def close(self) -> None:
         with self.lock:
@@ -379,6 +387,8 @@ class SQLiteDataStore(SQLDataStore):
 class PostgresDataStore(SQLDataStore):
     """The data store in a PostgreSQL schema. Deployments that name one database and schema share their items."""
 
+    sqlite = False
+
     def __init__(
         self,
         database_url: str,
@@ -392,7 +402,7 @@ class PostgresDataStore(SQLDataStore):
     ) -> None:
         validate_postgres_schema(schema)
         metadata = MetaData(schema=schema)
-        tables = data_tables(metadata, sqlite=False)
+        tables = data_tables(metadata, sqlite=self.sqlite)
         super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
         try:
             self.engine: Engine | None = create_engine(
@@ -438,34 +448,9 @@ class PostgresDataStore(SQLDataStore):
                 connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
             yield connection
 
-    def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        written: dict[str, int] = {}
-        # One statement holds one variable for each column of each row, so the rows go in bounded lists.
-        for rows in item_row_batches(values):
-            statement = (
-                postgresql_insert(self.items_table)
-                .values(rows)
-                .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-                .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-            )
-            written.update((item_id, int(sequence)) for item_id, sequence in connection.execute(statement))
-        return written
-
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)
         return case((func.jsonb_typeof(metadata[key]) == "string", metadata[key].astext))
-
-    def is_inference(self) -> ColumnElement[bool]:
-        return item_is_inference(self.items_table, sqlite=False)
-
-    def evaluation_id(self) -> ColumnElement[Any]:
-        return item_evaluation_id(self.items_table, sqlite=False)
-
-    def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return item_id_prefix(self.items_table, prefix, sqlite=False)
-
-    def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return use_id_prefix(self.uses_table, prefix, sqlite=False)
 
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:
