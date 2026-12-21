@@ -9,6 +9,7 @@ the file helpers of the work tree.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import shutil
@@ -189,6 +190,13 @@ HUB_REFS = RefLayout("refs/heads/reef/", "refs/tags/reef/")
 REF_LAYOUTS = {"reef": REEF_REFS, "branches-and-tags": HUB_REFS}
 
 
+def encoded_scenario(scenario: str) -> str:
+    """The nonempty, unpadded base64url name used for a scenario's Git refs and clone directory."""
+    if not scenario:
+        raise ValueError("scenario must be non-empty")
+    return base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+
+
 def initialize_local_repository(repository: Path, git: GitClient) -> None:
     repository.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
@@ -210,6 +218,8 @@ class GitWorkspace:
     repository. ``refs`` gives its ref layout. For a local directory or file URL, ``local_repository``
     names that directory and ``local_objects`` its lfs/objects directory. Otherwise both are None.
 
+    ``encoded_scenario`` is the unpadded base64url encoding of the nonempty scenario name.
+    ``cache_dir`` holds checkouts by commit for both snapshots and content.
     The resolved ``work_dir`` determines the process lock and the clone path ``clone_dir`` below it.
     The client uses the supplied Git configuration. Initialization and cloning use explicit paths.
     After ``open_repository``, the client's Git commands use the configured clone by default.
@@ -219,15 +229,21 @@ class GitWorkspace:
     def __init__(
         self,
         *,
+        scenario: str,
         repository: str | Path,
         work_dir: Path,
+        cache_dir: Path,
         git_config: Mapping[str, str] | None,
         refs: RefLayout,
     ) -> None:
+        self.encoded_scenario = encoded_scenario(scenario)
+        self.cache_dir = Path(cache_dir)
         self.repository = str(repository)
         self.refs = refs
         # Git resolves GIT_INDEX_FILE against the subprocess's working directory.
         self.work_dir = Path(work_dir).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.clone_dir = self.work_dir / "repository"
         self.client = GitClient(self.clone_dir, git_config)
         if isinstance(repository, Path) and not repository.exists():
@@ -261,12 +277,14 @@ class GitWorkspace:
         self.client.run(("git", "lfs", "install", "--local", "--skip-smudge"), cwd=repository)
 
     def checkout(self, version: str) -> None:
+        """Fetch the remote revision or ref ``version`` and leave a clean, detached work tree at that commit."""
         self.fetch_version(version)
         self.client.git("checkout", "--detach", "FETCH_HEAD")
         self.client.git("reset", "--hard", "FETCH_HEAD")
         self.client.git("clean", "-fdx")
 
     def orphan_checkout(self) -> None:
+        """Start an empty work tree on a new branch whose first commit has no parent."""
         self.client.git("checkout", "--orphan", f"reef-initial-{uuid.uuid4().hex}")
         self.client.git("rm", "-rf", "--ignore-unmatch", ".")
         self.client.git("clean", "-fdx")
@@ -316,6 +334,7 @@ class GitWorkspace:
                     raise ArtifactSourceError(f"artifact contains a broken symlink: {child}") from exc
 
     def write_lfs_attributes(self) -> None:
+        """Write the backend's LFS patterns to the root of the current work tree."""
         write_fresh(self.clone_dir / ".gitattributes", LFS_ATTRIBUTES)
 
     def source_files(self, source: Path) -> tuple[str, ...]:
@@ -529,6 +548,7 @@ class GitWorkspace:
         return "".join(entries)
 
     def commit(self, message: str) -> str:
+        """Stage all changes, commit them with ``message``, and return the new commit ID."""
         self.client.git("add", "-A")
         self.client.git("commit", "-m", message)
         return self.client.git("rev-parse", "HEAD")
@@ -560,11 +580,13 @@ class GitWorkspace:
             return self.client.git("rev-parse", "FETCH_HEAD")
 
     def show_file(self, version: str, path: str) -> str:
+        """Return the text of ``path`` at the remote revision ``version`` without changing the work tree."""
         with self.lock:
             self.fetch_version(version)
             return self.client.git("show", f"FETCH_HEAD:{path}")
 
     def ls_remote(self, ref_name: str) -> str | None:
+        """Return the object ID of the remote ref ``ref_name``, or None when the ref does not exist."""
         output = self.client.git("ls-remote", "origin", ref_name)
         if not output:
             return None

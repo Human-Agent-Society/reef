@@ -872,8 +872,7 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
 
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
-            stored = self.contents
-            self.contents = DeletedWhileStoringContents(self, stored.workspace, stored.ref_prefix, stored.cache_dir)
+            self.contents = DeletedWhileStoringContents(self.contents.workspace)
 
     class DeletedWhileStoringContents(GitLFSContents):
         def store(self, name: str, directory: Path) -> None:

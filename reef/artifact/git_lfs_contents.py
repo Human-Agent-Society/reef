@@ -14,7 +14,6 @@ from reef.artifact.artifact import (
     ArtifactPublicationError,
     ArtifactSourceError,
 )
-from reef.artifact.backend import RepositoryBackend
 from reef.artifact.contents import StoredContents
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_workspace import (
@@ -146,26 +145,16 @@ class ArtifactManifest:
 class GitLFSContents(StoredContents):
     """The stored content of one ``GitLFSRepositoryBackend`` (its ``contents``).
 
-    Values: ``backend`` materializes commits from the repository of ``workspace``. The backend supplies its
-    snapshot cache directory ``cache_dir`` and its scenario's moving content ref prefix ``ref_prefix``
-    from the workspace's ref layout. All content writes share the workspace lock with snapshot writes.
-
-    Each nonempty content name maps to the prefix followed by the SHA-256 of its UTF-8 bytes.
-    The ref points to a parentless commit with the files under ``CONTENT_DIRECTORY``. Discard removes
-    the ref and marks any cached commit for a later sweep.
+    Values: ``workspace`` supplies the clone, lock and cache shared with snapshot operations.
+    Its ref layout and scenario determine ``ref_prefix``. Each nonempty content name maps to
+    this prefix followed by the SHA-256 of its UTF-8 bytes. The ref points to a parentless
+    commit with the files under ``CONTENT_DIRECTORY``. Discard removes the ref and marks
+    any cached commit for a later sweep.
     """
 
-    def __init__(
-        self,
-        backend: RepositoryBackend,
-        workspace: GitWorkspace,
-        ref_prefix: str,
-        cache_dir: Path,
-    ) -> None:
-        self.backend = backend
+    def __init__(self, workspace: GitWorkspace) -> None:
         self.workspace = workspace
-        self.ref_prefix = ref_prefix
-        self.cache_dir = cache_dir
+        self.ref_prefix = workspace.refs.contents(workspace.encoded_scenario)
 
     def ref(self, name: str) -> str:
         """The Git ref of the stored content ``name`` of this scenario."""
@@ -215,11 +204,11 @@ class GitLFSContents(StoredContents):
         return commit
 
     def materialize(self, name: str) -> Path:
+        """Check out the commit of ``name`` and return its content directory, even when empty."""
         with self.workspace.lock:
             commit = self.commit(name)
-        path = self.backend.materialize(SnapshotRef(commit, None)).local_path
-        if path is None:
-            raise ArtifactMaterializationError(f"content {name!r} was not made local")
+        path = self.workspace.cache_dir / commit
+        self.workspace.cache_checkout(path, commit)
         # Git keeps no directory for content with no file.
         (path / CONTENT_DIRECTORY).mkdir(exist_ok=True)
         return path / CONTENT_DIRECTORY
@@ -261,5 +250,5 @@ class GitLFSContents(StoredContents):
         Another process that shares the cache directory can still read the entry, so the discard does not remove
         it: a later sweep does (``GitLFSArtifactBackend.reclaim_discarded``)."""
         for commit in commits:
-            if (self.cache_dir / commit).is_dir():
-                (self.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
+            if (self.workspace.cache_dir / commit).is_dir():
+                (self.workspace.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
