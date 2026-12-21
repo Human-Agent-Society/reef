@@ -29,11 +29,13 @@ from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
     DISCARDED_SUFFIX,
-    ArtifactManifest,
     GitLFSContents,
     check_tools,
     manifest_metadata,
+    manifest_snapshot,
+    manifest_text,
     materialized_metadata,
+    read_manifest,
     token_config,
 )
 from reef.artifact.git_lfs_workspace import (
@@ -59,8 +61,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
     The ref layout ``refs`` maps the nonempty scenario name, encoded as unpadded URL-safe base64,
     to its head ``ref_name`` and separate artifact and content refs. ``repository`` names the local
     or remote Git repository. The Git client uses the checkout under ``work_dir``. Construction
-    opens ``_workspace`` for that repository and binds the manifest reader ``_manifest`` and content
-    store ``contents`` to that same workspace before publication.
+    opens ``_workspace`` for that repository and binds the content store ``contents`` to it.
 
     ``cache_dir`` is the writable local directory for materialized snapshots. A temporary cache
     failure after a push leaves the published snapshot available for a later checkout.
@@ -92,7 +93,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         encoded = self._workspace.encoded_scenario
         self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
         self.ref_name = refs.scenario(encoded)
-        self._manifest = ArtifactManifest(self._workspace)
         self.contents = GitLFSContents(self._workspace)
         with self._workspace.lock:
             self._workspace.open_repository()
@@ -132,7 +132,13 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 resolved_snapshot = self._workspace.fetch_version(selector)
             except ArtifactPublicationError as exc:
                 raise ArtifactNotFoundError(f"snapshot does not exist: {revision}") from exc
-        return self._manifest.snapshot(resolved_snapshot)
+        else:
+            resolved_snapshot = self._workspace.fetch_version(resolved_snapshot)
+        return self.local_snapshot(resolved_snapshot)
+
+    def local_snapshot(self, commit: str) -> SnapshotRef:
+        """Read the parent of a full commit ID already fetched into this workspace."""
+        return manifest_snapshot(commit, read_manifest(self._workspace, commit))
 
     def artifact_ref_name(self, artifact_id: str) -> str:
         """The Git ref that binds ``artifact_id`` to its snapshot commit in this scenario."""
@@ -140,12 +146,12 @@ class GitLFSRepositoryBackend(RepositoryBackend):
 
     def stored_snapshot(self, commit: str) -> Artifact:
         """The snapshot ``commit``, fetched already, with its metadata and without its files."""
-        manifest = self._manifest.read(commit, local=True)
+        manifest = read_manifest(self._workspace, commit)
         try:
             metadata = manifest_metadata(manifest)
         except ValueError as exc:
             raise ArtifactSourceError(f"invalid artifact metadata at {commit}") from exc
-        return Artifact(self._manifest.snapshot(commit, local=True), None, metadata=metadata)
+        return Artifact(manifest_snapshot(commit, manifest), None, metadata=metadata)
 
     def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[dict[str, str], dict[str, object]]:
         """The Git file objects and the metadata (``content_metadata``) of the artifact ``artifact_id`` in ``ref``,
@@ -186,10 +192,10 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     existing = self._workspace.ls_remote(ref_name)
                     if existing is None:
                         raise
-            if existing != ref.revision:
-                self._workspace.fetch_version(existing)
-            bound = self._manifest.snapshot(existing, local=True)
-            if bound != ref and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
+            if existing == ref.revision:
+                continue
+            bound = self.local_snapshot(self._workspace.fetch_version(existing))
+            if self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
                 raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
 
     def artifact_snapshot(self, artifact_id: str) -> SnapshotRef:
@@ -198,7 +204,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
             if commit is None:
                 raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
             self._workspace.fetch_version(commit)
-            return self._manifest.snapshot(commit, local=True)
+            return self.local_snapshot(commit)
 
     def artifact_snapshots(self, artifact_ids: Collection[str]) -> dict[str, SnapshotRef]:
         """Read every binding of this scenario with one ``ls-remote``, and fetch their commits with one ``fetch``."""
@@ -210,7 +216,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 if self.artifact_ref_name(artifact_id) in bound
             }
             self._workspace.fetch_commits(set(commits.values()))
-            snapshots = {commit: self._manifest.snapshot(commit, local=True) for commit in set(commits.values())}
+            snapshots = {commit: self.local_snapshot(commit) for commit in set(commits.values())}
             return {artifact_id: snapshots[commit] for artifact_id, commit in commits.items()}
 
     def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
@@ -225,28 +231,32 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         with self._workspace.lock:
             existing = self._workspace.ls_remote(self.ref_name)
             if existing is not None:
-                self._workspace.fetch_version(existing)
-                self.bind_artifact_ids(self.stored_snapshot(existing))
-                return self._manifest.snapshot(existing)
+                snapshot = self.stored_snapshot(self._workspace.fetch_version(existing))
+                self.bind_artifact_ids(snapshot)
+                return snapshot.ref
             self._workspace.orphan_checkout()
             self._workspace.replace_tree(root.local_path)
             self._workspace.write_lfs_attributes()
-            self._manifest.write(
-                parent_revision=None,
-                source={"kind": "root"},
-                metadata={**root.storage_metadata, **dict(metadata)},
+            write_fresh(
+                self._workspace.clone_dir / MANIFEST_FILE,
+                manifest_text(
+                    parent_revision=None,
+                    source={"kind": "root"},
+                    metadata={**root.storage_metadata, **dict(metadata)},
+                ),
             )
             # Identical roots registered in the same second still need distinct snapshot revisions.
             commit = self._workspace.commit(f"register scenario {uuid.uuid4().hex}")
             with self._workspace.writing_objects():
-                self.bind_artifact_ids(self.stored_snapshot(commit))
+                snapshot = self.stored_snapshot(commit)
+                self.bind_artifact_ids(snapshot)
                 try:
                     self._workspace.push(f"{commit}:{self.ref_name}")
                 except ArtifactPublicationError:
                     existing = self._workspace.ls_remote(self.ref_name)
                     if existing is None:
                         raise
-                    return self._manifest.snapshot(existing)
+                    return self.local_snapshot(self._workspace.fetch_version(existing))
             paths = tuple(
                 path
                 for path in self._workspace.client.git("ls-files", "-z").split("\0")
@@ -261,13 +271,15 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     MANIFEST_FILE: (self._workspace.clone_dir / MANIFEST_FILE).read_text(),
                 },
             )
-            return self._manifest.snapshot(commit)
+            self._workspace.fetch_version(commit)
+            return snapshot.ref
 
     def metadata(self) -> Mapping[str, object] | None:
         version = self._workspace.ls_remote(self.ref_name)
         if version is None:
             return None
-        manifest = self._manifest.read(version)
+        with self._workspace.lock:
+            manifest = read_manifest(self._workspace, self._workspace.fetch_version(version))
         try:
             metadata = manifest_metadata(manifest)
         except ValueError as exc:
@@ -278,13 +290,12 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         version = self._workspace.ls_remote(self.ref_name)
         if version is None:
             raise ArtifactNotFoundError("repository has no current artifact")
-        return self._manifest.snapshot(version)
+        return self.local_snapshot(self._workspace.fetch_version(version))
 
     def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
         """The metadata in the snapshot's manifest, read from its commit without its LFS objects."""
         with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            return self.stored_snapshot(ref.revision).storage_metadata
+            return self.stored_snapshot(self._workspace.fetch_version(ref.revision)).storage_metadata
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         destination = self._workspace.cache_dir / ref.revision
@@ -296,8 +307,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         of the other components are not fetched. A snapshot that is local as a whole, or that holds one component,
         answers from its whole checkout."""
         with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            snapshot = self.stored_snapshot(ref.revision)
+            snapshot = self.stored_snapshot(self._workspace.fetch_version(ref.revision))
         manifest = snapshot.components
         if (self._workspace.cache_dir / ref.revision).is_dir() or manifest is None or manifest.single:
             return self.materialize(ref).component(name)
@@ -322,8 +332,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if paths is None:
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            snapshot = self.stored_snapshot(ref.revision)
+            snapshot = self.stored_snapshot(self._workspace.fetch_version(ref.revision))
         if (self._workspace.cache_dir / ref.revision).is_dir():
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         manifest = snapshot.components
@@ -363,7 +372,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 )
             files = {
                 ".gitattributes": LFS_ATTRIBUTES,
-                MANIFEST_FILE: ArtifactManifest.text(
+                MANIFEST_FILE: manifest_text(
                     parent_revision=expected_parent.revision,
                     source={"kind": "training"},
                     metadata=artifact.storage_metadata,
@@ -388,33 +397,36 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                     message="publish artifact",
                 )
             with self._workspace.writing_objects():
-                self.push_snapshot(commit, expected_parent, advance_head)
+                published = self.push_snapshot(commit, expected_parent, advance_head)
             if not linked:
                 self.cache_snapshot(commit, artifact.local_path, paths, files)
-            return self._manifest.snapshot(commit)
+            return published
 
     def push_snapshot(
         self, commit: str, expected_parent: SnapshotRef, advance_head: bool, *, uploads_lfs: bool = True
-    ) -> None:
+    ) -> SnapshotRef:
         """Bind the artifact IDs of the local snapshot ``commit`` and push it: to the scenario's ref when
         ``advance_head``, else under the snapshots namespace. The caller holds the workspace lock, and
-        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
-        self.bind_artifact_ids(self.stored_snapshot(commit), uploads_lfs=uploads_lfs)
+        ``uploads_lfs`` is as for ``GitWorkspace.push``. Return the published snapshot reference."""
+        snapshot = self.stored_snapshot(commit)
+        self.bind_artifact_ids(snapshot, uploads_lfs=uploads_lfs)
         if not advance_head:
             # A pending snapshot lives under the snapshots namespace; the scenario's ref and the head stay put.
             self._workspace.push(f"+{commit}:{self._workspace.refs.snapshot(commit)}", uploads_lfs=uploads_lfs)
-            return
-        try:
-            self._workspace.force_push_with_lease(
-                f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
-                f"{commit}:{self.ref_name}",
-                uploads_lfs=uploads_lfs,
-            )
-        except ArtifactPublicationError as exc:
-            current = self._workspace.ls_remote(self.ref_name)
-            if current != expected_parent.revision:
-                raise ArtifactConflictError(f"repository advanced from {expected_parent.revision}") from exc
-            raise
+        else:
+            try:
+                self._workspace.force_push_with_lease(
+                    f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
+                    f"{commit}:{self.ref_name}",
+                    uploads_lfs=uploads_lfs,
+                )
+            except ArtifactPublicationError as exc:
+                current = self._workspace.ls_remote(self.ref_name)
+                if current != expected_parent.revision:
+                    raise ArtifactConflictError(f"repository advanced from {expected_parent.revision}") from exc
+                raise
+        self._workspace.fetch_version(commit)
+        return snapshot.ref
 
     def publish_parts(
         self,
@@ -446,7 +458,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 parent=expected_parent.revision,
                 files={
                     ".gitattributes": LFS_ATTRIBUTES,
-                    MANIFEST_FILE: ArtifactManifest.text(
+                    MANIFEST_FILE: manifest_text(
                         parent_revision=expected_parent.revision,
                         source={"kind": "training"},
                         metadata=metadata,
@@ -455,8 +467,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                 removed=removed,
                 message="publish artifact",
             )
-            self.push_snapshot(commit, expected_parent, advance_head, uploads_lfs=False)
-            return self._manifest.snapshot(commit)
+            return self.push_snapshot(commit, expected_parent, advance_head, uploads_lfs=False)
 
     def stored_tree(self, files: StoredFiles) -> tuple[str | None, bool]:
         """The fetched Git tree of ``files``, or None for no file, and whether it is the root of a flat snapshot,

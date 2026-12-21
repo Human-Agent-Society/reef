@@ -580,12 +580,6 @@ class GitWorkspace:
             self.client.git("update-ref", FETCHED_SNAPSHOT_REF, "FETCH_HEAD")
             return self.client.git("rev-parse", "FETCH_HEAD")
 
-    def show_file(self, version: str, path: str) -> str:
-        """Return the text of ``path`` at the remote revision ``version`` without changing the work tree."""
-        with self.lock:
-            self.fetch_version(version)
-            return self.client.git("show", f"FETCH_HEAD:{path}")
-
     def ls_remote(self, ref_name: str) -> str | None:
         """Return the object ID of the remote ref ``ref_name``, or None when the ref does not exist."""
         output = self.client.git("ls-remote", "origin", ref_name)
