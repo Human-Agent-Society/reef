@@ -994,6 +994,8 @@ def test_journal_write_failures_never_reopen(
         assert "control:activate" not in case.actions
     else:
         assert state["pending"]["phase"] == "publishing" and "control:activate" in case.actions
+        case.controller.drain(recovery=False)
+        assert case.controller.snapshot_version == case.control.snapshot_version != case.startup_version
 
 
 def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) -> None:

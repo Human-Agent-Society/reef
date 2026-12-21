@@ -91,7 +91,10 @@ class RoutingDeploymentController(DeploymentPolicyHost):
 
     A new controller is not prepared: ``ownership``, ``control``, ``management``, ``event_stream`` and
     ``semantic_router_image`` are None, ``snapshot_version`` is empty and ``directory`` is a placeholder.
-    ``prepare`` fills all but ``event_stream`` for one new generation. ``semantic_router_image`` is the image
+    A stop during image resolution lets ``prepare`` return with those initial values. A preparation error can
+    leave a partial generation for shutdown. On success the controller owns the generation directory, its
+    control socket and both clients. ``snapshot_version`` names the rendered snapshot, then the last snapshot
+    the child confirmed active, even if the final journal write failed. ``semantic_router_image`` is the image
     the generation runs: the startup manifest's, or the one ``prepare`` resolved, under the registry lock and
     before any token or resource exists, when that manifest omits it. Every render of the generation uses it
     for a source that omits the image, so a policy update never resolves or builds one, and recovery reuses
@@ -111,8 +114,9 @@ class RoutingDeploymentController(DeploymentPolicyHost):
     intent that ``tick`` consumes.
 
     ``runtime`` operates on the containers owned by the deployment in ``registry``. The set
-    ``container_ids`` starts empty and tracks the observed containers. The private socket
-    directory exists from allocation until the owner releases it after child exit.
+    ``container_ids`` is empty or contains the string resource ID of the single router from the last
+    successful readiness inspection. Recovery clears it before restart. ``control_directory`` is None
+    until allocation, then the private socket directory until the owner releases it after child exit.
     ``start_pool`` and ``start_future`` track the initial start until joined, otherwise both
     are None. ``ready_deadline``, ``next_probe`` and ``next_inspect`` are monotonic times in
     seconds, initially zero. ``probe_failures`` counts consecutive failed readiness probes.

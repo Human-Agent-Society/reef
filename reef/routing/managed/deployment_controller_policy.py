@@ -277,8 +277,9 @@ class DeploymentPolicy:
                     },
                     policy_close_revision=policy_close_revision,
                 )
-                self._host.policy_store.write(PolicyState(activated))
+                # Shutdown must drain the active child even if clearing the pending journal entry fails.
                 self._host.snapshot_version = candidate.version
+                self._host.policy_store.write(PolicyState(activated))
                 # Opening checks each enabled target, so the committed catalog sets how long an open may take.
                 # A rollback keeps the committed policy, and with it this allowance.
                 control.open_timeout_seconds = self._host.open_timeout_seconds(candidate)
