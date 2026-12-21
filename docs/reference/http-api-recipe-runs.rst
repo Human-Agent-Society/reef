@@ -251,8 +251,9 @@ Register a trajectory set
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
-distinct record IDs of the scenario; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
+**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}, "jobs": {...}}``. ``records``
+lists 1 to 1000 distinct record IDs of the scenario; ``title`` is optional, and is the key without one. Only ``src``
+registers a set.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward.
@@ -264,13 +265,28 @@ trajectories that it references, in reference order, then the report. ``samples`
 
 - ``class``: one of ``reef.plugins.samples:ReportSamples``, ``SFTSamples``, ``DemonstrationSamples`` (SDFT: the
   teacher reads the report's demonstration), ``StudentSequenceSamples`` (on-policy distillation: the teacher reads the
-  student's own sequence) and ``ScoredRolloutSamples``, each as ``reef.plugins.samples:<Name>``.
+  student's own sequence), ``ScoredRolloutSamples`` and ``GridSamples`` (SDPO: the reports of one step's grid), each
+  as ``reef.plugins.samples:<Name>``.
 - ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
   ``{"max_teacher_tokens": 2048}``.
 - ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport``,
   ``ScoredRolloutReport`` or ``GridRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and
-  ``StudentSequenceSamples`` need ``TeacherContextReport`` or ``GridRolloutReport``: without it, the request returns
-  400.
+  ``StudentSequenceSamples`` need ``TeacherContextReport`` or ``GridRolloutReport``, and ``GridSamples`` needs
+  ``GridRolloutReport``: without it, the request returns 400.
+
+The class's grouping then decides which reports train, as for a recipe file. ``GridSamples`` groups the reports of
+one step: a step trains only when the request names a report at each place of its grid, its calls name one artifact,
+and the attempts at each question have one request. Another group, or an incomplete one, trains nothing. So a step
+fits in one request: at most 1000 reports.
+
+With ``jobs`` too, a built-in job data class makes one job's data of all the samples, as it makes it for a recipe
+file that names it in ``pipeline.jobs``, and the set holds the samples that it returns. ``jobs`` is ``{"class": ...,
+"config": {...}}``:
+
+- ``class``: ``reef.plugins.samples:SiblingDemonstrationJobData`` (SDPO: each attempt's teacher reads a correct
+  sibling's response, and the sample's weight says whether it trains). It needs ``GridSamples``.
+- ``config``: optional, the class's settings, as ``recipe.jobs`` of a recipe file sets them, such as
+  ``{"success_reward_threshold": 0.5}``.
 
 Control runs no other class. Each trajectory is in the scenario's train split, with its sample's group when it has
 one.
@@ -284,11 +300,13 @@ no trajectory:
   trajectory or none.
 - with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
   an OPD report whose ``teacher_context`` is not empty.
+- with ``samples``, a report whose group does not train, such as each report of a step whose calls name two
+  artifacts.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
 leaves no half-written set: the same request then finishes it, also when retention removed its records since. A
-record that is no report when ``samples`` is given, and a class or config that is not one of the above, return
-400.
+record that is no report when ``samples`` is given, ``jobs`` without the samples class that it needs, and a class or
+config that is not one of the above, return 400.
 
 Train
 -----

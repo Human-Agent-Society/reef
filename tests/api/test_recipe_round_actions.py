@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
+from reef.control.operations.recipe_actions import BUILT_IN_JOBS, BUILT_IN_REPORTS, BUILT_IN_SAMPLES
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe import Recipe
 from reef.control.recipe.round_store import fingerprint_of
@@ -274,8 +275,85 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
 
 @pytest.mark.unit
 def test_the_built_in_samples_classes_are_those_of_the_plugin_catalog() -> None:
-    for name, declared in {**BUILT_IN_SAMPLES, **BUILT_IN_REPORTS}.items():
+    jobs = {name: declared for name, (declared, _) in BUILT_IN_JOBS.items()}
+    for name, declared in {**BUILT_IN_SAMPLES, **BUILT_IN_REPORTS, **jobs}.items():
         assert name in samples_catalog.__all__ and vars(samples_catalog)[name] is declared
+
+
+@pytest.mark.integration
+def test_a_built_in_job_data_class_makes_one_job_of_the_samples_of_a_set(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.round_loop.stop()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            # Step 0, one question, two attempts of the version v1: the second is correct. Step 1: its two attempts
+            # are of two versions.
+            attempts = (("5", 0.0, 0, "v1"), ("4", 1.0, 0, "v1"), ("4", 1.0, 1, "v1"), ("4", 1.0, 1, "v2"))
+            for number, (answer, score, step, artifact_id) in enumerate(attempts):
+                reply = {"choices": [{"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}]}
+                messages = [{"role": "user", "content": "2+2?"}]
+                called = inference(f"i{number}", scenario="s", messages=messages, response=reply)
+                dispatcher.records.accept_record(replace(called, artifact_id=artifact_id))
+                metadata = {"step": step, "group": 0, "rollout": number % 2}
+                dispatcher.records.accept_record(
+                    report(f"r{number}", f"i{number}", scenario="s", score=score, metadata=metadata)
+                )
+            with dispatcher.registry.lock_for("s"):
+                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+            samples = {
+                "class": "reef.plugins.samples:GridSamples",
+                "config": {"groups_per_step": 1, "rollouts_per_group": 2},
+                "report": "reef.plugins.samples:GridRolloutReport",
+            }
+            jobs = {"class": "reef.plugins.samples:SiblingDemonstrationJobData", "config": {}}
+            body = {"key": "k", "records": ["r0", "r1"], "samples": samples, "jobs": jobs}
+            made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+            assert made.status == 200, await made.text()
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (2, [])
+            items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])
+            by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
+            # The failed attempt's teacher reads the correct sibling's answer, and trains; the correct one has no
+            # other correct sibling, so its teacher reads what the student read, with weight 0.
+            assert "4" in by_name["r0.0"]["teacher"]["messages"][-1]["content"]
+            assert by_name["r0.0"]["teacher"]["messages"][-1]["content"] != "2+2?"
+            assert by_name["r1.0"]["teacher"]["messages"][-1]["content"] == "2+2?"
+            weights = {name: metadata["training"]["distill_sample_weight"] for name, metadata in by_name.items()}
+            assert weights == {"r0.0": 1.0, "r1.0": 0.0}
+
+            # A step of two versions never trains, as the samples stage discards it; nor does an incomplete step.
+            for key, records in (("k-mixed", ["r2", "r3"]), ("k-incomplete", ["r0"])):
+                body = {"key": key, "records": records, "samples": samples, "jobs": jobs}
+                made = await client.post(f"{ROUND}/sets", headers=src, json=body)
+                assert made.status == 200, await made.text()
+                result = await made.json()
+                assert (result["trajectory_count"], result["skipped"]) == (0, records)
+
+            # A job data class goes with the samples class that it needs.
+            for refused in (
+                {"key": "k2", "records": ["r0"], "jobs": jobs},
+                {
+                    "key": "k2",
+                    "records": ["r0"],
+                    "samples": {
+                        "class": "reef.plugins.samples:DemonstrationSamples",
+                        "report": "reef.plugins.samples:TeacherContextReport",
+                    },
+                    "jobs": jobs,
+                },
+                {"key": "k2", "records": ["r0"], "samples": samples, "jobs": {"class": "reef.plugins.samples:Jobs"}},
+            ):
+                answer = await client.post(f"{ROUND}/sets", headers=src, json=refused)
+                assert answer.status == 400, await answer.text()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
 
 
 @pytest.mark.integration
@@ -473,7 +551,8 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
             # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["r0", "r1", "gone"]})
             assert made.status == 200, await made.text()
-            assert ((result := await made.json())["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
             samples = {
                 "class": "reef.plugins.samples:DemonstrationSamples",
                 "report": "reef.plugins.samples:TeacherContextReport",
@@ -481,7 +560,8 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
             body = {"key": "k2", "records": ["r0", "r1", "gone"], "samples": samples}
             made = await client.post(f"{ROUND}/sets", headers=src, json=body)
             assert made.status == 200, await made.text()
-            assert ((result := await made.json())["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
+            result = await made.json()
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["r1", "gone"])
 
     try:
         asyncio.run(run())
