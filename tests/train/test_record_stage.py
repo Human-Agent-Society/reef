@@ -1065,8 +1065,9 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     assert reads, "a changed sample is read again"
     assert processor.job_data.directory != written, "and its rows give another directory"
 
-    # A refresh can still see both requests before the commit reaches the queue.
-    processor.acknowledge(changed.data_id)
+    # A refresh may omit a reserved request before acknowledgement, then return a stale list.
+    processor.queue_requests([])
+    assert request.id in processor.acknowledge(changed.data_id)
     processor.queue_requests([request, other])
     assert not processor.holds_job_data(None)
 

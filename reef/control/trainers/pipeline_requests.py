@@ -31,7 +31,11 @@ class PipelineRequests:
         self.consumed: set[str] = set()
 
     def refresh(self, requests: Iterable[TrainingRequest], failures: Mapping[str, str] | None = None) -> bool:
-        """Replace the queue from storage and return whether it contains a new request."""
+        """Replace the queue from storage's requests, each ID once, oldest first.
+
+        Omit consumed IDs. Keep selections and failures only for remaining IDs, with supplied
+        failures taking precedence. Return whether any remaining ID was absent from the previous queue.
+        """
         queued = {request.id: request for request in requests if request.id not in self.consumed}
         added = bool(queued.keys() - self.queued.keys())
         self.queued = queued
@@ -50,7 +54,11 @@ class PipelineRequests:
             self.failures[request_id] = error
 
     def consume(self, request_id: str) -> None:
-        """Take a queued request out of the pipeline; ``refresh`` no longer holds it."""
+        """Suppress a discarded or acknowledged ID until release, even if it already left the queue.
+
+        A refresh can omit a reserved request before the trainer acknowledges it. Remove any
+        remaining queue entry, selection and failure. Consuming the same ID again has no effect.
+        """
         self.queued.pop(request_id, None)
         self.selected.pop(request_id, None)
         self.failures.pop(request_id, None)
