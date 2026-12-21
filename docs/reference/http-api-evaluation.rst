@@ -45,7 +45,9 @@ Starts an evaluation.
        model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
        Alternatively, mark a Harbor item with ``metadata.harbor_package`` (an object). Submit the same
        ``{"harness":{"item":"..."}}`` request. The source is a directory or one ZIP with an optional
-       enclosing folder. Include a Harbor v1 ``harbor-agent.json`` with a python-uv project, Python 3.12,
+       enclosing folder. Use a standard ZIP up to 64 MiB with at most 2000 entries including directories,
+       at most 1000 files and at most 100 MiB of file data. Include a Harbor v1 ``harbor-agent.json``
+       with a python-uv project, Python 3.12,
        ``pyproject.toml`` and ``uv.lock``. The ACP application receives ``OPENAI_MODEL``,
        ``OPENAI_BASE_URL`` and a placeholder ``OPENAI_API_KEY``. Harbor runs the ACP session and records
        its trajectory. Use Chat Completions through this endpoint so Reef attributes calls to the candidate.

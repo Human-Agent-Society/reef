@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import struct
 import zipfile
 import zlib
 from pathlib import Path
@@ -40,6 +41,34 @@ def catalog() -> Path:
     return path
 
 
+def check_zip_directory(data: bytes) -> None:
+    """Bound the allocation in ZipFile, which reads every record even if the declared count is smaller.
+
+    A package fits in a single standard ZIP. Allow 1000 files and up to 2000 total entries.
+    Each central directory header has 46 fixed bytes and three variable length fields.
+    """
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if end < 0 or end + 22 > len(data):
+        raise ValueError("invalid Harbor ZIP central directory")
+    disk, start_disk, on_disk, count, size, offset, comment = struct.unpack_from("<4H2IH", data, end + 4)
+    if (
+        disk
+        or start_disk
+        or on_disk != count
+        or count > 2000
+        or offset + size != end
+        or end + 22 + comment != len(data)
+        or (end >= 20 and data[end - 20 : end - 16] == b"PK\x06\x07")
+    ):
+        raise ValueError("invalid or oversized Harbor ZIP central directory")
+    for _ in range(count):
+        if offset + 46 > end or not data.startswith(b"PK\x01\x02", offset):
+            raise ValueError("invalid Harbor ZIP central directory entry")
+        offset += 46 + sum(struct.unpack_from("<3H", data, offset + 28))
+    if offset != end:
+        raise ValueError("inconsistent Harbor ZIP central directory count")
+
+
 def package_digest(files: ArtifactFiles) -> str:
     """Return the same directory checksum for a directory and its ZIP, without extracting user files."""
     paths = files.paths()
@@ -50,6 +79,7 @@ def package_digest(files: ArtifactFiles) -> str:
     data = files.read_bytes(paths[0])
     if len(data) > 64 * 1024 * 1024:
         raise ValueError("a Harbor ZIP exceeds 64 MiB")
+    check_zip_directory(data)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = [entry for entry in archive.infolist() if not entry.is_dir()]

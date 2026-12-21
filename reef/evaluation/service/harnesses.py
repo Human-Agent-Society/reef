@@ -51,8 +51,12 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
     """
     if harness is None:
         raise ValueError("a model artifact's evaluation needs a harness")
-    if harness.get("name") == PACKAGE or harness.get("import_path") == RELEASE_AGENT:
-        raise ValueError("a Harbor release requires a harness item")
+    # Harbor also accepts a class path as the agent name. Only the worker may bind a release.
+    for selector in (harness.get("name"), harness.get("import_path")):
+        if selector in (PACKAGE, RELEASE_AGENT):
+            raise ValueError("a Harbor release requires a harness item")
+        if isinstance(selector, str) and ("{" in selector or "}" in selector):
+            raise ValueError("a Harbor agent selector must be a literal")
     if dict(harness) == {"name": DEFAULT_AGENT["name"]}:
         return DEFAULT_AGENT
     return harness

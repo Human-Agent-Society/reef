@@ -68,6 +68,37 @@ def test_recheck_the_grant_before_every_attempt(tmp_path: Path, monkeypatch: pyt
 
 
 def test_inline_config_cannot_select_the_internal_release_agent() -> None:
-    for config in ({"name": PACKAGE}, {"import_path": RELEASE_AGENT}):
+    for config in (
+        {"name": PACKAGE},
+        {"import_path": RELEASE_AGENT},
+        {"name": RELEASE_AGENT},
+        {"name": "other", "import_path": RELEASE_AGENT},
+        {"name": RELEASE_AGENT, "kwargs": {"scope": "other"}},
+    ):
         with pytest.raises(ValueError, match="requires a harness item"):
             harbor_agent(config)
+
+
+def test_model_binding_cannot_change_the_agent_selector() -> None:
+    with pytest.raises(ValueError, match="literal"):
+        harbor_agent({"name": "{model}"})
+
+
+def test_zip_counts_directories_before_allocating_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "upload.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for number in range(2000):
+            archive.writestr(f"d{number}/", b"")
+        archive.writestr("agent.json", "{}")
+
+    def unexpected_open(*args: object, **kwargs: object) -> None:
+        pytest.fail("over-limit archive reached ZipFile")
+
+    monkeypatch.setattr(zipfile, "ZipFile", unexpected_open)
+    with pytest.raises(ValueError, match="central directory"):
+        package_digest(DirectoryFiles(tmp_path))
+    data = bytearray(path.read_bytes())
+    data[-14:-10] = b"\x01\x00" * 2
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="central directory"):
+        package_digest(DirectoryFiles(tmp_path))
