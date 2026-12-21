@@ -62,13 +62,14 @@ def _argument_value(config: Mapping[str, Any], argument: ConfigArgument) -> Any:
     return interpolate_config_values(config, node)
 
 
-def parse_service_arguments(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Parse the merged public values with the shared component parser.
+def parse_settings(
+    config: Mapping[str, Any], arguments: tuple[ConfigArgument, ...]
+) -> tuple[dict[str, Any], tuple[ConfigArgument, ...]]:
+    """Return typed values including defaults and the arguments explicitly supplied by the caller.
 
-    The caller has already applied overrides and environment references, so
-    precedence is already present in the mapping.
+    Service and recipe settings share the same lookup and interpolation rules. Keep explicit
+    arguments in declaration order so normalization writes only those paths to the child config.
     """
-    arguments = service_config_arguments()
     supplied = {}
     for argument in arguments:
         value = _argument_value(config, argument)
@@ -77,9 +78,15 @@ def parse_service_arguments(config: Mapping[str, Any]) -> dict[str, Any]:
     values = parse_config_values(
         tuple(dataclasses.replace(argument, required=False) for argument in arguments), supplied, environ=os.environ
     )
-    if "inference_retry_timeout_s" not in supplied:
+    return values, tuple(argument for argument in arguments if argument.name in supplied)
+
+
+def parse_service_arguments(config: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[ConfigArgument, ...]]:
+    """Derive the retry timeout from the inference timeout only when the caller omitted it."""
+    values, supplied = parse_settings(config, service_config_arguments())
+    if not any(argument.name == "inference_retry_timeout_s" for argument in supplied):
         values["inference_retry_timeout_s"] = values["inference_timeout_s"]
-    return values
+    return values, supplied
 
 
 def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -89,13 +96,11 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
     which of their fields the operator supplied, and custom stacks may have
     no Reef server process at all.
     """
-    values = parse_service_arguments(config)
+    values, supplied = parse_service_arguments(config)
     # Reject removed or invalid routing settings while loading, before any process starts.
     routing_deployment_settings(values["routing_deployment"])
     normalized = copy.deepcopy(dict(config))
-    for argument in service_config_arguments():
-        if _argument_value(config, argument) is None:
-            continue
+    for argument in supplied:
         node = normalized
         for key in argument.path[:-1]:
             node = node[key]
@@ -105,7 +110,7 @@ def normalize_service_config(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def service_config_from_mapping(config: Mapping[str, Any]) -> ServiceSettings:
     """Read the Reef server settings from a resolved deployment's ``reef`` section."""
-    values = parse_service_arguments(config)
+    values, _ = parse_service_arguments(config)
     # ``reef.token`` (one) and ``reef.tokens`` (a list) are equivalent credentials;
     # several let a caller rotate without downtime. An empty entry, such as an
     # unset ``${REEF_TOKEN}``, is not a credential.
@@ -131,15 +136,7 @@ def recipe_settings_from_mapping(config: Mapping[str, Any]) -> RecipeSettings:
     (``RecipeSettings.recipe_config``, ``recipe_owned_config``). Raise ``ValueError`` for a setting that does not parse, and for an empty
     ``recipe.implementation``.
     """
-    arguments = recipe_config_arguments()
-    supplied = {}
-    for argument in arguments:
-        value = _argument_value(config, argument)
-        if value is not None:
-            supplied[argument.name] = value
-    values = parse_config_values(
-        tuple(dataclasses.replace(argument, required=False) for argument in arguments), supplied, environ=os.environ
-    )
+    values, _ = parse_settings(config, recipe_config_arguments())
     return RecipeSettings(**values, recipe_config=recipe_owned_config(_reef_section(config)))
 
 
