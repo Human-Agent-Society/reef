@@ -542,7 +542,8 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
 
     async def run() -> None:
-        server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
+        lab = ModelCallingLab({"add": 1.0, "sort": 0.0})
+        server, evaluations = evaluating_server(dispatcher, lab)
         reads = EvaluationCallReads(evaluations.results)
         processor = ScoredRolloutProcessor(dispatcher.data_store, reads)
         async with TestClient(server) as client:
@@ -567,6 +568,18 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
             call = EvaluationCall(summary, question, reply)
             dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
+            continuation = EvaluationCall(
+                replace(summary, index=2),
+                {
+                    "messages": [
+                        {"role": "user", "content": "solve add"},
+                        {"role": "assistant", "content": "ls"},
+                        {"role": "user", "content": "continue"},
+                    ]
+                },
+                reply,
+            )
+            dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, continuation)
             await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             assert processor.end("s", "s", "run-1") == result
             restarted = ScoredRolloutProcessor(store, reads)
@@ -592,6 +605,20 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             assert everything["trajectory_count"] == 3
             items = store.query("s", kind="trajectory", trajectory_set=everything["set"])
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add", "sort"]
+
+            # A retry can replace a score after the first run published its conversations.
+            lab.rewards["add"] = 0.0
+            first, _ = reads.exported_rollouts("s", evaluation_id)
+            dispatcher.queue.retry(EVALUATIONS_QUEUE, first.id)
+            for _ in range(100):
+                rerun = dispatcher.queue.read(EVALUATIONS_QUEUE, first.id)
+                if rerun.state == "finished":
+                    break
+                await asyncio.sleep(0.05)
+            assert rerun.state == "finished" and rerun.attempt_count == 2
+            for reader in (processor, ScoredRolloutProcessor(store, reads)):
+                await asyncio.to_thread(reader.start, "s", "s", "run-1", request)
+                assert reader.end("s", "s", "run-1") == result
 
             for refused, message in (
                 ({"evaluation_id": "none", "name": "x"}, "has no evaluation 'none'"),

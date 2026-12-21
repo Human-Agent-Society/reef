@@ -43,7 +43,7 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
 
     Operations: ``start`` requires an ended evaluation on every attempt. Each kept rollout writes
     its conversations in one transaction. On replay, including after restart, a rollout with stored
-    trajectories keeps that batch even if more calls arrived. A rollout with no stored trajectories
+    trajectories keeps that batch even if more calls arrived or a retry changed its score. A rollout with no stored trajectories
     can still publish its first batch. The owner, scenario and run ID identify the same set across
     upgrades and rollbacks. ``end`` returns the last completed result even after archive and raises
     ``ReefError`` if this process has no result for the run.
@@ -97,6 +97,13 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
                 after = page[-1].sequence
         read = kept = trajectory_count = 0
         for item in self.reads.exported_rollouts(scenario, evaluation_id) or ():
+            rollout = rollout_of(item)
+            prefix = f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}"
+            if prefix in published:
+                read += 1
+                kept += 1
+                trajectory_count += published[prefix]
+                continue
             result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item) if item.state == "finished" else None
             score = None if result is None else result.score.value
             if score is None:
@@ -105,11 +112,6 @@ class ScoredRolloutProcessor(TrajectoryProcessor):
             if min_score is not None and score < min_score:
                 continue
             kept += 1
-            rollout = rollout_of(item)
-            prefix = f"recipe-run/{written.name}/{rollout.task_index}.{rollout.repeat}"
-            if prefix in published:
-                trajectory_count += published[prefix]
-                continue
             trajectories = self.reads.iter_rollout_trajectories(
                 scenario, evaluation_id, item, every_attempt=False, include_records=False
             )
