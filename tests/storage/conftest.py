@@ -31,18 +31,6 @@ def postgres_config():
             engine.dispose()
 
 
-@pytest.fixture
-def postgres_database(postgres_config):
-    from reef.storage.sql.scenario.postgres import PostgresRecordDatabase
-
-    url, schema = postgres_config
-    database = PostgresRecordDatabase(url, schema=schema)
-    try:
-        yield database
-    finally:
-        database.close()
-
-
 @pytest.fixture(params=["memory", "sqlite", "postgres"])
 def storage(request, tmp_path):
     """The scenario storage of each backend: SQLite in memory, SQLite in a directory, and PostgreSQL."""

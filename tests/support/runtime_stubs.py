@@ -17,7 +17,6 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ArtifactFormat
-from reef.harness.adapters import get_adapter
 from reef.inference.contracts import InferenceBackend, InferenceHandler, InferenceRuntime
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.serving import OpenedEngines, ServingEngines
@@ -27,7 +26,6 @@ from reef.protocol.training import JobDataKind
 from reef.storage.data.store import DataStore
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import ScenarioRoot, TrainingBackendFacts, TrainingComponent
-from reef.train.harness_backend.facts import HarnessFacts
 from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS as SLIME_ALGORITHMS
 
 #: The artifact format of a stub component that does not name one.
@@ -382,12 +380,6 @@ def served_weights_live(runtime: InferenceRuntime, **live: Any) -> LiveObjects:
     """The live objects of a test deployment whose runtime serves a ``weights`` component that no job trains:
     ``runtime`` and ``DeclaredFacts`` as the facts of the training backend, with the other fields ``live``."""
     return LiveObjects(runtime=runtime, training=DeclaredFacts(), **live)
-
-
-def served_harness_live(adapter: str = "pi", **live: Any) -> LiveObjects:
-    """The live objects of a test deployment that declares a ``harness`` component of ``adapter`` that no job
-    trains: the harness facts of the adapter, with the other fields ``live``."""
-    return LiveObjects(harness=HarnessFacts(get_adapter(adapter)), **live)
 
 
 def live_objects(

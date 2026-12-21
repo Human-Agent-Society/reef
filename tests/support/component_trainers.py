@@ -421,10 +421,6 @@ def component_files(scenario: Scenario, ref: SnapshotRef) -> dict[str, str]:
     }
 
 
-def _local_pair(tmp_path: Path) -> dict[str, StubTrainingComponent]:
-    return {component: ComponentJobs(component, tmp_path / "candidates") for component in (WEIGHTS, HARNESS)}
-
-
 def _dispatcher(
     tmp_path: Path,
     *,

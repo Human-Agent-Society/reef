@@ -232,11 +232,6 @@ def open_dispatcher(tmp_path):
         dispatcher.close()
 
 
-def artifact_texts(dispatcher, scenario="s"):
-    rows = catalog(dispatcher.get_or_create_scenario(scenario))
-    return [row.get("metrics", {}).get("training_request", {}).get("text") for row in rows]
-
-
 def recipe_in(mode, tmp_path, method, **fields) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
     """A pi harness recipe over ``method`` in training mode ``mode``, and its live objects; ``fields`` go to
     ``harness_recipe``."""
@@ -769,15 +764,6 @@ def committed_row(dispatcher, text):
 def committed_skip(dispatcher, text):
     row = committed_row(dispatcher, text)
     return None if row is None else row.get("skipped")
-
-
-def automatic_traces(dispatcher):
-    """The trace count of every committed step that ran without a request."""
-    return [
-        metrics["traces"]
-        for row in catalog(dispatcher.get_or_create_scenario("s"))
-        if (metrics := row.get("metrics")) and "training_request" not in metrics
-    ]
 
 
 def asked(workspace):
