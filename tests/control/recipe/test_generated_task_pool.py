@@ -19,6 +19,7 @@ from tests.control.recipe.support import (
     rounds,
     scenario_session,
     submit_job,
+    task_stage,
     train_job,
 )
 
@@ -32,7 +33,7 @@ from reef.protocol.training.job_data import JobOutcome
 from reef.samples.generated_tasks.generator import RolledOutTask
 from reef.samples.generated_tasks.pool import PoolReview, RetiredTask, pool_reviews, retired_tasks, task_uses
 from reef.samples.generated_tasks.results import rollout_results
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.generated_tasks.training import TaskItem, TaskUse
 from reef.storage.data.tasks import TaskStore, TaskStoreError
@@ -53,12 +54,6 @@ def pool_pipeline(
         tmp_path, task_generator, **{"rounds": 1, "job_samples": job_samples, "buffer_size": job_samples, **config}
     )
     return built
-
-
-def task_stage(stages: TrainingPipeline) -> GeneratedTaskStage:
-    stage = stages.stage
-    assert isinstance(stage, GeneratedTaskStage)
-    return stage
 
 
 def stage_items(stages: TrainingPipeline) -> dict[str, tuple[TaskItem, ...]]:

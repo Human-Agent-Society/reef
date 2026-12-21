@@ -41,8 +41,8 @@ The path of one sample, in ``auto`` mode:
 4. ``Trainer.submit_job`` submits the job. ``Trainer.prepare_commit`` calls ``acknowledge``: the sample leaves
    ``held`` for ``trained_sample_ids``, and the commit counts it trained.
 
-In ``manual`` mode the pipeline holds no listing: a queued request names its samples (``request_entries``), and
-step 3 plans the request's job (``TrainingRequested``).
+In either mode, an eligible queued request takes priority over a new automatic job. In ``manual`` mode the pipeline
+holds no automatic listing and plans only requested jobs (``TrainingRequested``).
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ from reef.control.recipe.interface.events import (
     TimePassed,
     TrainingModeChanged,
 )
-from reef.control.recipe.stages import NamedStage, PipelineSettings, staleness_rule
+from reef.control.recipe.stages import PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisions, PipelineDecisionsHost
 from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
@@ -79,7 +79,6 @@ from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineRead
 from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
 from reef.control.trainers.sample_selection import SampleSelection
-from reef.core.plugins import PluginConfigError
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.index import RecordLink
 from reef.execution.jobs import Failed
@@ -87,7 +86,7 @@ from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData, JobOutcome
-from reef.samples.base import NoSamples, Samples, SampleStage
+from reef.samples.base import NoSamples, Samples
 from reef.samples.context import PipelineContext
 from reef.samples.generated_tasks.generation import (
     GenerationRequests,
@@ -115,15 +114,18 @@ MAX_READ_RECORDS = 100_000
 class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline):
     """Turn a scenario's records into typed job data through a recipe's two stages.
 
-    Without stages it is the no-update default: it reads records for audit
-    but never becomes ready and never produces job data.
+    Each pipeline runs one recipe for one scenario. Its state includes the training mode, the automatic
+    sample selection, the request queue and at most one pending job. The default recipe has no stages
+    that produce samples or jobs.
 
-    A ready unit's samples become data items that the scenario uses; an uploaded
-    trajectory is one sample too. In ``auto``, ``ready(sample_count)`` is True if
-    and only if the next automatic job (``auto_entries``) holds at least ``sample_count``
-    samples, and ``build_job_data(sample_count)`` takes them, in store order. Other
-    samples stay in the store for later job data. In ``manual``, a queued request's
-    job takes the samples that it names (``request_entries``).
+    After advancing the recipe, ``ready(sample_count)`` is true in either mode if job data is pending
+    or this trainer handles the oldest queued request (``next_request``). Neither case requires a sample count.
+    Otherwise it is true exactly when the mode is ``auto``, the count is not None and the next automatic
+    selection holds at least that many eligible samples. A selection keeps whole groups.
+
+    ``build_job_data`` returns pending data first, then serves an eligible request, then builds an automatic
+    job if ready. It raises ``RuntimeError`` if no job is ready. The pipeline keeps the data until the trainer
+    acknowledges or releases it.
 
     The trainer-facing methods (``push``, ``ready``, ``build_job_data``, and
     the others) run under the trainer's lock, whichever thread calls them (the
@@ -147,36 +149,17 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         host: RecipeHost | None = None,
         data_service: DataServiceReads | None = None,
     ) -> TrainingPipeline:
-        """The pipeline of one scenario for the recipe's ``stages``: each class from its config, the jobs class with
-        the samples class, and the stages' staleness bound. A samples config that still holds the bound under its
-        older key gives the bound (``PipelineSettings.with_max_artifact_lag``). With a ``host`` other than
-        ``InProcessHost``, the recipe runs where the host starts it (``RecipeHost.start``), and reads the scenario
-        through ``data_service``, the data service of control's recipe reads, when one is given."""
+        """Start the recipe on the given host or in control's process by default.
+
+        Move any older lag setting out of the samples config before the host builds the recipe.
+        Task-only jobs ignore the lag bound. A remote host can use ``data_service`` for scenario reads.
+        """
         stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
-        if host is not None and not isinstance(host, InProcessHost):
-            return cls(
-                context,
-                recipe=host.start(stages, context, data_service),
-                staleness_rule=staleness_rule(stages),
-                max_artifact_lag=stages.max_artifact_lag,
-                stores=stores,
-            )
-        if stages.source is not None or isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
-            raise PluginConfigError(
-                "a recipe with pipeline.source runs in a process of its own: the deployment sets reef.recipe_host"
-            )
-        samples = Samples.referenced_class(stages.samples).from_config(
-            stages.samples.config, context=context, environ=stages.environ
-        )
-        jobs = Jobs.referenced_class(stages.jobs).from_config(
-            stages.jobs.config, context=context, samples=samples, environ=stages.environ
-        )
+        recipe_host = InProcessHost() if host is None else host
         return cls(
             context,
-            samples=samples,
-            jobs=jobs,
+            recipe=recipe_host.start(stages, context, data_service),
             staleness_rule=staleness_rule(stages),
-            max_artifact_lag=stages.max_artifact_lag,
             stores=stores,
         )
 
@@ -301,21 +284,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         if not isinstance(self.recipe, ClassicRecipe):
             raise TypeError(f"the recipe of scenario {self.scenario!r} runs in another process")
         return self.recipe
-
-    @property
-    def samples(self) -> Samples:
-        """The recipe's samples class (``classic_recipe``)."""
-        return self.classic_recipe.samples
-
-    @property
-    def jobs(self) -> Jobs:
-        """The recipe's jobs class (``classic_recipe``)."""
-        return self.classic_recipe.jobs
-
-    @property
-    def stage(self) -> SampleStage:
-        """The stage of the recipe's samples class (``Samples.make_stage``, ``classic_recipe``)."""
-        return self.classic_recipe.stage
 
     def set_training_mode(self, training_mode: str) -> None:
         """Select future job data while preserving the handed out job data."""
@@ -592,7 +560,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
     def generated_task_samples(self) -> GeneratedTaskSamples:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline
         without the task storage of a scenario session."""
-        samples = self.samples
+        samples = self.classic_recipe.samples
         if not isinstance(samples, GeneratedTaskSamples) or self.stores.task_storage is None:
             raise ValueError(
                 f"scenario {self.scenario!r}: only a generated-task samples class with the task storage of a "

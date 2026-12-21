@@ -236,7 +236,7 @@ def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_p
 
         # The scenario's one trainer runs the stages that the served recipe names.
         [component_trainer] = scenario.trainers
-        assert type(component_trainer.trainer.pipeline.samples) is ServedRecipeSamples
+        assert type(component_trainer.trainer.pipeline.classic_recipe.samples) is ServedRecipeSamples
 
 
 @pytest.mark.unit

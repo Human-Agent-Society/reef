@@ -46,8 +46,9 @@ def test_the_example_names_the_method_the_samples_stage_and_the_policy() -> None
     # control and samples: a report with a score, one sample for each recorded run, and one run for each job.
     assert recipe.report_type is ScoredRolloutReport
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("s"))
-    assert (type(pipeline.samples), type(pipeline.jobs)) == (FinishedRunSamples, TraceJobData)
-    assert pipeline.jobs.job_samples == 1
+    classic = pipeline.classic_recipe
+    assert (type(classic.samples), type(classic.jobs)) == (FinishedRunSamples, TraceJobData)
+    assert pipeline.facts.job_samples == 1
     # training: the built-in method, with the example's config.
     method = configured_objects(recipe).method
     assert type(method) is ReasoningBank and method.settings.max_items_per_trace == 3

@@ -342,17 +342,18 @@ def test_the_sft_recipe_file_builds_its_stages_and_names_the_objective() -> None
     assert resolve_objective("sft").loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, SFTSamples)
-    assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
-    assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
-    assert isinstance(pipeline.jobs, DistillJobData)
-    assert pipeline.jobs.buffer_size == 256
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, SFTSamples)
+    assert classic.samples.settings == SFTSettings(target="response", max_tokens=8)
+    assert (classic.samples.target, classic.samples.max_tokens) == ("response", 8)
+    assert isinstance(classic.jobs, DistillJobData)
+    assert pipeline.facts.buffer_size == 256
 
 
 @pytest.mark.unit
 def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_keys() -> None:
     context = PipelineContext("science", TeacherContextReport)
-    assert TrainingPipeline.of(sft_recipe({}).stages(), context).samples.target == "demonstration"
+    assert TrainingPipeline.of(sft_recipe({}).stages(), context).classic_recipe.samples.target == "demonstration"
     removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(sft_recipe(removed).stages(), context)

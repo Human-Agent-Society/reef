@@ -698,13 +698,13 @@ def test_recipe_builds_the_stages_its_pipeline_section_names(tmp_path: Path) -> 
             runtime=proxy,
         )
     )
-    stages = (records.pipeline.samples, records.pipeline.jobs)
+    stages = (records.pipeline.classic_recipe.samples, records.pipeline.classic_recipe.jobs)
     assert [type(stage).__name__ for stage in stages] == ["InferenceSamples", "TraceJobData"]
     # The stage config sets job_samples and the buffer.
     assert (records.job_samples, records.pipeline.facts.buffer_size) == (2, 6)
 
     reported = trainer_of(*from_config(settings(), runtime=proxy))
-    stages = (reported.pipeline.samples, reported.pipeline.jobs)
+    stages = (reported.pipeline.classic_recipe.samples, reported.pipeline.classic_recipe.jobs)
     assert [type(stage).__name__ for stage in stages] == ["ReportSamples", "TraceJobData"]
     # A job takes one sample by default, and the default buffer holds the data of one job.
     assert (reported.job_samples, reported.pipeline.facts.buffer_size) == (1, 1)

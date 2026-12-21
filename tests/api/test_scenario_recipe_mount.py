@@ -350,7 +350,7 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         assert dispatcher.registry.get_or_create("agents") is not None
         dispatcher.set_recipe("agents", mounted)
         harness = dispatcher.registry.require("agents").trainer_for("harness")
-        job_parameters = harness.pipeline.jobs.context.job_parameters
+        job_parameters = harness.pipeline.classic_recipe.jobs.context.job_parameters
         assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
         # A composite of a component that the deployment does not declare does not mount.
         other = {"implementation": "reef.control.recipe.composite:CompositeRecipe", "config": composite_section()}

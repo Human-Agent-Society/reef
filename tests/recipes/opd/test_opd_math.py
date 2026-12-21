@@ -476,8 +476,9 @@ def test_the_recipe_file_names_the_opd_algorithm_and_its_stages(monkeypatch) -> 
     pipeline = offline_pipeline(EXAMPLE_CONFIG)
 
     assert pipeline.recipe.report_type is TeacherContextReport
-    assert isinstance(pipeline.pipeline.samples, StudentSequenceSamples)
-    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
+    classic = pipeline.pipeline.classic_recipe
+    assert isinstance(classic.samples, StudentSequenceSamples)
+    assert isinstance(classic.jobs, DistillJobData)
     # On-policy: a sample of an artifact that no longer serves does not train.
     assert pipeline.recipe.max_artifact_lag == 0
     # Every sample kind gets the job parameters: Slime's built-in opd algorithm with its options.
@@ -538,10 +539,11 @@ def test_the_routing_tutorial_serves_the_example_deployment_and_mounts_a_four_sa
 
     # The driver mounts the recipe file on the native scenario, which serves and trains the student.
     assert read_recipe_file(run / "recipe.yaml").model == str(models["student"])
-    assert isinstance(pipeline.pipeline.samples, StudentSequenceSamples)
-    assert pipeline.pipeline.samples.settings.max_teacher_tokens == 2048
+    classic = pipeline.pipeline.classic_recipe
+    assert isinstance(classic.samples, StudentSequenceSamples)
+    assert classic.samples.settings.max_teacher_tokens == 2048
     # One job is one optimizer step of the four student samples of an update.
-    assert pipeline.pipeline.jobs.job_samples == 4
+    assert pipeline.pipeline.facts.job_samples == 4
     parameters = pipeline.pipeline.context.job_parameters["trajectory"]
     assert parameters["objective"] == "opd"
     options = parameters["options"]

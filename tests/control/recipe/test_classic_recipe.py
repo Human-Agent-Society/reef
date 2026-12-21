@@ -152,7 +152,7 @@ def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, m
         if host == "in-process"
         else SubprocessHost().start(base.recipe.stages(), context)
     )
-    jobs = base.pipeline.jobs
+    jobs = base.pipeline.classic_recipe.jobs
     # Control reads the stage classes' facts from the recipe's answer, not from the classes.
     assert recipe.facts == base.pipeline.facts
     assert (recipe.facts.job_samples, recipe.facts.buffer_size) == (jobs.job_samples, jobs.buffer_size)
@@ -253,7 +253,7 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     assert len(control.jobs) == 1
     job_data, parameters = control.jobs[0]
     assert (job_data.data_id, job_data.samples) == (data.data_id, rows)
-    assert parameters == dict(reference.pipeline.jobs.job_parameters(data, ()))
+    assert parameters == dict(reference.pipeline.classic_recipe.jobs.job_parameters(data, ()))
 
 
 @pytest.mark.unit
@@ -282,7 +282,7 @@ def test_an_upload_trains_as_the_samples_class_renders_it():
     assert control.jobs == []
     assert control.offer_job(1)
 
-    rendered = pipeline.pipeline.samples.uploaded_sample(upload)
+    rendered = pipeline.pipeline.classic_recipe.samples.uploaded_sample(upload)
     assert len(control.jobs) == 1
     assert control.jobs[0][0].samples == (rendered,)
 

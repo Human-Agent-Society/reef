@@ -279,7 +279,7 @@ def test_sdpo_recipe_file_trains_samples_from_the_paper_grid() -> None:
     # train.
     assert recipe.max_artifact_lag == 0
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", GridRolloutReport))
-    samples, jobs = pipeline.samples, pipeline.jobs
+    samples, jobs = pipeline.classic_recipe.samples, pipeline.classic_recipe.jobs
     assert isinstance(samples, GridSamples)
     assert isinstance(jobs, SiblingDemonstrationJobData)
     grouping = samples.grouping
@@ -333,7 +333,7 @@ def test_the_pipeline_section_configures_each_stage_and_the_job_stage_reads_the_
         }
     )
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", GridRolloutReport))
-    samples, jobs = pipeline.samples, pipeline.jobs
+    samples, jobs = pipeline.classic_recipe.samples, pipeline.classic_recipe.jobs
     assert isinstance(samples, GridSamples) and isinstance(jobs, SiblingDemonstrationJobData)
     # The job stage reads the grid and the teacher's windows from the sample stage.
     assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (4, 2)

@@ -224,7 +224,7 @@ def test_a_pipeline_trains_the_same_jobs_with_its_recipe_in_another_process(monk
         assert isinstance(remote.recipe, RecipeChannel)
         assert remote.facts == in_process.facts
         with pytest.raises(TypeError, match="runs in another process"):
-            assert remote.samples is not None
+            assert remote.classic_recipe is not None
         expected = trained_jobs(in_process, records, 3)
         assert expected, "the script makes at least one job"
         assert trained_jobs(remote, records, 3) == expected

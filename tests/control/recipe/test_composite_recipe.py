@@ -276,9 +276,10 @@ def test_each_component_trainer_takes_only_its_own_samples_keys(tmp_path: Path) 
         algorithm_states={},
         root=_root_of(recipe, live, tmp_path / "root"),
     )
-    assert trainers[1].trainer.pipeline.samples.trajectory_idle_seconds == 7
+    samples = trainers[1].trainer.pipeline.classic_recipe.samples
+    assert samples.trajectory_idle_seconds == 7
     # The other component's stage is its recipe's own.
-    assert not isinstance(trainers[0].trainer.pipeline.samples, type(trainers[1].trainer.pipeline.samples))
+    assert not isinstance(trainers[0].trainer.pipeline.classic_recipe.samples, type(samples))
 
 
 @pytest.mark.unit
@@ -1131,7 +1132,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
         }
         contract = dispatcher.settings.scenario_contract("agent")
         assert contract["training_mode"] == "manual"
-        assert contract["jobs"] == type(harness.pipeline.jobs).__name__
+        assert contract["jobs"] == type(harness.pipeline.classic_recipe.jobs).__name__
 
 
 @pytest.mark.unit

@@ -92,9 +92,10 @@ def test_the_recipe_file_names_the_sdft_algorithm_and_its_stages(monkeypatch) ->
     pipeline = offline_pipeline(EXAMPLE / "serve.yaml")
 
     assert pipeline.recipe.report_type is TeacherContextReport
-    assert isinstance(pipeline.pipeline.samples, DemonstrationSamples)
-    assert isinstance(pipeline.pipeline.jobs, DistillJobData)
-    assert pipeline.pipeline.samples.max_teacher_tokens == 8192
+    classic = pipeline.pipeline.classic_recipe
+    assert isinstance(classic.samples, DemonstrationSamples)
+    assert isinstance(classic.jobs, DistillJobData)
+    assert classic.samples.max_teacher_tokens == 8192
     # On-policy: a sample of an artifact that no longer serves does not train.
     assert pipeline.recipe.max_artifact_lag == 0
     # Every sample kind gets the job parameters: Slime's built-in sdft algorithm with its options.

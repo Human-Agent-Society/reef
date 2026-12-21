@@ -34,7 +34,7 @@ from reef.samples.generated_tasks.generator import (
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
 from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
@@ -276,6 +276,13 @@ def rounds(
     return built, service
 
 
+def task_stage(pipeline: TrainingPipeline) -> GeneratedTaskStage:
+    """The generated-task stage that the local recipe built for this test."""
+    stage = pipeline.classic_recipe.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    return stage
+
+
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
     if p.context.training_mode == "auto":
@@ -288,7 +295,7 @@ def handed_out_names(p: TrainingPipeline) -> list[str]:
 
 def job_size(p: TrainingPipeline) -> int:
     """The tasks that one task job takes: the ``job_samples`` of the pipeline's ``GeneratedTaskJobData``."""
-    size = p.jobs.job_samples
+    size = p.facts.job_samples
     assert size is not None
     return size
 

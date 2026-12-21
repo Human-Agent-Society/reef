@@ -130,7 +130,7 @@ def queued_rounds(
         jobs=job_data_stage(JobsSettings(buffer_size=2), context),
         stores=PipelineStores(session.tasks, trainer_samples),
     )
-    stage = pipeline.stage
+    stage = pipeline.classic_recipe.stage
     assert isinstance(stage, GeneratedTaskStage)
     queue = memory_coordination().work_queue
     pipeline.use_generations(
@@ -173,7 +173,7 @@ def test_a_round_runs_in_the_samples_service_and_its_tasks_train_from_the_task_s
     work = GENERATE_TASKS_KIND_CONTRACT.payload_of(item)
     assert (work.generation, item.serial_key) == (0, "generate_tasks:tasks:weights")
     # A delivery that the stage asks for while the round runs waits for it.
-    pipeline.stage.deliver_later()
+    pipeline.classic_recipe.stage.deliver_later()
     assert len(generate_items(queue)) == 1
     assert not pipeline.ready(1), "the stage made nothing itself"
 
@@ -203,7 +203,7 @@ def test_a_round_whose_item_fails_for_good_is_tried_again(tmp_path: Path) -> Non
 
     pipeline.ready(1)
 
-    stage = pipeline.stage
+    stage = pipeline.classic_recipe.stage
     assert isinstance(stage, GeneratedTaskStage)
     assert stage.running_round is None and "did not finish" in stage.last_error
     assert handed_out_names(pipeline) == []

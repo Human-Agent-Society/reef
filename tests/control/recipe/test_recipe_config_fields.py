@@ -235,8 +235,9 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
-    assert isinstance(trainer.pipeline.jobs, ThresholdJobData)
+    classic = trainer.pipeline.classic_recipe
+    assert isinstance(classic.samples, ThresholdSamples)
+    assert isinstance(classic.jobs, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
     assert isinstance(recipe.activation_rule(), AlwaysActivate)

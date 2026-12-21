@@ -659,7 +659,7 @@ def test_one_job_of_the_method_is_one_minibatch(tmp_path: Path) -> None:
     """The recipe file sets the minibatch size once, in the method's config, and the job stage takes it."""
     built = load_recipe(HarnessEvolutionRecipe, recipe_config(tmp_path, method={"minibatch_size": 2}), {})
     offline = OfflinePipeline(built)
-    stage = offline.pipeline.jobs
+    stage = offline.pipeline.classic_recipe.jobs
     assert (type(stage), stage.job_samples, stage.buffer_size) == (TraceJobData, 2, 2)
     # Control starts a job when two reported runs wait, and the job holds exactly those two.
     sizes = []

@@ -209,7 +209,7 @@ def test_concrete_recipe_builds_its_processor_objective_and_report_type(
     assert recipe.name == name
     assert recipe.report_type is report_type
     assert type(trainer.pipeline) is TrainingPipeline
-    assert isinstance(trainer.pipeline.jobs, jobs_type)
+    assert isinstance(trainer.pipeline.classic_recipe.jobs, jobs_type)
     if objective is None:
         assert trainer.job_loop is None
     else:
@@ -304,7 +304,7 @@ def test_cookbook_recipes_reject_multi_turn_policy_samples(recipe, metadata) -> 
         )
 
     assert not pipeline.ready(1)
-    assert "r1" not in pipeline.stage.releasable_record_ids()
+    assert "r1" not in pipeline.classic_recipe.stage.releasable_record_ids()
 
 
 def test_openclawrl_recipe_never_trains_on_reports() -> None:
@@ -328,7 +328,7 @@ def test_openclawrl_recipe_never_trains_on_reports() -> None:
         )
     )
     assert not pipeline.ready(1)
-    decision = pipeline.stage.releasable_record_ids()
+    decision = pipeline.classic_recipe.stage.releasable_record_ids()
     assert "r1" in decision
     assert "r1" in decision
     trainer.close()
@@ -342,7 +342,7 @@ def test_recipe_factory_keeps_method_configuration_inside_recipe() -> None:
     )
 
     assert isinstance(recipe, TTTDRecipe)
-    samples = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).samples
+    samples = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.samples
     assert (samples.settings.groups_per_step, samples.settings.rollouts_per_group) == (2, 3)
 
 
@@ -560,5 +560,5 @@ def test_cookbook_objectives_signal_their_recipes_loss_family() -> None:
 
 def test_opd_recipe_file_uses_configured_runtime() -> None:
     recipe = mounted_recipe(OPD_MOUNT, {"pipeline": {"jobs": {"config": {"job_samples": 4, "buffer_size": 16}}}})
-    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).jobs
+    jobs = TrainingPipeline.of(recipe.stages(), PipelineContext("math")).classic_recipe.jobs
     assert (jobs.job_samples, jobs.buffer_size) == (4, 16)

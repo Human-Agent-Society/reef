@@ -127,7 +127,7 @@ def test_a_single_method_recipe_trains_every_job_with_its_default_objective() ->
     sft = {"objective": "sft"}
     assert recipe.parameters_by_kind("slime") == {"trajectory": sft, "task": sft}
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
-    stage = trainer.pipeline.jobs
+    stage = trainer.pipeline.classic_recipe.jobs
     assert stage.job_parameters(batch("b"), ()) == stage.job_parameters(task("t"), ()) == sft
     assert trainer.pipeline.context.job_parameters == {"trajectory": sft, "task": sft}
 
@@ -151,7 +151,7 @@ def test_a_recipe_method_for_each_kind_reaches_the_component_through_the_default
         memory_records("scenario"),
         root=STUB_ROOT,
     )
-    loop, stage = trainer.job_loop, trainer.pipeline.jobs
+    loop, stage = trainer.job_loop, trainer.pipeline.classic_recipe.jobs
     assert loop is not None
     loop.submit(JobLoopState(component.base_start), batch("first"), stage.job_parameters(batch("first"), ()))
     finished = JobLoopState(component.base_start, finished_jobs=1, last_job=JobOutcome("j", "stub", "finished"))

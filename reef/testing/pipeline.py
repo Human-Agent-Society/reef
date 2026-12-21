@@ -206,12 +206,13 @@ class OfflinePipeline:
         """The next automatic job, as control would submit it now; None while fewer than ``job-samples`` samples
         wait. The job's samples no longer wait: the next call makes the job after it."""
         self.pipeline.produce()
-        job_samples = self.pipeline.jobs.job_samples
+        job_samples = self.pipeline.facts.job_samples
         if not self.pipeline.ready(job_samples):
             return None
         data = self.pipeline.build_job_data(job_samples)
-        evaluation_tasks = self.pipeline.classic_recipe.evaluation_tasks(self.pipeline.queries)
-        job = OfflineJob(data, dict(self.pipeline.jobs.job_parameters(data, evaluation_tasks)))
+        recipe = self.pipeline.classic_recipe
+        evaluation_tasks = recipe.evaluation_tasks(self.pipeline.queries)
+        job = OfflineJob(data, dict(recipe.jobs.job_parameters(data, evaluation_tasks)))
         self.pipeline.job_data.acknowledge(data.data_id)
         return job
 

@@ -187,12 +187,13 @@ def test_the_sdft_recipe_file_names_the_built_in_algorithm_and_its_stages() -> N
     assert SdftAlgorithm.loss_family == "sdft"
     assert SdftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, DemonstrationSamples)
-    assert pipeline.samples.exclusive_sources, "each report owns its inference records"
-    assert isinstance(pipeline.jobs, DistillJobData)
-    assert pipeline.jobs.buffer_size is None, "without a trainer default the buffer holds every sample"
-    assert pipeline.samples.max_teacher_tokens == 0
-    assert pipeline.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, DemonstrationSamples)
+    assert classic.samples.exclusive_sources, "each report owns its inference records"
+    assert isinstance(classic.jobs, DistillJobData)
+    assert pipeline.facts.buffer_size is None, "without a trainer default the buffer holds every sample"
+    assert classic.samples.max_teacher_tokens == 0
+    assert classic.samples.settings.context_template == DEFAULT_CONTEXT_TEMPLATE
 
 
 @pytest.mark.unit
@@ -207,10 +208,11 @@ def test_sdft_recipe_hands_each_stage_its_pipeline_config() -> None:
     )
 
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, DemonstrationSamples)
-    assert (pipeline.jobs.job_samples, pipeline.jobs.buffer_size) == (4, 16)
-    assert pipeline.samples.max_teacher_tokens == 24000
-    assert pipeline.samples.settings.context_template == "Example: {context}"
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, DemonstrationSamples)
+    assert (pipeline.facts.job_samples, pipeline.facts.buffer_size) == (4, 16)
+    assert classic.samples.max_teacher_tokens == 24000
+    assert classic.samples.settings.context_template == "Example: {context}"
 
 
 @pytest.mark.unit
