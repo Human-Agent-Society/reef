@@ -139,7 +139,6 @@ function renderDiagram(id: string, chart: string, dark: boolean) {
         ...cssOverrides({ ...paletteRoles, ...typographyRoles }),
       },
       flowchart: {
-        htmlLabels: true,
         useMaxWidth: true,
         curve: "basis",
         nodeSpacing: 24,

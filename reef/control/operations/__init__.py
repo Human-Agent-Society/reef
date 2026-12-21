@@ -11,6 +11,9 @@ reads the request, calls one operation, and writes the response.
   ``evaluation_reads`` reads them, their rollouts and the calls of their rollouts. ``evaluation_progress`` holds
   their rollout state and progress helpers, ``evaluation_results`` ends them as their rollouts end, and
   ``evaluation_trajectories`` reads the model calls of their rollouts as trajectories.
+- ``recipe_rounds`` starts and stops a scenario's recipe runs and checks a round token's round; ``recipe_actions``
+  carries out the actions of a round's scripts: read records, register a trajectory set, train, and set when the
+  next round opens or finish the run.
 - ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
   and a training request.
 - ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a
