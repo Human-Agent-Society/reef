@@ -612,6 +612,29 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
 
 
 @pytest.mark.unit
+def test_owner_loss_during_open_closes_the_started_runtime_before_any_activation(startup, monkeypatch):
+    control, worker, runtime, _ = startup
+    control.coordination.work_queue.lease_seconds = 3.0
+    control.create_scenario("math")
+    runtime.release.set()
+    events = []
+
+    def open_during_takeover():
+        owner = worker.owner
+        assert owner is not None
+        worker.queue.cancel(owner.item.queue, owner.item.id, "test takeover")
+        assert worker.stopped.wait(30)
+        events.append("opened")
+
+    monkeypatch.setattr(runtime, "open", open_during_takeover)
+    monkeypatch.setattr(runtime, "shutdown", lambda: events.append("shutdown"))
+    assert worker.run_once()
+    worker.stop()
+    assert events == ["opened", "shutdown"]
+    assert not control.coordination.served_models.read_scenario("math")
+
+
+@pytest.mark.unit
 def test_receiver_ownership_loss_preserves_the_selection_even_when_cleanup_is_fenced(startup, monkeypatch):
     control, worker, runtime = startup[:3]
     control.create_scenario("math")
