@@ -165,6 +165,8 @@ class ScenarioServing(RoundActivation):
             name = current.artifact_snapshot(active_id, component)[0]
             for artifact_id in served:
                 current.artifact_snapshot(artifact_id, name)
+            if name != "weights" and current.missing_weights():
+                raise ReefError("select weights before serving another component")
             self.require_served_capacity(current, name, sorted(served))
             beside = {
                 artifact_id
@@ -223,7 +225,7 @@ class ScenarioServing(RoundActivation):
         requests. A scenario that serves nothing (``ScenarioSettings.serves`` is false) has an empty mapping for
         each component.
         """
-        if not self.registry.storage.read_settings(current.name).serves:
+        if not self.registry.storage.read_settings(current.name).serves or current.missing_weights():
             return {name: {} for name in current.artifact_status()}
         weights = dict(self.routes.read_traffic_weights(current.name))
         beside = current.artifact_catalog.served_beside()

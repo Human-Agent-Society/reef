@@ -84,14 +84,14 @@ class ArtifactChanges:
             previous = active_record(preceding)
             if commit_number and previous is None and preceding[0].commit_number > 1:
                 raise ValueError(f"cannot restore commit {commit_number}: earlier operation history is unavailable")
-            if previous is None and self.commits.snapshot_queries.root_source.empty_weights:
-                raise ValueError("there are no weights to restore at this commit")
             ref = self.commits.snapshot_queries.creation_artifact if previous is None else previous.snapshot
             selection = (
                 previous.selection
                 if previous is not None and previous.selection is not None
                 else self.commits.repository.selection(ref, self.artifacts.component_names())
             )
+            if self.commits.snapshot_queries.binds_empty_weights(selection.components, self.commits.commit_number):
+                raise ValueError("there are no weights to restore at this commit")
             current_ref = self.commits.repository.require_current_artifact()
             if (
                 self.commits.repository.selection(current_ref, self.artifacts.component_names()).artifact_ids

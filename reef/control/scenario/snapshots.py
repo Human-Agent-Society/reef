@@ -261,12 +261,16 @@ class ScenarioSnapshots:
         if manifest is None:
             return {}
         bound = {name: manifest[name] for name in components if name in manifest}
-        if self.root_source.empty_weights:
-            # A composite can carry the empty root forward when only its harness changes.
-            creation = self.creation_components(commit_number)
-            if creation is not None and bound.get("weights") == creation.get("weights"):
-                bound.pop("weights", None)
+        if self.binds_empty_weights(bound, commit_number):
+            bound.pop("weights", None)
         return bound
+
+    def binds_empty_weights(self, components: Mapping[str, str], commit_number: int) -> bool:
+        """A harness change can carry the empty weights of creation into another snapshot."""
+        if not self.root_source.empty_weights:
+            return False
+        creation = self.creation_components(commit_number)
+        return creation is None or components.get("weights") == creation.get("weights")
 
     def served_history(self, commit_number: int, component: str, components: tuple[str, ...]) -> tuple[str, ...]:
         """The artifacts of ``component`` that the active snapshots of the scenario bound, oldest first, with no two

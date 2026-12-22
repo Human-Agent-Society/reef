@@ -196,11 +196,14 @@ class Scenario:
     def serves(self) -> bool:
         """Whether control asks inference to serve this scenario (``ScenarioSettings.serves``). When it is false,
         the scenario serves nothing: it keeps its active selection, and no artifact answers its requests."""
-        # A restart can follow registration before the first write of the serving settings.
-        return self._serves and not (
-            self.snapshot_queries.root_source.empty_weights
-            and self.repository.require_current_artifact() == self.snapshot_queries.creation_artifact
-        )
+        return self._serves and not self.missing_weights()
+
+    def missing_weights(self) -> bool:
+        """Whether the selected weights are still the empty weights of creation."""
+        if not self.snapshot_queries.root_source.empty_weights:
+            return False
+        with self.snapshot_queries.publication_lock:
+            return self.snapshot_queries.binds_empty_weights(self.artifact_selection().components, self.commit_number)
 
     def set_serves(self, serves: bool) -> None:
         """Make ``serves`` the scenario's ``serves`` from the next serving request on."""
@@ -486,6 +489,8 @@ class Scenario:
         active = self.artifact_status()[component]["active"] if self.store.durable else None
         if active is not None:
             return active
+        if component == "weights" and self.missing_weights():
+            raise ReefError(f"scenario {self.name!r} has no weights to serve")
         return self.repository.selection(self.repository.require_current_artifact(), (component,)).components[
             component
         ]

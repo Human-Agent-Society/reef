@@ -1086,6 +1086,29 @@ def test_an_empty_weights_start_keeps_the_harness_seed(tmp_path: Path, dispatche
     assert scenario.trainer_for(HARNESS).has_training_start
     assert not scenario.trainer_for(WEIGHTS).has_training_start
 
+    def activate(component: str) -> str:
+        tree = tmp_path / component
+        tree.mkdir()
+        (tree / f"{component}.txt").write_text("edited")
+        selected = scenario.artifact_changes.publish_import(
+            Artifact.local(tree), component, source={"uri": tree.as_uri(), "version": ""}
+        )
+        scenario.artifact_changes.activate(selected.artifact_id, component)
+        return selected.artifact_id
+
+    updated = activate(HARNESS)
+    assert scenario.active_artifact_ids() == {HARNESS: updated}
+    empty_commit = scenario.commit_number
+    with pytest.raises(ReefError, match="select weights"):
+        dispatcher.serving.set_served(scenario.name, {updated: 100}, HARNESS)
+    scenario.set_serves(True)
+    assert not scenario.serves
+    model = activate(WEIGHTS)
+    assert scenario.serves
+    with pytest.raises(ValueError, match="no weights to restore"):
+        scenario.artifact_changes.restore(empty_commit)
+    assert scenario.artifact_changes.restore(scenario.commit_number) == {HARNESS: updated, WEIGHTS: model}
+
 
 @pytest.mark.unit
 def test_composite_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: _Dispatchers) -> None:

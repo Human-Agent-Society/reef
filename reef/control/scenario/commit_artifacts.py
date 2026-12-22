@@ -129,7 +129,10 @@ class CommitArtifacts:
         recovered_active: Mapping[str, str] = {}
         current = self.commits.repository.require_current_artifact()
         if active is None and current != queries.creation_artifact:
-            recovered_active = self.commits.repository.selection(current, names).artifact_ids
+            recovered = self.commits.repository.selection(current, names).artifact_ids
+            if queries.binds_empty_weights(recovered, self.commits.commit_number):
+                recovered.pop("weights", None)
+            recovered_active = recovered
         trainers = {component_trainer.component: component_trainer for component_trainer in self.trainers}
         status: dict[str, dict[str, str | None]] = {}
         for name in names:
