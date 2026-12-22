@@ -1,4 +1,4 @@
-"""Evaluations of a harness artifact with the model that the scenario serves."""
+"""Evaluations with the model that the scenario serves: of a harness artifact, and of that model itself."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from tests.support.artifact_evaluations import (
     TOKEN,
     ArtifactHandler,
     ArtifactRuntime,
+    ModelCallingLab,
     TreeCallingLab,
     created,
+    evaluating_server,
     finished,
 )
 from tests.support.polling import wait_until
@@ -161,6 +163,91 @@ def test_a_harness_artifact_runs_in_the_task_container_on_the_model_that_the_sce
             assert rollout.to_json() == item.payload
 
             # A scenario that serves nothing has no model for the harness.
+            stopped = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"served": {}})
+            assert stopped.status == 200, await stopped.text()
+            served_models = dispatcher.coordination.served_models
+            await asyncio.to_thread(wait_until, lambda: not served_models.read_scenario("s"))
+            refused = await client.post(ROUTE, headers=AUTH, json=body)
+            assert refused.status == 400 and "serves no model now" in await refused.text()
+
+    asyncio.run(run())
+
+
+class AgentLab(ModelCallingLab):
+    """A ``ModelCallingLab`` that keeps each agent that ran."""
+
+    def __init__(self, rewards: dict[str, float]) -> None:
+        super().__init__(rewards)
+        self.agents: list[dict[str, Any]] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides):
+        self.agents.append(dict(agent))
+        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["weights", "harness", "provider_harness"])
+def test_the_model_that_the_scenario_serves_runs_an_agent_without_an_artifact(
+    dispatcher_stack, tmp_path: Path, kind: str
+) -> None:
+    component = "weights" if kind == "weights" else "harness"
+    # Neither runtime serves an artifact on request, and the evaluation of a model artifact needs one that does.
+    harness = None if kind == "weights" else HarnessFacts(get_adapter("pi"))
+    runtime = ProviderRuntime() if kind == "provider_harness" else CurrentWeightsRuntime()
+    live = (
+        LiveObjects(runtime=runtime, harness=harness)
+        if kind == "provider_harness"
+        else served_weights_live(runtime, harness=harness)
+    )
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    lab = AgentLab({"add": 1.0, "sort": 0.0})
+
+    async def run() -> None:
+        server, evaluations = evaluating_server(dispatcher, lab)
+        activated: list[str | None] = []
+        evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
+        async with TestClient(server) as client:
+            await created(client, tmp_path, "add", "sort")
+            await asyncio.to_thread(wait_for_serving, dispatcher, "s")
+            [active] = {row.artifact_id for row in dispatcher.coordination.served_models.read_scenario("s").values()}
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                scenario.set_activation_rule(EvaluatedActivation(0.0))
+            body = {"harness": {"name": "terminus-2", "kwargs": {"max_turns": 8}}, "model": "active"}
+
+            for fields, reason in (
+                ({"model": "another-model"}, "the model that the scenario serves now"),
+                ({"model": None}, "artifact_id"),
+                ({"harness": None}, "artifact_id"),
+                ({"harness": {"name": "oracle"}}, "calls no model"),
+                ({"harness": {"name": "terminus-2", "kwargs": {"max_turns": 0}}}, "max_turns"),
+                ({"component": "harness"}, "exactly one of harness and model"),
+                ({"artifact_id": active, "component": component}, "exactly one of harness and model"),
+                ({"serving_config": {"temperature": 0}}, "takes no serving_config"),
+                ({"stop_when_decided": True}, "stop_when_decided"),
+            ):
+                refused = await client.post(ROUTE, headers=AUTH, json={**body, **fields})
+                assert refused.status == 400 and reason in await refused.text(), await refused.text()
+            automatic = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": body})
+            assert automatic.status == 400, await automatic.text()
+
+            response = await client.post(ROUTE, headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            answer = await finished(client, (await response.json())["evaluation_id"])
+            assert (answer["state"], answer["mean_score"]) == ("finished", 0.5), answer
+            request = answer["request"]
+            assert (request["artifact_id"], request["component"]) == (None, None)
+            assert (request["model"], request["harness"]) == ("base", body["harness"])
+            assert answer["policy_evaluation"]["model"] == {"name": "base", "adapter": None}
+            assert {agent["kwargs"]["max_turns"] for agent in lab.agents} == {8}
+            assert {agent["model_name"] for agent in lab.agents} == {"openai/base"}
+            # The calls reach the served route, as a client's calls do. Nothing starts, and nothing activates.
+            assert runtime.handler.routes == [("base", {})] * 2
+            assert set(runtime.handler.artifact_ids) == {active}
+            assert dispatcher.coordination.work_queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
+            assert activated == []
+            listed = await (await client.get(ROUTE, headers=AUTH)).json()
+            assert [row["evaluation_id"] for row in listed["evaluations"]] == [answer["evaluation_id"]]
+
             stopped = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"served": {}})
             assert stopped.status == 200, await stopped.text()
             served_models = dispatcher.coordination.served_models

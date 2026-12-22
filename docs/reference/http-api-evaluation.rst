@@ -11,6 +11,11 @@ serves now. No candidate starts, so any runtime that serves the scenario can ans
 uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with: when the
 scenario stops serving that model, the remaining rollouts fail.
 
+An evaluation of the served model names no artifact: a ``harness`` runs the tasks on the model that the scenario
+serves now. It keeps the route of that model in the same way, and any runtime that serves the scenario can answer. It
+never activates an artifact. Upgrade every evaluation worker before you start such an evaluation: an older worker
+refuses its rollouts.
+
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
 every scenario, whatever its runtime. Upgrade every evaluation worker before you start such an evaluation: an older
@@ -32,9 +37,10 @@ Starts an evaluation.
 .. container:: config
 
    ``artifact_id`` : string
-       An artifact of the scenario. Required, except with the harness ``{"name": "oracle"}`` or ``{"name": "nop"}``,
-       which takes none. Such an evaluation refuses ``component``, ``serving_config``, ``log_probs`` and
-       ``stop_when_decided``.
+       An artifact of the scenario. Required, except in two cases, which take none. The harness
+       ``{"name": "oracle"}`` or ``{"name": "nop"}`` checks the tasks without a model. Another harness beside
+       ``model`` evaluates the model that the scenario serves. Both cases refuse ``component``, ``serving_config`` and
+       ``stop_when_decided``; the first one also refuses ``log_probs``.
 
    ``component`` : string
        Its component, when more than one component has an artifact kind.
@@ -46,11 +52,13 @@ Starts an evaluation.
        The evaluation does not change the saved settings or the live routes.
 
    ``model`` : string
-       For a harness artifact, in place of ``harness``: ``active``, the model that the scenario serves now. The stored
-       request holds the name of that model.
+       ``active``, the model that the scenario serves now. A harness artifact takes it in place of ``harness``.
+       Without an artifact, it goes beside ``harness``. The stored request holds the name of that model.
 
    ``harness`` : object
-       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
+       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``, with optional ``kwargs`` of
+       ``max_turns``, ``temperature`` and ``enable_summarize`` alone (as in ``agent.json`` below); a whole Harbor agent
+       configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 

@@ -45,12 +45,17 @@ class ScenarioCandidates(CandidateArtifacts):
         with self.lock:
             self.evaluation_data_known.pop(scenario, None)
 
+    def scenario_runtime(self, scenario: str) -> InferenceRuntime:
+        """The runtime of ``scenario`` (``CandidateArtifacts``)."""
+        with self.access.locked(scenario) as current:
+            if current.runtime is None:
+                raise ReefError(f"scenario {scenario!r} has no runtime")
+            return current.runtime
+
     def candidate(self, scenario: str, artifact_id: str, component: str | None) -> tuple[InferenceRuntime, Artifact]:
         """The runtime of ``scenario`` and the materialized artifact ``artifact_id`` (``CandidateArtifacts``)."""
         with self.access.locked(scenario) as current:
-            runtime = current.runtime
-            if runtime is None:
-                raise ReefError(f"scenario {scenario!r} has no runtime")
+            runtime = self.scenario_runtime(scenario)
             # The candidate's own component is made local; the snapshot's other components stay in the store.
             selected, snapshot = current.resolve_artifact(artifact_id, component)
             return runtime, current.components.component_artifact(snapshot, selected.component).materialize()

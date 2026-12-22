@@ -24,7 +24,7 @@ def _post_json(url: str, payload: dict) -> tuple[int, bytes]:
 
 def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
     runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
     seen_loops: list[int] = []
 
@@ -49,7 +49,7 @@ def test_artifact_endpoint_reuses_one_event_loop_across_calls() -> None:
 
 def test_artifact_endpoint_streams_and_closes_on_shared_loop() -> None:
     runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
     events: list[tuple[str, int]] = []
 
@@ -84,7 +84,7 @@ def test_artifact_endpoint_reports_handler_runtime_error_as_502() -> None:
     import urllib.error
 
     runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
 
     async def boom(path: str, payload: dict):
@@ -105,7 +105,7 @@ def test_artifact_endpoint_drains_suspended_stream_cleanup_before_stopping_loop(
     import threading
 
     runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
     stream_started = threading.Event()
     close_started = threading.Event()
@@ -208,7 +208,7 @@ def test_artifact_endpoint_reuses_http_connection_pool_without_mutating_handler(
         handler = HttpInferenceHandler(f"http://127.0.0.1:{port}", timeout_s=5.0)
         handler.use_connections(foreign_pool)
         runtime = SimpleNamespace(serves_any_artifact=True)
-        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+        artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
         endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
 
         async def call_upstream(path: str, payload: dict):
@@ -241,7 +241,7 @@ def test_artifact_endpoint_returns_503_when_closed_before_stream_headers() -> No
     import urllib.error
 
     runtime = SimpleNamespace(serves_any_artifact=True)
-    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1")
+    artifact = SimpleNamespace(ref=SimpleNamespace(revision="rev-1"), artifact_id="art-1", local_path=None)
     endpoint = ArtifactEndpoint(runtime, artifact)  # type: ignore[arg-type]
     closed_called = False
     released = False
