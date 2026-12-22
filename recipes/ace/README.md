@@ -152,6 +152,8 @@ The recipe directory has the prompts, the limits and the merge of the built-in m
 
 - The playbook is that of the served `rules.md`. The built-in method keeps it in `state/playbook.json`, also when its
   version does not serve, and writes over a person's edit of the block.
+- When a person activates another harness while a round learns from a job, that harness goes on serving, and the lessons
+  of the job are lost. The next round learns from the next reports.
 - A model that does not answer loses no run: the next round tries again after five minutes. After 12 rounds in a row
   without an answer, the job goes on without the run. Each round takes as long as its calls, up to `timeout_s` (600
   seconds) for each. A run is skipped at once when the model refuses it, such as one that is too long for it, or when a
