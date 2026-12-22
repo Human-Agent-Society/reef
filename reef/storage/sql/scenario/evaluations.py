@@ -30,6 +30,9 @@ from sqlalchemy import (
     select,
 )
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import OperationalError
+
+from reef.core.errors import ServiceUnavailableError
 
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -529,39 +532,62 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         if not evaluation_ids:
             return {}
         table = self.table.table
-        with self.database._transaction(write=False) as connection:
-            rows = connection.execute(
-                select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
-                .join(self.progress, self.progress.c.sequence == table.c.sequence)
-                .where(
-                    self.table.condition(),
-                    table.c.evaluation_id.in_(evaluation_ids),
-                    # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
-                    self.progress.c.finished_at == table.c.finished_at,
-                )
-            ).all()
+        try:
+            with self.database._transaction(write=False) as connection:
+                rows = connection.execute(
+                    select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
+                    .join(self.progress, self.progress.c.sequence == table.c.sequence)
+                    .where(
+                        self.table.condition(),
+                        table.c.evaluation_id.in_(evaluation_ids),
+                        # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
+                        self.progress.c.finished_at == table.c.finished_at,
+                    )
+                ).all()
+        except OperationalError as exc:
+            raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
         return {
             str(evaluation_id): (float(end), json.loads(progress_json)) for evaluation_id, end, progress_json in rows
         }
 
     def keep_ended_progress(
-        self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
+        self,
+        evaluation_id: str,
+        finished_at: float,
+        progress: Mapping[str, JsonValue] | None,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         table = self.table.table
-        with self.database._transaction(write=True) as connection:
-            sequence = connection.execute(
-                select(table.c.sequence).where(
-                    self.table.condition(), table.c.evaluation_id == evaluation_id, table.c.finished_at == finished_at
+        try:
+            with self.database._transaction(write=True) as connection:
+                sequence = connection.execute(
+                    select(table.c.sequence)
+                    .where(
+                        self.table.condition(),
+                        table.c.evaluation_id == evaluation_id,
+                        table.c.finished_at == finished_at,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if sequence is None:
+                    return False
+                if only_if_missing:
+                    previous = connection.execute(
+                        select(self.progress.c.finished_at).where(self.progress.c.sequence == sequence)
+                    ).scalar_one_or_none()
+                    if previous == finished_at:
+                        return False
+                connection.execute(self.progress.delete().where(self.progress.c.sequence == sequence))
+                connection.execute(
+                    self.progress.insert().values(
+                        sequence=sequence,
+                        finished_at=finished_at,
+                        progress_json=json.dumps(progress, ensure_ascii=False),
+                    )
                 )
-            ).scalar_one_or_none()
-            if sequence is None:
-                return False
-            connection.execute(self.progress.delete().where(self.progress.c.sequence == sequence))
-            connection.execute(
-                self.progress.insert().values(
-                    sequence=sequence, finished_at=finished_at, progress_json=json.dumps(progress, ensure_ascii=False)
-                )
-            )
+        except OperationalError as exc:
+            raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
         return True
 
     def clear_activation_pending(self, evaluation_id: str, finished_at: float | None = None) -> bool:

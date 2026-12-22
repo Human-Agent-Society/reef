@@ -28,6 +28,7 @@ from reef.control.evaluation_progress import (
     rollout_waits,
 )
 from reef.control.evaluation_reads_calls import EvaluationCallReads
+from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
@@ -538,8 +539,15 @@ class EvaluationReads(EvaluationCallReads):
         ]
         stored_progress: dict[str, tuple[float, dict[str, JsonValue] | None]] = {}
         if unread:
-            with self.source.evaluation_store(scenario) as store:
-                stored_progress = store.ended_progress(unread)
+            try:
+                with self.source.evaluation_store(scenario) as store:
+                    stored_progress = store.ended_progress(unread)
+            except (InternalError, ServiceUnavailableError, OSError):
+                if any(
+                    stored.finished_at is not None and entry is None
+                    for stored, entry in zip(evaluations, cached, strict=True)
+                ):
+                    raise
         for stored, entry in zip(evaluations, cached, strict=True):
             if stored.evaluation_id in stored_progress:
                 finished_at, progress = stored_progress[stored.evaluation_id]
@@ -547,6 +555,17 @@ class EvaluationReads(EvaluationCallReads):
                     # The queue and the stored progress now describe a later attempt.
                     yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
                     continue
+                if progress is not None and not stored.request.task_names and progress.get("total") == 0:
+                    # Earlier versions counted an absent task plan as zero planned rollouts.
+                    total = sum(cast(int, progress.get(key, 0)) for key in ("ended", "cancelled"))
+                    if stored.result is not None:
+                        total = len(stored.result.scores.tasks) * stored.result.scores.count
+                    scored = cast(int, progress["scored"])
+                    total = max(total, scored)
+                    progress = {**progress, "total": total, "scored_share": scored / total if total else None}
+                    levels = progress.get("score_levels")
+                    if isinstance(levels, dict):
+                        progress["score_levels"] = {**levels, "pending": 0}
                 if progress is not None and "trial_end_known" not in progress:
                     # Progress that an older Reef kept has no trial-end counts: none of its rollouts has a known end.
                     unknown: dict[str, JsonValue] = {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
@@ -590,6 +609,11 @@ class EvaluationReads(EvaluationCallReads):
             else:
                 items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)
+                if stored.finished_at is not None:
+                    current = self.get(scenario, stored.evaluation_id)
+                    if current is None or current.finished_at != stored.finished_at:
+                        yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
+                        continue
                 if stored.finished_at is not None and all(rollout_ended(item) for item in items):
                     self.ended_progress.add(
                         scenario, stored.evaluation_id, stored.finished_at, ProgressEntry(progress, saved=False)

@@ -300,12 +300,17 @@ class EvaluationStore(ABC):
         return {}
 
     def keep_ended_progress(
-        self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
+        self,
+        evaluation_id: str,
+        finished_at: float,
+        progress: Mapping[str, JsonValue] | None,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         """Keep ``progress`` as the progress of the evaluation ``evaluation_id`` that ended at ``finished_at``: None
-        for an evaluation without rollouts. It replaces the progress of an earlier end. Return whether the store
-        kept it: a store may keep nothing, and keeps nothing for an evaluation that it does not hold with this
-        ``finished_at``."""
+        for an evaluation without rollouts. Return True if this call saved the value. A store may decline to
+        save progress. Reject a missing evaluation or a different finish time. With ``only_if_missing``, preserve
+        any value already saved for this end, including None, and return False."""
         return False
 
     def read_for_list(self, evaluation_ids: Sequence[str]) -> tuple[StoredEvaluation, ...]:

@@ -219,10 +219,14 @@ class EvaluationResults:
         without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
         items. The caller holds the scenario's lock and ended the rollouts
         before the call; it keeps nothing while a rollout has not ended."""
-        items = self.reads.rollouts(ended.evaluation_id, scenario, payload=False)
-        if ended.finished_at is not None and all(rollout_ended(item) for item in items):
-            progress = self.reads.progress(ended, items, time.time())
-            store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+        try:
+            items = self.reads.rollouts(ended.evaluation_id, scenario, payload=False)
+            if ended.finished_at is not None and all(rollout_ended(item) for item in items):
+                progress = self.reads.progress(ended, items, time.time())
+                store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+        except (ReefError, OSError, ValueError):
+            self.settle_after(scenario, ended.evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
+            raise
 
     def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
         """Settle the evaluation ``evaluation_id`` of ``scenario``, whose rollout items changed (``settle``), and log
@@ -329,7 +333,23 @@ class EvaluationResults:
         with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             stored = evaluations.read(evaluation_id)
-            if stored is None or stored.state in ("finished", "failed"):
+            if stored is None:
+                return
+            if stored.finished_at is not None:
+                # Startup replays retained items. Repair an interrupted end without repeating activation
+                # or replacing a concurrent settlement, even when it saved a null progress value.
+                if evaluation_id not in evaluations.ended_progress([evaluation_id]):
+                    items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+                    if stored.result is not None:
+                        scores = stored.result.scores
+                        if len(items) != len(scores.tasks) * scores.count:
+                            # A partial queue after retention cannot supply the final counts.
+                            return
+                    if items and all(rollout_ended(item) for item in items):
+                        progress = self.reads.progress(stored, items, time.time())
+                        evaluations.keep_ended_progress(
+                            evaluation_id, stored.finished_at, progress, only_if_missing=True
+                        )
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
                 return

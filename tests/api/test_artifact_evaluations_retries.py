@@ -798,8 +798,14 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
         results.settle("s", "eval")
         assert expired is True
         with dispatcher.lifecycle.access.locked("s") as current:
-            result = current.store.evaluations.read("eval").result
+            store = current.store.evaluations
+            ended = store.read("eval")
+            result = ended.result
             assert result.scores.to_json() == [{"task": "add", "scores": [0.0]}, {"task": "sort", "scores": [1.0]}]
+            # A writer that used the absent task list as its denominator saved zero.
+            store.keep_ended_progress("eval", ended.finished_at, {"total": 0, "scored": 2, "benchmarks": []})
+        progress = results.reads.status_json("s", [ended])[0]["progress"]
+        assert (progress["total"], progress["scored"], progress["scored_share"]) == (2, 2, 1.0)
     finally:
         dispatcher.close()
 
@@ -1116,16 +1122,25 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(dispatcher_s
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
+            evaluations.results.close()
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            stored = replace(
-                evaluation_reads.get("s", accepted["evaluation_id"]), state="failed", error="x", finished_at=1e10
-            )
+            with dispatcher.lifecycle.access.locked("s") as current:
+                stored = current.store.evaluations.fail(accepted["evaluation_id"], error="x", finished_at=time.time())
             assert evaluation_reads.status_json("s", [stored])[0]["progress"]["scored"] == 0
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             assert evaluation_reads.status_json("s", [stored])[0]["progress"]["scored"] == 1
+            fresh = EvaluationReads(dispatcher.settings, queue, dispatcher.data.store)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                store = current.store.evaluations
+                store.reopen(stored.evaluation_id)
+                later = store.fail(stored.evaluation_id, error="retry", finished_at=stored.finished_at + 1)
+            assert fresh.status_json("s", [stored])[0]["progress"] is None
+            assemble_evaluations(dispatcher).results.settle("s", stored.evaluation_id)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
+            assert fresh.status_json("s", [later])[0]["progress"]["scored"] == 1
 
     asyncio.run(run())
 
@@ -1150,11 +1165,13 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
+            evaluations.results.close()
             artifact_id = await created(client, tmp_path, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             running = evaluation_reads.get("s", accepted["evaluation_id"])
-            ended = replace(running, state="failed", error="x", finished_at=1e10)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                ended = current.store.evaluations.fail(running.evaluation_id, error="x", finished_at=time.time())
             for _ in range(2):
                 assert evaluation_reads.status_json("s", [ended])[0]["progress"] is None
             assert reads == [ended.evaluation_id]
