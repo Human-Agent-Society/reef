@@ -97,7 +97,8 @@ driver starts. A worker-specific error fails the job.
   scenario that trained before this layout keeps the deployment's save root. A deleted scenario's save root moves
   to ``reef-scenarios-archive/``.
 - The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
-  dataset job of another scenario stops the rollout engines of the scenario before it.
+  dataset job of another scenario stops the rollout engines of the scenario before it. Slime may keep the training
+  GPUs allocated between trajectory jobs.
 - Each scenario trains the model that it names (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Its jobs load
   the model's Hugging Face config, tokenizer and weights as ``hf-checkpoint``, and Reef derives the architecture
   flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama, Mistral, Qwen2 and

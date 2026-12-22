@@ -525,13 +525,19 @@ driver.main()
 
 
 @pytest.fixture
-def reusing(tmp_path, parsed):
-    """A running component whose drivers run ``REUSABLE_DRIVER``."""
+def stepped(tmp_path, parsed):
+    """A component whose drivers run ``REUSABLE_DRIVER``, without its job thread: a test runs each job (``ran``)."""
     component = Component(SETTINGS)
     component.script = REUSABLE_DRIVER
-    component.start_jobs()
     yield component
     component.close()
+
+
+@pytest.fixture
+def reusing(stepped):
+    """The ``stepped`` component with its job thread, which runs each submitted job."""
+    stepped.start_jobs()
+    return stepped
 
 
 def wait_until(condition: Callable[[], bool]) -> None:
@@ -546,6 +552,13 @@ def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
     """Submit ``job`` and return its status once it ended."""
     component.submit(job)
     wait_until(lambda: component.status(job.job_id).state != "running")
+    return component.status(job.job_id)
+
+
+def ran(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
+    """Submit ``job`` to a component without a job thread, run it to its end in this thread and return its status."""
+    component.submit(job)
+    component.run_job(component.queue.popleft())
     return component.status(job.job_id)
 
 
@@ -640,6 +653,91 @@ def test_a_continuing_job_that_ends_without_its_checkpoint_ends_its_driver_and_t
     # The driver of both jobs closed, and no other one started.
     assert [event for _, event in events] == ["start", *trainings, "close"]
     assert len({process_id for process_id, _ in events}) == 1 and reusing.idle_driver is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moment", ["before the driver is kept", "after the driver is kept"])
+def test_archiving_a_finishing_job_stops_its_driver_even_if_the_scenario_name_is_reused(stepped, monkeypatch, moment):
+    # The scenario that the deletion worker archives while each job ends. No job of the scenario "other" runs.
+    archived = {"job-0": "s", "job-1": "other"}
+    driver_metrics = stepped.driver_metrics
+
+    def read_then_archive(path):
+        value = read_json(path)
+        if path.name == DRIVER_RESULT_FILE and value is not None:
+            stepped.archive_scenario(archived[path.parent.name])
+        return value
+
+    def keep_then_archive(process, job, directory):
+        metrics = driver_metrics(process, job, directory)
+        assert stepped.idle_driver.process is process
+        stepped.archive_scenario(archived[job.job_id])
+        return metrics
+
+    if moment == "before the driver is kept":
+        # driver_metrics has read the result of the job and takes the lock next.
+        monkeypatch.setattr(slime_component, "read_json", read_then_archive)
+    else:
+        monkeypatch.setattr(stepped, "driver_metrics", keep_then_archive)
+
+    first = ran(stepped, sft_job(stepped))
+
+    # The archive does not fail the job, and its driver released the workers.
+    assert first.state == "finished" and first.checkpoints, first.error
+    assert stepped.idle_driver is None
+    process_id = driver_events(stepped)[0][0]
+    assert driver_events(stepped) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "close")]
+
+    # A new scenario of that name trains from the startup weights in a new driver, which stays for its next job.
+    second = ran(stepped, sft_job(stepped, "job-1"))
+    assert (second.state, second.metrics) == ("finished", {"rollout_id": 0}), second.error
+    events = driver_events(stepped)[3:]
+    new_id = events[0][0]
+    assert events == [(new_id, "start"), (new_id, "train job-1")] and new_id != process_id
+    assert stepped.idle_driver.job.job_id == "job-1"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moment", ["before the driver is kept", "after the driver is kept"])
+def test_cancellation_releases_the_driver_only_if_it_wins_completion(stepped, monkeypatch, moment):
+    idle_driver = slime_component.IdleDriver
+    driver_metrics = stepped.driver_metrics
+
+    def cancel_then_keep(process, requests, job):
+        # The last stopping check passed, but the driver is not yet visible to the component.
+        stepped.cancel(job.job_id)
+        return idle_driver(process, requests, job)
+
+    def keep_then_cancel(process, job, directory):
+        metrics = driver_metrics(process, job, directory)
+        # The driver is idle, and run_job has not written the job's result yet.
+        assert stepped.idle_driver.process is process
+        stepped.cancel(job.job_id)
+        return metrics
+
+    with monkeypatch.context() as patch:
+        if moment == "before the driver is kept":
+            patch.setattr(slime_component, "IdleDriver", cancel_then_keep)
+        else:
+            patch.setattr(stepped, "driver_metrics", keep_then_cancel)
+        cancelled = ran(stepped, sft_job(stepped))
+
+    assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
+    assert stepped.idle_driver is None
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+
+    # The next job starts a new driver. A cancel after it finished, and one of a job that never ran, keep that driver.
+    assert ran(stepped, continuing_job(stepped, "job-0", "job-1")).state == "finished"
+    stepped.cancel("job-1")
+    stepped.submit(continuing_job(stepped, "job-1", "job-2"))
+    stepped.cancel("job-2")
+    stepped.run_job("job-2")
+    assert stepped.status("job-1").state == "finished"
+    assert ran(stepped, continuing_job(stepped, "job-1", "job-3")).state == "finished"
+    events = driver_events(stepped)[3:]
+    new_id = events[0][0]
+    assert events == [(new_id, "start"), (new_id, "train job-1"), (new_id, "train job-3")]
+    assert new_id != driver_events(stepped)[0][0]
 
 
 def finished_and_continuing_jobs(component: SlimeTrainingComponent) -> tuple[TrainingJob, TrainingJob]:

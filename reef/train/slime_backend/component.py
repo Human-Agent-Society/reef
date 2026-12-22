@@ -159,6 +159,7 @@ class SlimeTrainingComponent(SlimeJobs):
     A compatible continuation (``continues_job``) keeps the live fp32 master weights and Adam state even with
     weights-only checkpoints. The idle driver holds its GPUs until an incompatible job arrives, the scenario is
     archived or the component closes. If the driver dies, a new driver can take the job only before training starts.
+    Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
 
     The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
     A job trains in the save root of its start (``save_root_of``): its scenario's save root under
@@ -194,8 +195,10 @@ class SlimeTrainingComponent(SlimeJobs):
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
         self.family_args: dict[tuple[str, str], SlimeArguments] = {}
         self.idle_driver: IdleDriver | None = None
-        #: Held while ``idle_driver`` changes and while that driver stops, so the next driver starts on free GPUs. The
-        #: job thread and the caller of ``archive_scenario`` both take it.
+        #: Only this job may leave an idle driver. Archiving its scenario clears the reference while the job runs.
+        self.reusable_job: TrainingJob | None = None
+        #: Protects both fields until the previous driver releases its GPUs. Never acquire it while holding
+        #: ``jobs_lock``, which ``stopping`` takes while this lock is held.
         self.idle_driver_lock = threading.RLock()
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
@@ -333,16 +336,18 @@ class SlimeTrainingComponent(SlimeJobs):
     def archive_scenario(self, scenario: str) -> None:
         """Move the save root of ``scenario`` under ``ARCHIVED_SCENARIO_ROOTS``, so that a new scenario of that
         name trains from the startup weights again. The component's own ``root`` stays where it is. An idle driver
-        that trained ``scenario`` stops first."""
+        that trained ``scenario`` stops first. A running job can finish, then its driver stops."""
         with self.idle_driver_lock:
             if self.idle_driver is not None and self.idle_driver.job.scenario == scenario:
                 self.stop_idle_driver()
-        root = scenario_save_root(self.root, scenario)
-        if not root.is_dir():
-            return
-        archive = self.root / ARCHIVED_SCENARIO_ROOTS
-        archive.mkdir(exist_ok=True)
-        root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
+            if self.reusable_job is not None and self.reusable_job.scenario == scenario:
+                self.reusable_job = None
+            root = scenario_save_root(self.root, scenario)
+            if not root.is_dir():
+                return
+            archive = self.root / ARCHIVED_SCENARIO_ROOTS
+            archive.mkdir(exist_ok=True)
+            root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
 
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
@@ -473,7 +478,18 @@ class SlimeTrainingComponent(SlimeJobs):
         with open(self.root / SERVING_LOG, "ab") as log:
             subprocess.run(self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True)
 
+    def run_job(self, job_id: str) -> None:
+        """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time."""
+        super().run_job(job_id)
+        with self.idle_driver_lock:
+            self.reusable_job = None
+            idle = self.idle_driver
+            if idle is not None and idle.job.job_id == job_id and self.status(job_id).state != "finished":
+                self.stop_idle_driver()
+
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        with self.idle_driver_lock:
+            self.reusable_job = job
         root = self.save_root_of(job)
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
@@ -531,9 +547,9 @@ class SlimeTrainingComponent(SlimeJobs):
     def driver_metrics(self, driver: subprocess.Popen[bytes], job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         """Wait until ``driver`` trained ``job``, whose directory is ``directory``, and return the job's metrics.
 
-        A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint. The call stops
-        every other driver. The metrics are empty when the job was cancelled or the component closes.
-        ``RuntimeError``: the driver failed, or ended without the metrics.
+        A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint and is still
+        ``reusable_job``. The call stops every other driver. The metrics are empty when the job was cancelled or the
+        component closes. ``RuntimeError``: the driver failed, or ended without the metrics.
         """
         is_idle = False
         try:
@@ -545,7 +561,7 @@ class SlimeTrainingComponent(SlimeJobs):
                     result = read_json(directory / DRIVER_RESULT_FILE)
                     if result is not None:
                         with self.idle_driver_lock:
-                            if self.saved(directory) and not self.stopping(directory):
+                            if self.reusable_job is job and self.saved(directory) and not self.stopping(directory):
                                 self.idle_driver = IdleDriver(driver, driver.stdin, job)
                                 is_idle = True
                         return result["metrics"]
