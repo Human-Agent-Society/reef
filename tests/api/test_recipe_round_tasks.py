@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import gzip
 import io
 import tarfile
 import time
@@ -16,7 +15,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher, mode_mount
-from tests.support.task_service_stubs import task_for
+from tests.support.task_service_stubs import packed, task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
@@ -53,28 +52,6 @@ class TaskJobs(Jobs):
 
     def make_job_data(self, samples, data_id):
         return JobData(data_id, samples)
-
-
-def packed(root: Path, *names: str, port: int = 9000, mtime: int = 0, **files: str) -> str:
-    """The base64 tar.gz of one Harbor task for each name, packed at ``mtime``; ``files`` maps a path of the archive to
-    more text."""
-    buffer = io.BytesIO()
-    with (
-        gzip.GzipFile(fileobj=buffer, mode="wb", mtime=mtime) as unpacked,
-        tarfile.open(fileobj=unpacked, mode="w") as tar,
-    ):
-
-        def stamped(info: tarfile.TarInfo) -> tarfile.TarInfo:
-            info.mtime = mtime
-            return info
-
-        for name in names:
-            tar.add(write_harbor_task(task_for(name, "record-1", port), root / str(port)), name, filter=stamped)
-        for path, text in files.items():
-            info = tarfile.TarInfo(path)
-            info.size = len(text)
-            tar.addfile(info, io.BytesIO(text.encode()))
-    return base64.b64encode(buffer.getvalue()).decode()
 
 
 class Round:

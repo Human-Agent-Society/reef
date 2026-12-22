@@ -130,7 +130,7 @@ class SrcLimits(ScriptLimits):
 
 @dataclass(frozen=True)
 class RecipePermissions:
-    """What the ``src`` token of a round may do through the recipe API.
+    """What the tokens of a round may do through the recipe API: the actions of ``src``, and ``evaluate`` of the tests.
 
     Values: ``actions`` is a subset of ``RECIPE_ACTIONS``. ``objectives`` and ``models`` hold distinct non-empty
     names: the training objectives that ``train`` may name, and the models that ``agent`` and ``call_model`` may

@@ -102,6 +102,11 @@ ROUTES = MappingProxyType(
         "recipe_rounds.get_training": Route("GET", ROUND + "/train/{key}"),
         "recipe_rounds.get_artifact_tree": Route("GET", ROUND + "/artifacts/{artifact_id}/tree"),
         "recipe_rounds.post_artifact": Route("POST", ROUND + "/artifacts"),
+        "recipe_rounds.post_evaluation": Route("POST", ROUND + "/evaluations"),
+        "recipe_rounds.get_evaluation": Route("GET", ROUND + "/evaluations/{key}"),
+        "recipe_rounds.get_evaluation_rollout": Route(
+            "GET", ROUND + "/evaluations/{key}/rollouts/{task_index}/{repeat}"
+        ),
         "recipe_rounds.post_resume": Route("POST", ROUND + "/resume"),
         "recipe_rounds.post_finish": Route("POST", ROUND + "/finish"),
         "records.post_import_record": Route("POST", "/reef/records"),

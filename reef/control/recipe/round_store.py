@@ -4,7 +4,7 @@ A scenario runs at most one recipe at a time: a recipe run (``RecipeRun``) holds
 config of the run, and its state. ``ScenarioRecipeRuns`` keeps the runs in the scenario's task store
 ``recipe-runs``; ``ScenarioRounds`` keeps the rounds of one run there, the state of each of its scripts (``state``
 for ``src``, ``tests_state`` for ``tests``), the fingerprint of the training request of each ``train`` key, the
-plan of each ``register_set`` and ``register_tasks`` key, the summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
+evaluation of each ``evaluate`` key of a script, the plan of each ``register_set`` and ``register_tasks`` key, the summary of each decided round and the files that the last decided round carried. The round loop (``reef.control.recipe.round_loop``) opens, moves and decides the rounds; the round
 routes (``reef.control.api.routes.recipe_rounds``) serve the scripts.
 """
 
@@ -21,11 +21,15 @@ from typing import Literal, get_args
 
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError
+from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.protocol.base import JsonValue, ReefError, canonical_json, json_copy, object_copy
 from reef.storage.data.tasks import TaskStore
+from reef.storage.scenario.evaluations import StoredEvaluation
 
 RUNS_STORE_NAME = "recipe-runs"
+#: A Unix time that never comes: the start of the year 10000 (``RoundResume.document``).
+NEVER = 253402300800
 RunState = Literal["running", "finished", "stopped", "failed"]
 RoundStage = Literal["src", "tests", "decided"]
 StateNamespace = Literal["state", "tests_state"]
@@ -60,11 +64,12 @@ class RoundResume:
       ``retained_before`` are older ones, and the others came after the call: they count too. Without them, only the
       records that the scenario keeps count.
     - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
-    - ``done`` is the key of a ``train`` action of the run: the next round opens once that training ended, in
-      success or failure.
+    - ``done`` is the key of a ``train`` action of the run, of an evaluation that ``script`` started, or of both: the
+      next round opens once each of them ended, in success or failure. ``script`` is None when ``done`` names a
+      training alone.
 
-    ``after_sequence`` and ``request_type`` are None when ``new_records`` is. Purpose: the resume route makes it; the
-    round loop reads it before it opens the next round.
+    ``after_sequence`` and ``request_type`` are None when ``new_records`` is, and ``script`` when ``done`` is.
+    Purpose: the resume route makes it; the round loop reads it before it opens the next round.
     """
 
     new_records: int | None = None
@@ -74,6 +79,7 @@ class RoundResume:
     request_type: str | None = None
     at: float | None = None
     done: str | None = None
+    script: RoundPhase | None = None
 
     def __post_init__(self) -> None:
         if sum(value is not None for value in (self.new_records, self.at, self.done)) != 1:
@@ -98,7 +104,9 @@ class RoundResume:
         if self.at is not None and self.at <= 0:
             raise ValueError("at is a positive Unix time in seconds")
         if self.done is not None and not STATE_KEY_PATTERN.fullmatch(self.done):
-            raise ValueError("done is the key of a train action of the run")
+            raise ValueError("done is the key of a train or evaluate action of the run")
+        if self.script is not None and (self.done is None or self.script not in get_args(RoundPhase)):
+            raise RoundStoreError("script is src or tests, beside done")
 
     def document(self) -> dict[str, JsonValue]:
         """The condition as the JSON object that the store keeps and the round route answers: its one condition,
@@ -112,6 +120,10 @@ class RoundResume:
             return document
         if self.at is not None:
             return {"at": self.at}
+        if self.script is not None:
+            # A release without evaluations reads "at" alone. Its run waits until the newer release is back, and does
+            # not open the round while the evaluation runs, as it would with "done".
+            return {"evaluation": self.done, "script": self.script, "at": NEVER}
         return {"done": self.done}
 
     @classmethod
@@ -120,6 +132,8 @@ class RoundResume:
         if not isinstance(document, dict):
             raise RoundStoreError("a stored resume condition is an object")
         at, done = document.get("at"), document.get("done")
+        if "evaluation" in document:
+            at, done = None, document["evaluation"]
         new_records, after_sequence, retained_before, lost_before = (
             None if document.get(name) is None else require_int(document[name])
             for name in ("new_records", "after_sequence", "retained_before", "lost_before")
@@ -132,6 +146,7 @@ class RoundResume:
             request_type=optional_text(document.get("request_type")),
             at=None if at is None else float(require_number(at)),
             done=optional_text(done),
+            script=None if document.get("script") is None else round_phase_of(document["script"]),
         )
 
 
@@ -139,6 +154,51 @@ def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
     """The SHA-256 hex of the canonical JSON of ``request``: two requests with the same JSON have the same one. An
     action stores it with what it writes, so a repeat of its key can tell the same request from another."""
     return hashlib.sha256(canonical_json(dict(request)).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class FiledEvaluation:
+    """The evaluation that a script of the run starts with one key.
+
+    Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``evaluation_id`` is the non-empty ID
+    of the evaluation, or None before the start. ``task_names`` holds the item IDs of the tasks that the request chose
+    from its benchmark, at least one, or None for a request without a benchmark. Purpose: ``evaluate`` stores it in the
+    run before the start, and with the ID after it (``ScenarioRounds.write_filed_evaluation``). A repeat of the key
+    compares its fingerprint and finds a start that a stopped call left by its tasks; the reads and the round loop find
+    the evaluation by its ID.
+    """
+
+    request: str
+    evaluation_id: str | None = None
+    task_names: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", self.request):
+            raise RoundStoreError("a filed evaluation's request is a fingerprint of 64 lowercase hexadecimal digits")
+        if self.evaluation_id is not None and (not isinstance(self.evaluation_id, str) or not self.evaluation_id):
+            raise RoundStoreError("a filed evaluation's ID is a non-empty string or None")
+        if self.task_names is not None and not (
+            self.task_names and all(isinstance(name, str) and name for name in self.task_names)
+        ):
+            raise RoundStoreError("a filed evaluation's tasks are non-empty item IDs, at least one")
+
+    def chosen(self, request: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        """``request`` with the tasks that this one chose."""
+        return {**request, **({} if self.task_names is None else {"task_names": [*self.task_names]})}
+
+    def document(self) -> dict[str, JsonValue]:
+        """The filing as the JSON object that the store keeps."""
+        return self.chosen({"request": self.request, "evaluation_id": self.evaluation_id})
+
+    @classmethod
+    def from_document(cls, document: dict[str, JsonValue]) -> FiledEvaluation:
+        """The filing of ``document``, an object that ``document`` made."""
+        names = document.get("task_names")
+        return cls(
+            str(document["request"]),
+            optional_text(document["evaluation_id"]),
+            tuple(str(name) for name in names) if isinstance(names, list) else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -531,6 +591,20 @@ class ScenarioRounds:
         """Keep ``fingerprint`` as that of the training request of the ``train`` action ``key``."""
         self.store.write_state_document(key=f"{self.prefix}train/{key}", document=fingerprint)
 
+    def filed_evaluation(self, script: RoundPhase, key: str) -> FiledEvaluation | None:
+        """What ``script`` filed under ``key`` in the run before and after its start, or None when it filed nothing."""
+        document = self.store.state_document(f"{self.prefix}evaluation/{script}/{key}")
+        return None if document is None else FiledEvaluation.from_document(json.loads(document))
+
+    def write_filed_evaluation(self, script: RoundPhase, key: str, filed: FiledEvaluation) -> None:
+        """Keep ``filed`` as the evaluation that ``script`` starts with ``key``."""
+        document = json.dumps(filed.document())
+        self.store.write_state_document(key=f"{self.prefix}evaluation/{script}/{key}", document=document)
+
+    def drop_filed_evaluation(self, script: RoundPhase, key: str) -> None:
+        """Forget what ``script`` filed under ``key``: its start was refused."""
+        self.store.delete_state_document(key=f"{self.prefix}evaluation/{script}/{key}")
+
     def set_plan(self, key: str) -> SetPlan | None:
         """The plan of the ``register_set`` action ``key`` of the run, or None before its first call stored one."""
         document = self.store.state_document(f"{self.prefix}set/{key}")
@@ -653,6 +727,15 @@ def stage_of(value: JsonValue) -> RoundStage:
     raise RoundStoreError(f"a round's stage is one of {list(get_args(RoundStage))}")
 
 
+def round_phase_of(value: JsonValue) -> RoundPhase:
+    """``value`` as a ``RoundPhase``; ``RoundStoreError`` for any other value."""
+    if value == "src":
+        return "src"
+    if value == "tests":
+        return "tests"
+    raise RoundStoreError("a script of a round is src or tests")
+
+
 def run_state_of(value: JsonValue) -> RunState:
     """``value`` as a ``RunState``; ``RoundStoreError`` for any other value."""
     if value == "running":
@@ -688,3 +771,14 @@ def scenario_recipe_runs(current: Scenario) -> ScenarioRecipeRuns:
 def scenario_recipe_rounds(current: Scenario, run_id: str) -> ScenarioRounds:
     """The rounds of the run ``run_id`` of the scenario ``current``. The caller holds the scenario's lock."""
     return ScenarioRounds(current.store.tasks.open(RUNS_STORE_NAME), run_id)
+
+
+def round_evaluation(
+    current: Scenario, rounds: ScenarioRounds, script: RoundPhase, key: str
+) -> StoredEvaluation | None:
+    """The evaluation that ``script`` started with ``key`` in the run of ``rounds``, a run of ``current``. None when it
+    started none, or when the scenario no longer keeps it. The caller holds the scenario's lock."""
+    filed = rounds.filed_evaluation(script, key)
+    if filed is None or filed.evaluation_id is None:
+        return None
+    return current.store.evaluations.read(filed.evaluation_id)

@@ -7,6 +7,7 @@ Each action calls the code that Reef uses for the same work outside a recipe:
   the scored rollout processor writes the rollouts of an evaluation (``ScoredRolloutProcessor``).
 - ``train`` files a training request, as ``POST /reef/train`` does; ``training`` reads where it stands
   (``training_progress``).
+- ``evaluate`` starts an evaluation, for either script (``reef.control.operations.recipe_evaluations``).
 - ``resume_when`` and ``finish`` set when the next round opens and whether the run ends (``RoundRecord``).
 
 ``register_set`` and ``train`` take a ``key``. The object that each writes has an ID that follows from the run and
@@ -39,6 +40,7 @@ from reef.control.recipe.round_store import (
     SetPlan,
     check_reason,
     fingerprint_of,
+    round_evaluation,
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
@@ -94,12 +96,16 @@ def action_key(value: JsonValue) -> str:
     return value
 
 
-def permitted_run(dispatcher: Dispatcher, credential: RoundCredential, action: str) -> RecipeRun:
-    """The run of ``credential`` when its token opens the current round, its script is ``src``, and the recipe's
-    ``permissions.actions`` list ``action``; ``RoundClosedError`` or ``RoundPermissionError`` otherwise."""
+def permitted_run(
+    dispatcher: Dispatcher, credential: RoundCredential, action: str, *, either_script: bool = False
+) -> RecipeRun:
+    """The run of ``credential`` when its token opens the current round, its script is ``src``, or either one with
+    ``either_script``, and the recipe's ``permissions.actions`` list ``action``; ``RoundClosedError`` or
+    ``RoundPermissionError`` otherwise."""
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         open_round(current, credential)
-        require_phase(credential, "src", f"take the action {action}")
+        if not either_script:
+            require_phase(credential, "src", f"take the action {action}")
         run = scenario_recipe_runs(current).running()
         if run is None or run.run_id != credential.run_id:
             raise RoundClosedError(f"recipe run {credential.run_id} does not run")
@@ -665,8 +671,9 @@ def resume_when(
     """Set when the next round opens: ``{new_records, after_sequence?, request_type?}``, ``{at}`` or ``{done}``
     (``RoundResume``). ``new_records`` counts the records after ``after_sequence``, the script's cursor, or after the
     scenario's newest record now; with ``request_type``, only the records of that type count. With a cursor or a type,
-    only the records that the scenario keeps count; without both, also those that retention removes after the call. ``done`` names a
-    ``train`` action of the run. Answer the round."""
+    only the records that the scenario keeps count; without both, also those that retention removes after the call. ``done``
+    names a ``train`` action of the run, an evaluation that this script started, or both: the round then opens once
+    both ended. Answer the round."""
     conditions = set(body) & {"new_records", "at", "done"}
     if len(conditions) != 1 or not set(body) <= {"new_records", "at", "done", "after_sequence", "request_type"}:
         raise ValueError("resume_when takes exactly one of new_records, at and done")
@@ -683,9 +690,15 @@ def resume_when(
             resume = RoundResume(at=float(at))
         else:
             done = require_text(body["done"], "done")
-            if train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done) is None:
-                raise ValueError(f"the run took no train action with the key {done!r}")
-            resume = RoundResume(done=done)
+            training = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done)
+            evaluation = round_evaluation(current, rounds, credential.phase, done)
+            filed = rounds.filed_evaluation(credential.phase, done)
+            if filed is not None and filed.evaluation_id is None:
+                # The evaluation may run: the wait must not be for a training of the same key alone.
+                raise ValueError(f"the evaluate call with the key {done!r} did not finish: repeat it first")
+            if training is None and evaluation is None:
+                raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
+            resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)
         return rounds.resume_when(record, resume).document()
 
 

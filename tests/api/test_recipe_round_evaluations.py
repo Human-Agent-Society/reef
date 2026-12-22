@@ -1,0 +1,414 @@
+"""The evaluations of a recipe round (RFC #2370 §5): each script starts its own and reads them, and ``src`` reaches no
+held-out task and no evaluation of the tests."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, JudgingLab, created, evaluating_server
+from tests.support.runtime_stubs import served_weights_live
+from tests.support.task_service_stubs import packed
+from tests.support.trajectory_uploads import dispatcher_for
+
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations import artifact_evaluations
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_store import (
+    NEVER,
+    RoundResume,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.records import RECIPE_CALL_PREFIX
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
+from reef.evaluation.activation import EvaluatedActivation
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.scenario.evaluations import EvaluationRecipeCall
+
+pytestmark = pytest.mark.integration
+
+ROUND = "/reef/scenarios/s/rounds/v1"
+AGENT = {"harness": {"name": "terminus-2"}}
+
+
+class Round:
+    """The open round of a new recipe run of the scenario ``s``, which has the eval tasks ``held`` and ``other``."""
+
+    def __init__(
+        self,
+        client: TestClient,
+        dispatcher: Dispatcher,
+        evaluations: ArtifactEvaluations,
+        artifact_id: str,
+        root: Path,
+    ) -> None:
+        self.client, self.dispatcher, self.evaluations = client, dispatcher, evaluations
+        self.artifact_id, self.root, self.number = artifact_id, root, 0
+        self.start(("register_tasks", "evaluate"))
+
+    def start(self, actions: tuple[str, ...]) -> None:
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            runs = scenario_recipe_runs(current)
+            running = runs.running()
+            if running is not None:
+                runs.end(running, "stopped", "the test starts another run")
+            self.run_id = runs.start("0" * 64, "weights", {}, actions=actions).run_id
+            self.number = 0
+            self.rounds.open(0, 1, None, None)
+
+    @property
+    def rounds(self) -> ScenarioRounds:
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run_id)
+
+    def next_round(self) -> None:
+        with self.dispatcher.lifecycle.access.locked("s"):
+            self.rounds.advance(self.rounds.current(), "decided")
+            self.number += 1
+            self.rounds.open(self.number, 1, None, None)
+
+    async def call(self, method: str, path: str, phase: str = "src", status: int = 200, **request: Any) -> Any:
+        credential = RoundCredential("s", self.run_id, self.number, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
+        headers = {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
+        response = await self.client.request(method, ROUND + path, headers=headers, **request)
+        assert response.status == status, await response.text()
+        return await response.json() if status == 200 else await response.text()
+
+    async def evaluate(self, key: str, phase: str = "src", status: int = 200, **fields: Any) -> Any:
+        body = {"key": key, "artifact_id": self.artifact_id, **AGENT, **fields}
+        answer = await self.call("POST", "/evaluations", phase, status, json=body)
+        return answer["evaluation_id"] if status == 200 else answer
+
+    async def tasks(self, key: str, *names: str) -> tuple[str, dict[str, str]]:
+        """The benchmark and the item IDs of new tasks that ``src`` registers."""
+        archive = packed(self.root / key, *names)
+        made = await self.call("POST", "/tasks", json={"key": key, "archive": archive})
+        return made["set"], made["tasks"]
+
+    async def mark(self, item_id: str, *benchmarks: str) -> None:
+        """Put the task ``item_id`` in ``benchmarks`` and in no other one, as a client does."""
+        patch = {"ids": [item_id], "patch": {"benchmarks": list(benchmarks)}}
+        answer = await self.client.post("/reef/namespaces/s/data/metadata", headers=AUTH, json=patch)
+        assert answer.status == 200, await answer.text()
+
+    async def ended(self, key: str, phase: str = "src", **query: Any) -> dict[str, Any]:
+        for _ in range(400):
+            read = await self.call("GET", f"/evaluations/{key}", phase, params=query)
+            if read["state"] not in ("queued", "running"):
+                return read
+            await asyncio.sleep(0.05)
+        raise AssertionError("the evaluation did not end")
+
+    def finish_rollout(self, score: float | None, error: str | None = None) -> None:
+        """Take the next rollout as a worker would, and finish it."""
+        queue = self.dispatcher.coordination.work_queue
+        item = queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
+        assert item is not None
+        result = {"score": RolloutScore(score).to_json(), "rewards": {"reward": score, "format": 1.0}, "error": error}
+        queue.finish(EVALUATIONS_QUEUE, item.id, "w", {**result, "rewards": None} if score is None else result)
+
+
+def with_round(tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, lab: JudgingLab | None = None) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+    dispatcher.lifecycle.round_loop.stop()
+
+    async def run() -> None:
+        if lab is None:
+            evaluations = assemble_evaluations(dispatcher)
+            server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
+        else:
+            server, evaluations = evaluating_server(dispatcher, lab)
+        async with TestClient(server) as client:
+            artifact_id = await created(client, tmp_path / "eval", "held", "other")
+            await check(Round(client, dispatcher, evaluations, artifact_id, tmp_path))
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+class AnyTaskLab(JudgingLab):
+    """A ``JudgingLab`` that gives each task the reward 1."""
+
+    def __init__(self, trials: Path) -> None:
+        super().__init__({}, trials)
+
+    async def run(self, task_path, agent, *, key, tags, overrides):
+        self.rewards = {**self.rewards, task_path.name: 1.0}
+        return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+
+
+def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_of_the_tests(tmp_path: Path) -> None:
+    async def check(opened: Round) -> None:
+        activated: list[str | None] = []
+        opened.evaluations.results.activations.activate = lambda scenario, request: activated.append(
+            request.artifact_id
+        )
+        with opened.dispatcher.lifecycle.access.locked("s") as scenario:
+            scenario.set_activation_rule(EvaluatedActivation(0.5))
+        benchmark, tasks = await opened.tasks("made", "a", "b")
+        started = await opened.evaluate("e", benchmark=benchmark, rollouts_per_task=2)
+        read = await opened.ended("e")
+        assert (read["evaluation_id"], read["state"], read["error"], read["mean_score"]) == (
+            started,
+            "finished",
+            None,
+            1.0,
+        )
+        assert sorted(task["task"] for task in read["tasks"]) == sorted(tasks.values()) and read["next"] is None
+        scored = {
+            "state": "scored",
+            "score": 1.0,
+            "error": None,
+            "rewards": {"reward": 1.0, "rule": 1.0, "judge": 0.5},
+        }
+        assert read["tasks"][1]["rollouts"] == [{"repeat": 0, **scored}, {"repeat": 1, **scored}]
+        page = await opened.call("GET", "/evaluations/e", params={"limit": 1})
+        assert (page["tasks"], page["next"]) == (read["tasks"][:1], 1)
+        page = await opened.call("GET", "/evaluations/e", params={"after": 1, "limit": 1})
+        assert (page["tasks"], page["next"]) == (read["tasks"][1:], None)
+
+        left = await opened.call("GET", "/evaluations/e/rollouts/1/0")
+        assert left == {
+            "task": read["tasks"][1]["task"],
+            "task_index": 1,
+            "repeat": 0,
+            **scored,
+            "reply": "ls",
+            "verifier_calls": [{"label": "judge:quality", "reply": "4"}, {"label": None, "reply": None}],
+        }
+        await opened.call("GET", "/evaluations/e/rollouts/1/2", status=404)
+        for query in ({"script": "judge"}, {"limit": 101}, {"after": -1}):
+            await opened.call("GET", "/evaluations/e", status=400, params=query)
+
+        # The tests evaluate the eval split under a key of their own, and read both.
+        held = await opened.evaluate("e", "tests")
+        assert held != started
+        assert [task["task"] for task in (await opened.ended("e", "tests"))["tasks"]] == ["held", "other"]
+        assert (await opened.ended("e", "tests", script="src"))["evaluation_id"] == started
+        await opened.evaluate("only-tests", "tests", task_names=["held"])
+        await opened.ended("only-tests", "tests")
+        # The rule would activate the artifact: a round decides alone.
+        assert activated == []
+
+        # The next round's src finds its own evaluation, and reaches nothing of the tests'.
+        opened.next_round()
+        assert (await opened.ended("e"))["evaluation_id"] == started
+        await opened.call("GET", "/evaluations/only-tests", status=404)
+        for path in ("only-tests", "unknown", "e/rollouts/0/0"):
+            refused = await opened.call("GET", f"/evaluations/{path}", status=403, params={"script": "tests"})
+            assert "round_forbidden" in refused
+        assert (await opened.call("GET", "/records"))["records"] == []
+        for record_id in (f"{held}:0:0:1:0", f"s/{held}:0:0:1:0"):
+            assert opened.dispatcher.data.store.read("s", f"s/{held}:0:0:1:0") is not None
+            await opened.call("GET", f"/records/{record_id.replace('/', '%2F')}", status=404)
+
+    with_round(tmp_path, check, lab=AnyTaskLab(tmp_path / "trials"))
+
+
+def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:
+    async def check(opened: Round) -> None:
+        mixed, tasks = await opened.tasks("mixed", "a")
+        await opened.mark("held", mixed, "exam")
+        own, _ = await opened.tasks("own", "b")
+
+        for fields in ({}, {"task_names": ["held"]}, {"collection": "c"}, {"benchmark": own, "collection": "c"}):
+            assert "src evaluates a benchmark" in await opened.evaluate("k", status=400, **fields)
+        for fields in (
+            {"benchmark": "exam"},
+            {"benchmark": mixed},
+            # Naming only the task that src reaches does not open the benchmark.
+            {"benchmark": mixed, "task_names": list(tasks.values())},
+            {"benchmark": "unknown"},
+        ):
+            # The refusal names the benchmark alone, and none of its tasks.
+            refused = await opened.evaluate("k", status=404, **fields)
+            assert fields["benchmark"] in refused and "held" not in refused
+            assert "reaches no benchmark" in refused
+        await opened.evaluate("k", status=400, benchmark=own, task_names=["held"])
+        for wrong in (False, 0, "", {}):
+            assert "task_names" in await opened.evaluate("k", status=400, benchmark=own, task_names=wrong)
+
+        # A script chooses none of what the evaluation service would import, read or serve.
+        for fields in (
+            {"harness": {"name": "terminus-2", "env": {"KEY": "${REEF_TOKEN}"}}},
+            {"harness": {"import_path": "os:system"}},
+            {"harness": {"item": "other/artifact"}},
+            {"serving_config": {"temperature": 0}},
+            {"sandbox": "docker"},
+            {"start_id": "x"},
+            {"rollouts_per_task": 65},
+        ):
+            await opened.evaluate("k", status=400, benchmark=own, **fields)
+        # No refusal used the key.
+        await opened.evaluate("k", benchmark=own)
+        # The tests reach the held-out tasks, and no benchmark that the scenario does not use.
+        await opened.evaluate("k", "tests", benchmark="exam")
+        assert "task_names" in await opened.evaluate("k3", "tests", status=400, task_names=False)
+        await opened.evaluate("k2", "tests", status=404, benchmark="unknown")
+
+        opened.start(("register_tasks",))
+        for phase in ("src", "tests"):
+            assert "round_forbidden" in await opened.evaluate("k", phase, status=403, benchmark=own)
+
+    with_round(tmp_path, check)
+
+
+def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: Path, monkeypatch) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a", "b")
+        fields = {"benchmark": benchmark, "max_concurrent_rollouts": 2}
+        # Control stops between the start and the note of the evaluation, and the benchmark gets a task that src does
+        # not reach. The repeat finds the same evaluation, of the tasks that the benchmark had.
+        write = ScenarioRounds.write_filed_evaluation
+
+        def write_before_the_start(rounds, script, key, filed) -> None:
+            if filed.evaluation_id is not None:
+                raise OSError("the store is gone")
+            write(rounds, script, key, filed)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ScenarioRounds, "write_filed_evaluation", write_before_the_start)
+            await opened.evaluate("e", status=500, **fields)
+        assert "repeat it first" in await opened.call("POST", "/resume", status=400, json={"done": "e"})
+        with opened.dispatcher.lifecycle.access.locked("s") as scenario:
+            (interrupted,) = scenario.store.evaluations.newest()
+        await opened.mark("held", benchmark)
+        await opened.evaluate("other", status=404, **fields)
+        assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
+        assert await opened.evaluate("e", **fields) == interrupted.evaluation_id
+        assert sorted(interrupted.request.task_names) == sorted(tasks.values())
+        await opened.mark("held")
+        assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
+
+        waiting = await opened.call("GET", "/evaluations/e")
+        assert (waiting["state"], waiting["mean_score"]) == ("running", None)
+        assert [task["rollouts"][0]["state"] for task in waiting["tasks"]] == ["waiting", "waiting"]
+        opened.finish_rollout(0.5)
+        opened.finish_rollout(None, "the sandbox was lost")
+        read = await opened.ended("e")
+        by_score = [task["rollouts"][0] for task in read["tasks"]]
+        assert by_score[0] == {
+            "repeat": 0,
+            "state": "scored",
+            "score": 0.5,
+            "rewards": {"reward": 0.5, "format": 1.0},
+            "error": None,
+        }
+        assert by_score[1] == {
+            "repeat": 0,
+            "state": "failed",
+            "score": None,
+            "rewards": None,
+            "error": "the sandbox was lost",
+        }
+
+        # The benchmark and the queue items go: the key still answers, and the scores stay.
+        for task in tasks.values():
+            await opened.mark(task)
+        opened.dispatcher.coordination.work_queue.maintenance.delete_final(finished_before=time.time() + 1)
+        assert opened.dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+        assert await opened.evaluate("e", **fields) == interrupted.evaluation_id
+        kept = await opened.call("GET", "/evaluations/e")
+        states = [task["rollouts"][0] for task in kept["tasks"]]
+        assert [(row["state"], row["score"], row["rewards"]) for row in states] == [
+            ("scored", 0.5, None),
+            ("failed", None, None),
+        ]
+        assert (await opened.call("GET", "/evaluations/e/rollouts/0/0"))["reply"] is None
+
+    with_round(tmp_path, check)
+
+
+def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_running(tmp_path: Path) -> None:
+    async def check(opened: Round) -> None:
+        dispatcher = opened.dispatcher
+        loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, None, dispatcher.serving)
+
+        def resumes() -> bool:
+            with dispatcher.lifecycle.access.locked("s") as current:
+                resume = opened.rounds.current().resume
+                assert RoundResume.from_document(resume.document()) == resume
+                return loop.resumes(current, opened.rounds, resume)
+
+        benchmark, _ = await opened.tasks("made", "a")
+        await opened.evaluate("e", benchmark=benchmark)
+        assert "no train or evaluate action" in await opened.call("POST", "/resume", status=400, json={"done": "x"})
+        record = await opened.call("POST", "/resume", json={"done": "e"})
+        assert record["resume"] == {"evaluation": "e", "script": "src", "at": NEVER}
+        assert not resumes()
+        opened.finish_rollout(1.0)
+        await opened.ended("e")
+        assert resumes()
+        # The key is one of src: the tests started no evaluation with it.
+        await opened.call("POST", "/resume", "tests", status=400, json={"done": "e"})
+        await opened.evaluate("e", "tests", task_names=["held"])
+        await opened.call("POST", "/resume", "tests", json={"done": "e"})
+        assert not resumes()
+
+        evaluation_id = (await opened.call("GET", "/evaluations/e", "tests"))["evaluation_id"]
+        opened.start(("evaluate",))
+        with dispatcher.lifecycle.access.locked("s") as scenario:
+            assert scenario.store.evaluations.read(evaluation_id).state == "running"
+        # Another run has keys of its own.
+        await opened.call("GET", "/evaluations/e", status=404)
+
+    with_round(tmp_path, check)
+
+
+def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monkeypatch) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a", "b")
+        second = max(tasks.values())
+        # Reef refuses the start after it chose the tasks: the key takes another request, and checks the tasks again.
+        await opened.evaluate("e", status=404, benchmark=benchmark, artifact_id="missing")
+        assert opened.rounds.filed_evaluation("src", "e") is None
+        await opened.mark("held", benchmark)
+        await opened.evaluate("e", status=404, benchmark=benchmark)
+        await opened.mark("held")
+        await opened.evaluate("e", benchmark=benchmark, task_names=[second])
+        waiting = await opened.call("GET", "/evaluations/e")
+        assert [task["task"] for task in waiting["tasks"]] == [second]
+
+    with_round(tmp_path, check)
+
+
+def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatch) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a")
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "e")
+        fields = {"artifact_id": opened.artifact_id, **AGENT, "benchmark": benchmark, "task_names": [*tasks.values()]}
+        client = await opened.client.post(
+            "/reef/scenarios/s/evaluations",
+            headers=AUTH,
+            json={**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id},
+        )
+        assert client.status == 400 and "recipes use these IDs" in await client.text()
+        await opened.evaluate("e", benchmark=benchmark)
+
+        # A release before the check took such an ID: its client still finds its evaluation, and the round does not.
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "old")
+        body = {**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id}
+        with monkeypatch.context() as patch:
+            patch.setattr(artifact_evaluations, "RECIPE_CALL_PREFIX", "none:")
+            started = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        again = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        assert started.status == again.status == 202
+        assert (await started.json())["evaluation_id"] == (await again.json())["evaluation_id"]
+        assert "another caller" in await opened.evaluate("old", status=409, benchmark=benchmark)
+        await opened.evaluate("old", status=409, benchmark=benchmark, rollouts_per_task=2)
+        assert opened.rounds.filed_evaluation("src", "old") is None
+
+    with_round(tmp_path, check)

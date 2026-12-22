@@ -102,7 +102,10 @@ Stop a recipe run
 **Request:** No body. Only the service token stops a run.
 
 **Response:** 200 with the run, now ``stopped``. A run that does not run returns 409 ``run_conflict``. The tokens of
-its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round.
+its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round. A
+training or an evaluation that the run started goes on: they belong to the scenario. The scenario's evaluation routes
+list and cancel an evaluation (`Cancel an evaluation
+<http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations-evaluation-id-cancel>`__).
 
 The round routes
 ----------------
@@ -119,15 +122,16 @@ stage that ended gets 403 ``round_closed``.
 ``state/tests``, which ``src`` cannot see. Both states carry over from one round of a run to the next. A request that
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
-Both scripts read the scenario's records, its tasks, the files of an artifact and where a training stands, and set
-when the next round opens. ``src`` alone registers trajectory sets (``register_set``) and tasks (``register_tasks``),
-trains (``train``) and imports artifacts (``import_artifact``), and only when ``permissions.actions`` of
-``recipe.yml`` lists the action (else 403 ``round_forbidden``). Each of these actions takes a ``key``, 1 to 128
-letters, digits, ``.``, ``_`` or ``-`` that starts with a letter or a digit. The key names what the action writes for
-the whole run: the trajectory set, the benchmark, the training request, or the imported artifact. The same key with
-the same request finds it and writes the same again, also in a later
+Both scripts read the scenario's records, its tasks, the files of an artifact and where a training stands, start
+evaluations (``evaluate``), and set when the next round opens. ``src`` alone registers trajectory sets
+(``register_set``) and tasks (``register_tasks``), trains (``train``) and imports artifacts (``import_artifact``).
+``permissions.actions`` of ``recipe.yml`` must list each of these actions (else 403 ``round_forbidden``). Each of them
+takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or ``-`` that starts with a letter or a digit. The key names
+what the action writes for the whole run: the trajectory set, the benchmark, the training request, the imported
+artifact or the evaluation. The same key with the same request finds it and writes the same again, also in a later
 attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
 is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
+evaluation keys of ``src`` and of the tests are separate. The
 same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
 writes nothing.
 
@@ -512,6 +516,87 @@ in success or failure, it is an object with what the training backend reported f
 The backend's other lists and objects are not in the answer, since nothing limits their size: for example the advantage
 of each sample or the token counts of each rollout.
 
+Evaluate
+--------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/evaluations``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "artifact_id": "...", "harness": {"name": "terminus-2"}, "benchmark": "..."}``. Both
+scripts evaluate. The action is ``evaluate``. The fields are those of `Start an evaluation
+<http-api-evaluation.rst#start-an-evaluation>`__, and no others:
+
+- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation checks the tasks with
+  ``oracle`` or ``nop``.
+- ``harness``: the agent, exactly ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``.
+  ``model``: ``active``, in place of ``harness`` for a harness artifact.
+- ``benchmark``, ``collection``, ``task_names``: the tasks. ``task_names`` lists item IDs. It picks tasks of the
+  benchmark, or without one, tasks of the ``eval`` split. An evaluation of a benchmark runs at most 1000 tasks.
+- ``rollouts_per_task`` (1 to 64), ``max_concurrent_rollouts`` and ``max_failed_fraction``.
+
+``src`` must not learn from held-out tasks. So it names a ``benchmark``, and no ``collection`` (else 400), and it must
+reach each task of that benchmark (`Download a task`_; else 404, which names no task), also when ``task_names`` picks some of them. The tests
+evaluate the scenario's ``eval`` split, a collection, or a benchmark whose tasks they reach.
+
+The evaluation runs while the round goes on, and goes on when the round fails or ends. The next attempt, or a later
+round, finds it with its key. It never activates an artifact, also when the scenario's activation rule would: only the
+round's decision does.
+
+**Response:** 200 with ``{"evaluation_id": "..."}``. A request that `Start an evaluation
+<http-api-evaluation.rst#start-an-evaluation>`__ refuses returns 400.
+
+Read an evaluation
+------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``key`` names an evaluation that the script started in this run. Query: ``script``, ``src`` or
+``tests``, the script that started it (default: the script that asks). The tests read the evaluations of both.
+``src`` reads its own alone: ``script=tests`` returns 403 for every key. ``after`` (from 0, default 0) and ``limit`` (1
+to 100, default 100) select a page of tasks.
+
+**Response:** 200 with ``evaluation_id``, ``state``, ``error``, ``mean_score``, ``tasks`` and ``next``. ``state`` is
+``running``, ``finished`` or ``failed``. ``error`` says why an evaluation failed. ``mean_score`` is null until it
+finished. ``next`` is the ``after`` of the next page, or null after the last task. Each task is ``{"task": "<item ID>",
+"task_index": 0, "rollouts": [...]}``, and each rollout:
+
+- ``repeat``: its number among the rollouts of the task, from 0.
+- ``state``: ``waiting``, ``running``, ``scored`` or ``failed``.
+- ``score``: a number for a scored rollout, else null.
+- ``rewards``: all rewards that the task's verifier wrote, by name, at most 64. Null without a score.
+- ``error``: why a rollout failed, at most its last 2000 characters. Else null.
+
+Reef removes the rollouts of an ended evaluation after ``storage.work-retention-s``. A finished evaluation then still
+gives each ``score``, with ``rewards`` null. An unknown key returns 404.
+
+Read a rollout of an evaluation
+-------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``key`` and ``script`` as in `Read an evaluation`_.
+
+**Response:** 200 with the fields of the rollout, ``task``, ``task_index``, and the texts that Reef keeps of the last
+attempt that called a model. A script writes feedback from them:
+
+- ``reply``: the agent's last reply with text, or null.
+- ``verifier_calls``: the first 16 model calls that the task's verifier wrote to
+  ``/logs/verifier/judge/calls.jsonl``, each ``{"label": "...", "reply": "..."}``.
+
+Each reply has at most its last 32,768 characters, and can arrive some seconds after the rollout ended. Reef does not
+keep the output that a verifier prints. A verifier that explains its reward writes a line to that file.
+
 Read the files of an artifact
 -----------------------------
 
@@ -591,12 +676,16 @@ Set when the next round opens
   records after a recent cursor are the last that it removes. Without both, every record that comes after the call
   counts, also one that retention removes since.
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
-- ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
-  failure.
+- ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key``, or the evaluation that
+  this script started with ``key`` (`Evaluate`_), ended, in success or failure. When both have the key, the round waits
+  for both, also for a training that takes the key later. A key that names neither returns 400, and so does one whose
+  `Evaluate`_ call stopped before its answer: repeat that call first.
 
 A later call replaces the condition. An attempt that fails keeps no condition: the next attempt sets its own.
 
-**Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. Without a condition,
+**Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. A
+``done`` that names an evaluation reads back as ``{"evaluation": "<key>", "script": "src" | "tests", "at": T}``, where ``T`` is a time that never comes, for
+older releases. Without a condition,
 the next round opens once this round is decided.
 
 Finish the run
