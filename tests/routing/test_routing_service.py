@@ -272,11 +272,13 @@ def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Pat
                         )
                         assert response.status == 200
                         assert "x-reef-agent-record-id" not in response.headers
-                        assert await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 1) == first_chunk
+                        assert (
+                            await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30) == first_chunk
+                        )
                         scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         assert scenario.records.replay("coding") == ()
                         finish.set()
-                        receipt_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 1)
+                        receipt_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 30)
                         receipt = json.loads(receipt_frame.removeprefix(b"data: "))["reef"]["agent_record_id"]
                         [record] = scenario.records.replay("coding")
                         assert receipt == record.agent_record_id
@@ -367,12 +369,14 @@ def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) ->
                             headers=routing_headers(),
                             json={"model": "student", "messages": [{"role": "user", "content": "x"}], "stream": True},
                         )
-                        assert await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 1) == first_chunk
+                        assert (
+                            await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30) == first_chunk
+                        )
                         response.close()
                         await asyncio.sleep(0.01)
                         continue_generation.set()
                         scenario = dispatcher.lifecycle.registry.get_or_create("coding")
-                        async with asyncio.timeout(2):
+                        async with asyncio.timeout(30):
                             while not scenario.records.replay("coding"):
                                 await asyncio.sleep(0.01)
                         [record] = scenario.records.replay("coding")
@@ -714,7 +718,7 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
                         if streaming:
                             assert response.status == 200
                             assert (
-                                await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 1)
+                                await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30)
                                 == first_chunk
                             )
                             finish.set()

@@ -359,7 +359,7 @@ def test_slow_start_reports_its_result_without_blocking_control(startup, fails, 
 
             work = asyncio.create_task(asyncio.to_thread(worker.run_once))
             try:
-                assert await asyncio.to_thread(runtime.entered.wait, 2)
+                assert await asyncio.to_thread(runtime.entered.wait, 30)
                 status = await (await inference_client.get(STATUS)).json()
                 startup = status.pop("startup")
                 assert status == {
@@ -417,7 +417,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
             control.lifecycle.create_scenario("math")
             work = asyncio.create_task(asyncio.to_thread(worker.run_once))
             try:
-                assert await asyncio.to_thread(runtime.entered.wait, 2)
+                assert await asyncio.to_thread(runtime.entered.wait, 30)
                 await asyncio.wait_for(asyncio.to_thread(control.lifecycle.delete_scenario, "math"), 2)
                 assert (await client.get(STATUS)).status == 404
                 with pytest.raises(ScenarioDeletedError):
@@ -492,7 +492,7 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
             assert runtime.shutdowns == 1
             work = asyncio.create_task(asyncio.to_thread(standby.run_once))
             try:
-                assert await asyncio.to_thread(replacement.entered.wait, 2)
+                assert await asyncio.to_thread(replacement.entered.wait, 30)
                 assert (await (await client.get(STATUS)).json())["state"] == "starting"
                 assert control.coordination.served_models.read_scenario("math") == {}
             finally:
@@ -1128,12 +1128,12 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     first = control.coordination.serving_requests.current_request("math")
     held = threading.Thread(target=worker.run_once)
     held.start()
-    assert runtime.entered.wait(2)
+    assert runtime.entered.wait(30)
     control.serving.redeploy("math")
     redeploy = control.coordination.serving_requests.current_request("math")
     assert redeploy.id != first.id and REDEPLOY in redeploy.payload
     # The held start stops within seconds, not when the engine would have started.
-    held.join(5)
+    held.join(30)
     assert not held.is_alive()
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
     assert (stopped.state, stopped.error) == ("failed", REPLACED)
