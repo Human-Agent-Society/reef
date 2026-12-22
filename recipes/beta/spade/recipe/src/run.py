@@ -10,15 +10,17 @@ The rounds go through generations of tasks. Each generation takes these steps, i
    must score less. The accepted tasks get their split; those of the eval split end here.
 3. ``train``: train the policy on the train tasks, ``job_tasks`` in each job, one job after the other, and propose the
    artifact of each job. A recipe without tests serves it.
-4. ``hint``: run each trained task ``hint_plays`` more times with its hint after the instruction, on the version that
-   then serves. These rollouts come from an evaluation, so nothing trains on them.
+4. ``hint``: run each trained task ``hint_plays`` more times with its hint after the instruction, on the model that the
+   scenario then serves. These rollouts come from an evaluation, so nothing trains on them.
 5. ``close``: keep the report of the generation: the fate of each proposal, and the regret of each trained task, its
-   mean reward with the hint minus its mean reward without it. The next generation's prompts read it.
+   mean reward with the hint minus its mean reward without it. The next generation's prompts read it. The report in
+   the state counts. The script also prints it, but a stop can lose that line.
 
 A round goes through the steps until one has to wait for an evaluation, a job or a model, and the next round goes on
 there. The state holds where the generation is in one value, ``progress``, the reply of each Designer call under a key
 of its own before the script uses it, and the report of each generation. So an attempt after a stop repeats the same
-requests with the same keys, and asks the Designer for nothing twice.
+requests to Reef with the same keys, and asks the Designer for no reply that the state holds. Only a stop between a
+reply and its save asks once more for that reply.
 """
 
 import hashlib
@@ -33,7 +35,7 @@ from typing import Any
 
 from designer import HINT_FILE, SYSTEM_PROMPT, ReplyRefusedError, content_hash, designer_prompt, task_files, write_task
 from experience import INSTRUCTION_CHARS, experience_text, outcome_of, records_for, regret_of
-from model import Model, ModelRefusedError, ModelUnavailableError
+from model import Model, ModelRefusedError, ModelUnavailableError, OversizeReplyError
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
 
@@ -43,16 +45,22 @@ SKILL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 #: The most proposals of a generation, whose fates one state value holds, and the most rollouts of a task with its hint.
 MAX_COUNT = 64
 MAX_HINT_PLAYS = 64
+#: The options that Reef lets a round set of its terminus-2 agent.
+AGENT_OPTIONS = {"max_turns", "temperature", "enable_summarize"}
 #: The seconds after which a round starts no Designer call, and the longest that one call may take: together they end
 #: before ``timeout_sec`` of ``recipe.yml``.
 PROPOSE_SECONDS = 3600.0
 MAX_CALL_SECONDS = 3000.0
 #: The seconds before the next round asks a model that did not answer again, and the times in a row that it may not
-#: answer. The generation then goes on with the tasks that it has.
+#: answer. The generation then goes on with the tasks that it has; without a task, it waits on.
 MODEL_RETRY_SECONDS = 60.0
 MODEL_FAILURES = 30
 #: The checks of one agent on a task that may give no score before the task is refused.
 CHECK_ATTEMPTS = 3
+#: The evaluations that may give a task no reward with its hint before the report says that it was not measured. A round
+#: can open just before the version of the round before serves. The evaluation then starts on the older version, and the
+#: rollouts that have not started when the version changes fail.
+PLAY_ATTEMPTS = 3
 #: The most bytes of the JSON of one Designer reply that the state keeps (Reef's limit is 1 MiB for a value).
 MAX_REPLY_BYTES = 1_000_000
 #: The characters of an error that the state keeps, and the accepted tasks that a new one is compared with.
@@ -72,6 +80,7 @@ skills = config["skills"]
 difficulty = str(config["difficulty"])
 turn_limit = int(config["turn_limit"])
 hint_plays = int(config["hint_plays"])
+hint_agent_options = config["hint_agent_options"]
 eval_fraction = float(config["eval_fraction"])
 job_tasks = int(config["job_tasks"])
 if not description.strip():
@@ -84,6 +93,8 @@ if difficulty not in DIFFICULTIES or turn_limit < 2:
     raise SystemExit(f"difficulty is one of {', '.join(DIFFICULTIES)}, and turn_limit at least 2")
 if not 1 <= count <= MAX_COUNT or not 0 <= hint_plays <= MAX_HINT_PLAYS:
     raise SystemExit(f"count is from 1 to {MAX_COUNT}, and hint_plays from 0 to {MAX_HINT_PLAYS}")
+if not isinstance(hint_agent_options, dict) or set(hint_agent_options) - AGENT_OPTIONS:
+    raise SystemExit(f"hint_agent_options is an object of {', '.join(sorted(AGENT_OPTIONS))} alone")
 if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
 if not 0 < float(config["model_timeout_seconds"]) <= MAX_CALL_SECONDS:
@@ -105,8 +116,8 @@ def new_generation(generation: int) -> dict[str, Any]:
         "check": None,
         # The tasks of the job that runs or is about to: {number, tasks}.
         "job": None,
-        # The artifact that plays with the hints.
-        "hint_artifact": None,
+        # The plays with the hint that run: {attempt, tasks}, the item IDs of the tasks with their hint.
+        "play": None,
     }
 
 
@@ -145,7 +156,7 @@ def proposed_now() -> bool:
 
 def propose_tasks() -> dict[str, Any] | None:
     """Make the proposals that the generation lacks. A model that does not answer ends the generation's proposals only
-    when there is one: without a task, nothing else is left to do but to wait for the model."""
+    when one of them is a usable task: without one, nothing else is left to do but to wait for the model."""
     proposals = progress["proposals"]
     last: list[Mapping[str, Any]] | None = None
     while len(proposals) < count and not progress["error"]:
@@ -167,16 +178,18 @@ def propose_tasks() -> dict[str, Any] | None:
             )
             try:
                 reply = kept_reply(Model.of_config(reef, config).chat(SYSTEM_PROMPT, prompt))
+            except OversizeReplyError as exc:
+                reply = {"refusal": f"reply refused: {exc}"}
             except ModelUnavailableError as exc:
                 progress["failures"] += 1
                 print(f"proposal {index}: {exc}")
-                if not proposals or progress["failures"] < MODEL_FAILURES:
+                if not open_tasks() or progress["failures"] < MODEL_FAILURES:
                     save()
                     return {"at": time.time() + MODEL_RETRY_SECONDS}
                 progress["error"] = cut(exc)
                 break
             except ModelRefusedError as exc:
-                if not proposals:
+                if not open_tasks():
                     raise SystemExit(str(exc)) from exc
                 progress["error"] = cut(exc)
                 break
@@ -298,7 +311,7 @@ def take_check(check: dict[str, Any], rollouts: Mapping[str, Mapping[str, Any]])
     """Take the ``rollouts`` of the agent of ``check`` by task. A rollout without a score says nothing about its task,
     so the check runs again, up to ``CHECK_ATTEMPTS`` times."""
     is_oracle = check["agent"] == "oracle"
-    what, rule = ("the reference solution", "not 1") if is_oracle else ("doing nothing", "not below 1")
+    what = "the reference solution" if is_oracle else "doing nothing"
     unscored = []
     for proposal in progress["proposals"]:
         if proposal["item"] not in check["tasks"]:
@@ -306,7 +319,10 @@ def take_check(check: dict[str, Any], rollouts: Mapping[str, Mapping[str, Any]])
         rollout = rollouts.get(proposal["item"], {"score": None, "error": "the evaluation did not run the task"})
         score = rollout["score"]
         if score is not None:
-            if (score >= 1) != is_oracle:
+            # A verifier writes a number from 0 to 1. Reef itself takes any number.
+            is_sound = score == 1 if is_oracle else 0 <= score < 1
+            if not is_sound:
+                rule = "not 1" if is_oracle else "below 0" if score < 0 else "not below 1"
                 proposal["refusal"] = f"oracle check refused: {what} scored {score}, {rule}"
         elif check["attempt"] < CHECK_ATTEMPTS:
             unscored.append(proposal["item"])
@@ -379,52 +395,64 @@ def train_tasks() -> dict[str, Any] | None:
 
 
 def play_with_hints() -> dict[str, Any] | None:
-    """Run each trained task that has a hint with it, and take the rewards. A task without them keeps its reward
-    without the hint, so its regret is 0."""
+    """Run each trained task that has a hint with it, and take the rewards. A task whose reply has no hint keeps its
+    reward without one, so its regret is 0. A task without a reward plays again, up to ``PLAY_ATTEMPTS`` times."""
     played = [proposal for proposal in progress["proposals"] if proposal["without_hint"] is not None]
-    if not played or not hint_plays:
+    if not hint_plays:
         return None
-    if progress["hint_artifact"] is None:
-        if reef.round.serving_artifact is None:
-            progress["error"] = progress["error"] or "no hint plays: the scenario serves no artifact"
-            return None
-        # Kept first: another version can serve in a later round, and the key names one request.
-        progress["hint_artifact"] = reef.round.serving_artifact
-        save()
     by_item: dict[str, dict[str, Any]] = {}
     for proposal in played:
         files = task_files(reef.state.get(key_of("reply", proposal["index"]))["text"])
         if HINT_FILE in files:
             files = {**files, EXTRA_INSTRUCTIONS_FILE: files[HINT_FILE]}
             by_item[registered(proposal, files, key_of("hint", proposal["index"]))[1]] = proposal
-    if not by_item:
-        return None
-    key = key_of("hint")
-    try:
-        evaluation = reef.evaluate(
-            key=key,
-            artifact_id=progress["hint_artifact"],
-            harness="terminus-2",
-            benchmark=reef.register_tasks(key=key, tasks=list(by_item)),
-            rollouts_per_task=hint_plays,
-            max_concurrent_rollouts=int(config["hint_concurrency"]),
-        )
-    except ReefClientError as exc:
-        # The deployment does not evaluate this artifact, or the scenario no longer has it.
-        if exc.status not in (400, 404):
-            raise
-        progress["error"] = progress["error"] or cut(f"no hint plays: {exc}")
-        return None
-    if not evaluation.ended:
-        return {"done": key}
-    for row in evaluation.tasks:
-        proposal = by_item[row["task"]]
-        scores = [rollout["score"] for rollout in row["rollouts"] if rollout["score"] is not None]
-        if scores:
-            proposal["with_hint"], proposal["rollouts"][1] = statistics.fmean(scores), len(scores)
         else:
-            error = cut(f"the hint plays of {proposal['name']} failed: {row['rollouts'][0]['error']}")
-            progress["error"] = progress["error"] or error
+            proposal["with_hint"] = proposal["without_hint"]
+    if progress["play"] is None:
+        progress["play"] = {"attempt": 1, "tasks": list(by_item)}
+    play = progress["play"]
+    while play["tasks"]:
+        key = f"{key_of('hint')}-{play['attempt']}"
+        is_last = play["attempt"] == PLAY_ATTEMPTS
+        try:
+            evaluation = reef.evaluate(
+                key=key,
+                model="active",
+                harness="terminus-2",
+                harness_kwargs=hint_agent_options,
+                benchmark=reef.register_tasks(key=key_of("hint"), tasks=list(by_item)),
+                task_names=play["tasks"],
+                rollouts_per_task=hint_plays,
+                max_concurrent_rollouts=int(config["hint_concurrency"]),
+            )
+        except ReefClientError as exc:
+            # Such as a scenario that serves no model at this moment.
+            if exc.status not in (400, 404):
+                raise
+            print(f"Reef refused the plays with the hint: {exc}")
+            if is_last:
+                progress["error"] = progress["error"] or cut(f"no plays with the hint: {exc}")
+                return None
+            play["attempt"] += 1
+            save()
+            return {"at": time.time() + MODEL_RETRY_SECONDS}
+        if not evaluation.ended:
+            return {"done": key}
+        unscored = []
+        for row in evaluation.tasks:
+            proposal = by_item[row["task"]]
+            scores = [rollout["score"] for rollout in row["rollouts"] if rollout["score"] is not None]
+            if scores:
+                proposal["with_hint"], proposal["rollouts"][1] = statistics.fmean(scores), len(scores)
+                continue
+            error = f"the plays of {proposal['name']} with its hint gave no reward: {row['rollouts'][0]['error']}"
+            print(error)
+            if is_last:
+                progress["error"] = progress["error"] or cut(error)
+            else:
+                unscored.append(row["task"])
+        play.update(attempt=play["attempt"] + 1, tasks=unscored)
+        save()
     return None
 
 
@@ -452,7 +480,7 @@ def generation_report(proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     ``experience``, the records of the trained tasks for the next prompts.
 
     The score is the regret of the task, at least 0, and 0 for a refused proposal. It is null for a task of the eval
-    split, and for one that could not run."""
+    split, for one that could not run, and, with the regret, for one whose plays with the hint gave no reward."""
     fates, experience = [], []
     for proposal in proposals:
         fate = {
@@ -464,17 +492,17 @@ def generation_report(proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             fates.append({**fate, "score": 0.0 if is_refused else None})
             continue
         files = task_files(reef.state.get(key_of("reply", proposal["index"]))["text"])
-        without_hint, with_hint = proposal["without_hint"], proposal["with_hint"]
         record = {
             "name": proposal["name"],
             "skill": proposal["skill"],
-            "without_hint": without_hint,
-            "with_hint": without_hint if with_hint is None else with_hint,
+            "without_hint": proposal["without_hint"],
+            "with_hint": proposal["with_hint"],
             "instruction": files["instruction.md"][:INSTRUCTION_CHARS],
         }
         experience.append(record)
         regret = regret_of(record)
-        fates.append({**fate, "score": max(regret, 0.0), "regret": regret, "outcome": outcome_of(record)})
+        score = None if regret is None else max(regret, 0.0)
+        fates.append({**fate, "score": score, "regret": regret, "outcome": outcome_of(record)})
     return {
         "generation": progress["generation"],
         "error": progress["error"],

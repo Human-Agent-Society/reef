@@ -19,6 +19,7 @@ from typing import Any
 from tests.support.artifact_evaluations import ArtifactHandler, ArtifactRuntime
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -103,12 +104,14 @@ class ScoringLab(TaskLab):
     """Gives each rollout its score. ``scores`` maps ``(arm, task name)`` to the scores of its rollouts in turn, or to
     None for a sandbox that never starts; the arm is ``oracle``, ``nop`` or ``hint``. Without an entry, the oracle
     scores 1, nop 0 and the hint 1. ``rollouts`` holds the arm and the task of each rollout, and ``instructions`` the
-    texts that a task's agent read after the instruction."""
+    texts that a task's agent read after the instruction. ``agents`` holds the options of the agent of each play with the
+    hint."""
 
     def __init__(self, scores: Mapping[tuple[str, str], Sequence[float] | None] | None = None) -> None:
         self.scores = dict(scores or {})
         self.rollouts: list[tuple[str, str]] = []
         self.instructions: dict[str, list[str]] = {}
+        self.agents: list[dict[str, Any]] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         name = task_name(task_path.name)
@@ -117,6 +120,7 @@ class ScoringLab(TaskLab):
         self.rollouts.append((arm, name))
         if arm == "hint":
             self.instructions[name] = overrides.get("extra_instructions", [])
+            self.agents.append(dict(agent["kwargs"]))
             body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "solve"}]}).encode()
             request = urllib.request.Request(
                 f"{agent['kwargs']['api_base']}/chat/completions",
@@ -183,7 +187,8 @@ class Rounds:
         self.stop_call: list[str] = []
         self.stops = 0
         self.component = HeldComponent(tmp_path / "checkpoints")
-        runtime = ArtifactRuntime()
+        # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
+        runtime = ArtifactRuntime(any_artifact=False)
         self.designer = runtime.handler = DesignerHandler(replies)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
@@ -199,7 +204,7 @@ class Rounds:
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         current = self.dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         assert current is not None
-        self.wait_for_model()
+        wait_for_serving(self.dispatcher, SCENARIO)
         data = pack_recipe_directory(RECIPE)
         sources = DirectorySources(tmp_path / "sources")
         sources.put(source_digest(data), data)
@@ -223,22 +228,6 @@ class Rounds:
     def close(self) -> None:
         self.served.close()
         self.dispatcher.close()
-
-    def wait_for_model(self) -> None:
-        """Wait until the scenario serves its model: the first calls find that it starts (503)."""
-        request = urllib.request.Request(
-            served_model_url(f"http://127.0.0.1:{self.served.port}", SCENARIO) + "/v1/chat/completions",
-            data=json.dumps({"model": "active", "messages": [{"role": "user", "content": "ready?"}]}).encode(),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"},
-        )
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                urllib.request.urlopen(request, timeout=10).close()
-                return
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 503 and time.monotonic() < deadline, exc.read()
-            time.sleep(0.05)
 
     def stop_after(self, method: str, prefix: str, count: int = 1) -> None:
         """Stop an attempt with an error, as a container that is killed does, right after the call number ``count``
@@ -286,7 +275,9 @@ class Rounds:
         return finished
 
     def settle(self) -> None:
-        """Wait until every evaluation ended and the job that the script filed runs in the component."""
+        """Wait until the version that a round chose serves, every evaluation ended, and the job that the script filed
+        runs in the component."""
+        wait_for_serving(self.dispatcher, SCENARIO)
         deadline = time.monotonic() + 30
         waits_for = str((self.resume() or {}).get("done", ""))
         jobs = int(waits_for.removeprefix("job-")) + 1 if waits_for.startswith("job-") else 0

@@ -17,6 +17,8 @@ from reef_client.recipe import Reef
 REFUSED = (400, 413, 422)
 #: The statuses that say that the model is busy, starts or failed. A later attempt may pass.
 UNAVAILABLE = (408, 409, 425, 429, 500, 502, 503, 504, 529)
+#: The most bytes of an answer that the script reads. An answer also holds the reasoning before the reply.
+MAX_ANSWER_BYTES = 16 * 1024 * 1024
 PATHS = {"openai": "/v1/chat/completions", "responses": "/v1/responses"}
 
 
@@ -26,6 +28,10 @@ class ModelRefusedError(Exception):
 
 class ModelUnavailableError(Exception):
     """No model answered: the address does not answer, or it gave one of ``UNAVAILABLE``."""
+
+
+class OversizeReplyError(Exception):
+    """The model's answer has more than ``MAX_ANSWER_BYTES``."""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -96,8 +102,10 @@ class Model:
     def chat(self, system: str, prompt: str) -> str:
         """The text that the model answers to ``prompt`` under ``system``; empty when the reply holds no text.
 
-        ``ModelRefusedError`` and ``ModelUnavailableError`` say why no reply came. ``urllib.error.HTTPError`` for
-        another status, such as a wrong key or a redirect, which only a person can correct."""
+        ``ModelRefusedError`` and ``ModelUnavailableError`` say why no reply came, with the status alone: a provider's
+        error text can repeat the prompt or the key. ``OversizeReplyError`` for an answer that is too long to read.
+        ``urllib.error.HTTPError`` for another status, such as a wrong key or a redirect, which only a person can
+        correct."""
         return reply_text(self.post(system, prompt))
 
     def post(self, system: str, prompt: str) -> object:
@@ -115,24 +123,21 @@ class Model:
             method="POST",
         )
         try:
-            with deadline(self.timeout):
-                try:
-                    with self.opener.open(request) as response:
-                        answer = response.read()
-                except urllib.error.HTTPError as exc:
-                    if exc.code not in REFUSED:
-                        raise
-                    reason = exc.read(300).decode("utf-8", "replace")
-                    raise ModelRefusedError(f"the model refused the request with status {exc.code}: {reason}") from exc
+            with deadline(self.timeout), self.opener.open(request) as response:
+                answer = response.read(MAX_ANSWER_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            if exc.code in REFUSED:
+                raise ModelRefusedError(f"the model refused the request with status {exc.code}") from exc
             if exc.code in UNAVAILABLE:
                 raise ModelUnavailableError(f"the model answered with status {exc.code}") from exc
             raise
         except (OutOfTimeError, OSError, http.client.HTTPException) as exc:
             raise ModelUnavailableError(f"no model answered: {exc!r}") from exc
+        if len(answer) > MAX_ANSWER_BYTES:
+            raise OversizeReplyError(f"the answer has more than {MAX_ANSWER_BYTES} bytes")
         try:
             return json.loads(answer)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
 

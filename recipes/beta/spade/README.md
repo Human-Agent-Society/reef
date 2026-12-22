@@ -39,18 +39,31 @@ A round goes on until it has to wait, and the next round goes on there. One gene
    `tests/`, so the artifact of each job serves.
 4. **Play with the hint.** An evaluation runs each trained task `hint_plays` more times, with the Designer's hint after
    the instruction. Nothing trains on these rollouts.
-5. **Close.** The script keeps a report and prints it as JSON. The regret of a task is its mean reward with the hint
-   minus its mean reward without it. The Designer's score of a proposal is the regret, at least 0, and 0 for a refused
-   proposal.
+5. **Close.** The script keeps a report in its state. The regret of a task is its mean reward with the hint minus its
+   mean reward without it. The Designer's score of a proposal is the regret, at least 0, and 0 for a refused proposal.
+   A task that Reef could not play with its hint has no regret and no score: the report holds null for them, and the
+   next prompt says "not measured". The script also prints each report as JSON, but a round that stops can lose that
+   line.
 
 After the last generation, the run is `finished`. A new run starts from generation 0, without the results of the run
 before.
 
 A Designer outside Reef needs `model_url` in the config, its host in `src.egress`, and its key in `src.secrets` of
-`recipe/recipe.yml`, with the name of the key in `model_api_key_env`.
+`recipe/recipe.yml`, with the name of the key in `model_api_key_env`. Use an https URL when the model is outside your
+own network: with http, the key and the prompts travel as clear text.
 
-On Slime, use `slime_dataset` in place of `group_mean_baseline`: change `objective` in the config and
-`permissions.objectives` in `recipe/recipe.yml`.
+### One agent for both sides of the regret
+
+The reward without the hint comes from the agent of the training job, and the reward with it from Reef's `terminus-2`.
+The regret measures the hint only when both are the same agent:
+
+- Set `max_turns`, `temperature` and `enable_summarize` in `hint_agent_options` to the values of the training agent.
+  Slime's default training agent runs without summarization, so set `{"enable_summarize": false}` there.
+- A round cannot set the model options of that agent, such as thinking off. With SGLang or vLLM engines, set
+  `chat_template_kwargs` in [`inference.handler-config`](../../../docs/reference/configuration-inference.rst): it holds
+  for every call that does not set its own. Tinker has no such setting. There, `config.json` trains with thinking off, as
+  the example must, and the plays with the hint run with the model's default, which is thinking on for Qwen3. So with
+  Qwen3 on Tinker, the regret measures the hint and the thinking together.
 
 ## Run the example
 
@@ -127,7 +140,9 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `job_tasks` (4): the most tasks of one job.
 - `objective` (`group_mean_baseline`) and `job_parameters`: the training of each job, such as Tinker's `rollout`.
 - `hint_plays` (2) and `hint_concurrency` (2): the rollouts of each trained task with its hint, 0 to 64, and the most
-  of them at once. The deployment's `terminus-2` agent plays them, without the settings of `job_parameters.rollout`.
+  of them at once. An evaluation plays them on the model that the scenario serves, with Reef's `terminus-2` agent.
+- `hint_agent_options` (none): the options of that agent, of `max_turns`, `temperature` and `enable_summarize` alone
+  ([one agent for both sides](#one-agent-for-both-sides-of-the-regret)).
 
 The example: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).

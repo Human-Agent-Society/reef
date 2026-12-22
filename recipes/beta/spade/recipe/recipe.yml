@@ -50,6 +50,9 @@ config:
   # The rollouts of each trained task with its hint (0 to 64; 0 for none), and the most of them that run at once.
   hint_plays: 2
   hint_concurrency: 2
+  # The options of the terminus-2 agent of these rollouts: max_turns, temperature and enable_summarize. Give them the
+  # values of the agent in job_parameters, so that the regret compares one agent with itself.
+  hint_agent_options: {}
 permissions:
   actions: [register_tasks, evaluate, train]
   objectives: [group_mean_baseline]

@@ -241,18 +241,22 @@ def copy_sources(line: str) -> list[str]:
     keyword, _, rest = line.partition(" ")
     if keyword.upper() not in ("COPY", "ADD"):
         return []
+    rest = rest.strip()
+    # The flags, such as --chown, come before both forms of the sources.
+    while rest.startswith("--"):
+        flag, _, rest = rest.partition(" ")
+        rest = rest.lstrip()
+        if flag.startswith("--from="):
+            return []
     words = rest.split()
-    if rest.strip().startswith("["):
+    if rest.startswith("["):
         try:
             words = json.loads(rest)
         except (ValueError, RecursionError):
             return []
         if not all(isinstance(word, str) for word in words):
             return []
-    if any(word.startswith("--from=") for word in words):
-        return []
-    arguments = [word for word in words if not word.startswith("--")]
-    return [source for source in arguments[:-1] if not source.startswith(("http://", "https://"))]
+    return [source for source in words[:-1] if not source.startswith(("http://", "https://"))]
 
 
 def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
