@@ -683,9 +683,11 @@ def test_a_rollout_refused_for_capacity_lets_a_ready_sibling_run_and_runs_after_
             assert queue.take(EVALUATIONS_QUEUE, "competing", [EVALUATION_ROLLOUT_KIND]) is None
             queue.finish(EVALUATIONS_QUEUE, small.id, "sibling", {"score": RolloutScore(0.0).to_json()})
             evaluations.results.settle("s", evaluation_id)
-            assert queue.take(EVALUATIONS_QUEUE, "early", [EVALUATION_ROLLOUT_KIND]) is None
+            # On a slow machine, the wait can be over here. Whoever takes the rollout gets it after its wait, as below.
+            early = queue.take(EVALUATIONS_QUEUE, "placed", [EVALUATION_ROLLOUT_KIND])
             # No rollout changes when the wait ends: the results thread settles at that time by itself.
-            again = await taken(queue, "placed")
+            again = early or await taken(queue, "placed")
+            assert time.time() >= again.available_at
             assert again.available_at >= large.started_at + worker.first_deferral_seconds
             assert (again.id, again.attempt_count, again.stopped_attempt_count) == (large.id, 2, 1)
             assert again.deferred_attempt_count == 1, "the wait keeps its deferral count"
