@@ -13,9 +13,14 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from harbor.agents.terminus_2 import Terminus2
+from harbor.llms.base import ContextLengthExceededError
+from harbor.models.agent.context import AgentContext
+from harbor.utils.import_path import import_class
 from tests.support.artifact_evaluations import (
     AUTH,
     TOKEN,
+    ArtifactHandler,
     ArtifactRuntime,
     JudgingLab,
     ModelCallingLab,
@@ -40,11 +45,12 @@ from reef.control.recipe.round_store import (
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
+from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.evaluation.activation import EvaluatedActivation
-from reef.harness.harbor.rollouts import RolloutRow
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.evaluations import EvaluationRecipeCall
 
@@ -135,7 +141,7 @@ def with_round(
     tmp_path: Path,
     check: Callable[[Round], Awaitable[None]],
     *,
-    lab: ModelCallingLab | None = None,
+    lab: TaskLab | None = None,
     runtime: ArtifactRuntime | None = None,
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime or ArtifactRuntime()))
@@ -238,6 +244,70 @@ def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_
     with_round(tmp_path, check, lab=AnyTaskLab(tmp_path / "trials"))
 
 
+class FullContextHandler(ArtifactHandler):
+    """Refuses a call whose prompt fills the context, as an engine does, and answers each other one. ``payloads`` holds
+    every call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: list[dict[str, Any]] = []
+
+    async def inference(self, artifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.payloads.append(payload)
+        if payload["messages"][-1]["content"] == "a prompt that fills the context":
+            raise UpstreamStatusError(f"{CONTEXT_LENGTH_EXCEEDED} 9 prompt tokens fill it", status=400)
+        return await super().inference(artifact, path, payload)
+
+
+class TerminusLab(TaskLab):
+    """Runs the Harbor agent of each configuration. As in Harbor, the verifier gives a reward only when the agent's run
+    ended without an error."""
+
+    def __init__(self, logs: Path) -> None:
+        self.logs = logs
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        agent_class = import_class(agent["import_path"]) if "import_path" in agent else Terminus2
+        made = agent_class(logs_dir=self.logs, model_name=agent["model_name"], **agent["kwargs"])
+        try:
+            await made.run("solve it", None, AgentContext())
+        except ContextLengthExceededError:
+            return RolloutRow(rewards={}, error="ContextLengthExceededError")
+        return RolloutRow(rewards={"reward": 0.5})
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return ""
+
+
+def test_a_run_with_a_full_context_is_scored_only_when_the_script_asks_for_it(tmp_path: Path, monkeypatch) -> None:
+    runtime = ArtifactRuntime()
+    runtime.handler = handler = FullContextHandler()
+
+    async def two_calls(self, instruction, environment, context) -> None:
+        for prompt in (instruction, "a prompt that fills the context"):
+            await self._llm.call(prompt)
+
+    monkeypatch.setattr(Terminus2, "run", two_calls)
+
+    async def check(opened: Round) -> None:
+        benchmark, _ = await opened.tasks("made", "a")
+        options = {"enable_summarize": False, "enable_thinking": False, "max_reply_tokens": 256}
+        for key, more, state, score in (
+            ("plain", {}, "failed", None),
+            ("ended", {"score_full_context": True}, "scored", 0.5),
+        ):
+            harness = {"name": "terminus-2", "kwargs": {**options, **more}}
+            await opened.evaluate(key, benchmark=benchmark, harness=harness)
+            [task] = (await opened.ended(key))["tasks"]
+            assert (task["rollouts"][0]["state"], task["rollouts"][0]["score"]) == (state, score), task
+        # The body of each call says both, whatever the deployment sets.
+        assert {(payload["max_tokens"], str(payload["chat_template_kwargs"])) for payload in handler.payloads} == {
+            (256, "{'enable_thinking': False}")
+        }
+
+    with_round(tmp_path, check, lab=TerminusLab(tmp_path / "logs"), runtime=runtime)
+
+
 def test_a_script_evaluates_the_served_model_with_the_options_of_the_agent(tmp_path: Path) -> None:
     # The runtime serves no artifact on request: the calls go to the model that the scenario serves.
     runtime, lab = ArtifactRuntime(any_artifact=False), AnyTaskLab(tmp_path / "trials")
@@ -271,7 +341,7 @@ def test_a_script_evaluates_the_served_model_with_the_options_of_the_agent(tmp_p
             ("episodes", 5),
         ):
             refused = await opened.evaluate("e", status=400, **with_options({name: value}))
-            assert "max_turns, temperature alone" in refused
+            assert "score_full_context, temperature alone" in refused
         for wrong in (
             None,
             [],
