@@ -123,3 +123,21 @@ def test_a_step_with_a_rollout_without_a_score_or_a_call_does_not_train(
     resume = current_resume(reef, run_id)
     assert resume is not None and resume.new_records is not None
     assert not reef.batches
+
+
+@pytest.mark.integration
+def test_a_step_with_a_rollout_that_continues_an_earlier_call_does_not_train(reef: ServedReef, tmp_path: Path) -> None:
+    accept_step(reef, 0, leave_out=1)
+    first = [{"role": "user", "content": "Improve the packing."}]
+    again = [*first, {"role": "assistant", "content": "It is 4."}, {"role": "user", "content": "Again."}]
+    for name, messages in (("i-first", first), ("i-again", again)):
+        called = inference(name, scenario="s", messages=messages, response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+    metadata = {"step": 0, "group": 1, "rollout": 2, **GRID}
+    reef.dispatcher.records.accept_record(report("r-again", "i-again", scenario="s", score=0.9, metadata=metadata))
+    run_id = run_round(tmp_path, reef, "tttd", GRID)
+
+    # A rollout is one call: the set would train the first reply too, with the score of the second.
+    resume = current_resume(reef, run_id)
+    assert resume is not None and resume.new_records == 6
+    assert not reef.batches

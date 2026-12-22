@@ -1,6 +1,6 @@
 """The TTT-Discover recipe directory: what a round trains of one step's grid of reports, without a GPU.
 
-The recipe's script chooses a step's comparison groups and registers them with Reef's generic ``ScoredRolloutSamples``.
+The recipe's script chooses a step's comparison groups and registers the reports of each group as a comparison set.
 These tests run the script as Reef runs a round, and check that its job holds the samples of the job that the recipe
 file of the example makes (``recipes/tttd/examples/tttd/recipe.yaml``, ``TTTDRecipe``), on the same records: the same
 rollouts, rewards and comparison sets. They also check that the recipe's grid is the example's.

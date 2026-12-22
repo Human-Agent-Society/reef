@@ -44,9 +44,12 @@ Each round:
 1. Reads the reports after the last job, with each report's place in its step's grid.
 2. Once one step holds a rollout at each place, and one artifact sampled all of them, leaves out the groups whose
    rollouts all have the same score (the first group stays when all do, as in the reference).
-3. Registers the other reports with Reef's built-in `ScoredRolloutSamples`: each rollout is one sample with its score
-   as its reward, and each group is one comparison set (the record's `group` in `register_set`).
+3. Registers the other reports (`register_set`): each rollout is one sample with its score as its reward, and each
+   group is one comparison set (the record's `group`).
 4. Trains `tttd` on them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it.
+
+A rollout is one model call. A step does not train when a call of it continues an earlier call's conversation, or when
+the scenario no longer keeps the call.
 
 Without a complete step, a round waits for the missing reports. One step is one `register_set` request, so a grid
 holds at most 1000 rollouts. `reef recipe status tttd-erdos-min-overlap` shows the runs.

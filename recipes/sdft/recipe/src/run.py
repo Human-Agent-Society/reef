@@ -6,23 +6,28 @@ Each round does two things, in this order:
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
    serves the last candidate of a round, so each new version serves.
 2. Take the next ``job_samples`` reports after the cursor, the last report that a job took, oldest first. Each
-   report references the model's answer and carries the client's demonstration (``metadata.teacher_context``).
-   Reef's built-in ``DemonstrationSamples`` makes one sample of each: the model's own answer, whose teacher reads
-   the question with the demonstration added. Train the built-in ``sdft`` objective on them, and move the cursor
-   past them. The next round opens when the job ends; without a job, it opens when a report came after the last
-   one read for each report that is missing, and reads again from the cursor.
+   report references the model's answer and carries the client's demonstration (``metadata.teacher_context``). Write
+   the teacher request of each: the question with the demonstration added, in the SDFT reference's template. Register
+   the reports with these requests, each one sample: the model's own answer, which the teacher scores. Train the
+   built-in ``sdft`` objective on them, and move the cursor past them. A report that does not train, such as one
+   without a single call, is left out. The next round opens when the job ends; without a job, it opens when a report
+   came after the last one read for each report that is missing, and reads again from the cursor.
 
 The script keeps only the cursor from one round to the next, no record ID: retention may remove records, and the
 next round reads what the scenario still keeps. A round that fails runs again as its next attempt. The round's plan
-is kept in the script's state the first time, so an attempt repeats the same calls with the same keys, and Reef
-answers each repeat with what the first call did.
+and the sets that it registered are kept in the script's state the first time, so an attempt repeats the same calls
+with the same keys, and Reef answers each repeat with what the first call did.
 """
 
+from reef_client import ReefClientError
 from reef_client.recipe import Reef
 
-#: The built-in samples class and report type of SDFT, which Reef runs on the chosen reports.
-SAMPLES = "reef.plugins.samples:DemonstrationSamples"
-REPORT = "reef.plugins.samples:TeacherContextReport"
+#: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
+#: d77573212fa0, main.py).
+DEMONSTRATION_TEMPLATE = (
+    "This is an example for a response to the question:\n{demonstration}\n\n"
+    "Now answer with a response of your own, including the thinking process."
+)
 #: The most records that one register_set takes.
 SET_RECORDS = 1000
 
@@ -32,6 +37,61 @@ job_samples = int(config.get("job_samples", 4))
 max_teacher_tokens = int(config.get("max_teacher_tokens", 0))
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
+
+
+def kept_record(record_id: str) -> dict | None:
+    """The record ``record_id`` with its payload, or None when the scenario no longer keeps it."""
+    try:
+        return reef.record(record_id)
+    except ReefClientError as exc:
+        if exc.status == 404:
+            return None
+        raise
+
+
+def teacher_messages(messages: list[dict], demonstration: str) -> list[dict]:
+    """The student's request ``messages`` with the demonstration block at the end of the final user message, as the
+    reference rewrites the question. A request that ends with another message, such as a tool result, gets the block
+    as a new user message, so that the demonstration still comes right before the reply."""
+    # str.replace: a demonstration may hold braces.
+    block = DEMONSTRATION_TEMPLATE.replace("{demonstration}", demonstration)
+    if messages and messages[-1]["role"] == "user":
+        question = messages[-1]["content"]
+        return [*messages[:-1], {**messages[-1], "content": f"{question}\n\n{block}" if question else block}]
+    return [*messages, {"role": "user", "content": block}]
+
+
+def teacher_records(report_ids: list[str]) -> tuple[list[dict], int]:
+    """The records of the reports ``report_ids`` that train, each with its teacher request, and the number of the
+    reports that the scenario no longer keeps, or whose call it no longer keeps. A report does not train when its
+    ``teacher_context`` is no text, when it does not reference exactly one call, or when that call has no reply."""
+    records = []
+    gone = 0
+    for report_id in report_ids:
+        report = kept_record(report_id)
+        if report is None:
+            gone += 1
+            continue
+        metadata = report["payload"].get("metadata")
+        demonstration = metadata.get("teacher_context", "") if isinstance(metadata, dict) else ""
+        if not isinstance(demonstration, str) or len(report["references"]) != 1:
+            continue
+        called = kept_record(report["references"][0])
+        if called is None:
+            gone += 1
+            continue
+        call = called["call"]
+        if call is None:
+            continue
+        teacher = {
+            "messages": teacher_messages(call["messages"], demonstration),
+            "tools": call["tools"],
+            "max_tokens": max_teacher_tokens,
+        }
+        # A job needs a reward for each sample. The teacher's distribution is the training signal, not the reward.
+        reward = 0.0 if report["score"] is None else report["score"]
+        records.append({"agent_record_id": report_id, "teacher": teacher, "reward": reward})
+    return records, gone
 
 
 def make_plan() -> dict:
@@ -70,30 +130,31 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
-sets = []
-if plan["train"] is not None:
+if plan["train"] is not None and "sets" not in plan:
+    plan["sets"] = []
     # register_set takes at most SET_RECORDS records: a larger job registers several sets.
     for start in range(0, len(plan["train"]), SET_RECORDS):
-        made = reef.register_set(
-            plan["train"][start : start + SET_RECORDS],
-            key=f"round-{number}-reports-{start // SET_RECORDS}",
-            samples=SAMPLES,
-            samples_config={"max_teacher_tokens": max_teacher_tokens},
-            report=REPORT,
-        )
-        sets.append(made)
-trained = [made for made in sets if made.trajectory_count > 0]
+        records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
+        if not records:
+            continue
+        # A key names one request. An attempt that finds fewer reports than the one before makes another request.
+        key = f"round-{number}-reports-{start // SET_RECORDS}" + (f"-without-{gone}" if gone else "")
+        made = reef.register_set(records, key=key)
+        if made.trajectory_count > 0:
+            plan["sets"].append(made.name)
+    # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
+    reef.state.set(f"round-{number}", plan)
 if plan["train"] is None:
     reef.state.update(training=None, through=plan["through"])
     # The next round opens once a report came after the last one read for each report that is missing, and reads
     # again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
-elif not trained:
-    # Reef made no sample of the reports, such as of reports whose teacher_context is no text, or that retention
-    # removed (made.skipped). The cursor moves past them all the same.
+elif not plan["sets"]:
+    # No report trains, such as reports whose teacher_context is no text, or that retention removed. The cursor moves
+    # past them all the same.
     reef.state.update(training=None, through=plan["through"])
     reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
 else:
-    reef.train(key=f"round-{number}-job", sets=trained, objective="sdft", parameters=job_parameters)
+    reef.train(key=f"round-{number}-job", sets=plan["sets"], objective="sdft", parameters=job_parameters)
     reef.state.update(training=f"round-{number}-job", through=plan["through"])
     reef.resume_when(done=f"round-{number}-job")
