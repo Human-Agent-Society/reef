@@ -180,18 +180,27 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
     )
     resources = dispatcher.coordination.database
     try:
-        assert isinstance(dispatcher.queue, RemoteWorkQueue)
+        assert isinstance(dispatcher.coordination.work_queue, RemoteWorkQueue)
         assert isinstance(resources, QueueTransportResources)
-        assert dispatcher.queue is resources.queue
-        assert dispatcher.queue.http.base_url == "https://data.example.test/reef/internal/v1"
-        assert dispatcher.queue.http.client.headers["X-Reef-Deployment"] == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
-        assert dispatcher.queue.http.client.headers["Authorization"] == "Bearer private-queue-token"
-        assert dispatcher.queue.default_attempts == 7
-        assert dispatcher.queue.lock_queue is not None
-        assert dispatcher.queue.lease_seconds == dispatcher.queue.lock_queue.lease_seconds
-        assert dispatcher.queue.max_attempts == dispatcher.queue.lock_queue.max_attempts
+        assert dispatcher.coordination.work_queue is resources.queue
+        assert dispatcher.coordination.work_queue.http.base_url == "https://data.example.test/reef/internal/v1"
+        assert (
+            dispatcher.coordination.work_queue.http.client.headers["X-Reef-Deployment"]
+            == CLIENT_ENV["REEF_QUEUE_DEPLOYMENT"]
+        )
+        assert dispatcher.coordination.work_queue.http.client.headers["Authorization"] == "Bearer private-queue-token"
+        assert dispatcher.coordination.work_queue.default_attempts == 7
+        assert dispatcher.coordination.work_queue.lock_queue is not None
+        assert (
+            dispatcher.coordination.work_queue.lease_seconds
+            == dispatcher.coordination.work_queue.lock_queue.lease_seconds
+        )
+        assert (
+            dispatcher.coordination.work_queue.max_attempts
+            == dispatcher.coordination.work_queue.lock_queue.max_attempts
+        )
         queue_workers = [worker for worker in dispatcher.workers.workers if isinstance(worker, QueueWorker)]
-        assert all(worker.queue is dispatcher.queue for worker in queue_workers)
+        assert all(worker.queue is dispatcher.coordination.work_queue for worker in queue_workers)
         if service == "control":
             assert dispatcher.coordination.control_lease.current() is not None
         else:
@@ -273,7 +282,7 @@ def test_data_app_only_registers_internal_routes_when_configured(
         settings = replace(service_settings(tmp_path), console_origins=("https://console.example.test",))
         app = services.build_service_app("data", settings, environ=environment)
         dispatcher = get_dispatcher(app)
-        assert not isinstance(dispatcher.queue, RemoteWorkQueue)
+        assert not isinstance(dispatcher.coordination.work_queue, RemoteWorkQueue)
         internal_routes = [
             route
             for route in app.router.routes()
@@ -344,17 +353,17 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                 components=frozenset({"control"}),
             )
             try:
-                assert isinstance(control.queue, RemoteWorkQueue)
+                assert isinstance(control.coordination.work_queue, RemoteWorkQueue)
                 queued = await asyncio.to_thread(
-                    request_selection, control.queue, "demo", "weights", trigger="records"
+                    request_selection, control.coordination.work_queue, "demo", "weights", trigger="records"
                 )
-                observed = await asyncio.to_thread(control.queue.read, SAMPLES_QUEUE, queued.id)
+                observed = await asyncio.to_thread(control.coordination.work_queue.read, SAMPLES_QUEUE, queued.id)
                 assert observed == queued
-                assert data.queue.read(SAMPLES_QUEUE, queued.id) == observed
-                assert control.queue.lock_queue is not None
+                assert data.coordination.work_queue.read(SAMPLES_QUEUE, queued.id) == observed
+                assert control.coordination.work_queue.lock_queue is not None
                 # Separate database files make accidental local submission observable.
-                assert control.queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
-                assert not control.queue.lock_queue.items(SAMPLES_QUEUE)
+                assert control.coordination.work_queue.lock_queue.read(SAMPLES_QUEUE, queued.id) is None
+                assert not control.coordination.work_queue.lock_queue.items(SAMPLES_QUEUE)
                 training = services.build_service_app(
                     "training",
                     service_settings(tmp_path / "training"),
@@ -366,12 +375,12 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                 )
                 async with TestServer(training):
                     # Use Control's real queue component and the training service's own worker thread.
-                    producer = JobQueueComponent(component.facts, control.queue, answer_seconds=15)
+                    producer = JobQueueComponent(component.facts, control.coordination.work_queue, answer_seconds=15)
                     await asyncio.to_thread(producer.check_remote_artifact, {"model": "test/model"})
                     assert checked == [{"model": "test/model"}]
-                    (answer,) = data.queue.items(CHECKS_QUEUE)
+                    (answer,) = data.coordination.work_queue.items(CHECKS_QUEUE)
                     assert answer.state == "finished" and answer.attempt_count == 1
-                    assert not control.queue.lock_queue.items(CHECKS_QUEUE)
+                    assert not control.coordination.work_queue.lock_queue.items(CHECKS_QUEUE)
                     job = TrainingJob(
                         "assembled-job",
                         component.facts.name,
@@ -381,7 +390,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                         scenario="demo",
                     )
                     deadline = asyncio.get_running_loop().time() + 15
-                    while data.queue.read(JOBS_QUEUE, job.job_id) is None:
+                    while data.coordination.work_queue.read(JOBS_QUEUE, job.job_id) is None:
                         assert asyncio.get_running_loop().time() < deadline, "Training did not admit Control's job"
                         with suppress(JobCheckPendingError):
                             await asyncio.to_thread(producer.submit, job)
@@ -392,7 +401,7 @@ def test_split_control_and_training_exchange_work_through_the_data_app(
                         await asyncio.sleep(0.02)
                     assert component.submitted[0].job_id == job.job_id
                     assert len(status.checkpoints) == 1
-                    assert not control.queue.lock_queue.items(JOBS_QUEUE)
+                    assert not control.coordination.work_queue.lock_queue.items(JOBS_QUEUE)
                     assert ("POST", "/internal/v1/samples/generations") in requests
                     assert ("POST", "/internal/v1/training/checks") in requests
                     assert ("POST", "/internal/v1/training/checks/claim") in requests

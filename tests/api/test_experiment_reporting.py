@@ -26,8 +26,8 @@ def test_the_job_listing_names_the_run_that_records_each_job(tmp_path):
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
     try:
         train(value, 1)
-        value.registry.experiment_reports.flush()
-        (job,) = scenario_jobs(value.queue, "math")
+        value.lifecycle.registry.experiment_reports.flush()
+        (job,) = scenario_jobs(value.coordination.work_queue, "math")
         assert any(event.training_job_id == job["id"] for event in tracker.events)
         assert job["experiment"] == {
             "tracker": "wandb",
@@ -44,7 +44,7 @@ def test_a_job_has_no_experiment_without_a_tracker(tmp_path):
     value, _, _ = dispatcher(tmp_path)
     try:
         train(value, 1)
-        (job,) = scenario_jobs(value.queue, "math")
+        (job,) = scenario_jobs(value.coordination.work_queue, "math")
         assert job["state"] == "finished" and job["experiment"] is None
     finally:
         value.close()
@@ -53,7 +53,7 @@ def test_a_job_has_no_experiment_without_a_tracker(tmp_path):
 def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, monkeypatch):
     tracker = RecordingExperimentTracker()
     value, _, _ = dispatcher(tmp_path, experiment_tracker=tracker)
-    scenario = value.registry.get_or_create("math")
+    scenario = value.lifecycle.registry.get_or_create("math")
     # The creation's artifact is the scenario's root snapshot.
     base_artifact = scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
     entered, release = Event(), Event()
@@ -72,10 +72,10 @@ def test_training_starts_and_reads_finish_while_the_tracker_blocks(tmp_path, mon
         assert entered.wait(5)
         value.artifacts.train_from("math", trained)
         value.serving.activate("math", base_artifact)
-        assert value.registry.get_or_create("math") is scenario
+        assert value.lifecycle.registry.get_or_create("math") is scenario
         assert tracker.starts == []
         release.set()
-        value.registry.experiment_reports.flush()
+        value.lifecycle.registry.experiment_reports.flush()
         # The job's submission, checkpoint and end are steps 1 to 3.
         assert [event.commit_number for event in tracker.starts] == [4, 5]
     finally:
@@ -91,8 +91,8 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
     tracker = _RecordingTracker()
     # Run the cycle explicitly; sample notifications must not start competing workers.
     value, _ = _dispatcher(tmp_path, experiment_tracker=tracker, hold_local_cycles=True)
-    monkeypatch.setattr(value.local_workers, "start", lambda scenario, component=None: None)
-    value.local_workers.open()
+    monkeypatch.setattr(value.lifecycle.local_workers, "start", lambda scenario, component=None: None)
+    value.lifecycle.local_workers.open()
     scenario = _scenario(value, 1)
     # An automatic job waits until the selected artifact serves.
     wait_for_serving(value, "agent")
@@ -114,12 +114,12 @@ def test_local_tracker_read_locks(tmp_path, monkeypatch, callback, failing):
     monkeypatch.setattr(tracker, callback, blocked)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            operation = pool.submit(value.local_workers.process_step, "agent", HARNESS)
+            operation = pool.submit(value.lifecycle.local_workers.process_step, "agent", HARNESS)
             try:
                 assert entered.wait(5)
                 if callback == "record":
                     assert operation.result(timeout=2)
-                    assert value.registry.get_or_create("agent") is scenario
+                    assert value.lifecycle.registry.get_or_create("agent") is scenario
                 else:
                     pool.submit(scenario.artifact_catalog.artifact_rows).result(timeout=2)
                     assert not operation.done()

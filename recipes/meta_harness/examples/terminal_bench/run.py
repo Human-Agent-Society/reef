@@ -164,13 +164,13 @@ def commit_job(scenario: Scenario) -> bool:
             submitted = scenario.next_commit()
         if submitted is None:
             return False
-        scenario.committer.commit(submitted)
+        scenario.training_commits.commit(submitted)
     while trainer.job_running:
         result = scenario.next_commit()
         if result is None:
             time.sleep(1.0)
             continue
-        scenario.committer.commit(result)
+        scenario.training_commits.commit(result)
     return True
 
 
@@ -282,9 +282,7 @@ def main() -> None:
     recipe, live = load_recipe(sections, directory)
     dispatcher = open_campaign(recipe, live, directory)
     try:
-        scenario = dispatcher.registry.get_or_create(SCENARIO)
-        if scenario is None:
-            raise RuntimeError("Reef did not create the campaign scenario")
+        scenario, _ = dispatcher.lifecycle.create_scenario(SCENARIO)
         search(dispatcher, scenario, recipe, directory, args.iterations)
     finally:
         dispatcher.close()

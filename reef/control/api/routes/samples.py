@@ -27,7 +27,7 @@ def register_sample_reads(app: web.Application, *, request_handling: RequestHand
             raise web.HTTPBadRequest(text=f"kind is one of {', '.join(SAMPLE_KINDS)}")
         listing = await asyncio.to_thread(
             list_samples,
-            dispatcher,
+            dispatcher.records,
             request.match_info["scenario"],
             after_sequence=after,
             limit=limit,
@@ -95,7 +95,10 @@ def register_next_job_route(app: web.Application, *, request_handling: RequestHa
 
     async def next_job(request: web.Request) -> web.Response:
         listing = await asyncio.to_thread(
-            read_next_job, dispatcher, request.match_info["scenario"], request.query.get("component") or None
+            read_next_job,
+            dispatcher.lifecycle.access,
+            request.match_info["scenario"],
+            request.query.get("component") or None,
         )
         return web.json_response(listing)
 

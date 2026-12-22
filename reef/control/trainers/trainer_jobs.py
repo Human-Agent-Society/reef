@@ -13,7 +13,6 @@ from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer_types import CommittedJob, JobDataReservation, PendingTrainingResult
 from reef.observability.operations import OperationMetrics
 from reef.protocol.training.job_data import JobData
-from reef.storage.data.job_data import JobDataRef
 from reef.storage.scenario.records import RecordStore
 from reef.train.component import JobCheckPendingError
 from reef.train.types.commits import PreparedCommit
@@ -67,11 +66,6 @@ class TrainerJobsBase(ABC):
     @abstractmethod
     def job_loop_required(self) -> JobLoop:
         """The trainer's job loop; raise ``RuntimeError`` for a trainer that does not train."""
-
-    @property
-    @abstractmethod
-    def pending_job_directory(self) -> JobDataRef | None:
-        """The job data directory that the pipeline wrote for the reserved data, or None."""
 
 
 class TrainerJobs:
@@ -177,17 +171,18 @@ class TrainerJobs:
         reservation of ``data`` is released, and ``job_check_waits`` becomes True. Any other failure sets
         ``job_check_waits`` to False and propagates.
         """
+        held = self.trainer._pipeline.job_data.reservation(data.data_id)
         try:
             return (
                 self.trainer.job_loop_required()
                 .submit(
                     JobLoopState.from_dict(observed_state),
                     data,
-                    self.trainer._pipeline.job_data.parameters,
+                    held.parameters,
                     start=start,
                     train_from=None if start is None or data.request is None else data.request.train_from,
                     train_from_artifact_id=train_from_artifact_id,
-                    directory=self.trainer.pending_job_directory,
+                    directory=held.directory,
                 )
                 .result
             )
@@ -233,7 +228,7 @@ class TrainerJobs:
         if self.trainer.pending_commit is not None:
             return self.trainer.pending_commit.data
         # The record selection makes the samples (``produce_samples``); the cycle only reads the sample store.
-        # Without a sample count the pipeline starts no automatic job (``TrainingPipeline.holds_job_data``).
+        # Without a sample count the pipeline starts no automatic job (``PipelineReads.holds_job_data``).
         sample_count = self.trainer.job_samples if automatic_jobs else None
         if not (self.trainer.trains and self.trainer._pipeline.ready(sample_count)):
             # The data of a job that waited for its check is gone, such as after its request was cancelled.

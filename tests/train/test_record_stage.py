@@ -967,14 +967,14 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     processor.sample_reads.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     processor.queue_requests([request])
-    assert processor.holds_job_data(None) and processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None) and processor.sample_reads.holds_job_data(None)
     assert reads == pages * 2, "the pipeline decides once whether it takes a queued request"
     assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
     processor.job_data.discard_request(request.id)
     processor.queue_requests([gone])
-    assert processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None)
 
 
 class BatchedUploadJobData(UploadJobData):
@@ -1015,7 +1015,7 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     # The job's parameters come from the kind of the written samples, which the data no longer holds.
     assert processor.classic_recipe.jobs.job_parameters(data, ()) == {"rollout": {}}
 
-    directory = processor.job_data.directory
+    directory = processor.job_data.pending.directory
     assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
     assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
@@ -1041,7 +1041,7 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     with pytest.raises(ValueError, match="reserved"):
         processor.job_data.discard_request(request.id)
     assert processor.job_data.discard_request(other.id) == {other.id}
-    written = processor.job_data.directory
+    written = processor.job_data.pending.directory
 
     read, reads = SampleStore.read, []
 
@@ -1054,9 +1054,9 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     again = processor.build_job_data(None)
 
     assert reads == [], "the poll reads no sample content again"
-    assert processor.job_data.directory == written, "it submits the job with the directory that it wrote"
+    assert processor.job_data.pending.directory == written, "it submits the job with the directory that it wrote"
     assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
-    assert processor.job_data.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
+    assert processor.job_data.pending.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
     processor.job_data.release(again.data_id)
@@ -1064,13 +1064,13 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
     changed = processor.build_job_data(None)
     assert reads, "a changed sample is read again"
-    assert processor.job_data.directory != written, "and its rows give another directory"
+    assert processor.job_data.pending.directory != written, "and its rows give another directory"
 
     # A refresh may omit a reserved request before acknowledgement, then return a stale list.
     processor.queue_requests([])
     assert request.id in processor.job_data.acknowledge(changed.data_id)
     processor.queue_requests([request, other])
-    assert not processor.holds_job_data(None)
+    assert not processor.sample_reads.holds_job_data(None)
 
 
 @pytest.mark.unit
@@ -1086,13 +1086,13 @@ def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch
     monkeypatch.setattr(SampleStore, "read", refuse)
     # The queue gives the failure of a request that a client cancelled, or whose step failed.
     processor.queue_requests([request], {request.id: "cancelled by request"})
-    assert processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None)
     data = processor.build_job_data(None)
     assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
     # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
     processor.job_data.release(data.data_id)
     assert processor.job_data.discard_request(request.id) == frozenset({request.id})
-    assert not processor.holds_job_data(None)
+    assert not processor.sample_reads.holds_job_data(None)
 
 
 class TaskJobData(RecordingJobData):

@@ -124,7 +124,7 @@ def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes
         )
         missing_id = (await missing.json())["id"]
         assert (await finished(client, f"{DATA}/imports/{missing_id}"))["state"] == "failed"
-        assert dispatcher.queue.read(DATA_QUEUE, missing_id).attempt_count == 1
+        assert dispatcher.coordination.work_queue.read(DATA_QUEUE, missing_id).attempt_count == 1
         refused = await client.post(f"{DATA}/imports", headers=AUTH, json={"uri": "x", "metadata": {"kind": "task"}})
         assert refused.status == 400
         # An export's scenario is a string or null: another value is refused before the export is queued.
@@ -166,7 +166,7 @@ def test_a_trajectory_import_checks_every_line_then_stores_and_reports_one_batch
             assert (await response.json())["progress"] is None
             statuses[name] = await finished(client, f"{DATA}/imports/{(await response.json())['id']}")
         assert statuses["good"]["result"] == {"items": 5} and statuses["good"]["progress"] == {"items": 5}
-        progress = dispatcher.queue.read(DATA_QUEUE, statuses["good"]["id"]).progress
+        progress = dispatcher.coordination.work_queue.read(DATA_QUEUE, statuses["good"]["id"]).progress
         assert [entry["items"] for entry in progress] == [2, 4, 5]
         # A bad line fails the import for good before it stores an item, also after two full batches of lines.
         errors = {
@@ -178,7 +178,7 @@ def test_a_trajectory_import_checks_every_line_then_stores_and_reports_one_batch
         for name, error in errors.items():
             status = statuses[name]
             assert status["state"] == "failed" and status["progress"] is None and error in status["error"], status
-            assert dispatcher.queue.read(DATA_QUEUE, status["id"]).attempt_count == 1
+            assert dispatcher.coordination.work_queue.read(DATA_QUEUE, status["id"]).attempt_count == 1
         # A conflict with a stored item stops the import, and keeps the batches before it.
         conflict = statuses["conflict"]
         assert conflict["state"] == "failed" and conflict["progress"] == {"items": 2}, conflict
@@ -204,12 +204,12 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
     try:
         # The test takes the item itself, as two workers one after the other.
         dispatcher.workers.stop()
-        dispatcher.queue.append(NewWork(DATA_QUEUE, "import-1", "acme", DATA_IMPORT_KIND, payload))
+        dispatcher.coordination.work_queue.append(NewWork(DATA_QUEUE, "import-1", "acme", DATA_IMPORT_KIND, payload))
         for worker_id in ("w1", "w2"):
-            item = dispatcher.queue.take(DATA_QUEUE, worker_id, [DATA_IMPORT_KIND])
+            item = dispatcher.coordination.work_queue.take(DATA_QUEUE, worker_id, [DATA_IMPORT_KIND])
             assert item is not None and job.run(item) == ItemCount(5)
-            dispatcher.queue.give_back(DATA_QUEUE, item.id, worker_id)
-        progress = dispatcher.queue.read(DATA_QUEUE, "import-1").progress
+            dispatcher.coordination.work_queue.give_back(DATA_QUEUE, item.id, worker_id)
+        progress = dispatcher.coordination.work_queue.read(DATA_QUEUE, "import-1").progress
         assert [entry["items"] for entry in progress] == [2, 4, 5]
     finally:
         dispatcher.close()
@@ -237,7 +237,7 @@ def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(tmp
 def test_an_artifacts_files_list_and_download_and_the_jobs_of_a_scenario_read_from_the_queue(tmp_path: Path) -> None:
     # The root snapshot that each scenario starts with holds one file.
     dispatcher = dispatcher_for(tmp_path, UploadRecipe(start=DefaultStart(files={"model.txt": "w0"})))
-    dispatcher.queue.append(queued_job("job-1", "s"))
+    dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status == 201
@@ -335,8 +335,8 @@ def test_an_artifacts_file_list_gives_the_repositorys_urls_without_materializing
 
 def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_as_it_is(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    dispatcher.queue.append(queued_job("job-1", "s"))
-    dispatcher.queue.append(queued_job("job-t", "t"))
+    dispatcher.coordination.work_queue.append(queued_job("job-1", "s"))
+    dispatcher.coordination.work_queue.append(queued_job("job-t", "t"))
 
     async def check(client: TestClient) -> None:
         for name in ("s", "t"):
@@ -356,6 +356,6 @@ def test_a_client_cancels_a_training_job_of_its_scenario_and_an_ended_job_stays_
         assert (await client.post("/reef/scenarios/s/jobs/job-t/cancel", headers=AUTH)).status == 404
         assert (await client.post("/reef/scenarios/s/jobs/missing/cancel", headers=AUTH)).status == 404
         assert (await client.post("/reef/scenarios/nothing/jobs/job-1/cancel", headers=AUTH)).status == 404
-        assert dispatcher.queue.read(JOBS_QUEUE, "job-t").state == "queued"
+        assert dispatcher.coordination.work_queue.read(JOBS_QUEUE, "job-t").state == "queued"
 
     served(dispatcher, check)

@@ -179,7 +179,7 @@ def start_dispatcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _submit_pair(dispatcher: Dispatcher, suffix: str = "1") -> None:
     """Accept an inference, answered by the artifact that scenario ``math`` serves, and its report."""
-    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
+    served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
     inference_id = f"inference-{suffix}"
     records = (
         AgentRecord.create(
@@ -285,7 +285,7 @@ class SamplesHold:
 @pytest.mark.unit
 def test_report_returns_and_inference_resolves_while_training_job_is_blocked(start_dispatcher) -> None:
     component, dispatcher = start_dispatcher(block=True)
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     expected = scenario.repository.require_current_artifact()
     _submit_pair(dispatcher)
     assert component.started.wait(_ASYNC_WAIT_TIMEOUT_S)
@@ -315,10 +315,10 @@ def test_lost_submission_acknowledgement_resubmits_the_same_job(start_dispatcher
     _submit_pair(dispatcher)
     # Each record wakes the worker, so a retry may clear the error before a poll sees it: wait for the count.
     deadline = time.monotonic() + failure_timeout_seconds
-    while dispatcher.errors.failure_count("math") == 0 and time.monotonic() < deadline:
+    while dispatcher.lifecycle.errors.failure_count("math") == 0 and time.monotonic() < deadline:
         time.sleep(_ASYNC_WAIT_POLL_S)
-    assert dispatcher.errors.failure_count("math") == 1
-    dispatcher.local_workers.wake(dispatcher.registry.get_or_create("math"))
+    assert dispatcher.lifecycle.errors.failure_count("math") == 1
+    dispatcher.lifecycle.local_workers.wake(dispatcher.lifecycle.registry.get_or_create("math"))
     _wait_for_jobs(dispatcher, 1)
 
     # The retry names the same job, so the component trains it once.
@@ -357,7 +357,7 @@ def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> N
     _wait_for_jobs(dispatcher, 1)
 
     assert len(component.calls) == 1
-    published = [row for row in dispatcher.list_artifacts("math") if row["operation"] == "training"]
+    published = [row for row in dispatcher.artifacts.list_artifacts("math") if row["operation"] == "training"]
     assert len(published) == 1
     wait_for_serving(dispatcher)
     assert component.inference.served == "w1"
@@ -366,7 +366,7 @@ def test_lost_ack_publication_commits_the_checkpoint_once(start_dispatcher) -> N
 @pytest.mark.unit
 def test_weight_inference_does_not_materialize_its_checkpoint(start_dispatcher, monkeypatch) -> None:
     _, dispatcher = start_dispatcher()
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     monkeypatch.setattr(
         scenario.repository,
@@ -392,7 +392,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     component, dispatcher = start_dispatcher()
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     first = scenario.repository.require_current_artifact()
     _submit_pair(dispatcher, "2")
     _wait_for_jobs(dispatcher, 2)
@@ -406,20 +406,20 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     assert component.calls[1].start == str(component.checkpoint_root / "1")
     assert scenario.repository.require_current_artifact().parent_revision == first.revision
     with pytest.raises(ReefError, match="already bound"):
-        dispatcher.registry.get_or_create("other")
+        dispatcher.lifecycle.registry.get_or_create("other")
 
 
 @pytest.mark.unit
 def test_training_result_metrics_reach_the_durable_commit(start_dispatcher) -> None:
     metrics = {"train/loss": 0.25, "train/grad_norm": 1.5}
     _, dispatcher = start_dispatcher(complete_metrics=metrics)
-    dispatcher.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
 
     assert dispatcher.training_status.build()["scenarios"]["math"]["last_training_commit"] is None
 
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
 
     # The checkpoint's commit publishes the snapshot and carries the job's training metrics.
     committed = next(record.metrics for record in scenario.store.history() if record.checkpoint)
@@ -450,7 +450,7 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
 
     _submit_pair(dispatcher)
     _wait_for_jobs(dispatcher, 1)
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     produced = scenario.repository.require_current_artifact()
     committed = next(
         record.metrics
@@ -554,7 +554,7 @@ def test_periodic_metrics_keep_failures_after_training_recovery(start_dispatcher
     assert sample["training/error"] == 1
     assert not tracker.events
     monkeypatch.setattr(JobQueueComponent, "submit", submit)
-    dispatcher.local_workers.wake(dispatcher.registry.get_or_create("math"))
+    dispatcher.lifecycle.local_workers.wake(dispatcher.lifecycle.registry.get_or_create("math"))
     _wait_for_jobs(dispatcher, 1)
     dispatcher.operational_metrics.record()
     final = [metrics for namespace, metrics in tracker.loggers["math"].logged if namespace == "operations"][-1]
@@ -575,7 +575,7 @@ def test_processor_lock_does_not_hide_execution_metrics(start_dispatcher, monkey
     try:
         _submit_pair(dispatcher)
         assert started.wait(_ASYNC_WAIT_TIMEOUT_S)
-        trainer = dispatcher.registry.get_or_create("math").trainer
+        trainer = dispatcher.lifecycle.registry.get_or_create("math").trainer
         with trainer._lock:
             sample = trainer.operational_metrics()
     finally:

@@ -349,7 +349,6 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
         pipeline.build_job_data(1)
     assert pipeline.untrained.held == {}
     assert pipeline.job_data.pending is None
-    assert pipeline.job_data.reserved_sample_ids == ()
     assert pipeline.job_data.planned_samples is None
 
 
@@ -383,7 +382,6 @@ def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> Non
         pipeline.build_job_data(1)
     assert pipeline.untrained.held == {}
     assert pipeline.job_data.pending is None
-    assert pipeline.job_data.reserved_sample_ids == ()
     assert pipeline.job_data.planned_samples is None
 
 
@@ -496,8 +494,6 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
         with pytest.raises(ConnectionError, match="sample store unavailable"):
             pipeline.build_job_data(None)
         assert pipeline.job_data.pending is None
-        assert pipeline.job_data.reserved_sample_ids == ()
-        assert pipeline.job_data.parameters == {}
         # The samples of the failed read are untrained again, and an automatic job can take them.
         assert [summary.sample_id for summary in pipeline.queries.untrained()] == ["s1", "s2"]
         automatic = StartJob(JobPlan((JobPlanEntry("s1"),)))

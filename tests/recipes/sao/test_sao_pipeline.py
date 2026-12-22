@@ -280,14 +280,15 @@ def _sao_dispatcher(
 
 def _rollout(dispatcher: Dispatcher, index: int, score: float) -> None:
     """Accept rollout ``i<index>`` as served by the scenario's served artifact, and its report."""
-    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
+    served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
     dispatcher.records.accept_record(_sao_inference(f"i{index}", artifact_id=served))
     dispatcher.records.accept_record(report(f"r{index}", f"i{index}", score=score))
 
 
 def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:
     if not became_true(
-        lambda: JobLoopState.from_dict(dispatcher.registry.get_or_create("math").trainer.state).finished_jobs == count,
+        lambda: JobLoopState.from_dict(dispatcher.lifecycle.registry.get_or_create("math").trainer.state).finished_jobs
+        == count,
         timeout_seconds=5.0,
         interval_seconds=0.01,
     ):
@@ -295,7 +296,7 @@ def _wait_for_finished_jobs(dispatcher: Dispatcher, count: int) -> None:
 
 
 def _checkpoint_commits(dispatcher: Dispatcher) -> list[CommitRecord]:
-    history = dispatcher.registry.get_or_create("math").store.history()
+    history = dispatcher.lifecycle.registry.get_or_create("math").store.history()
     return [
         record for record in history if (record.metrics or {}).get("training_job", {}).get("event") == "checkpoint"
     ]
@@ -337,7 +338,7 @@ def test_an_activation_rule_that_activates_nothing_keeps_the_checkpoint_from_ser
     recipe = sao_recipe({"jobs": {"config": {"job_samples": 1}}}, activation={"module": "never"})
     dispatcher = _sao_dispatcher(tmp_path, recipe, live_objects(component, inference))
     try:
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         wait_for_serving(dispatcher)
         base = inference.activated[:]
         served = scenario.repository.require_current_artifact()
@@ -375,7 +376,7 @@ def test_sao_train_step_swaps_the_served_artifact(tmp_path) -> None:
         agent_dir=tmp_path / "records",
     )
     try:
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         wait_for_serving(dispatcher)
         pre_head = scenario.repository.require_current_artifact()
         pre_served = scenario.serving_artifact_id()
@@ -422,7 +423,7 @@ def test_sao_recovers_its_job_state_from_the_commit_log_after_restart(tmp_path) 
     del first
     second = _make_dispatcher()
     try:
-        recovered = second.registry.get_or_create("math")
+        recovered = second.lifecycle.registry.get_or_create("math")
 
         state = JobLoopState.from_dict(recovered.trainer.state)
         assert (state.finished_jobs, state.jobs) == (1, ())  # from the commit history

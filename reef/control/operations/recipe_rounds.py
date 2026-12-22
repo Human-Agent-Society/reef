@@ -43,12 +43,12 @@ class RoundPermissionError(RequestStatusError):
 
 def scenario_runs(dispatcher: Dispatcher, scenario: str) -> ScenarioRecipeRuns:
     """The recipe runs of ``scenario``. The caller holds the scenario's lock."""
-    return scenario_recipe_runs(dispatcher.registry.require(scenario))
+    return scenario_recipe_runs(dispatcher.lifecycle.registry.require(scenario))
 
 
 def scenario_rounds(dispatcher: Dispatcher, scenario: str, run_id: str) -> ScenarioRounds:
     """The rounds of the run ``run_id`` of ``scenario``. The caller holds the scenario's lock."""
-    return scenario_recipe_rounds(dispatcher.registry.require(scenario), run_id)
+    return scenario_recipe_rounds(dispatcher.lifecycle.registry.require(scenario), run_id)
 
 
 def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[ScenarioRounds, RoundRecord]:
@@ -99,7 +99,7 @@ def start_recipe_run(dispatcher: Dispatcher, scenario: str, body: Mapping[str, J
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
-    with dispatcher.registry.lock_for(scenario):
+    with dispatcher.lifecycle.registry.lock_for(scenario):
         return scenario_runs(dispatcher, scenario).start(
             str(body["source"]),
             manifest.target,
@@ -113,7 +113,7 @@ def stop_recipe_run(dispatcher: Dispatcher, scenario: str, run_id: str) -> Recip
     """Stop the run ``run_id`` of ``scenario``; ``RunConflictError`` for a run that does not run. The stop writes
     the run alone: the next step of the round loop cancels the trial of its open round and decides the round
     (``RoundLoop.close``), also when control stops right after the stop."""
-    with dispatcher.registry.lock_for(scenario):
+    with dispatcher.lifecycle.registry.lock_for(scenario):
         runs = scenario_runs(dispatcher, scenario)
         run = runs.read(run_id)
         if run is None:

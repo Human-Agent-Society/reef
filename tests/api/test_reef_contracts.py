@@ -114,7 +114,7 @@ def serving_dispatcher(tmp_path, *, inference_timeout_s: float = 300.0) -> Dispa
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
     ).start()
-    dispatcher.registry.get_or_create("chat")
+    dispatcher.lifecycle.registry.get_or_create("chat")
     return dispatcher
 
 
@@ -185,17 +185,17 @@ def test_dispatcher_isolates_agent_record_and_trainer_state_by_scenario(dispatch
 
     assert math.scenario == "math" and math.request_type is RequestType.REPORT
     assert code.scenario == "code" and code.request_type is RequestType.REPORT
-    assert [r.agent_record_id for r in dispatcher.registry.get_or_create("math").records.replay("math")] == [
+    assert [r.agent_record_id for r in dispatcher.lifecycle.registry.get_or_create("math").records.replay("math")] == [
         "math-report"
     ]
-    assert [r.agent_record_id for r in dispatcher.registry.get_or_create("code").records.replay("code")] == [
+    assert [r.agent_record_id for r in dispatcher.lifecycle.registry.get_or_create("code").records.replay("code")] == [
         "code-report"
     ]
-    assert dispatcher.registry.get_or_create("math").records.count("code") == 0
-    assert dispatcher.registry.get_or_create("code").records.count("math") == 0
+    assert dispatcher.lifecycle.registry.get_or_create("math").records.count("code") == 0
+    assert dispatcher.lifecycle.registry.get_or_create("code").records.count("math") == 0
     assert (
-        dispatcher.registry.get_or_create("math").repository.current_artifact.revision
-        != dispatcher.registry.get_or_create("code").repository.current_artifact.revision
+        dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact.revision
+        != dispatcher.lifecycle.registry.get_or_create("code").repository.current_artifact.revision
     )
 
 
@@ -217,7 +217,7 @@ def test_a_release_header_on_a_report_neither_selects_nor_binds_the_scenarios_st
     service.accept(headers, {"score": 1.0}, request_type=RequestType.REPORT)
     service.accept({**headers, "x-reef-release-id": "other"}, {"score": 2.0}, request_type=RequestType.REPORT)
 
-    root = dispatcher.registry.get_or_create("math").repository.start_artifact
+    root = dispatcher.lifecycle.registry.get_or_create("math").repository.start_artifact
     assert root.parent_revision is None and backend("math").current() == root
 
 
@@ -232,7 +232,7 @@ def test_the_dispatcher_builds_a_scenarios_trainers_from_the_served_recipe(tmp_p
             recipes=FixedRecipe(Recipe(name="tttd", pipeline_stages=stages)),
         ).start()
     ) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("discovery")
+        scenario = dispatcher.lifecycle.registry.get_or_create("discovery")
 
         # The scenario's one trainer runs the stages that the served recipe names.
         [component_trainer] = scenario.trainers
@@ -254,7 +254,7 @@ def test_report_first_request_registers_the_scenarios_root_snapshot(dispatcher_s
         request_type=RequestType.REPORT,
     )
 
-    assert backend("math").current() == dispatcher.registry.get_or_create("math").repository.current_artifact
+    assert backend("math").current() == dispatcher.lifecycle.registry.get_or_create("math").repository.current_artifact
 
 
 @pytest.mark.unit
@@ -266,14 +266,14 @@ def test_new_dispatcher_recovers_scenario_metadata_from_repository(dispatcher_st
             backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
         ).start()
     )
-    created = first.registry.get_or_create("math")
+    created = first.lifecycle.registry.get_or_create("math")
     second = dispatcher_stack.enter_context(
         assemble_dispatcher(
             backend_factory=backend, scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
         ).start()
     )
 
-    recovered = second.registry.get_or_create("math")
+    recovered = second.lifecycle.registry.get_or_create("math")
 
     assert recovered.repository.start_artifact == created.repository.start_artifact
     assert recovered.repository.current_artifact == created.repository.checkpoint_artifact
@@ -300,15 +300,15 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
 
     asyncio.run(run())
     with pytest.raises(ArtifactError, match="cannot register math"):
-        dispatcher.registry.get_or_create("math")
-    assert dispatcher.registry.get_optional("math") is None
+        dispatcher.lifecycle.registry.get_or_create("math")
+    assert dispatcher.lifecycle.registry.get_optional("math") is None
 
 
 @pytest.mark.unit
 def test_recipe_pipeline_has_no_update_algorithm(dispatcher_stack) -> None:
     runtime = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
 
     assert not runtime.trainer.trains
 
@@ -332,7 +332,7 @@ def test_inference_payload_is_recorded_without_reef_body_fields(dispatcher_stack
 
     asyncio.run(run())
 
-    scenario = dispatcher.registry.get_or_create("chat")
+    scenario = dispatcher.lifecycle.registry.get_or_create("chat")
     record = scenario.records.replay("chat")[0]
     # The record names the artifact that answered.
     assert record.payload == {**payload, "artifact_id": scenario.serving_artifact_id(), "response": {"provider": "ok"}}
@@ -368,7 +368,7 @@ def test_http_app_records_inference_and_returns_backend_response(dispatcher_stac
             assert (await response.json())["choices"][0]["message"]["content"] == "hi"
 
     asyncio.run(run())
-    records = dispatcher.registry.get_or_create("chat").records.replay("chat")
+    records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
     assert [record.request_type for record in records] == [RequestType.INFERENCE]
     assert records[0].payload["response"]["choices"][0]["message"]["content"] == "hi"
     assert records[0].artifact_id == used_artifact.artifact_id
@@ -383,7 +383,7 @@ def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher
         return {"choices": [{"message": {"content": "hi"}}], "training": training}
 
     dispatcher = dispatcher_stack.enter_context(serving_dispatcher(tmp_path))
-    served_artifact_id = dispatcher.registry.get_or_create("chat").serving_artifact_id()
+    served_artifact_id = dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id()
 
     async def run() -> None:
         async with serving_client(dispatcher, backend) as client:
@@ -399,7 +399,7 @@ def test_a_rollout_call_keeps_no_record_and_returns_no_training_block(dispatcher
             assert "training" not in await served.json(), "a served call never shows a training block"
 
     asyncio.run(run())
-    records = dispatcher.registry.get_or_create("chat").records.replay("chat")
+    records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
     assert len(records) == 1, "only the served call is a record"
     assert records[0].payload["artifact_id"] == served_artifact_id
     assert "training" not in records[0].payload["response"]
@@ -491,7 +491,7 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                     response.content.readexactly(len(first_chunk)), timeout=STREAM_WAIT_SECONDS
                 )
                 assert first == first_chunk
-                assert dispatcher.registry.get_or_create("chat").records.replay("chat") == ()
+                assert dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat") == ()
 
                 finish_upstream.set()
                 metadata_frame = await asyncio.wait_for(
@@ -500,7 +500,7 @@ def test_http_app_forwards_inference_stream_before_upstream_finishes(tmp_path) -
                 metadata = json.loads(metadata_frame.removeprefix(b"data: "))
                 agent_record_id = metadata["reef"]["agent_record_id"]
 
-                records = dispatcher.registry.get_or_create("chat").records.replay("chat")
+                records = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
                 assert len(records) == 1
                 assert records[0].agent_record_id == agent_record_id
                 assert await asyncio.wait_for(response.read(), timeout=STREAM_WAIT_SECONDS) == final_chunk
@@ -545,12 +545,12 @@ def test_anthropic_stream_attaches_receipt_only_after_record_is_stored(tmp_path)
                 )
                 assert "x-reef-agent-record-id" not in response.headers
                 assert await response.content.readexactly(len(content)) == content
-                assert dispatcher.registry.get_or_create("chat").records.replay("chat") == ()
+                assert dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat") == ()
 
                 release_stop.set()
                 terminal = await response.read()
                 metadata = json.loads(terminal.decode().split("data: ", 1)[1])
-                [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+                [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
                 assert record.agent_record_id == metadata["reef"]["agent_record_id"]
                 assert record.payload["response"]["body"] == (content + stop).decode()
                 assert record.payload["response"]["complete"] is True
@@ -594,7 +594,7 @@ def test_responses_stream_is_forwarded_and_attaches_its_receipt_to_response_comp
             assert terminal.startswith("event: response.completed\n")
             metadata = json.loads(terminal.split("data: ", 1)[1])
             assert metadata["response"] == {"id": "resp_1"}
-            [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+            [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
             assert metadata["reef"]["agent_record_id"] == record.agent_record_id
             assert record.payload["response"]["complete"] is True
             assert record.payload["response"]["message"] == {"role": "assistant", "content": "hi"}
@@ -623,7 +623,7 @@ def test_sse_without_terminal_event_has_no_receipt_and_is_recorded_incomplete(tm
             assert "x-reef-agent-record-id" not in response.headers
             with pytest.raises(ClientPayloadError):
                 await response.read()
-            [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+            [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
             assert record.payload["response"]["complete"] is False
             assert record.payload["response"]["error"] == "the engine's SSE stream ended without a terminal event"
 
@@ -647,15 +647,15 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        old_ref = dispatcher.registry.get_or_create("chat").repository.current_artifact
+        old_ref = dispatcher.lifecycle.registry.get_or_create("chat").repository.current_artifact
 
         candidate_path = tmp_path / "candidate"
         candidate_path.mkdir()
         (candidate_path / "model.txt").write_text("trained")
-        committed = dispatcher.registry.get("chat")
-        committed.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
+        committed = dispatcher.lifecycle.registry.get("chat")
+        committed.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate_path)))
         dispatcher.lifecycle.scenario_committed(committed)
-        new_ref = dispatcher.registry.get_or_create("chat").repository.current_artifact
+        new_ref = dispatcher.lifecycle.registry.get_or_create("chat").repository.current_artifact
 
         async def run() -> None:
             async with serving_client(dispatcher, backend) as client:
@@ -669,7 +669,7 @@ def test_published_candidate_is_used_after_inference_startup(tmp_path) -> None:
 
         asyncio.run(run())
         assert old_ref.revision != new_ref.revision
-        assert used_versions == [dispatcher.registry.get("chat").serving_artifact_id()]
+        assert used_versions == [dispatcher.lifecycle.registry.get("chat").serving_artifact_id()]
 
 
 def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) -> None:
@@ -678,8 +678,8 @@ def commit_saved_version(dispatcher, scenario: str, version: str, root: Path) ->
     checkpoint = root / f"checkpoint-{version}"
     checkpoint.mkdir()
     (checkpoint / "model.txt").write_text(version)
-    current = dispatcher.registry.get(scenario)
-    current.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
+    current = dispatcher.lifecycle.registry.get(scenario)
+    current.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(checkpoint)))
     dispatcher.lifecycle.scenario_committed(current)
 
 
@@ -693,14 +693,14 @@ def test_a_commit_asks_the_samples_service_for_a_selection_of_each_trainer_that_
     trains = SimpleNamespace(component="weights", trainer=SimpleNamespace(trains=True))
     idle = SimpleNamespace(component="harness", trainer=SimpleNamespace(trains=False))
     dispatcher.lifecycle.scenario_committed(SimpleNamespace(name="chat", trainers=(trains, idle)))
-    [selection] = dispatcher.queue.items(SAMPLES_QUEUE, scenario="chat")
+    [selection] = dispatcher.coordination.work_queue.items(SAMPLES_QUEUE, scenario="chat")
     assert selection.payload == {"scenario": "chat", "component": "weights"}
 
 
 def serving_weight_dispatcher(tmp_path, *, training: bool = False) -> Dispatcher:
     """A weight dispatcher whose scenario "chat" selects the saved version ``sglang-v1``."""
     dispatcher = weight_dispatcher(tmp_path, training=training)
-    dispatcher.registry.get_or_create("chat")
+    dispatcher.lifecycle.registry.get_or_create("chat")
     commit_saved_version(dispatcher, "chat", "sglang-v1", tmp_path)
     return dispatcher
 
@@ -717,7 +717,7 @@ def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path)
         return {"choices": [{"message": {"content": "hi"}, "meta_info": {"runtime_load_id": "sglang-v1"}}]}
 
     dispatcher = dispatcher_stack.enter_context(serving_weight_dispatcher(tmp_path))
-    head = dispatcher.registry.get_or_create("chat").serving_artifact_id()
+    head = dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id()
 
     async def run() -> None:
         async with serving_client(dispatcher, backend) as client:
@@ -732,7 +732,7 @@ def test_aborted_inference_restarts_before_recording(dispatcher_stack, tmp_path)
 
     asyncio.run(run())
     assert calls == [head, head]
-    recorded = dispatcher.registry.get_or_create("chat").records.replay("chat")
+    recorded = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
     assert len(recorded) == 1
     assert recorded[0].artifact_id == calls[-1]
 
@@ -914,7 +914,7 @@ def test_aborted_stream_has_no_receipt_and_is_recorded_incomplete(
         assert status == 200
         assert body == b"".join(frames)
         assert handler.calls == 1
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         recorded = record.payload["response"]
         assert "training" not in recorded
         assert recorded["stream_delivery"]["complete"] is False
@@ -938,7 +938,7 @@ def test_aborted_non_sse_stream_has_no_receipt_header(tmp_path) -> None:
         assert status == 200
         assert received == body
         assert "x-reef-agent-record-id" not in headers
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         recorded = record.payload["response"]
         assert "training" not in recorded
         assert recorded["stream_delivery"]["complete"] is False
@@ -954,7 +954,7 @@ def test_finished_stream_keeps_its_receipt_and_drops_the_training_block(tmp_path
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
         status, _, body = post_stream(dispatcher, handler, "/v1/chat/completions")
         assert status == 200
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         assert record.agent_record_id.encode() in body
         recorded = record.payload["response"]
         assert "training" not in recorded
@@ -971,7 +971,7 @@ def test_stream_receipt_waits_for_capture_finalization(tmp_path, finish_reason) 
         status, body = answer[0], answer[2]
         assert status == 200
         assert handler.exhausted
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         captured = record.payload["response"]
         delivery = captured.get("stream_delivery", captured)
         assert delivery["complete"] is (finish_reason == "stop")
@@ -1008,7 +1008,7 @@ def test_failed_stream_breaks_the_client_response_without_retrying(
         assert status == 200  # Headers were already sent; the body must fail instead.
         assert b"[DONE]" not in body
         assert handler.calls == 1
-        [saved] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [saved] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         assert saved.agent_record_id.encode() not in body
         captured = saved.payload["response"]
         delivery = captured.get("stream_delivery", captured)
@@ -1026,7 +1026,7 @@ def test_an_opaque_stream_failure_has_no_receipt_even_with_a_terminal_frame(tmp_
         body = post_stream(
             dispatcher, handler, "/v1/chat/completions", expect_failure=failure.startswith(b"event: error")
         )[2]
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         assert record.agent_record_id.encode() not in body
         assert record.payload["response"]["complete"] is False
 
@@ -1042,7 +1042,7 @@ def test_data_after_a_terminal_frame_does_not_receive_a_success_receipt(tmp_path
     )
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
         body = post_stream(dispatcher, handler, "/v1/chat/completions", expect_failure=True)[2]
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         assert record.agent_record_id.encode() not in body
         assert record.payload["response"]["stream_delivery"]["complete"] is False
 
@@ -1056,7 +1056,7 @@ def test_opaque_proxy_completion_is_independent_of_trailing_chunk_boundaries(tmp
     handler = StreamRecordHandler(None, frames, record_before_terminal=False)
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
         body = post_stream(dispatcher, handler, "/v1/responses")[2]
-        [record] = dispatcher.registry.get_or_create("chat").records.replay("chat")
+        [record] = dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
         assert record.agent_record_id.encode() in body
         assert record.payload["response"]["complete"] is True
 
@@ -1081,7 +1081,7 @@ def test_an_engine_that_aborts_twice_is_a_conflict_and_nothing_is_recorded(tmp_p
     with closing(serving_dispatcher(tmp_path)) as dispatcher:
         asyncio.run(run())
         assert len(calls) == 2
-        assert not dispatcher.registry.get_or_create("chat").records.replay("chat")
+        assert not dispatcher.lifecycle.registry.get_or_create("chat").records.replay("chat")
 
 
 @pytest.mark.unit
@@ -1110,25 +1110,27 @@ def test_artifact_ids_are_independent_and_ignore_results_without_candidates(tmp_
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        dispatcher.registry.get_or_create("math")
-        dispatcher.registry.get_or_create("code")
-        math_head = dispatcher.registry.get_or_create("math").repository.require_current_artifact()
-        dispatcher.registry.get("math").committer.commit(TrainingCommit(state={"label": "no artifact"}))
+        dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.lifecycle.registry.get_or_create("code")
+        math_head = dispatcher.lifecycle.registry.get_or_create("math").repository.require_current_artifact()
+        dispatcher.lifecycle.registry.get("math").training_commits.commit(
+            TrainingCommit(state={"label": "no artifact"})
+        )
         # A no-artifact commit advances the step (the trainer consumed records and
         # state) but does not move the serving head: there is no candidate to publish.
-        assert dispatcher.registry.get_or_create("math").commit_number == 1
-        assert dispatcher.registry.get_or_create("math").repository.require_current_artifact() == math_head
+        assert dispatcher.lifecycle.registry.get_or_create("math").commit_number == 1
+        assert dispatcher.lifecycle.registry.get_or_create("math").repository.require_current_artifact() == math_head
 
         for scenario in ("math", "code", "math", "code"):
-            version = dispatcher.registry.get_or_create(scenario).commit_number + 1
+            version = dispatcher.lifecycle.registry.get_or_create(scenario).commit_number + 1
             candidate = tmp_path / f"{scenario}-{version}"
             candidate.mkdir()
-            dispatcher.registry.get(scenario).committer.commit(
+            dispatcher.lifecycle.registry.get(scenario).training_commits.commit(
                 TrainingCommit(state={"version": version}, artifact=Artifact.local(candidate))
             )
 
-        assert dispatcher.registry.get_or_create("math").commit_number == 3
-        assert dispatcher.registry.get_or_create("code").commit_number == 2
+        assert dispatcher.lifecycle.registry.get_or_create("math").commit_number == 3
+        assert dispatcher.lifecycle.registry.get_or_create("code").commit_number == 2
 
 
 @pytest.mark.unit
@@ -1145,13 +1147,13 @@ def test_artifact_publication_failure_leaves_runtime_unchanged(tmp_path) -> None
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        runtime = dispatcher.registry.get_or_create("chat")
+        runtime = dispatcher.lifecycle.registry.get_or_create("chat")
         previous = (runtime.repository.current_artifact, runtime.repository.checkpoint_artifact, runtime.commit_number)
         candidate = tmp_path / "candidate"
         candidate.mkdir()
 
         with pytest.raises(ArtifactPublicationError, match="repository failed"):
-            dispatcher.registry.get("chat").committer.commit(
+            dispatcher.lifecycle.registry.get("chat").training_commits.commit(
                 TrainingCommit(state={"label": "new"}, artifact=Artifact.local(candidate))
             )
 
@@ -1307,7 +1309,7 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
             recipes=FixedRecipe(recipe),
         ).start()
     ) as dispatcher:
-        artifacts = [dispatcher.registry.get_or_create("chat").serving_artifact_id()]
+        artifacts = [dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id()]
         for version in (1, 2):
             if isinstance(recipe, WeightRecipe):
                 commit_saved_version(dispatcher, "chat", f"sglang-v{version}", tmp_path)
@@ -1315,10 +1317,10 @@ def test_a_record_names_the_served_artifact_and_keeps_the_artifact_the_client_ru
                 candidate = tmp_path / f"candidate-{version}"
                 candidate.mkdir()
                 (candidate / "rules.md").write_text(f"v{version}")
-                current = dispatcher.registry.get("chat")
-                current.committer.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+                current = dispatcher.lifecycle.registry.get("chat")
+                current.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
                 dispatcher.lifecycle.scenario_committed(current)
-            artifacts.append(dispatcher.registry.get_or_create("chat").serving_artifact_id())
+            artifacts.append(dispatcher.lifecycle.registry.get_or_create("chat").serving_artifact_id())
         assert len(set(artifacts)) == 3
 
         async def run() -> list[str]:
@@ -1423,7 +1425,7 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
         # A refused request: the scenario has no trainer that trains.
         with pytest.raises(ValueError, match="require a training backend"):
             dispatcher.records.accept_request("math", {"text": "train"})
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
 
         def fail_write(item: AgentRecord) -> None:
             raise OSError("storage unavailable")
@@ -1441,4 +1443,4 @@ def test_ingest_metrics_distinguish_new_records_retries_rejections_and_write_fai
         assert metrics["ingest/write/completed_total"] == 2
         assert metrics["ingest/write/active"] == 0
         assert metrics["ingest/write/duration_seconds_total"] > 0
-        assert dispatcher.registry.get_or_create("code").operations.snapshot()["ingest/accepted_total"] == 0
+        assert dispatcher.lifecycle.registry.get_or_create("code").operations.snapshot()["ingest/accepted_total"] == 0

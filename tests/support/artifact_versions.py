@@ -113,7 +113,7 @@ def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
     """The number of training jobs that scenario ``math`` finished, as ``GET /reef/status`` reports it."""
-    dispatcher.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
     return dispatcher.training_status.build()["scenarios"]["math"]["finished_jobs"]
 
 
@@ -124,7 +124,9 @@ def train(dispatcher: Dispatcher, index: int) -> None:
     A job commits three times: its submission, the decision on its checkpoint, and its end.
     """
     finished = finished_jobs(dispatcher)
-    dispatcher.records.accept_record(inference(index, dispatcher.registry.get_or_create("math").serving_artifact_id()))
+    dispatcher.records.accept_record(
+        inference(index, dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id())
+    )
     dispatcher.records.accept_record(report(index))
     # Each check builds the whole status, so a shorter interval mostly takes processor time from the job.
     if not became_true(lambda: finished_jobs(dispatcher) > finished, timeout_seconds=10.0, interval_seconds=0.02):

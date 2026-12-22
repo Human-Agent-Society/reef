@@ -1,11 +1,10 @@
-"""Artifact lookup, component manifest checks, snapshot metadata, and staging helpers for ``ScenarioCommitter``."""
+"""Artifact resolution and staging for scenario changes."""
 
 from __future__ import annotations
 
-from abc import ABC
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from reef.artifact.artifact import (
     Artifact,
@@ -17,17 +16,15 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.backend import StoredFiles
 from reef.artifact.components import ArtifactLayout
-from reef.artifact.repository import Repository
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.errors import CommitPendingError
-from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
+from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord, RecordProgress, active_record, scenario_metadata_for
-from reef.storage.scenario.store import ScenarioStore
 from reef.train.types.commits import PreparedCommit
 from reef.train.types.results import SavedArtifactPublication
 
@@ -50,63 +47,30 @@ class ComponentArtifact:
             raise ValueError("artifact_id must be a nonempty string")
 
 
-@dataclass(frozen=True)
-class ArtifactHeadSync:
-    """The result of synchronizing the backend head with committed scenario state.
+class CommitArtifacts:
+    """Resolve and stage artifacts for the ordered component trainers of one scenario.
 
-    ``state`` is synchronized, pending, or conflict. ``error`` is None on
-    success, otherwise failure text. The committer produces this status;
-    the service exposes it without leaking a storage locator.
+    Binding defines the components of the nonempty trainer tuple. The commit sequence
+    supplies the matching repository, source snapshots and current publication number.
     """
 
-    state: Literal["synchronized", "pending", "conflict"]
-    error: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.state not in ("synchronized", "pending", "conflict"):
-            raise ValueError("unknown snapshot synchronization state")
-        if self.state == "synchronized":
-            if self.error is not None:
-                raise ValueError("a synchronized snapshot has no error")
-        elif not isinstance(self.error, str):
-            raise ValueError("an unsynchronized snapshot requires error text")
-
-
-class CommitterArtifactsHost(ABC):
-    """Host attributes that ``CommitterArtifacts`` reads.
-
-    Purpose: decouples component resolution, artifact status, snapshot metadata, and
-    staging helpers from ``ScenarioCommitter`` without a mixin or ``TYPE_CHECKING`` cycle.
-    """
-
-    name: str
-    trainers: tuple[ComponentTrainer, ...]
-    root_source: RootSource
-    snapshot_queries: ScenarioSnapshots
-    _binding: ScenarioBinding
-    _repository: Repository
-    _commit_number: int
-    _store: ScenarioStore
-
-
-class CommitterArtifacts:
-    """Component resolution, artifact status, snapshot metadata, and staging methods of ``ScenarioCommitter``.
-
-    Purpose: resolves component trainers and artifacts, builds snapshot metadata, and
-    stages publications for its host committer.
-    """
-
-    def __init__(self, host: CommitterArtifactsHost) -> None:
-        self._host = host
+    def __init__(
+        self, commits: CommitSequence, binding: ScenarioBinding, trainers: tuple[ComponentTrainer, ...]
+    ) -> None:
+        if not trainers:
+            raise ValueError("a scenario commits through at least one trainer")
+        self.commits = commits
+        self.binding = binding
+        self.trainers = trainers
 
     def component_trainer(self, component: str | None) -> ComponentTrainer:
         """Return the component trainer of ``component``. ``None`` selects the first, for scenario-wide operations."""
         if component is None:
-            return self._host.trainers[0]
-        for component_trainer in self._host.trainers:
+            return self.trainers[0]
+        for component_trainer in self.trainers:
             if component_trainer.component == component:
                 return component_trainer
-        raise ReefError(f"scenario {self._host.name!r} has no trainer for component {component!r}")
+        raise ReefError(f"scenario {self.commits.name!r} has no trainer for component {component!r}")
 
     def component_on_record(self, component: str | None) -> str | None:
         """The trainer a record or receipt names: ``component`` with several, none with one.
@@ -115,7 +79,7 @@ class CommitterArtifacts:
         consumption receipts and tracking as it did before components, so
         every write path names no component for it.
         """
-        return component if len(self._host.trainers) > 1 else None
+        return component if len(self.trainers) > 1 else None
 
     def own_record(self, record: CommitRecord, component: str | None) -> bool:
         """Whether ``component``'s trainer made the training record ``record``; one naming no trainer is the lone trainer's.
@@ -152,21 +116,21 @@ class CommitterArtifacts:
         ``None``.
         """
         names = self.component_names()
-        queries = self._host.snapshot_queries
+        queries = self.commits.snapshot_queries
         records = queries.records()
         creation = queries.creation_artifact.revision
 
         def bound(revision: str, name: str) -> str | None:
             """The ``artifact_id`` of ``name`` in the snapshot ``revision``, as the records name it."""
-            return queries.bound_artifact_ids(revision, names, self._host._commit_number).get(name)
+            return queries.bound_artifact_ids(revision, names, self.commits.commit_number).get(name)
 
         active = active_record(records)
         active_revision = creation if active is None else active.snapshot.revision
         recovered_active: Mapping[str, str] = {}
-        current = self._host._repository.require_current_artifact()
+        current = self.commits.repository.require_current_artifact()
         if active is None and current != queries.creation_artifact:
-            recovered_active = self._host._repository.selection(current, names).artifact_ids
-        trainers = {component_trainer.component: component_trainer for component_trainer in self._host.trainers}
+            recovered_active = self.commits.repository.selection(current, names).artifact_ids
+        trainers = {component_trainer.component: component_trainer for component_trainer in self.trainers}
         status: dict[str, dict[str, str | None]] = {}
         for name in names:
             start: str | None = None
@@ -181,7 +145,7 @@ class CommitterArtifacts:
 
     def last_record_for(self, component: str | None) -> CommitRecord | None:
         """The newest durable training commit made by ``component``'s trainer."""
-        records = self._host._store.history() if self._host._store.durable else ()
+        records = self.commits.store.history() if self.commits.store.durable else ()
         name = self.component_on_record(self.component_trainer(component).component)
         return next((record for record in reversed(records) if self.own_record(record, name)), None)
 
@@ -190,13 +154,13 @@ class CommitterArtifacts:
         manifest = artifact.components
         if manifest is not None:
             return manifest
-        components = self._host._binding.components
+        components = self.binding.components
         if not components.single:
             raise ReefError(
-                f"scenario {self._host.name!r} serves components {list(components.names)} but snapshot "
+                f"scenario {self.commits.name!r} serves components {list(components.names)} but snapshot "
                 f"{artifact.ref.revision!r} carries no component manifest"
             )
-        name = components.names[0] if components.names else self._host.trainers[0].component
+        name = components.names[0] if components.names else self.trainers[0].component
         return SnapshotComponents({name: ComponentEntry(artifact.artifact_id)})
 
     def require_components(self, artifact: Artifact) -> None:
@@ -207,36 +171,36 @@ class CommitterArtifacts:
         registers or publishes carries a full manifest, so this is a
         misdirected repository, not a supported input.
         """
-        components = self._host._binding.components
+        components = self.binding.components
         if components.single:
             return
         manifest = self.snapshot_manifest(artifact)
         missing = [name for name in components.names if name not in manifest.entries]
         if missing:
             raise ReefError(
-                f"scenario {self._host.name!r} serves components {list(components.names)} but snapshot "
+                f"scenario {self.commits.name!r} serves components {list(components.names)} but snapshot "
                 f"{artifact.ref.revision!r} binds {list(manifest.names)}"
             )
 
     def recorded_components(self, artifact: Artifact, revision: str) -> dict[str, str] | None:
         """The ``artifact_id`` of each component that ``artifact``, published as ``revision``, binds; ``None`` for a scenario of one component."""
-        if self._host._binding.components.single:
+        if self.binding.components.single:
             return None
         return self.snapshot_manifest(artifact).artifact_ids(revision)
 
     def import_target(self, component: str | None) -> tuple[str, ArtifactLayout]:
         """The component an import into ``component`` lands in, and the layout that checks its directory
         (``ScenarioComponents.import_target``). Purpose: the import service calls it before it downloads anything."""
-        return self._host._binding.components.import_target(component)
+        return self.binding.components.import_target(component)
 
     def component_names(self) -> tuple[str, ...]:
         """The components whose artifacts this scenario names: the declared ones, or the lone trainer's when it serves none."""
-        return self._host._binding.components.names or (self._host.trainers[0].component,)
+        return self.binding.components.names or (self.trainers[0].component,)
 
     def require_no_pending_commit(self, action: str) -> None:
         """Raise ``CommitPendingError`` while any trainer's result waits for its commit. ``action`` names what
         waits."""
-        if any(component_trainer.trainer.has_pending_commit for component_trainer in self._host.trainers):
+        if any(component_trainer.trainer.has_pending_commit for component_trainer in self.trainers):
             raise CommitPendingError(f"cannot {action} while a training result waits for its commit")
 
     def artifact_snapshot(self, artifact_id: str, component: str | None) -> tuple[str, SnapshotRef]:
@@ -249,20 +213,20 @@ class CommitterArtifacts:
         names = self.component_names()
         if component is None:
             if len(names) > 1:
-                raise ValueError(f"scenario {self._host.name!r} has components {list(names)}: name the component")
+                raise ValueError(f"scenario {self.commits.name!r} has components {list(names)}: name the component")
             component = names[0]
         if component not in names:
-            raise ValueError(f"scenario {self._host.name!r} has no component {component!r}")
-        listed = self._host.snapshot_queries.artifacts(self._host._commit_number, names)
+            raise ValueError(f"scenario {self.commits.name!r} has no component {component!r}")
+        listed = self.commits.snapshot_queries.artifacts(self.commits.commit_number, names)
         row = next((row for row in listed if (row["artifact_id"], row["component"]) == (artifact_id, component)), None)
         if row is None:
             raise ArtifactNotFoundError(
-                f"scenario {self._host.name!r} has no artifact {artifact_id!r} of component {component!r}"
+                f"scenario {self.commits.name!r} has no artifact {artifact_id!r} of component {component!r}"
             )
-        found = self._host.snapshot_queries.find_snapshot(row["snapshot"].revision)
+        found = self.commits.snapshot_queries.find_snapshot(row["snapshot"].revision)
         if found is None or not found[1]:
             raise SnapshotNotRestorableError(
-                f"scenario {self._host.name!r} artifact {artifact_id!r} has no durable bytes"
+                f"scenario {self.commits.name!r} artifact {artifact_id!r} has no durable bytes"
             )
         return component, found[0]
 
@@ -279,7 +243,7 @@ class CommitterArtifacts:
         """
         component, ref = self.artifact_snapshot(artifact_id, component)
         # The snapshot carries its metadata; a reader makes local the component that it reads.
-        snapshot = self._host._repository.snapshot(ref)
+        snapshot = self.commits.repository.snapshot(ref)
         try:
             self.require_components(snapshot)
         except ReefError as exc:
@@ -302,9 +266,9 @@ class CommitterArtifacts:
         metadata of the commit ``prepared`` describes.
         """
         scenario_metadata = scenario_metadata_for(
-            name=self._host.name,
-            source=self._host.root_source,
-            start_artifact=self._host._repository.start_artifact,
+            name=self.commits.name,
+            source=self.commits.snapshot_queries.root_source,
+            start_artifact=self.commits.repository.start_artifact,
             commit_number=commit_number,
             algorithm_state=prepared.algorithm_state,
             record_progress=RecordProgress(
@@ -319,7 +283,7 @@ class CommitterArtifacts:
             component=self.component_on_record(component),
             active_artifact=active_artifact,
             active_selection=(
-                None if active_artifact is None else self._host._repository.selections.get(active_artifact.revision)
+                None if active_artifact is None else self.commits.repository.selections.get(active_artifact.revision)
             ),
         )
         return {
@@ -332,9 +296,9 @@ class CommitterArtifacts:
         """A view of ``active`` with one existing artifact replaced; publish nothing. The view has no file until a
         reader asks (``Repository.select``). No check runs: each artifact was admitted when it was stored, and a
         snapshot of several components has no check of its own (``ScenarioComponents``)."""
-        if self._host._binding.components.single:
+        if self.binding.components.single:
             return snapshot
-        repository = self._host._repository
+        repository = self.commits.repository
         artifact_ids = dict(repository.selection(active.ref, self.component_names()).components)
         artifact_ids[selected.component] = selected.artifact_id
         return repository.select(ArtifactSelection(artifact_ids))
@@ -356,8 +320,8 @@ class CommitterArtifacts:
             return publication
         # The start's own metadata names its starts; its files stay in the artifact store.
         _, ref = self.artifact_snapshot(start, component)
-        metadata = self._host._repository.snapshot_metadata(ref)
-        if not self._host._binding.components.single:
+        metadata = self.commits.repository.snapshot_metadata(ref)
+        if not self.binding.components.single:
             snapshot = Artifact(ref, None, metadata=metadata)
             try:
                 self.require_components(snapshot)
@@ -376,7 +340,7 @@ class CommitterArtifacts:
         """
         artifact_id = publication.artifact.artifact_id
         try:
-            stored = self._host._repository.backend.artifact_snapshot(artifact_id)
+            stored = self.commits.repository.backend.artifact_snapshot(artifact_id)
         except ArtifactNotFoundError:
             return None
         if stored.parent_revision != checkpoint.revision:
@@ -397,20 +361,20 @@ class CommitterArtifacts:
         (:meth:`stage_combination`), so a step changes one component and
         never brings back what an activation replaced.
         """
-        components = self._host._binding.components
+        components = self.binding.components
         component = publication.component
         if component is None:
-            raise ReefError(f"scenario {self._host.name!r}: a publication names the component it replaces")
+            raise ReefError(f"scenario {self.commits.name!r}: a publication names the component it replaces")
         if components.names and component not in components.names:
-            raise ReefError(f"scenario {self._host.name!r} serves no component {component!r}")
+            raise ReefError(f"scenario {self.commits.name!r} serves no component {component!r}")
         if publication.artifact.content is not None:
             return self.stage_stored_publication(next_commit_number, publication.artifact, component, checkpoint)
         local_path = publication.artifact.local_path
         if local_path is None:
-            raise ReefError(f"scenario {self._host.name!r}: a published component has stored content or local files")
+            raise ReefError(f"scenario {self.commits.name!r}: a published component has stored content or local files")
         components.validate(local_path, component)
         if components.single:
-            return self._host._repository.stage(next_commit_number, publication.artifact, parent=checkpoint)
+            return self.commits.repository.stage(next_commit_number, publication.artifact, parent=checkpoint)
         return self.stage_combination(next_commit_number, component, publication.artifact)
 
     def stage_stored_publication(
@@ -422,8 +386,8 @@ class CommitterArtifacts:
         to the content (``stage_stored_combination``). No check runs here: the training service admitted the
         checkpoint before it stored it (``reef.train.service.worker.TrainingJobWorker``).
         """
-        if self._host._binding.components.single:
-            return self._host._repository.stage(next_commit_number, content, parent=checkpoint)
+        if self.binding.components.single:
+            return self.commits.repository.stage(next_commit_number, content, parent=checkpoint)
         return self.stage_stored_combination(next_commit_number, content, component)
 
     def stage_stored_combination(
@@ -438,8 +402,8 @@ class CommitterArtifacts:
         Each component was admitted alone, and the snapshot has no check of its own. With ``owned``, the content
         belongs to the staged snapshot and is discarded with it.
         """
-        components = self._host._binding.components
-        repository = self._host._repository
+        components = self.binding.components
+        repository = self.commits.repository
         active = repository.selection(repository.require_current_artifact(), components.names).artifact_ids
         entries: dict[str, ComponentEntry] = {}
         files: dict[str, StoredFiles] = {}
@@ -451,7 +415,7 @@ class CommitterArtifacts:
             else:
                 entries[name] = repository.stored_entry(active[name])
                 files[name] = StoredFiles(artifact_id=active[name])
-        return self._host._repository.stage_stored(
+        return self.commits.repository.stage_stored(
             next_commit_number,
             files,
             {COMPONENTS_METADATA_KEY: SnapshotComponents(entries).to_dict()},
@@ -468,9 +432,9 @@ class CommitterArtifacts:
         is discarded with the staged snapshot: when it is published, and when the staging fails.
         """
         if content.local_path is None:
-            raise ReefError(f"scenario {self._host.name!r}: a staged component needs its local files")
+            raise ReefError(f"scenario {self.commits.name!r}: a staged component needs its local files")
         name = f"staged:{content.artifact_id}"
-        backend = self._host._repository.backend
+        backend = self.commits.repository.backend
         backend.contents.store(name, content.local_path)
         try:
             stored = Artifact(content.ref, None, metadata=content.storage_metadata, content=name)
@@ -483,4 +447,4 @@ class CommitterArtifacts:
         """Record component identities for durable artifacts independently of storage snapshot identities."""
         if ref.local:
             return None
-        return self._host._repository.selection(ref, self.component_names())
+        return self.commits.repository.selection(ref, self.component_names())

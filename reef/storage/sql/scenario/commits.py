@@ -1,14 +1,14 @@
 """The commit history in the record database of a scenario, for each SQL backend.
 
 The commit table is in the same database as the samples. Each
-operation uses one transaction of the scenario database. An append also counts the
-samples that the commit consumed in the same transaction. The adapters build
+operation uses one transaction of the scenario database. The adapters build
 the table with :func:`commit_table` and supply their namespace.
 """
 
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import RLock
@@ -123,12 +123,13 @@ class SQLCommitHistory(CommitHistory):
         encoded = encode_commit(record)
         with self._lock, self._transaction(write=True) as connection:
             records = self._read(connection)
-            existing = next((item for item in records if item.commit_number == record.commit_number), None)
-            if existing is not None:
-                if same_commit(existing, record):
-                    return
-                raise CommitHistoryError(f"commit {record.commit_number} conflicts with its existing record")
-            if records and record.commit_number < records[-1].commit_number:
+            if records and record.commit_number <= records[-1].commit_number:
+                index = bisect_left(records, record.commit_number, key=lambda row: row.commit_number)
+                existing = records[index]
+                if existing.commit_number == record.commit_number:
+                    if same_commit(existing, record):
+                        return
+                    raise CommitHistoryError(f"commit {record.commit_number} conflicts with its existing record")
                 raise CommitHistoryError(
                     f"commit {record.commit_number} precedes existing commit {records[-1].commit_number}"
                 )

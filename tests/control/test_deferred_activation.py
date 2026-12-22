@@ -72,9 +72,9 @@ def test_load_training_activation_and_recovery_do_not_load_an_engine(deferred_fa
             )
             result = scenario.next_commit()
             assert result is not None
-            scenario.committer.commit(result)
+            scenario.training_commits.commit(result)
         assert scenario.repository.require_current_artifact() != root
-        scenario.committer.activate(scenario.repository.materialize(root).artifact_id)
+        scenario.artifact_changes.activate(scenario.repository.materialize(root).artifact_id)
         assert scenario.repository.require_current_artifact() == root
         assert runtime.activated == []
 
@@ -116,7 +116,7 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(defe
         make_samples(scenario)
         result = scenario.next_commit()
         assert result is not None
-        scenario.committer.commit(result)
+        scenario.training_commits.commit(result)
         (job,) = scenario.training_component.submitted
         assert [sample.source_agent_record_ids for sample in job.data.read().samples] == [("math-i2", "math-r2")]
 
@@ -137,7 +137,7 @@ def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_fa
 
         result = scenario.next_commit()
         assert result is not None
-        scenario.committer.commit(result)
+        scenario.training_commits.commit(result)
         (job,) = scenario.training_component.submitted
         assert job.request_id == "t1"
         assert runtime.activated == []

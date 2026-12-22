@@ -57,7 +57,7 @@ def test_a_report_creates_or_reuses_the_scenario(dispatcher_stack, registered: b
             )
 
             assert response.status == 200
-            assert dispatcher.registry.get_optional("scenario") is not None
+            assert dispatcher.lifecycle.registry.get_optional("scenario") is not None
         finally:
             await client.close()
 
@@ -82,9 +82,9 @@ def test_inference_answers_a_created_scenario_and_never_creates_one(tmp_path, he
                 "/v1/chat/completions", headers={"x-reef-scenario": "scenario", **headers}, json=payload
             )
             assert unknown.status == 404
-            assert dispatcher.registry.get_optional("scenario") is None
+            assert dispatcher.lifecycle.registry.get_optional("scenario") is None
 
-            dispatcher.registry.get_or_create("scenario")
+            dispatcher.lifecycle.registry.get_or_create("scenario")
             await wait_for_inference(client, "scenario")
             response = await client.post(
                 "/v1/chat/completions", headers={"x-reef-scenario": "scenario", **headers}, json=payload
@@ -141,7 +141,7 @@ def test_request_recovers_durable_scenario_without_resubmission(
         request_type=RequestType.REPORT,
     )
 
-    assert restarted_dispatcher.registry.get_optional("durable") is not None
+    assert restarted_dispatcher.lifecycle.registry.get_optional("durable") is not None
 
 
 @pytest.mark.unit
@@ -149,19 +149,19 @@ def test_different_scenarios_do_not_share_a_creation_lock(dispatcher_stack, monk
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
     )
-    load_or_create = dispatcher.registry.factory.load_or_create
+    load_or_create = dispatcher.lifecycle.registry.factory.load_or_create
     entered = Barrier(2)
 
     def load_or_create_together(scenario, start):
         entered.wait(timeout=2)
         return load_or_create(scenario, start)
 
-    monkeypatch.setattr(dispatcher.registry.factory, "load_or_create", load_or_create_together)
+    monkeypatch.setattr(dispatcher.lifecycle.registry.factory, "load_or_create", load_or_create_together)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = (
-            executor.submit(dispatcher.registry.get_or_create, "first"),
-            executor.submit(dispatcher.registry.get_or_create, "second"),
+            executor.submit(dispatcher.lifecycle.registry.get_or_create, "first"),
+            executor.submit(dispatcher.lifecycle.registry.get_or_create, "second"),
         )
         scenarios = [future.result() for future in futures]
 

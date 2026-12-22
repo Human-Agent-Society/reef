@@ -47,7 +47,7 @@ def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatc
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
     ).start()
-    dispatcher.registry.get_or_create("delivery")
+    dispatcher.lifecycle.registry.get_or_create("delivery")
     return dispatcher
 
 
@@ -69,7 +69,9 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         def fail_materialize(ref):
             raise AssertionError("weights artifact must not be materialized for a files read")
 
-        monkeypatch.setattr(dispatcher.registry.get_or_create("delivery").repository, "materialize", fail_materialize)
+        monkeypatch.setattr(
+            dispatcher.lifecycle.registry.get_or_create("delivery").repository, "materialize", fail_materialize
+        )
         with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
             harness_manifest(dispatcher, "delivery")
 
@@ -131,12 +133,12 @@ def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> 
         _dispatcher(tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"}))
     )
     weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights", recipe=Recipe()))
-    assert [(row["scenario"], row["adapter"]) for row in harness.registry.list()] == [("delivery", "claude")]
-    assert all("adapter" not in row for row in weights.registry.list())
+    assert [(row["scenario"], row["adapter"]) for row in harness.scenarios.list()] == [("delivery", "claude")]
+    assert all("adapter" not in row for row in weights.scenarios.list())
     # A registered scenario that is not in memory, as while it loads or after its preload failed, names it too.
-    harness.registry.get_or_create("waiting")
-    harness.registry.remove("waiting")
-    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.registry.list()] == [
+    harness.lifecycle.registry.get_or_create("waiting")
+    harness.lifecycle.registry.remove("waiting")
+    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.scenarios.list()] == [
         ("delivery", True, "claude"),
         ("waiting", False, "claude"),
     ]

@@ -8,15 +8,16 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.sources import SourceFiles
-from reef.control.scenario.committer_artifacts import ComponentArtifact
+from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
+from reef.protocol.base import JsonValue
 
 
 class ArtifactOperations:
-    """Change a scenario's artifacts and queue copies on the deployment that owns its registry.
+    """Read and change a scenario's artifacts and queue copies on the deployment that owns its registry.
 
     Dispatcher builds this service for scenario routes, manager actions and artifact operations.
     Its work is the deployment's ScenarioWork. Its registry is always work.access.registry,
@@ -28,10 +29,29 @@ class ArtifactOperations:
         self.work = work
         self.registry = work.access.registry
 
+    def list_artifacts(self, scenario: str) -> tuple[dict[str, Any], ...]:
+        """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
+        with self.work.access.locked(scenario) as current:
+            return current.artifact_catalog.artifacts()
+
+    def serving_artifacts(self, scenario: str) -> tuple[tuple[dict[str, Any], ...], dict[str, JsonValue]] | None:
+        """Read the artifact list and serving override under one scenario lock.
+
+        Return None for an unknown or deleted scenario. Check registration before allocating a
+        per-name lock. A deletion between the check and the locked read also counts as missing.
+        """
+        if not self.registry.directory.has(scenario):
+            return None
+        try:
+            with self.work.access.locked(scenario) as current:
+                return current.artifact_catalog.artifacts(), current.served_serving_config()
+        except ScenarioNotFoundError:
+            return None
+
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
         with self.registry.lock_for(scenario):
-            return self.registry.require(scenario).committer.train_from(artifact_id, component)
+            return self.registry.require(scenario).artifact_changes.train_from(artifact_id, component)
 
     def import_target(self, scenario: str, component: str | None) -> str:
         """The component of ``scenario`` an import into ``component`` lands in; raise as ``import_artifact`` does.
@@ -40,7 +60,7 @@ class ArtifactOperations:
         that takes no import. An unknown scenario is refused before its lock is made, so a request for any name adds
         none.
         """
-        if not self.registry.has(scenario):
+        if not self.registry.directory.has(scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         with self.registry.lock_for(scenario):
             return self.registry.require(scenario).import_target(component)
@@ -57,10 +77,10 @@ class ArtifactOperations:
     ) -> ComponentArtifact:
         """Publish ``files`` as an artifact of ``component`` in ``scenario``, stored in the empty ``directory``.
 
-        Nothing serves or trains it yet; see :meth:`ScenarioCommitter.import_artifact`.
+        Nothing serves or trains it yet; see :meth:`ArtifactChanges.import_artifact`.
         """
         with self.registry.lock_for(scenario):
-            imported = self.registry.require(scenario).committer.import_artifact(
+            imported = self.registry.require(scenario).artifact_changes.import_artifact(
                 files, component, source=source, directory=directory, item=item
             )
         self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
@@ -76,10 +96,10 @@ class ArtifactOperations:
         metrics: Mapping[str, Any],
     ) -> ComponentArtifact:
         """Make a person's merged ``component`` tree ``scenario``'s active selection and training start, under the
-        scenario's lock, and write what the scenario serves now; see :meth:`ScenarioCommitter.sync_artifact`."""
+        scenario's lock, and write what the scenario serves now; see :meth:`ArtifactChanges.sync_artifact`."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            published = current.committer.sync_artifact(
+            published = current.artifact_changes.sync_artifact(
                 artifact, component=component, expected_selection=expected_selection, metrics=metrics
             )
             self.registry.lifecycle.scenario_committed(current)

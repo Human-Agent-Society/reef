@@ -386,7 +386,7 @@ def test_a_record_failure_after_stream_headers_never_writes_a_second_response(
             assert b'"reef"' not in raw and b"[DONE]" not in raw
             # The stream was recorded once, and that write failed; nothing was stored.
             assert len(appends) == 1 and acceptance.writes.failed_count == 1
-            assert dispatcher.registry.get_or_create("coding").records.replay("coding") == ()
+            assert dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding") == ()
 
     asyncio.run(run())
 
@@ -553,7 +553,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
     started = threading.Event()
     finish = threading.Event()
     dispatcher = routing_dispatcher(tmp_path)
-    original = dispatcher.registry.get_or_create
+    original = dispatcher.lifecycle.registry.get_or_create
     snapshot = routing_adapter(tmp_path, "http://127.0.0.1:1").snapshot
     decision = RoutingDecision(snapshot.targets["student"], snapshot.version, "coding", "student", "explicit_pin")
 
@@ -563,7 +563,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
             raise TimeoutError("test initialization was not released")
         return original(scenario, start)
 
-    monkeypatch.setattr(dispatcher.registry, "get_or_create", initialize)
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "get_or_create", initialize)
 
     async def run() -> None:
         writes = PendingWrites()
@@ -579,7 +579,7 @@ def test_cancelled_scenario_initialization_remains_in_finalization(
         finally:
             finish.set()
         assert await writes.wait(5)
-        assert dispatcher.registry.get_loaded("coding") is not None
+        assert dispatcher.lifecycle.registry.get_loaded("coding") is not None
 
     try:
         asyncio.run(run())
@@ -715,7 +715,7 @@ def test_managed_requests_keep_routing_records_and_refuse_record_imports(tmp_pat
                     )
                     assert response.status == 200, await response.text()
                     await response.read()
-                    records = list(dispatcher.registry.get_or_create("coding").records.replay("coding"))
+                    records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                     assert len(records) == 1
                     assert records[0].payload["metadata"]["routing"]["execution_outcome"] == "completed"
                     await control.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command("close", 1))
@@ -804,7 +804,7 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
                 finish.set()
                 async with asyncio.timeout(2):
                     while True:
-                        records = list(dispatcher.registry.get_or_create("coding").records.replay("coding"))
+                        records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                         if records:
                             break
                         await asyncio.sleep(0.01)
@@ -925,7 +925,7 @@ def test_managed_server_keeps_control_on_its_socket_and_never_dispatches_for_a_g
                 router.hold.set()
                 await asyncio.sleep(0.2)
                 assert provider_calls == []
-                loaded = dispatcher.registry.get_loaded("coding")
+                loaded = dispatcher.lifecycle.registry.get_loaded("coding")
                 assert loaded is None or loaded.records.replay("coding") == ()
             finally:
                 if not server.done():

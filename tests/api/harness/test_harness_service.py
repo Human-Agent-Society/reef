@@ -49,9 +49,9 @@ def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Disp
 def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.registry.get_or_create("demo")
+    control.lifecycle.registry.get_or_create("demo")
     # The assembly of a control process without the harness service starts this worker.
-    control.workers.add(HarnessSyncWorker(control.queue, control, worker_id="harness-sync-test"))
+    control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync-test"))
     harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 
     async def run() -> None:
@@ -113,7 +113,7 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 0.2)
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.registry.get_or_create("demo")
+    control.lifecycle.registry.get_or_create("demo")
     control.close()
     harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 

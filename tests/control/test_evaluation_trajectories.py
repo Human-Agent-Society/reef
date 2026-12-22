@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import pytest
 
-from reef.control.operations.evaluation_trajectories import (
+from reef.control.evaluation_trajectories import (
     READ_CALLS,
     StoredCalls,
     attempt_trajectories,

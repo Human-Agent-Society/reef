@@ -549,7 +549,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
                 block["finished_jobs"] == finished_jobs
                 and bool(block["training_jobs"]) == running
                 and block["served_artifact_id"]
-                == dispatcher.registry.get_or_create("math").artifact_status()["weights"]["active"]
+                == dispatcher.lifecycle.registry.get_or_create("math").artifact_status()["weights"]["active"]
             ):
                 return block
             await asyncio.sleep(0.01)
@@ -557,7 +557,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            dispatcher.registry.get_or_create("math")
+            dispatcher.lifecycle.registry.get_or_create("math")
             idle = await wait_for(client, finished_jobs=0, running=False)
             assert (idle["training_jobs"], idle["finished_jobs"]) == ([], 0)
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
@@ -585,7 +585,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
             component.finish_jobs()
             finished = await wait_for(client, finished_jobs=1, running=False)
             # The status names the artifact that serves the scenario: the job's checkpoint, once it is active.
-            (active,) = [row["artifact_id"] for row in dispatcher.list_artifacts("math") if row["active"]]
+            (active,) = [row["artifact_id"] for row in dispatcher.artifacts.list_artifacts("math") if row["active"]]
             assert finished["served_artifact_id"] == active != idle["served_artifact_id"]
             if per_scenario_adapters:
                 assert finished["adapter_runtime_load_id"] == "adapter:math:w1"

@@ -190,7 +190,7 @@ def test_another_service_reads_the_stored_serving_config_that_control_changed(se
     # The data service reads settings with its own dispatcher, which loaded the scenario before the change.
     data = control_of(memory_coordination(), SQLiteScenarioStorage(tmp_path / "records"))
     try:
-        control.create_scenario("math")
+        control.lifecycle.create_scenario("math")
         assert data.settings.scenario_settings("math")["effective_serving_config"] == {
             "weights": {"min_replicas": 0, "temperature": 1.0}
         }
@@ -220,7 +220,7 @@ def test_an_evaluation_serves_an_artifact_with_the_config_of_the_newest_request_
     monkeypatch.setattr(runtime, "serve_artifact", serve_artifact)
     control = control_of()
     try:
-        control.create_scenario("math")
+        control.lifecycle.create_scenario("math")
         control.settings.set_serving_config("math", {"weights": {"min_replicas": 2}})
         routes = control.coordination.served_models
         request = SERVE_KIND_CONTRACT.payload_of(control.coordination.serving_requests.current_request("math")).request

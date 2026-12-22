@@ -111,7 +111,7 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
 
     # A large auto batch must not keep an explicit manual request waiting.
     dispatcher = harness_dispatcher(tmp_path, *harness_recipe(tmp_path, method, job_samples=100))
-    dispatcher.registry.get_or_create("agents")
+    dispatcher.lifecycle.registry.get_or_create("agents")
 
     async def run():
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -120,7 +120,7 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
             # A mount of the recipe in manual selects the mode, and loads a new instance.
             response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("manual")})
             assert response.status == 200, await response.text()
-            scenario = dispatcher.registry.get_or_create("agents")
+            scenario = dispatcher.lifecycle.registry.get_or_create("agents")
             response = await post_request(client, train_request("run tests first", artifact_id="rel-3"))
             assert response.status == 200, await response.text()
             (row,) = await committed(scenario, 1)
@@ -134,7 +134,9 @@ def test_a_request_needs_a_request_mode_and_commits_through_the_train_route(tmp_
             assert row["metrics"]["selected"] is True
             response = await client.post("/reef/scenarios/agents/update", json={"recipe": mode_mount("auto")})
             assert response.status == 200, await response.text()
-            assert dispatcher.registry.get_or_create("agents").trainer.pipeline.context.training_mode == "auto"
+            assert (
+                dispatcher.lifecycle.registry.get_or_create("agents").trainer.pipeline.context.training_mode == "auto"
+            )
         finally:
             await client.close()
 
@@ -223,7 +225,7 @@ def test_the_route_stores_requires_and_refuses_a_credential_or_directive_shaped_
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
 
     async def run() -> None:
-        scenario = dispatcher.registry.get_or_create("agents")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agents")
         assert scenario is not None
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -338,7 +340,7 @@ def test_the_commit_carries_requires_and_merges_what_the_method_added_by_name(tm
             answered(workspace, patch, requires=requires)
 
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
 
     async def run() -> None:
@@ -428,7 +430,7 @@ def test_requires_overflow_reason_reaches_request_page(tmp_path: Path) -> None:
         )
 
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
 
     async def run() -> None:
@@ -504,7 +506,7 @@ def test_the_manifest_carries_the_addressed_artifacts_requires(tmp_path: Path) -
         return MARKER if workspace.request() is not None else None
 
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
 
     async def run() -> None:
@@ -536,7 +538,7 @@ def test_the_manifest_carries_the_chains_requires(tmp_path: Path) -> None:
     """A request's items are per snapshot: a snapshot still needs what an earlier one named, so its manifest lists
     the union over its chain, while each snapshots row keeps its own step's list."""
     dispatcher = harness_dispatcher(tmp_path, *growing_recipe(tmp_path, adding_rules))
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
     first, second = REQUIRES
 
@@ -580,7 +582,7 @@ def test_a_chain_union_past_one_requests_cap_is_still_the_manifests_requires(tmp
     """The cap of eight is per request: three published requests of three items each make a union of nine, which
     the manifest carries; the cap never refuses a snapshot for what its chain named."""
     dispatcher = harness_dispatcher(tmp_path, *growing_recipe(tmp_path, adding_rules))
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
 
     async def run() -> None:
@@ -621,7 +623,7 @@ def test_an_activated_artifact_needs_what_it_named(tmp_path: Path) -> None:
     dispatcher = harness_dispatcher(
         tmp_path, *growing_recipe(tmp_path, method, activation=PluginReference(NeverActivate, {}))
     )
-    scenario = dispatcher.registry.get_or_create("agents")
+    scenario = dispatcher.lifecycle.registry.get_or_create("agents")
     assert scenario is not None
 
     async def run() -> None:

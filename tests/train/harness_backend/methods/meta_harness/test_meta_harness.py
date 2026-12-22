@@ -331,7 +331,7 @@ def test_the_recipe_file_names_one_class_for_each_service_and_a_training_request
     assert method.settings == MetaHarnessSettings(components=("rules",))
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.registry.get_or_create("search")
+        scenario = dispatcher.lifecycle.registry.get_or_create("search")
         policy = job_policy(live, job_backend(scenario.trainer, dispatcher=dispatcher))
         assert type(policy) is ComparePolicy and policy.statistic == "mean"
         request = {"text": "Prefer short answers.", "session": "", "artifact_id": ""}

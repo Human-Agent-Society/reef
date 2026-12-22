@@ -578,7 +578,7 @@ def test_composite_recipe_reads_components_from_the_file_layout() -> None:
 def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: Path) -> None:
     recipe, live = _trained_composite(tmp_path)
     with closing(_serve(recipe, tmp_path, hold_local_cycles=True, live=live)) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         # Automatic training waits until the runtime serves the selected weights.
         wait_for_serving(dispatcher, "agent")
@@ -612,7 +612,7 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
         make_samples(scenario)
         result = checked_commit(scenario, "harness")
         assert result is not None
-        scenario.committer.commit(result, component="harness")
+        scenario.training_commits.commit(result, component="harness")
 
         rows = scenario.snapshot_queries.snapshot_rows(scenario.commit_number)
         assert rows[0]["component"] == "harness"
@@ -635,7 +635,7 @@ def test_composite_scenario_serves_its_config_and_reports_components(tmp_path: P
 
         while scenario.trainer_for("harness").job_running:
             wait_until(job_reported, message="the training worker did not report the running job")
-            scenario.committer.commit(polled[-1], component="harness")
+            scenario.training_commits.commit(polled[-1], component="harness")
         assert any(result.artifact is not None for result in polled)
         assert all(record.consumed_ids == frozenset() for record in scenario.store.history()[1:])
         status = dispatcher.training_status.build()["scenarios"]["agent"]
@@ -747,7 +747,7 @@ def test_composite_scenario_enforces_the_agreed_report_type_whatever_the_compone
     )
     assert scenario_report_type(recipe) is ScoredRolloutReport
     with closing(_serve(recipe, tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         assert scenario.report_type is ScoredRolloutReport
         scoreless = AgentRecord.create(
@@ -780,7 +780,7 @@ def test_an_evaluation_call_is_served_and_kept_by_nobody(tmp_path: Path) -> None
     with closing(_serve(_composite(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
         headers = {"x-reef-scenario": "agent"}
         # A rollout runs for a loaded scenario's step, so its calls find the scenario loaded.
-        assert dispatcher.registry.get_or_create("agent") is not None
+        assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
         wait_for_serving(dispatcher, "agent")
 
         async def run() -> None:
@@ -796,7 +796,7 @@ def test_an_evaluation_call_is_served_and_kept_by_nobody(tmp_path: Path) -> None
                 assert "x-reef-agent-record-id" in served.headers
 
         asyncio.run(run())
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None and scenario.records.count("agent") == 1
 
 
@@ -815,12 +815,12 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
         recipes=FixedRecipe(_TreeRecipe()),
     ).start()
     try:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None and not scenario.store.durable
         evolved = tmp_path / "evolved"
         evolved.mkdir()
         (evolved / "rules.md").write_text("evolved")
-        scenario.committer.commit(TrainingCommit(state={}, artifact=Artifact.local(evolved)))
+        scenario.training_commits.commit(TrainingCommit(state={}, artifact=Artifact.local(evolved)))
         head = scenario.repository.require_current_artifact().revision
         source = harness_manifest(dispatcher, "agent", form="source")
         assert source["files"] == {"rules.md": "evolved"}
@@ -842,7 +842,7 @@ def test_a_flat_scenario_without_a_durable_log_still_serves_its_head(tmp_path: P
 @pytest.mark.unit
 def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> None:
     with closing(_serve(_composite(), tmp_path, live=composite_live({"AGENTS.md": "seed"}))) as dispatcher:
-        assert dispatcher.registry.get_or_create("agent") is not None
+        assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
         wait_for_serving(dispatcher, "agent")
 
         async def run() -> None:
@@ -862,9 +862,9 @@ def test_the_evaluation_route_names_the_scenario_in_its_path(tmp_path: Path) -> 
                 assert unknown.status == 404
 
         asyncio.run(run())
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None and scenario.records.count("agent") == 0
-        assert dispatcher.registry.get_or_create("other", allow_implicit_creation=False) is None
+        assert dispatcher.lifecycle.registry.get_or_create("other", allow_implicit_creation=False) is None
 
 
 class _ClosingJobData(ThresholdJobData):
@@ -914,7 +914,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, inference_handler=_EchoHandler()))) as client:
-            assert dispatcher.registry.get_or_create("agent") is not None
+            assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
             deleting = asyncio.create_task(asyncio.to_thread(dispatcher.lifecycle.delete_scenario, "agent"))
             assert await asyncio.to_thread(harness.closing.wait, 10)
             try:
@@ -930,7 +930,7 @@ def test_an_evaluation_call_during_a_delete_neither_holds_it_up_nor_brings_the_s
 
     try:
         asyncio.run(run())
-        assert dispatcher.registry.get_or_create("agent", allow_implicit_creation=False) is None
+        assert dispatcher.lifecycle.registry.get_or_create("agent", allow_implicit_creation=False) is None
     finally:
         harness.rollout_done.set()
         dispatcher.close()
@@ -1021,15 +1021,15 @@ def test_inside_a_composite_the_deployments_check_admits_each_step_of_its_compon
     with pytest.raises(ValueError, match="validator refused the artifact"):
         scenario_components(live).components["harness"].validator.validate(_tree(tmp_path, "u", "unvetted"))
     with closing(_serve(_composite(), tmp_path / "svc", live=live)) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         seed = scenario.repository.require_current_artifact()
         with pytest.raises(ValueError, match="validator refused the artifact"):
-            scenario.committer.commit(
+            scenario.training_commits.commit(
                 TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "unvetted")), component="harness"
             )
         assert scenario.repository.require_current_artifact() == seed
-        scenario.committer.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=_tree(tmp_path, "v", "vetted")), component="harness"
         )
         assert scenario.repository.require_current_artifact() != seed
@@ -1062,11 +1062,15 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         harness=tree_facts({"AGENTS.md": "seed"}, validator=checks),
     )
     with closing(_serve(composite, tmp_path / "svc", live=live)) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
-        scenario.committer.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "a", "one")), component="harness")
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=_tree(tmp_path, "a", "one")), component="harness"
+        )
         first = scenario.repository.require_current_artifact()
-        scenario.committer.commit(TrainingCommit(state={}, artifact=_tree(tmp_path, "b", "two")), component="harness")
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=_tree(tmp_path, "b", "two")), component="harness"
+        )
         checks.count = 0
         dispatcher.serving.activate(
             "agent", scenario.repository.materialize(first).component("harness").artifact_id, "harness"
@@ -1077,7 +1081,7 @@ def test_an_activation_never_judges_a_component_again(tmp_path: Path) -> None:
         assert served.artifact_ids(current.revision) == scenario.store.history()[0].components
         assert checks.count == 0
         head = scenario.repository.require_current_artifact()
-        scenario.committer.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=_tree(tmp_path, "c", "three"), changed_kinds=frozenset({"held"})),
             component="harness",
         )
@@ -1117,7 +1121,7 @@ def test_status_and_contract_speak_of_the_trainer_that_steps(tmp_path: Path) -> 
     components = {name: replace(component, training_mode="manual") for name, component in recipe.components.items()}
     recipe = replace(recipe, components=components, training_mode="manual")
     with closing(_serve(recipe, tmp_path, live=live)) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         assert scenario.training_mode == "manual"
         assert scenario.trainer_for("weights").pipeline.context.training_mode == "auto"
@@ -1157,7 +1161,7 @@ def test_a_composite_mode_is_every_components_mode_and_a_stepless_component_runs
     assert recipe.training_mode == "manual"
     assert [component.training_mode for component in recipe.components.values()] == ["manual", "manual"]
     with closing(_serve(recipe, tmp_path, live=file_jobs_live(tmp_path))) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         assert scenario.training_mode == "manual"
         assert scenario.trainer_for("harness").pipeline.context.training_mode == "manual"

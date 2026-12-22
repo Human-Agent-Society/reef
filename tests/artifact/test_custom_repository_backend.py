@@ -76,7 +76,7 @@ def test_custom_backend_can_create_and_recover_scenario_with_commit_log(tmp_path
             coordination=memory_coordination(),
         ).start()
         try:
-            scenario = dispatcher.registry.get_or_create("math")
+            scenario = dispatcher.lifecycle.registry.get_or_create("math")
             assert scenario.store.durable
             assert scenario.repository.require_current_artifact() == backend.current()
         finally:

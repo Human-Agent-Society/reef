@@ -81,7 +81,7 @@ class TrainingStatus:
         if "manual" in stepping_trainer.pipeline.facts.training_modes:
             pipeline["pending_requests"] = current.pending_requests()
         block: dict[str, Any] = {
-            **current.committer.commit_status,
+            **current.commits.commit_status,
             # The artifact that answers the scenario's requests now: the one that served_models names.
             "served_artifact_id": current.served_artifact_id(),
             "job_data_ready": job_data_ready,
@@ -103,7 +103,7 @@ class TrainingStatus:
             # Each component's trainer commits on its own; report each one beside the scenario-wide commit number.
             components: dict[str, Any] = {}
             for component_trainer in current.trainers:
-                last = current.committer.artifacts.last_record_for(component_trainer.component)
+                last = current.commit_artifacts.last_record_for(component_trainer.component)
                 components[str(component_trainer.component)] = {
                     "job_data_ready": component_trainer.trainer.job_data_ready(),
                     "training_mode": component_trainer.trainer.pipeline.context.training_mode,

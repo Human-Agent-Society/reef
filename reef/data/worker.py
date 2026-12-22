@@ -17,8 +17,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 
 from reef.artifact.sources import ArtifactSources
+from reef.control.data_access import DataStoreUnavailableError
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data import MAX_ITEMS_PER_CREATE, DataAccess, DataStoreUnavailableError
+from reef.control.operations.data import MAX_ITEMS_PER_CREATE
 from reef.control.operations.data_transfer import ArchiveWriters, run_export, run_import
 from reef.control.scenario.live_objects import harness_adapter
 from reef.core.messages import Message
@@ -55,8 +56,8 @@ def copy_scenario_artifacts(
     if owner is None:
         return 0
     wanted = None if not artifact_ids else frozenset(artifact_ids)
-    store = DataAccess.of(dispatcher).require_store()
-    with dispatcher.access.locked(scenario) as current:
+    store = dispatcher.data.require_store()
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         components = current.components
         # An artifact from an item has that item already (RFC #1218).
         rows = [
@@ -146,7 +147,7 @@ class DataImport(DataJob):
         if worker_id is None:
             raise ValueError(f"no worker holds the import {item.id}")
         request = DATA_IMPORT_KIND_CONTRACT.payload_of(item)
-        data = DataAccess.of(self.dispatcher)
+        data = self.dispatcher.data
         numbers = itertools.count()
 
         def report_stored(stored: int) -> None:
@@ -166,7 +167,7 @@ class DataExport(DataJob):
         self.writers = writers
 
     def run(self, item: WorkItem) -> ExportResult:
-        return run_export(DataAccess.of(self.dispatcher), self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item))
+        return run_export(self.dispatcher.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item))
 
 
 def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:

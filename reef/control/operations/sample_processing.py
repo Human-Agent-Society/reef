@@ -64,7 +64,7 @@ def unchanged(item: WorkItem) -> bool:
 def get_processing(dispatcher: Dispatcher, scenario: str, task_id: str) -> dict[str, JsonValue] | None:
     """Return one task of the scenario, or None when the task is unknown, belongs to another scenario, or is not a
     record selection."""
-    item = dispatcher.queue.read(SAMPLES_QUEUE, task_id)
+    item = dispatcher.coordination.work_queue.read(SAMPLES_QUEUE, task_id)
     if item is None or item.scenario != scenario or item.kind != RECORD_SELECTION_KIND:
         return None
     return processing_item(item)
@@ -86,14 +86,14 @@ def read_processing_log(
     lines (1 to 1000) with a number above ``after``. ``next`` is the ``after`` of the next page, or null when the page
     is the end of the lines kept so far. A task that no worker took has no attempt and no lines.
     """
-    item = dispatcher.queue.read(SAMPLES_QUEUE, task_id)
+    item = dispatcher.coordination.work_queue.read(SAMPLES_QUEUE, task_id)
     if item is None or item.scenario != scenario:
         return None
     chosen = item.attempt_count if attempt is None else attempt
     if item.attempt_count and not 1 <= chosen <= item.attempt_count:
         raise ValueError(f"attempt must be 1 to {item.attempt_count}")
     lines = (
-        dispatcher.queue.logs.read(SAMPLES_QUEUE, task_id, chosen, after=after, limit=limit)
+        dispatcher.coordination.work_queue.logs.read(SAMPLES_QUEUE, task_id, chosen, after=after, limit=limit)
         if item.attempt_count
         else ()
     )
@@ -132,7 +132,7 @@ def list_processing(
     """
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    with dispatcher.access.locked(scenario) as current:
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         trains = frozenset(component.component for component in current.trainers if component.trainer.trains)
         records = current.store.records
     rows, hidden, next_cursor = (
@@ -146,7 +146,9 @@ def list_processing(
         "records_waiting": records_waiting(dispatcher, scenario, trains, records),
         "read_at": time.time(),
         "retention_seconds": dispatcher.work_retention_seconds,
-        "counts": dict(dispatcher.queue.counts(SAMPLES_QUEUE, scenario=scenario, kind=RECORD_SELECTION_KIND)),
+        "counts": dict(
+            dispatcher.coordination.work_queue.counts(SAMPLES_QUEUE, scenario=scenario, kind=RECORD_SELECTION_KIND)
+        ),
         "tasks": [processing_item(item) for item in rows],
         "hidden": hidden,
         "next": next_cursor,
@@ -164,7 +166,7 @@ def records_waiting(dispatcher: Dispatcher, scenario: str, trains: frozenset[str
     cursors: dict[str, int] = {}
     before: int | None = None
     for _ in range(MAX_SCANNED_TASKS // SCAN_BATCH):
-        batch = dispatcher.queue.page(
+        batch = dispatcher.coordination.work_queue.page(
             SAMPLES_QUEUE,
             scenario=scenario,
             state="finished",
@@ -190,7 +192,7 @@ def plain_page(
     dispatcher: Dispatcher, scenario: str, state: str | None, before: int | None, limit: int
 ) -> tuple[list[WorkItem], list[JsonValue], int | None]:
     """The newest ``limit`` tasks before ``before``, no hidden runs, and the cursor of the next page or None."""
-    page = dispatcher.queue.page(
+    page = dispatcher.coordination.work_queue.page(
         SAMPLES_QUEUE,
         scenario=scenario,
         state=state,
@@ -226,7 +228,7 @@ def changed_page(
             run.clear()
 
     while scanned < MAX_SCANNED_TASKS:
-        batch = dispatcher.queue.page(
+        batch = dispatcher.coordination.work_queue.page(
             SAMPLES_QUEUE,
             scenario=scenario,
             state=state,

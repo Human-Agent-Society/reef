@@ -7,8 +7,8 @@ import queue
 import threading
 from dataclasses import dataclass, replace
 
+from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
@@ -168,7 +168,7 @@ class AutomaticEvaluations:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
-            self.admission.results.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
+            self.admission.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
             self.admission.results.cancel_rollouts(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:

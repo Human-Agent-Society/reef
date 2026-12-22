@@ -83,7 +83,7 @@ def scenario_double(
         trainers=(SimpleNamespace(component=None, trainer=trainer),),
         trainer_for=lambda component: trainer,
         runtime=runtime,
-        committer=SimpleNamespace(commit_status={"commit_number": 0, "last_training_commit": last_training_commit}),
+        commits=SimpleNamespace(commit_status={"commit_number": 0, "last_training_commit": last_training_commit}),
         artifact_status=lambda: {"weights": {"active": "base", "training_start": "base"}},
         served_artifact_id=lambda: "base",
         close=lambda: None,
@@ -402,7 +402,7 @@ def test_a_scenario_created_after_start_trains_the_job_data_its_pipeline_makes_w
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     dispatcher, step_finished, component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.registry.get_or_create("generated", allow_implicit_creation=True)
+        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
         step_finished.set()
         assert_trains_the_generated_task(component)
     finally:
@@ -434,7 +434,7 @@ def test_a_status_read_leaves_a_finished_step_to_the_worker_which_trains_its_job
     monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_after_a_status_read)
     dispatcher, step_finished, training_component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.registry.get_or_create("generated", allow_implicit_creation=True)
+        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
         assert_trains_the_generated_task(training_component)
         assert read_ready == [False]
     finally:

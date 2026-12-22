@@ -174,7 +174,7 @@ def dispatcher_for(
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(
         DataWorker(
-            dispatcher.queue,
+            dispatcher.coordination.work_queue,
             data_jobs(dispatcher, ArtifactSources.from_setting(()), ArchiveWriters()),
             worker_id="data-test",
         )

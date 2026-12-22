@@ -195,7 +195,7 @@ def test_deployment_selects_record_backend(backend, request, tmp_path):
             settings = replace(settings, agent_record_dir=str(tmp_path / "new-host-records"))
         dispatcher = build_dispatcher(settings)
         try:
-            scenario = dispatcher.registry.get_or_create("math")
+            scenario = dispatcher.lifecycle.registry.get_or_create("math")
             # The records are record items of the data store, which follows the record backend (RFC #1219).
             assert isinstance(scenario.records, ItemRecordStore)
             if restart:

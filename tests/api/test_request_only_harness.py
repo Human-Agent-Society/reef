@@ -127,7 +127,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             assert (await upload_trajectories(client, AUTH, "t1", "t2")).status == 201
-            current = dispatcher.registry.get_or_create("s")
+            current = dispatcher.lifecycle.registry.get_or_create("s")
             store = dispatcher.storage.sample_store("s", current.store)
             store.data.update(store.owner, ["t1"], {"trajectory_sets": ["pick"]})
             headers = {**AUTH, "x-reef-scenario": "s"}

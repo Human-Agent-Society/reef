@@ -10,8 +10,8 @@ import sqlalchemy
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.evaluation_progress import rollout_work
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluation_progress import rollout_work
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.recipe.base import Recipe
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -40,8 +40,8 @@ def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Pat
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
-    dispatcher.create_scenario("s")
-    results = EvaluationResults(dispatcher)
+    dispatcher.lifecycle.create_scenario("s")
+    results = ArtifactEvaluations(dispatcher).results
     request = ArtifactEvaluationRequest(
         "a1",
         "weights",
@@ -49,7 +49,7 @@ def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Pat
         task_names=("t0", "t1", "t2"),
         rollouts_per_task=1,
     )
-    with dispatcher.access.locked("s") as current:
+    with dispatcher.lifecycle.access.locked("s") as current:
         current.store.evaluations.create(evaluation_id="e1", owner="u", request=request, created_at=1.0)
     first = EvaluationRollout(
         scenario="s",
@@ -64,8 +64,8 @@ def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Pat
         sandbox="docker",
         selection={},
     )
-    dispatcher.queue.append(rollout_work(first))
-    queue = dispatcher.queue
+    dispatcher.coordination.work_queue.append(rollout_work(first))
+    queue = dispatcher.coordination.work_queue
     append_many_calls: list[int] = []
     original_append_many = queue.append_many
 
@@ -77,7 +77,7 @@ def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Pat
         results.settle("s", "e1")
 
     assert append_many_calls == [2]
-    items = results.rollouts("e1", "s", payload=False)
+    items = results.reads.rollouts("e1", "s", payload=False)
     assert len(items) == 3
 
 

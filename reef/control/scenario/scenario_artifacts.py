@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef.artifact.components import ScenarioComponents
-from reef.control.scenario.committer import ScenarioCommitter
+from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import active_record
@@ -20,7 +20,7 @@ class ScenarioArtifactCatalog:
     """Artifact catalog, harness history, and served artifacts for a scenario.
 
     Values: ``store`` is the scenario's commit history store, ``components`` is its component layout,
-    ``committer`` provides commit numbers and component names, and ``snapshot_queries`` reads published snapshots.
+    ``artifacts`` provides commit numbers and component names, and ``snapshot_queries`` reads published snapshots.
 
     Purpose: ``Scenario`` uses this catalog to list artifacts and read their commit history.
     """
@@ -30,19 +30,19 @@ class ScenarioArtifactCatalog:
         *,
         store: ScenarioStore,
         components: ScenarioComponents,
-        committer: ScenarioCommitter,
+        artifacts: CommitArtifacts,
         snapshot_queries: ScenarioSnapshots,
     ) -> None:
         self.store = store
         self.components = components
-        self.committer = committer
+        self.commit_artifacts = artifacts
         self.snapshot_queries = snapshot_queries
 
     def artifact_rows(self) -> tuple[dict[str, Any], ...]:
         """Internal artifact catalog, including the storage locators needed to materialize each artifact."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.artifacts(
-                self.committer.commit_number, self.committer.artifacts.component_names()
+                self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
             )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
@@ -64,7 +64,7 @@ class ScenarioArtifactCatalog:
         Root artifacts from scenario creation have no commit record and resolve to commit ``0`` so a later
         ``restore(0)`` record is not mistaken for their creation commit.
         """
-        creation = self.snapshot_queries.creation_components(self.committer.commit_number)
+        creation = self.snapshot_queries.creation_components(self.commit_artifacts.commits.commit_number)
         if creation:
             if component is not None and component in creation:
                 if creation[component] == artifact_id:
@@ -101,7 +101,7 @@ class ScenarioArtifactCatalog:
         """Public artifact catalog, with opaque artifact identities and component-specific parent links."""
         with self.snapshot_queries.publication_lock:
             parents = self.snapshot_queries.artifact_parents(
-                self.committer.commit_number, self.committer.artifacts.component_names()
+                self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
             )
             return tuple(
                 {
@@ -130,7 +130,7 @@ class ScenarioArtifactCatalog:
             harness = [row for row in self.artifact_rows() if self.components.single or row["component"] == component]
             by_snapshot = {row["snapshot"].revision: row for row in harness}
             by_artifact = {row["artifact_id"]: row for row in harness}
-            manifests = self.snapshot_queries.manifests(self.committer.commit_number)
+            manifests = self.snapshot_queries.manifests(self.commit_artifacts.commits.commit_number)
 
             def artifact_of(revision: str | None) -> dict[str, Any] | None:
                 if revision is None or revision in by_snapshot:
@@ -139,7 +139,7 @@ class ScenarioArtifactCatalog:
 
             parents = {row["artifact_id"]: row["parent_artifact_id"] for row in self.artifacts()}
             kept: list[dict[str, Any]] = []
-            for row in self.snapshot_queries.snapshot_rows(self.committer.commit_number):
+            for row in self.snapshot_queries.snapshot_rows(self.commit_artifacts.commits.commit_number):
                 metrics = row.get("metrics") or {}
                 job = metrics.get("training_job")
                 if isinstance(job, Mapping) and (
@@ -173,5 +173,5 @@ class ScenarioArtifactCatalog:
         :meth:`ScenarioSnapshots.served_beside`."""
         with self.snapshot_queries.publication_lock:
             return self.snapshot_queries.served_beside(
-                self.committer.commit_number, self.committer.artifacts.component_names()
+                self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
             )

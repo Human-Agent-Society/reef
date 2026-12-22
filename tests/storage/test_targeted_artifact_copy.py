@@ -1,5 +1,6 @@
 """Tests for targeted artifact copy requests and full repair pass compatibility."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -86,9 +87,9 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
             return None, SimpleNamespace(ref=artifact_id)
 
     dispatcher = idle_dispatcher
-    monkeypatch.setattr(dispatcher, "data_store", Store())
+    monkeypatch.setattr(dispatcher, "data", replace(dispatcher.data, store=Store()))
     monkeypatch.setattr(dispatcher.record_storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
-    monkeypatch.setattr(dispatcher.registry, "require", lambda scenario: Current())
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.
     assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1

@@ -17,6 +17,7 @@ from typing import Any
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
+from reef.control.data_access import DataAccess
 from reef.control.operations.collections import (
     add_to_scenario,
     delete_collection,
@@ -28,7 +29,6 @@ from reef.control.operations.collections import (
     save_collection,
 )
 from reef.control.operations.data import (
-    DataAccess,
     create_items,
     create_stored_set,
     create_task_items,
@@ -154,7 +154,7 @@ def register_data_routes(
     aiohttp tries the routes in the order of registration. An item ID can hold '/', so a path with an item ID also
     matches the transfer and set paths. Thus the routes of one item come after all other routes under the data
     prefix."""
-    data = DataAccess.of(request_handling.dispatcher)
+    data = request_handling.dispatcher.data
     register_item_routes(app, data, max_task_archive_bytes)
     register_transfer_routes(app, data)
     register_set_routes(app, data)

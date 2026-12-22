@@ -35,7 +35,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     """The reads of what each scenario stores, which every service with the scenarios' stores answers."""
 
     async def list_scenarios(request: web.Request) -> web.Response:
-        return web.json_response({"scenarios": list(request_handling.dispatcher.registry.list())})
+        return web.json_response({"scenarios": list(request_handling.dispatcher.scenarios.list())})
 
     async def scenario_settings(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -45,7 +45,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
 
     async def list_artifacts(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        artifacts = await asyncio.to_thread(request_handling.dispatcher.list_artifacts, scenario)
+        artifacts = await asyncio.to_thread(request_handling.dispatcher.artifacts.list_artifacts, scenario)
         return web.json_response({"scenario": scenario, "artifacts": artifacts})
 
     async def record_list(request: web.Request) -> web.Response:
@@ -156,10 +156,10 @@ def register_scenario_changes(
         if "recipe" in payload:
             require_service_token(request)
             # A refused recipe registers no scenario.
-            await asyncio.to_thread(dispatcher.check_recipe, name, payload["recipe"])
+            await asyncio.to_thread(dispatcher.settings.check_recipe, name, payload["recipe"])
         target = None if component is None else component.strip()
         # An existing scenario keeps its root: creation is idempotent.
-        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.registry.has(name) else None
+        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.scenarios.has(name) else None
 
         # Run creation, owner update, and recipe mount in one worker call so client disconnect cannot stop midway.
         def run_create() -> tuple[dict[str, object], int]:
@@ -170,7 +170,7 @@ def register_scenario_changes(
                 )
             else:
                 start = None if model is None else ModelStart(model.strip())
-                scenario, created = dispatcher.create_scenario(
+                scenario, created = dispatcher.lifecycle.create_scenario(
                     name, start, serves=serves, recipe=payload.get("recipe")
                 )
                 if start is not None and scenario.model != start.model:
@@ -182,11 +182,11 @@ def register_scenario_changes(
             if owner is not None:
                 # The default owner is the scenario's own name. A new owner loads the scenario again.
                 dispatcher.settings.set_scenario_owner(name, owner)
-                scenario = dispatcher.registry.require(name)
+                scenario = dispatcher.lifecycle.registry.require(name)
             mounted: dict[str, object] = {}
             if "recipe" in payload:
-                mounted = dispatcher.set_recipe(name, payload["recipe"])
-                scenario = dispatcher.registry.require(name)
+                mounted = dispatcher.settings.set_recipe(name, payload["recipe"])
+                scenario = dispatcher.lifecycle.registry.require(name)
             components = dict(scenario.artifact_selection().artifact_ids)
             return scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components, mounted), (
                 201 if created else 200
@@ -205,7 +205,9 @@ def register_scenario_changes(
         result: dict[str, object] = {"scenario": name}
         if "recipe" in payload:
             # First, so that the other settings apply to the scenario that runs the new recipe.
-            result.update(await asyncio.to_thread(request_handling.dispatcher.set_recipe, name, payload["recipe"]))
+            result.update(
+                await asyncio.to_thread(request_handling.dispatcher.settings.set_recipe, name, payload["recipe"])
+            )
         changes: dict[str, object] = {
             key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
         }
@@ -310,9 +312,9 @@ def register_training_cancels(app: web.Application, *, request_handling: Request
     async def cancel_job(request: web.Request) -> web.Response:
         scenario, job_id = request.match_info["scenario"], request.match_info["job_id"]
         dispatcher = request_handling.dispatcher
-        if not await asyncio.to_thread(dispatcher.registry.has, scenario):
+        if not await asyncio.to_thread(dispatcher.scenarios.has, scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        job = await asyncio.to_thread(cancel_scenario_job, dispatcher.queue, scenario, job_id)
+        job = await asyncio.to_thread(cancel_scenario_job, dispatcher.coordination.work_queue, scenario, job_id)
         if job is None:
             raise web.HTTPNotFound(text=f"scenario {scenario!r} has no training job {job_id!r}")
         return web.json_response({"scenario": scenario, "job": job})

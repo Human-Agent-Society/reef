@@ -20,9 +20,9 @@ from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads, register_scenario_writes
 from reef.control.api.routes.system import register_system_routes
 from reef.control.api.routes.tasks import register_task_routes
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import DirectImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.inference.api.app import add_inference_routes

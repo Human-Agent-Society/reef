@@ -31,9 +31,7 @@ class TestPolicyRecipe(WeightTrainingRecipe):
         if self.pipeline_stages is None:
             # One report is one job, and a report of several model calls trains as one sample.
             section = {
-                "samples": {
-                    "config": {"accept_multi_turn_policy_samples": True, "max_artifact_lag": self.max_artifact_lag}
-                },
+                "samples": {"config": {"accept_multi_turn_policy_samples": True}},
                 "jobs": {"config": {"job_samples": 1}},
             }
             stages = PipelineSettings.from_setting(section, spec=self.pipeline_spec(), environ={})

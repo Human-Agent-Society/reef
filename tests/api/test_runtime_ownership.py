@@ -72,9 +72,9 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
         LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    dispatcher.registry.get_or_create("math")
-    dispatcher.registry.get_or_create("code")
-    dispatcher.registry.reload("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("code")
+    dispatcher.lifecycle.registry.reload("math")
     assert events == []
 
     def track_close(scenario):
@@ -86,8 +86,8 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
 
         scenario.close = close
 
-    track_close(dispatcher.registry.get_or_create("math"))
-    track_close(dispatcher.registry.get_or_create("code"))
+    track_close(dispatcher.lifecycle.registry.get_or_create("math"))
+    track_close(dispatcher.lifecycle.registry.get_or_create("code"))
     dispatcher.close()
     dispatcher.close()
     # The training worker owns the component and closes it when the dispatcher stops its workers, before the
@@ -104,7 +104,7 @@ def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
         LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     original_close = scenario.close
 
     def failed_close():

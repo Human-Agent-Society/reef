@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations.evaluation_activations import EvaluationActivations
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.interface.decisions import Activate
@@ -140,7 +141,7 @@ class ActivationScenario:
     """Record activation attempts and simulate ``CommitPendingError``.
 
     The tests give EvaluationActivations and EvaluationResults one FakeScenario (scenario).
-    The access namespace exposes locked and registry.list. For the scenario's name, access.locked
+    The access namespace exposes locked and registry.directory.names. For the scenario's name, access.locked
     yields that same instance. The registry lists only {"scenario": scenario.name}.
     The serving namespace shares access.registry and binds activate to record_activation on this double.
 
@@ -151,23 +152,18 @@ class ActivationScenario:
 
     def __init__(self, scenario: FakeScenario) -> None:
         self.scenario = scenario
-        self.access = SimpleNamespace(locked=self.locked, registry=SimpleNamespace(list=self.list))
+        self.access = SimpleNamespace(
+            locked=self.locked,
+            registry=SimpleNamespace(directory=SimpleNamespace(names=lambda: (self.scenario.name,))),
+        )
         self.activated: list[tuple[str, str, str | None]] = []
         self.pending_on: set[str] = set()
         self.serving = SimpleNamespace(registry=self.access.registry, activate=self.record_activation)
 
     def results(self) -> EvaluationResults:
         """Settle evaluations with the same scenario and serving operations used for activation."""
-        control = SimpleNamespace(
-            access=self.access,
-            serving=self.serving,
-            queue=SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: {}),
-            work_retention_seconds=3600,
-            live=SimpleNamespace(training_facts=None),
-            settings=None,
-            data_store=None,
-        )
-        return EvaluationResults(control)
+        queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: ())
+        return EvaluationResults(EvaluationReads(self.access, queue, None, None), self.serving, 3600)
 
     def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""
@@ -178,9 +174,6 @@ class ActivationScenario:
         commit = self.scenario.artifact_commit_number(artifact_id, component)
         if commit is not None:
             self.scenario.active_by_component[component] = commit
-
-    def list(self) -> list[dict[str, str]]:
-        return [{"scenario": self.scenario.name}]
 
     @contextlib.contextmanager
     def locked(self, name: str) -> Iterator[FakeScenario]:
@@ -391,7 +384,7 @@ def test_scenario_artifact_and_active_commit_numbers(tmp_path: Path) -> None:
         catalog = ScenarioArtifactCatalog(
             store=session,  # type: ignore[arg-type]
             components=SimpleNamespace(),  # type: ignore[arg-type]
-            committer=SimpleNamespace(commit_number=4),  # type: ignore[arg-type]
+            artifacts=SimpleNamespace(commits=SimpleNamespace(commit_number=4)),  # type: ignore[arg-type]
             snapshot_queries=SimpleNamespace(
                 creation_components=lambda commit_number: {"weights": "w0", "harness": "h0"},
                 creation_artifact=SimpleNamespace(revision="w0"),

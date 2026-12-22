@@ -4,7 +4,7 @@ A rollout's harness calls the served model; the evaluation service keeps each ca
 store. ``StoredCalls`` reads the kept calls of one rollout from the store in order. ``attempt_trajectories`` turns
 them into one ATIF trajectory per conversation of each attempt, and leaves out the title-generation calls of a
 harness (``is_title_generation_call``). ``verifier_trajectory`` reads a rollout's verifier trajectory.
-``reef.control.operations.evaluation_reads`` serves these reads to a client.
+``reef.control.evaluation_reads`` serves these reads to a client.
 """
 
 from __future__ import annotations

@@ -64,12 +64,12 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         return NAMESPACES[owner]
 
     def read_round(credential: RoundCredential) -> dict[str, JsonValue]:
-        with dispatcher.registry.lock_for(credential.scenario):
+        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
             _, record = open_round(dispatcher, credential)
             return record.document()
 
     def read_state(credential: RoundCredential, owner: str, key: str | None) -> dict[str, JsonValue]:
-        with dispatcher.registry.lock_for(credential.scenario):
+        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
             rounds, _ = open_round(dispatcher, credential)
             namespace = check_access(credential, owner, writes=False)
             if key is None:
@@ -77,16 +77,16 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             return {"key": key, "value": rounds.read_state(namespace, key)}
 
     def write_state(credential: RoundCredential, owner: str, key: str, value: JsonValue) -> None:
-        with dispatcher.registry.lock_for(credential.scenario):
+        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
             rounds, _ = open_round(dispatcher, credential)
             rounds.write_state(check_access(credential, owner, writes=True), key, value)
 
     def propose(credential: RoundCredential, artifact_id: str) -> dict[str, JsonValue]:
-        with dispatcher.registry.lock_for(credential.scenario):
+        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
             rounds, record = open_round(dispatcher, credential)
             require_phase(credential, "src", "propose a candidate")
             # An artifact of the component that the recipe trains; one of another scenario, or none, is refused.
-            catalog = dispatcher.registry.require(credential.scenario).artifact_catalog.artifacts()
+            catalog = dispatcher.lifecycle.registry.require(credential.scenario).artifact_catalog.artifacts()
             row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
             if row is None:
                 raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
@@ -191,7 +191,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             raise web.HTTPForbidden(text="only the service token starts, reads and stops recipe runs")
 
     def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
-        with dispatcher.registry.lock_for(scenario):
+        with dispatcher.lifecycle.registry.lock_for(scenario):
             runs = scenario_runs(dispatcher, scenario)
             if run_id is None:
                 return {"runs": [run.document() for run in runs.runs()]}

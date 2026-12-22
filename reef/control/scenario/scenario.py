@@ -10,11 +10,13 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
 from reef.control.recipe.activation import ScenarioActivation
+from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.scenario.binding import ScenarioBinding
-from reef.control.scenario.committer import ScenarioCommitter
-from reef.control.scenario.committer_artifacts import ComponentArtifact
+from reef.control.scenario.commit_artifacts import CommitArtifacts, ComponentArtifact
+from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.scenario.live_objects import root_model
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
+from reef.control.scenario.training_commits import TrainingCommits
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
@@ -101,24 +103,18 @@ class Scenario:
         self.trainers = validate_component_trainers(trainers, binding.components)
         self._repository = repository
         #: Serializes changes to artifacts, serving and training history.
-        self.committer = ScenarioCommitter(
-            name=name,
-            binding=binding,
-            repository=repository,
-            trainers=self.trainers,
-            root_source=root_source,
-            commit_number=commit_number,
-            store=store,
-            recovered_head_record=recovered_head_record,
-            experiment_observer=experiment_observer,
+        self.commits = CommitSequence(name, repository, store, root_source, commit_number, recovered_head_record)
+        self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers)
+        self.training_commits = TrainingCommits(
+            self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
         )
-        #: Read-only queries of committed snapshots and their content. They take only the publication lock.
-        self.snapshot_queries = self.committer.snapshot_queries
+        self.artifact_changes = ArtifactChanges(self.training_commits)
+        self.snapshot_queries = self.commits.snapshot_queries
         #: Artifact catalog, harness history, and served artifacts.
         self.artifact_catalog = ScenarioArtifactCatalog(
             store=store,
             components=self._components,
-            committer=self.committer,
+            artifacts=self.commit_artifacts,
             snapshot_queries=self.snapshot_queries,
         )
 
@@ -130,7 +126,7 @@ class Scenario:
     def model(self) -> str | None:
         """The model that the scenario's root names (``root_model`` of its default start's inputs), or None for a
         root whose source names none, such as an item start."""
-        return root_model(self.committer.root_source.inputs)
+        return root_model(self.snapshot_queries.root_source.inputs)
 
     @property
     def named_model(self) -> str | None:
@@ -153,19 +149,19 @@ class Scenario:
     @property
     def activation(self) -> ScenarioActivation:
         """The recipe's activation: it decides, through events, whether an artifact serves."""
-        return self.committer.activation
+        return self.training_commits.activation
 
     @property
     def activation_rule(self) -> ActivationRule:
         """The rule of the recipe's activation."""
-        return self.committer.activation.rule
+        return self.training_commits.activation.rule
 
     def set_activation_rule(self, rule: ActivationRule) -> None:
         """Select the rule for the artifacts that training makes from now on.
 
         An artifact made before the change keeps the decision it got.
         """
-        self.committer.activation = ScenarioActivation(rule)
+        self.training_commits.activation = ScenarioActivation(rule)
 
     @property
     def serving_config(self) -> ServingConfig:
@@ -251,11 +247,11 @@ class Scenario:
 
     def trainer_for(self, component: str | None) -> Trainer:
         """The trainer evolving ``component``; ``None`` selects the first trainer, for scenario-wide operations."""
-        return self.committer.artifacts.component_trainer(component).trainer
+        return self.commit_artifacts.component_trainer(component).trainer
 
     @property
     def commit_number(self) -> int:
-        return self.committer.commit_number
+        return self.commits.commit_number
 
     @property
     def components(self) -> ScenarioComponents:
@@ -300,14 +296,14 @@ class Scenario:
         The commit history gives the job ends, the records that the commits named and the served artifacts, since
         control can run in another process. The caller runs one step of the trainer at a time.
         """
-        component_trainer = self.committer.artifacts.component_trainer(component)
-        name = self.committer.artifacts.component_on_record(component_trainer.component)
+        component_trainer = self.commit_artifacts.component_trainer(component)
+        name = self.commit_artifacts.component_on_record(component_trainer.component)
         trainer = component_trainer.trainer
         records = self._store.history() if self._store.durable else ()
         read_commit_number = self.job_ends_read_commit_number.get(
             component_trainer.component, self.loaded_commit_number
         )
-        own = [record for record in records if self.committer.artifacts.own_record(record, name)]
+        own = [record for record in records if self.commit_artifacts.own_record(record, name)]
         new = [record for record in own if record.commit_number > read_commit_number]
         before_replay_samples = trainer.pipeline.stored_sample_count
         trainer.data.read_commits(new, committed_jobs(own))
@@ -361,18 +357,18 @@ class Scenario:
             return None
         if len(self.trainers) > 1:
             return self.prepare_job(component, automatic_jobs)
-        with self.committer.lock:
+        with self.commits.lock:
             return self.prepare_job(component, automatic_jobs)
 
     def prepare_job(self, component: str | None, automatic_jobs: bool = True) -> TrainingCommit | None:
         """Submit ``component``'s next job when the job's data is ready. The job of a request that names
-        ``train_from`` starts from that artifact (``ScenarioCommitter.request_start``); any other job continues the
+        ``train_from`` starts from that artifact (``ArtifactChanges.request_start``); any other job continues the
         training start.
 
         An automatic job waits until a record selection judged the trainer's samples against what the scenario
         serves now (``TrainingPipeline.mark_staled``), so that it takes no sample that the selection marks stale.
         A request's job does not wait: the request names its samples."""
-        component_trainer = self.committer.artifacts.component_trainer(component)
+        component_trainer = self.commit_artifacts.component_trainer(component)
         trainer = component_trainer.trainer
         judged = trainer.pipeline.judged(self.served_artifacts())
         data = trainer.jobs.reserve_job(automatic_jobs=automatic_jobs and judged)
@@ -388,7 +384,7 @@ class Scenario:
             )
         artifact_id = request.train_from
         return trainer.jobs.submit_job(
-            data, start=self.committer.request_start(artifact_id, component), train_from_artifact_id=artifact_id
+            data, start=self.training_commits.request_start(artifact_id, component), train_from_artifact_id=artifact_id
         )
 
     def served_artifacts(self) -> ServedArtifacts:
@@ -408,13 +404,13 @@ class Scenario:
             selected = self.serving_artifact_id()
             if not self.selected_artifacts or self.selected_artifacts[-1] != selected:
                 self.selected_artifacts.append(selected)
-                self.selected_commit_number = self.committer.commit_number
+                self.selected_commit_number = self.commits.commit_number
             return ServedArtifacts(tuple(self.selected_artifacts), frozenset(), self.selected_commit_number)
         records = self.snapshot_queries.records()
         if not records:
             return ServedArtifacts((self.serving_artifact_id(),))
         newest = records[-1].commit_number
-        components = self.committer.artifacts.component_names()
+        components = self.commit_artifacts.component_names()
         with self.snapshot_queries.publication_lock:
             history = self.snapshot_queries.served_history(newest, served_component, components)
             beside = self.snapshot_queries.served_beside(newest, components)
@@ -473,7 +469,7 @@ class Scenario:
         files = self._binding.components.files_component
         if files is not None:
             return files
-        names = self.committer.artifacts.component_names()
+        names = self.commit_artifacts.component_names()
         return names[0] if len(names) == 1 else None
 
     def serving_artifact_id(self) -> str:
@@ -505,37 +501,37 @@ class Scenario:
         with self.snapshot_queries.publication_lock:
             return self.repository.selection(
                 self.repository.require_current_artifact() if ref is None else ref,
-                self.committer.artifacts.component_names(),
+                self.commit_artifacts.component_names(),
             )
 
     def resume_training_starts(self) -> None:
         """Give each trainer the training start of a ``train_from`` record that its own training commits do not hold yet."""
-        with self.committer.lock:
-            self.committer.resume_training_starts()
+        with self.commits.lock:
+            self.training_commits.resume_training_starts()
 
     def import_target(self, component: str | None) -> str:
-        """The component an import into ``component`` lands in; see :meth:`CommitterArtifacts.import_target`."""
-        return self.committer.artifacts.import_target(component)[0]
+        """The component an import into ``component`` lands in; see :meth:`CommitArtifacts.import_target`."""
+        return self.commit_artifacts.import_target(component)[0]
 
     def used_record(self, record_id: str) -> AgentRecord | None:
         """The record item of another scenario that this scenario uses, read as its record, or None."""
         return self.stepping_trainers()[0].trainer.data.used_record(record_id)
 
     def artifact_status(self) -> dict[str, dict[str, str | None]]:
-        """Each component's active artifact and training start; see :meth:`CommitterArtifacts.artifact_status`."""
+        """Each component's active artifact and training start; see :meth:`CommitArtifacts.artifact_status`."""
         with self.snapshot_queries.publication_lock:
-            return self.committer.artifacts.artifact_status()
+            return self.commit_artifacts.artifact_status()
 
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
-        the snapshot; see :meth:`CommitterArtifacts.artifact_snapshot`."""
+        the snapshot; see :meth:`CommitArtifacts.artifact_snapshot`."""
         with self.snapshot_queries.publication_lock:
-            return self.committer.artifacts.artifact_snapshot(artifact_id, component)
+            return self.commit_artifacts.artifact_snapshot(artifact_id, component)
 
     def resolve_artifact(self, artifact_id: str, component: str | None = None) -> tuple[ComponentArtifact, Artifact]:
-        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitterArtifacts.resolve_artifact`."""
+        """The artifact ``artifact_id`` names and a snapshot that binds it; see :meth:`CommitArtifacts.resolve_artifact`."""
         with self.snapshot_queries.publication_lock:
-            return self.committer.artifacts.resolve_artifact(artifact_id, component)
+            return self.commit_artifacts.resolve_artifact(artifact_id, component)
 
     def close(self) -> None:
         """Tear down what this scenario instance owns: trainers, then its storage session.
@@ -546,7 +542,7 @@ class Scenario:
         than once; the trainers close first so no stage thread can touch
         the record store after it closes.
         """
-        with self.committer.lock:
+        with self.commits.lock:
             if self._closed:
                 return
             self._closed = True

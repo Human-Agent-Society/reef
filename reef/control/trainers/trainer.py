@@ -35,7 +35,6 @@ from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext, RecordReader
 from reef.samples.service.records import TrainerRecords
-from reef.storage.data.job_data import JobDataRef, StoredJobData
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskReads, TaskStorage
 from reef.storage.scenario.record_items import used_records
@@ -366,7 +365,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         training start unless it is the job of a request that names ``train_from``. The caller holds the lock."""
         if self._job_loop is None:
             return False
-        request = self._pipeline.next_request()
+        request = self._pipeline.sample_reads.next_request()
         continues = request is None or request.train_from is None
         return self._job_loop.accepts_job(JobLoopState.from_dict(self._state), continues=continues)
 
@@ -428,21 +427,12 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         with self._lock:
             return None if self.pending_commit is None else self.pending_commit.data
 
-    @property
-    def pending_job_directory(self) -> JobDataRef | None:
-        """The job data directory that the pipeline wrote for the reserved data, or None when that data holds its
-        own samples. The job loop submits the job with it and writes no directory again."""
-        data = self.pending_job_data
-        if not isinstance(data, StoredJobData):
-            return None
-        return self._pipeline.job_data.directory
-
     def job_data_ready(self) -> bool:
         """Whether reserved or buildable job data is waiting; a pending job commit holds no job data."""
         with self._lock:
             if self.pending_commit is not None and self.pending_commit.data is not None:
                 return True
-            return self.trains and self._pipeline.holds_job_data(self.job_samples)
+            return self.trains and self._pipeline.sample_reads.holds_job_data(self.job_samples)
 
     def holds_untrained_records(self) -> bool:
         """Whether this trainer has records that its jobs would still train on.
@@ -458,7 +448,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             if (
                 self.pending_commit is not None
                 or self._pipeline.background_jobs_running()
-                or self._pipeline.holds_job_data(self.job_samples)
+                or self._pipeline.sample_reads.holds_job_data(self.job_samples)
             ):
                 return True
             if self._pipeline.sample_reads.has_unread_samples():

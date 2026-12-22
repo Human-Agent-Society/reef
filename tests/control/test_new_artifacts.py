@@ -111,10 +111,10 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
 
     def bind(scenario: LockedScenario, evaluation_settings: object = None, queue: object = None):
         settings = SimpleNamespace(artifact_evaluation=evaluation_settings)
-        monkeypatch.setattr(idle_dispatcher.registry, "require", lambda name: scenario)
+        monkeypatch.setattr(idle_dispatcher.lifecycle.registry, "require", lambda name: scenario)
         monkeypatch.setattr(idle_dispatcher.storage, "read_settings", lambda name: settings)
         if queue is not None:
-            monkeypatch.setattr(idle_dispatcher, "queue", queue)
+            monkeypatch.setattr(idle_dispatcher.evaluation_reads, "queue", queue)
         return ArtifactEvaluations(idle_dispatcher), settings
 
     return bind
@@ -372,8 +372,8 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
             raise RuntimeError("cancel_items failed mid-way")
 
     monkeypatch.setattr(evaluations.results, "cancel_active", partial_cancel)
-    monkeypatch.setattr(evaluations.results, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
-    monkeypatch.setattr(evaluations.results, "templates", lambda eid, s, payload=False: {})
+    monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
+    monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
     monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: None)
     monkeypatch.setattr(evaluations.results, "keep_progress", lambda s, store, ended_eval: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))

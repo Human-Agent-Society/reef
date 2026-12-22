@@ -21,7 +21,7 @@ def artifact_directory(dispatcher: Dispatcher, scenario: str, artifact_id: str, 
     Raise as ``Scenario.resolve_artifact`` does: ``ValueError`` for a missing or unknown component and
     ``ArtifactNotFoundError`` for an artifact that the scenario does not list.
     """
-    with dispatcher.access.locked(scenario) as current:
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         selected, snapshot = current.resolve_artifact(artifact_id, component)
         # Only the component of the artifact is made local, not the other components of its snapshot.
         view = current.components.component_artifact(snapshot, selected.component).materialize()
@@ -43,7 +43,7 @@ def artifact_files(
     """
     if not 1 <= expires_in_seconds <= MAX_DOWNLOAD_URL_SECONDS:
         raise ValueError(f"expires_in must be 1 to {MAX_DOWNLOAD_URL_SECONDS} seconds")
-    with dispatcher.access.locked(scenario) as current:
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         selected, ref = current.artifact_snapshot(artifact_id, component)
         downloads = current.repository.file_downloads(ref, expires_in_seconds)
         # A snapshot of several components keeps each one in a directory named after it.

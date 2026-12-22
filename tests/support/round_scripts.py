@@ -78,9 +78,9 @@ def run_round(
     dispatcher, served = reef.dispatcher, reef.served
     directory = REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
-    current = dispatcher.registry.get_or_create("s")
+    current = dispatcher.lifecycle.registry.get_or_create("s")
     target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
-    with dispatcher.registry.lock_for("s"):
+    with dispatcher.lifecycle.registry.lock_for("s"):
         run = scenario_runs(dispatcher, "s").start(
             "0" * 64,
             target,
@@ -129,12 +129,12 @@ def set_plan_sizes(reef: ServedReef, run_id: str, prefix: str, count: int) -> li
     """The number of records of the ``register_set`` requests ``<prefix>-0`` to ``<prefix>-<count - 1>`` of round 0
     of the run ``run_id``; None for a key that no request used."""
     rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.registry.lock_for("s"):
         plans = [rounds.set_plan(f"{prefix}-{index}") for index in range(count)]
     return [None if plan is None else plan.records for plan in plans]
 
 
 def current_resume(reef: ServedReef, run_id: str):
     """When the round of the run ``run_id`` that is open now asked to open the next round."""
-    with reef.dispatcher.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.registry.lock_for("s"):
         return scenario_rounds(reef.dispatcher, "s", run_id).current().resume

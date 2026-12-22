@@ -30,7 +30,7 @@ def test_a_scenario_pipeline_opens_the_task_stores_of_its_session(tmp_path: Path
         coordination=memory_coordination(),
     ).start()
     try:
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         task_storage = scenario.trainer.pipeline.stores.task_storage
         assert task_storage is not None
         task_storage.open("tasks").begin_generation(generation=0, source_record_ids=("record-1",))

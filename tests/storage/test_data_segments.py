@@ -296,7 +296,7 @@ def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
     )
     dispatcher = build_dispatcher(settings)
     try:
-        dispatcher.data_store.create("acme", [trajectory("t1", "one")])
+        dispatcher.data.store.create("acme", [trajectory("t1", "one")])
     finally:
         dispatcher.close()
     assert len(list((tmp_path / "records" / "segments").glob("*/*.jsonl"))) == 1

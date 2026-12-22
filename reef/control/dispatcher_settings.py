@@ -64,7 +64,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
         A scenario that the data sync has not opened yet has the owner with its own name.
         """
         registry = self.work.access.registry
-        if not registry.has(scenario):
+        if not registry.directory.has(scenario):
             return None
         return registry.storage.read_settings(scenario).owner or scenario
 
@@ -170,6 +170,25 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "serving_config": current.serving_config.to_json(),
                 "effective_serving_config": effective,
             }
+
+    def check_recipe(self, scenario: str, recipe: object) -> None:
+        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
+        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
+        that the registry refuses."""
+        if recipe is None:
+            return
+        if not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        self.work.access.registry.check_recipe(scenario, recipe)
+
+    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
+        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
+        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
+        recipe that is not an object or null, or that the registry refuses."""
+        if recipe is not None and not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        current = self.work.access.registry.set_recipe(scenario, recipe)
+        return {"recipe": current.recipe_setting}
 
     def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
         """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it

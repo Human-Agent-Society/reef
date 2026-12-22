@@ -30,17 +30,15 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
-from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
-from reef.control.operations.evaluation_progress import (
+from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
+from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.base import Recipe
@@ -125,7 +123,7 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
             request = ArtifactEvaluationRequest(artifact_id, "weights", harness={"name": "terminus-2"})
-            with dispatcher.access.locked("s") as current:
+            with dispatcher.lifecycle.access.locked("s") as current:
                 current.store.evaluations.create(
                     evaluation_id="stale", owner="a-stopped-service", request=request, created_at=time.time()
                 )
@@ -173,7 +171,7 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
 
             # A commit that publishes a checkpoint is a new artifact: Reef adds its rollouts to the evaluations
             # queue, and the evaluation workers run them.
-            with dispatcher.access.locked("s") as scenario:
+            with dispatcher.lifecycle.access.locked("s") as scenario:
                 snapshot = next(
                     row["snapshot"]
                     for row in scenario.artifact_catalog.artifact_rows()
@@ -193,7 +191,7 @@ def test_reef_evaluates_each_new_artifact_with_the_scenarios_settings_through_th
             new_artifacts.record_committed(replace(commit, checkpoint=False))
             queued = await until(client, lambda listing: len(listing) == 1)
             assert queued[0]["request"]["artifact_id"] == artifact_id
-            rollouts = evaluations.results.rollouts(queued[0]["evaluation_id"], "s")
+            rollouts = evaluations.reads.rollouts(queued[0]["evaluation_id"], "s")
             assert [rollout_of(item).repeat for item in rollouts] == [0, 1]
             answer = await finished(client, queued[0]["evaluation_id"])
             assert answer["state"] == "finished" and answer["mean_score"] == 1.0
@@ -213,7 +211,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
@@ -228,7 +226,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
         monkeypatch.setattr(dispatcher.serving, "activate", activate)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
-            with dispatcher.access.locked("s") as scenario:
+            with dispatcher.lifecycle.access.locked("s") as scenario:
                 scenario.set_activation_rule(EvaluatedActivation(0.5))
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
@@ -253,7 +251,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
     monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
@@ -268,7 +266,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
         monkeypatch.setattr(dispatcher.serving, "activate", activate)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
-            with dispatcher.access.locked("s") as scenario:
+            with dispatcher.lifecycle.access.locked("s") as scenario:
                 scenario.set_activation_rule(EvaluatedActivation(0.5))
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             # The first evaluation passes and its activation waits. The second one, below the threshold, still ends.
@@ -294,7 +292,7 @@ def test_a_waiting_activation_does_not_replace_a_later_activation_of_its_compone
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = EvaluationResults(dispatcher)
+    results = ArtifactEvaluations(dispatcher).results
     calls: list[str] = []
     waiting = {"a1"}
 
@@ -323,7 +321,7 @@ def test_waiting_activations_of_two_components_of_one_artifact_do_not_replace_ea
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = EvaluationResults(dispatcher)
+    results = ArtifactEvaluations(dispatcher).results
 
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
         raise CommitPendingError("a training result waits for its commit")
@@ -340,7 +338,7 @@ def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = EvaluationResults(dispatcher)
+    results = ArtifactEvaluations(dispatcher).results
     calls: list[str] = []
 
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
@@ -363,7 +361,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = EvaluationResults(dispatcher)
+    results = ArtifactEvaluations(dispatcher).results
 
     called: list[tuple[str, str, str | None]] = []
 
@@ -425,7 +423,7 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
             assert await response.json() == {"scenario": "s", "activation": rule}
             settings = await settings_of(client)
             assert settings["activation"] == rule and settings["effective_activation"] == rule
-            assert isinstance(dispatcher.registry.get_loaded("s").activation_rule, AlwaysActivate)
+            assert isinstance(dispatcher.lifecycle.registry.get_loaded("s").activation_rule, AlwaysActivate)
 
     asyncio.run(run())
     dispatcher.close()
@@ -435,13 +433,13 @@ def test_a_scenario_activation_overrides_the_deployment_rule_and_applies_again_a
     async def after_restart() -> None:
         async with TestClient(TestServer(create_app(restarted, tokens=TOKEN))) as client:
             assert (await settings_of(client))["effective_activation"]["module"] == "always"
-            assert isinstance(restarted.registry.get_loaded("s").activation_rule, AlwaysActivate)
+            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, AlwaysActivate)
             # null follows the deployment's rule again.
             response = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"activation": None})
             assert (await response.json())["activation"] is None
             settings = await settings_of(client)
             assert settings["activation"] is None and settings["effective_activation"]["module"] == "never"
-            assert isinstance(restarted.registry.get_loaded("s").activation_rule, NeverActivate)
+            assert isinstance(restarted.lifecycle.registry.get_loaded("s").activation_rule, NeverActivate)
             missing = await client.get("/reef/scenarios/other/settings", headers=AUTH)
             assert missing.status == 404
 
@@ -479,7 +477,7 @@ def test_the_evaluated_activation_needs_artifact_evaluation_in_either_order_and_
             assert (await update(client, {"activation": None, "artifact_evaluation": None}))[0] == 200
             assert (await update(client, {"artifact_evaluation": evaluation}))[0] == 200
             assert (await update(client, {"activation": evaluated}))[0] == 200
-            assert isinstance(dispatcher.registry.get_loaded("s").activation_rule, EvaluatedActivation)
+            assert isinstance(dispatcher.lifecycle.registry.get_loaded("s").activation_rule, EvaluatedActivation)
 
             status, text = await update(client, {"artifact_evaluation": None})
             assert status == 400 and "set artifact_evaluation" in text
@@ -508,7 +506,7 @@ def test_a_scenario_under_a_deployment_evaluated_rule_without_artifact_evaluatio
         live=served_weights_live(ArtifactRuntime()),
     )
     with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
-        dispatcher.registry.get_or_create("s", allow_implicit_creation=True)
+        dispatcher.lifecycle.registry.get_or_create("s", allow_implicit_creation=True)
     assert "activates no new artifact" in caplog.text
     with pytest.raises(ValueError, match="set artifact_evaluation"):
         dispatcher.settings.set_evaluation_and_activation("s", artifact_evaluation=None, activation=None)
@@ -580,8 +578,8 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
 
     async def run() -> None:
         server, evaluations = evaluating_server(dispatcher, ModelCallingLab({"add": 1.0, "sort": 0.0}))
-        reads = EvaluationCallReads(evaluations.results)
-        processor = ScoredRolloutProcessor(dispatcher.data_store, reads)
+        reads = evaluations.reads
+        processor = ScoredRolloutProcessor(dispatcher.data.store, reads)
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
@@ -597,16 +595,16 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             question = {"messages": [{"role": "user", "content": "check the sum"}]}
             reply = {"choices": [{"message": {"role": "assistant", "content": "correct"}}]}
             call = EvaluationCall(summary, question, reply)
-            dispatcher.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
+            dispatcher.lifecycle.candidates.add_evaluation_call("s", evaluation_id, artifact_id, call)
             await asyncio.to_thread(processor.start, "s", "s", "run-1", request)
             result = processor.end("s", "s", "run-1")
             with pytest.raises(ReefError, match="ran in this process"):
                 processor.end("s", "other", "run-1")
-            restarted = ScoredRolloutProcessor(dispatcher.data_store, reads)
+            restarted = ScoredRolloutProcessor(dispatcher.data.store, reads)
             await asyncio.to_thread(restarted.start, "s", "s", "run-1", request)
             assert restarted.end("s", "s", "run-1") == result
             assert result == {"set": result["set"], "read": 2, "kept": 1, "trajectory_count": 2}
-            store = dispatcher.data_store
+            store = dispatcher.data.store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
             items = store.query("s", kind="trajectory", trajectory_set=result["set"])
@@ -720,7 +718,7 @@ def test_evaluation_candidate_config_survives_withdrawal_without_changing_live_s
             assert runtime.evaluations == [("s", accepted["evaluation_id"])] * 2
             assert routes.read_scenario("s") == {}
             assert routes.read_serving_config("s") == {}
-            with dispatcher.access.locked("s") as current:
+            with dispatcher.lifecycle.access.locked("s") as current:
                 assert current.served_serving_config() == {"replicas": 3}
             changed = {**body, "serving_config": {"replicas": 5}}
             assert (await client.post(path, headers=AUTH, json=changed)).status == 409
@@ -801,7 +799,7 @@ def test_dedicated_evaluation_admits_no_rollouts_until_its_one_server_is_ready(
                 if keyed:
                     replay = await client.post(route, headers=AUTH, json=body)
                     assert (await replay.json())["evaluation_id"] == evaluation_id
-                assert not dispatcher.queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)
+                assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, kind=EVALUATION_ROLLOUT_KIND)
                 pending = await (await client.get(f"{route}/{evaluation_id}", headers=AUTH)).json()
                 assert pending["progress"]["running"] == 0
             finally:
@@ -824,7 +822,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
     monkeypatch.setattr(runtime, "serving_config", dict)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
     evaluations = ArtifactEvaluations(dispatcher)
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     entered = [threading.Event() for _ in range(3)]
     ready = [threading.Event() for _ in entered]
     serve = runtime.serve_artifact
@@ -855,7 +853,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 evaluation_id = evaluations.start("s", body).evaluation_id
                 assert await asyncio.to_thread(entered[0].wait, 8)
                 evaluations.cancel("s", evaluation_id)
-                assert evaluations.results.preparation(evaluation_id).cancelled
+                assert evaluations.reads.preparation(evaluation_id).cancelled
                 evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()
@@ -875,7 +873,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 # The endpoint is still needed even after its own queue retention window.
                 monkeypatch.setattr(work_retention, "time", SimpleNamespace(time=lambda: time.time() + 1000000))
                 dispatcher.lifecycle.sweeper.sweep()
-                assert evaluations.results.preparation(evaluation_id).state == "finished"
+                assert evaluations.reads.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
                 evaluations.run_again("s", evaluation_id, "resume")
                 assert await asyncio.to_thread(entered[2].wait, 8)
@@ -912,7 +910,7 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             answer = await finished(client, evaluation_id)
             assert answer["state"] == "failed" and "server refused the weights" in answer["error"]
             assert answer["progress"]["failed"] == 0
-            assert not dispatcher.queue.items(EVALUATIONS_QUEUE)
+            assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE)
             runtime.serve_error = None
             evaluations.run_again("s", evaluation_id, "resume")
             assert (await finished(client, evaluation_id))["state"] == "finished"
@@ -927,7 +925,7 @@ def test_partial_append_many_failure_cancels_already_queued_rollouts(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     real_append_many = queue.append_many
 
     def fail_after_first(works, *, now=None):

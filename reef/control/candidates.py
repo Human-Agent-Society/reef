@@ -118,7 +118,7 @@ class ScenarioCandidates(CandidateArtifacts):
     def task_owner(self, scenario: str) -> str | None:
         """The owner that the record of ``scenario`` stores, or None (``CandidateArtifacts``). Unlike
         ``scenario_owner``, it does not give the scenario's own name for a record without an owner."""
-        if not self.access.registry.has(scenario):
+        if not self.access.registry.directory.has(scenario):
             return None
         return self.access.registry.storage.read_settings(scenario).owner
 

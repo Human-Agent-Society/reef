@@ -41,8 +41,6 @@ from reef.control.api import app as service_app
 from reef.control.api.app import get_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.scenario_files import artifact_directory
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.round_loop import RoundLoop
@@ -208,7 +206,7 @@ def test_a_failed_admission_close_still_shuts_the_runtime_down() -> None:
             super().shutdown()
 
     runtime = FailingAdmission()
-    errors = close_runtimes((), runtime)
+    errors = close_runtimes((), LiveObjects(runtime=runtime).runtime_lifecycle)
     assert [str(error) for error in errors] == ["admission close failed"]
     assert runtime.shut_down
 
@@ -586,7 +584,7 @@ def test_control_of_a_split_deployment_serves_its_routes_without_a_training_comp
             created = await client.post("/reef/scenarios", headers=auth, json={"name": "math", "recipe": SAO_RECIPE})
             assert created.status == 201, await created.text()
             # The root holds the default start that the facts write, and the trainer's start names that root.
-            scenario = get_dispatcher(app).registry.get_or_create("math")
+            scenario = get_dispatcher(app).lifecycle.registry.get_or_create("math")
             start = SnapshotStart.from_text(JobLoopState.from_dict(scenario.trainer.state).start)
             assert start == SnapshotStart(
                 scenario.repository.start_artifact.revision, RootSource("default", inputs={"model": "stub"})
@@ -635,7 +633,7 @@ def test_the_inference_service_serves_an_activated_artifact_without_a_training_c
         control_runtime, inference_runtime = runtimes
         async with TestClient(TestServer(app)) as client:
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            created, _ = await asyncio.to_thread(control.create_scenario, "math", recipe=SAO_RECIPE)
+            created, _ = await asyncio.to_thread(control.lifecycle.create_scenario, "math", recipe=SAO_RECIPE)
             artifact_id = created.serving_artifact_id()
             deadline = asyncio.get_running_loop().time() + 20
             while True:
@@ -855,13 +853,13 @@ def test_control_and_data_load_a_scenario_without_activating_its_engine(dispatch
 
     control = dispatcher(frozenset({"control"}))
     try:
-        control.registry.get_or_create("math")
+        control.lifecycle.registry.get_or_create("math")
     finally:
         control.close()
     assert component.inference.activated == []
     data = dispatcher(frozenset({"data"}))
     try:
-        with data.access.locked("math") as current:
+        with data.lifecycle.access.locked("math") as current:
             assert current.name == "math"
     finally:
         data.close()
@@ -911,7 +909,7 @@ def test_the_data_service_reads_the_artifact_that_control_commits_after_the_data
 ) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.registry.get_or_create("math")
+        control.lifecycle.registry.get_or_create("math")
         before = {row["artifact_id"] for row in _listed(data)}
         artifact_id = _import_weights(control, tmp_path)
         assert artifact_id not in before
@@ -930,12 +928,12 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
     as an evaluation read, gets the loaded instance under the scenario's lock while the load runs."""
     control, data = _control_and_data(tmp_path)
     try:
-        control.registry.get_or_create("math")
+        control.lifecycle.registry.get_or_create("math")
         _listed(data)
-        with data.access.locked("math") as loaded:
+        with data.lifecycle.access.locked("math") as loaded:
             behind = loaded
         artifact_id = _import_weights(control, tmp_path)
-        factory = data.registry.factory
+        factory = data.lifecycle.registry.factory
         load_or_create = factory.load_or_create
         loads: list[str] = []
         started, release = threading.Event(), threading.Event()
@@ -948,17 +946,17 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
 
         monkeypatch.setattr(factory, "load_or_create", held_load)
         with ThreadPoolExecutor(2) as pool:
-            reads = [pool.submit(data.list_artifacts, "math") for _ in range(2)]
+            reads = [pool.submit(data.artifacts.list_artifacts, "math") for _ in range(2)]
             assert started.wait(20)
-            assert EvaluationReads(EvaluationResults(data)).summaries_json("math") == []
-            with data.access.locked("math", wait_for_newest_commit=False) as current:
+            assert data.evaluation_reads.summaries_json("math") == []
+            with data.lifecycle.access.locked("math", wait_for_newest_commit=False) as current:
                 assert current is behind
             assert not any(read.done() for read in reads)
             release.set()
             for read in reads:
                 assert artifact_id in {row["artifact_id"] for row in read.result(timeout=20)}
         assert loads == ["math"]
-        with data.access.locked("math", wait_for_newest_commit=False) as current:
+        with data.lifecycle.access.locked("math", wait_for_newest_commit=False) as current:
             assert current is not behind
         assert became_true(lambda: behind._closed)
     finally:
@@ -970,7 +968,7 @@ def test_the_data_service_loads_controls_commit_without_the_scenario_lock_and_ev
 def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Path, monkeypatch) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.registry.get_or_create("math")
+        control.lifecycle.registry.get_or_create("math")
         _listed(data)
         artifact_id = _import_weights(control, tmp_path)
 
@@ -982,10 +980,10 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
             for _ in range(2):
                 with (
                     pytest.raises(RuntimeError, match="cannot start worker"),
-                    data.access.locked("math", wait_for_newest_commit=False),
+                    data.lifecycle.access.locked("math", wait_for_newest_commit=False),
                 ):
                     pytest.fail("the read reused a load that never started")
-        assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
+        assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()
         control.close()
@@ -997,10 +995,10 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 ) -> None:
     control, data = _control_and_data(tmp_path)
     try:
-        control.registry.get_or_create("math")
+        control.lifecycle.registry.get_or_create("math")
         _listed(data)
         artifact_id = _import_weights(control, tmp_path)
-        factory = data.registry.factory
+        factory = data.lifecycle.registry.factory
         load_or_create = factory.load_or_create
         failures = [OSError("the repository is not reachable")]
 
@@ -1011,8 +1009,8 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
         monkeypatch.setattr(factory, "load_or_create", failing_load)
         with pytest.raises(OSError, match="not reachable"):
-            data.list_artifacts("math")
-        assert artifact_id in {row["artifact_id"] for row in data.list_artifacts("math")}
+            data.artifacts.list_artifacts("math")
+        assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()
         control.close()
@@ -1020,8 +1018,8 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
 def _listed(dispatcher: Dispatcher) -> tuple[dict[str, object], ...]:
     """The data service's artifact list. It loads the scenario on its first read."""
-    dispatcher.registry.get_or_create("math")
-    return dispatcher.list_artifacts("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
+    return dispatcher.artifacts.list_artifacts("math")
 
 
 @pytest.mark.unit
@@ -1055,7 +1053,7 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
     monkeypatch.setattr(service_app, "DATA_STORE_MAINTENANCE_SECONDS", 0.01)
     dispatcher = assembly.build_dispatcher(settings(tmp_path), environ={}, components=frozenset({"data"}))
     maintenance_threads: list[int] = []
-    monkeypatch.setattr(dispatcher.data_store, "maintain", lambda: maintenance_threads.append(threading.get_ident()))
+    monkeypatch.setattr(dispatcher.data.store, "maintain", lambda: maintenance_threads.append(threading.get_ident()))
 
     def route_work() -> int:
         time.sleep(0.05)
@@ -1095,7 +1093,11 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
     try:
         dispatcher.lifecycle.control_lease_lost()
         # An embedded dispatcher ends no process: it only says that the lease is lost.
-        assert dispatcher.lifecycle.lease_lost.is_set() and not dispatcher.local_workers.cycles_run() and signals == []
+        assert (
+            dispatcher.lifecycle.lease_lost.is_set()
+            and not dispatcher.lifecycle.local_workers.cycles_run()
+            and signals == []
+        )
         asyncio.run(assembly.EndOnLeaseLoss(dispatcher, poll_seconds=0.01).watch())
         assert signals == [signal.SIGTERM]
     finally:

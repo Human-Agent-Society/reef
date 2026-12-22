@@ -23,7 +23,6 @@ from reef.artifact.artifact import Artifact
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.data import DataAccess
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.tasks.harbor import write_harbor_task
@@ -154,8 +153,8 @@ def evaluating_server(dispatcher: Dispatcher, lab: TaskLab, **options: Any) -> t
     evaluations = ArtifactEvaluations(dispatcher, **options)
     dispatcher.workers.add(
         EvaluationRolloutWorker(
-            dispatcher.queue,
-            LocalCandidateEndpoints(dispatcher.candidates, sources=options.get("sources")),
+            dispatcher.coordination.work_queue,
+            LocalCandidateEndpoints(dispatcher.lifecycle.candidates, sources=options.get("sources")),
             worker_id="evaluation-test",
             lab=lab,
         )
@@ -326,7 +325,7 @@ def tree_item(dispatcher: Dispatcher, uri: str | None, *, kind: str = "harness",
     }
     content = {"source_uri": uri, "kind": kind, "component": "harness"}
     owner = cast(str, dispatcher.settings.scenario_owner("s"))
-    DataAccess.of(dispatcher).require_store().create(owner, [NewItem(item_id, content, metadata)])
+    dispatcher.data.require_store().create(owner, [NewItem(item_id, content, metadata)])
     return item_id
 
 

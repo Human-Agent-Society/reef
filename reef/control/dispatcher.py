@@ -7,19 +7,20 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
-from typing import Any, ClassVar, Self
+from typing import ClassVar, Self
 
 from reef.artifact.backend import ArtifactBackend
 from reef.control.artifacts import ArtifactOperations
+from reef.control.data_access import DataAccess
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_manager import DispatcherManager
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.recipe.host import HostedSampleWorkers
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
-from reef.control.scenario.registration import ItemStart, ModelStart
-from reef.control.scenario.scenario import Scenario
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.execution.workers import ServiceSet, ServiceWorkers
@@ -71,6 +72,9 @@ class Dispatcher:
     live: LiveObjects
     experiment_tracker: ExperimentTracker
     lifecycle: DispatcherLifecycle
+    scenarios: ScenarioDirectory
+    data: DataAccess
+    evaluation_reads: EvaluationReads
     stage_environ: Mapping[str, str] = field(repr=False)
     serving: ScenarioServing
     records: DispatcherRecords
@@ -89,15 +93,10 @@ class Dispatcher:
             raise ValueError("scenario_idle_unload_seconds must be positive and finite")
         if self.serving.registry is not self.lifecycle.registry:
             raise ValueError("serving and lifecycle must use the same scenario registry")
-        self.queue = self.coordination.work_queue
-        self.data_store = self.lifecycle.work.data_store
-        self.registry = self.lifecycle.registry
-        self.access = self.lifecycle.access
-        self.candidates = self.lifecycle.candidates
-        self.errors = self.lifecycle.errors
-        self.local_workers = self.lifecycle.local_workers
-        self.training_status = TrainingStatus(self.live, self.registry, self.errors)
-        self.operational_metrics = OperationalMetrics(self.registry, self.errors, self.local_workers.closed)
+        self.training_status = TrainingStatus(self.live, self.lifecycle.registry, self.lifecycle.errors)
+        self.operational_metrics = OperationalMetrics(
+            self.lifecycle.registry, self.lifecycle.errors, self.lifecycle.local_workers.closed
+        )
 
         self.background_threads = BackgroundThreads()
         self.lifecycle_lock = Lock()
@@ -164,75 +163,13 @@ class Dispatcher:
         self.workers.start()
         publisher = self.lifecycle.publisher
         if not self.hold_local_cycles and publisher is not None and publisher.held:
-            self.local_workers.open()
+            self.lifecycle.local_workers.open()
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
-
-    def create_scenario(
-        self,
-        scenario: str,
-        start: ItemStart | ModelStart | None = None,
-        *,
-        serves: bool = True,
-        recipe: Mapping[str, Any] | None = None,
-    ) -> tuple[Scenario, bool]:
-        """The scenario ``scenario``, and True exactly when this call created it.
-
-        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start, of the model
-        of a ``ModelStart``, when ``start`` is no item (``ScenarioFactory.load_or_create``); an existing scenario
-        ignores ``start``. A new
-        scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
-        changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
-        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``check_recipe``). The check
-        and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
-        ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
-        admission check refuses it; no scenario is registered then.
-        """
-        with self.registry.lock_for(scenario):
-            created = not self.registry.has(scenario)
-            current = self.registry.get_or_create(
-                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe
-            )
-        if current is None:
-            raise RuntimeError("scenario creation returned no scenario")
-        return current, created
-
-    def list_artifacts(self, scenario: str) -> tuple[dict[str, Any], ...]:
-        """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
-        with self.access.locked(scenario) as current:
-            return current.artifact_catalog.artifacts()
-
-    def next_job(self, scenario: str, component: str | None = None) -> Mapping[str, Any]:
-        """The next automatic job of the trainer of ``component`` (the only one when None): its mode and samples."""
-        with self.access.locked(scenario) as current:
-            if component is None and len(current.trainers) > 1:
-                raise ValueError(f"scenario {current.name!r} has several components: name one with component")
-            return current.trainer_for(component).next_job_listing()
-
-    def check_recipe(self, scenario: str, recipe: object) -> None:
-        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
-        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
-        that the registry refuses."""
-        if recipe is None:
-            return
-        if not isinstance(recipe, Mapping):
-            raise ValueError("recipe must be an object or null")
-        self.registry.check_recipe(scenario, recipe)
-
-    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
-        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
-        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
-        recipe that is not an object or null, or that the registry refuses."""
-        if recipe is not None and not isinstance(recipe, Mapping):
-            raise ValueError("recipe must be an object or null")
-        current = self.registry.set_recipe(scenario, recipe)
-        return {"recipe": current.recipe_setting}
-
-    # -- Lifecycle -------------------------------------------------------
 
     def open_local_cycles(self) -> None:
         """Release held training only after control startup succeeds. Ignore earlier calls."""
@@ -241,7 +178,7 @@ class Dispatcher:
         with self.lifecycle_lock:
             publisher = self.lifecycle.publisher
             if not self.closed and publisher is not None and publisher.held:
-                self.local_workers.open()
+                self.lifecycle.local_workers.open()
 
     def stop_local_cycles(self) -> None:
         """Start no more local cycles, and commit nothing from a cycle that ends from now on.
@@ -251,7 +188,7 @@ class Dispatcher:
         cycle's model calls use those routes. A call that fails comes back as
         a skip, and a skip would consume the job data.
         """
-        self.local_workers.stop()
+        self.lifecycle.local_workers.stop()
 
     def close(self) -> None:
         """Stop all scenario workers, then close this dispatcher's runtime."""
@@ -294,10 +231,10 @@ class Dispatcher:
                 errors.append(exc)
 
         try:
-            if self.local_workers.closed.is_set():
+            if self.lifecycle.local_workers.closed.is_set():
                 return
-            local_workers = self.local_workers.begin_close()
-            self.access.close()
+            local_workers = self.lifecycle.local_workers.begin_close()
+            self.lifecycle.access.close()
             join_started(self.background_threads.preload_thread)
             join_started(self.background_threads.idle_unload_thread)
             for worker in local_workers:
@@ -307,8 +244,8 @@ class Dispatcher:
                 _keep_error(self.sample_workers.close)
             if join_started(self.background_threads.metrics_thread):
                 self.operational_metrics.record()
-            replaced = self.local_workers.take_replaced()
-            for scenario in (*replaced, *self.registry.loaded_scenarios()):
+            replaced = self.lifecycle.local_workers.take_replaced()
+            for scenario in (*replaced, *self.lifecycle.registry.loaded_scenarios()):
                 # Use scenario.close(), not records.close(). The stages must
                 # stop before the store closes, or a stage's worker in flight
                 # finds a closed store.
@@ -317,10 +254,10 @@ class Dispatcher:
             _keep_error(self.job_directory_store.close)
             _keep_error(self.storage.close)
             errors.extend(
-                close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime)
+                close_runtimes(() if self.services.runs_training else self.job_components, self.live.runtime_lifecycle)
             )
             # Send the experiment events that are still queued before the tracker closes.
-            self.registry.experiment_reports.close()
+            self.lifecycle.registry.experiment_reports.close()
             try:
                 self.experiment_tracker.close()
             except Exception:

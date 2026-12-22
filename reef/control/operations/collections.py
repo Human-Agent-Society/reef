@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
+from reef.control.data_access import DataAccess
+from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.sets import check_hold
 from reef.storage.data.store import DataStore

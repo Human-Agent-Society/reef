@@ -268,7 +268,7 @@ only after the recovery/receipt retention window. A lost response is resolved by
 reading the publication or retrying the same commit, not by training again.
 
 The API keeps the ordering in
-`ScenarioCommitter <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/scenario/committer.py>`_
+`CommitSequence <https://github.com/Human-Agent-Society/reef/blob/main/reef/control/scenario/commit_sequence.py>`_
 and the CAS rules in
 `ScenarioStore <https://github.com/Human-Agent-Society/reef/blob/main/reef/storage/scenario/store.py>`_.
 ``CommitRecord`` explicitly describes the existing ``reef-commit/9`` fields.

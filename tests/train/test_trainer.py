@@ -782,7 +782,7 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(dispatcher_stack,
             ),
         ).start()
     )
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     serving = scenario.serving_artifact_id()
     for rid, score in (("i1", 0.2), ("i2", 0.8)):

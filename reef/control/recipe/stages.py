@@ -12,10 +12,8 @@ names (``NamedStage``) and never imports them, and the recipe process imports th
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -25,22 +23,12 @@ from reef.core.plugins import Plugin, PluginConfigError, PluginReference, class_
 from reef.samples.base import NoSamples, Samples
 from reef.train.jobs.base import Jobs, NoJobData
 
-logger = logging.getLogger(__name__)
 
 #: The keys of the deployment's ``pipeline`` section, one for each stage: the recipe's samples class and its jobs
 #: class.
 PIPELINE_STAGES = ("samples", "jobs")
 #: The key of the ``pipeline`` section that names the recipe source of its stages.
 SOURCE_KEY = "source"
-#: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
-#: or a scenario's ``samples_config``). ``PipelineSettings.with_max_artifact_lag`` reads it as the bound.
-OLDER_LAG_KEYS = ("max_artifact_lag", "max-artifact-lag")
-
-
-@functools.cache
-def warn_older_lag_key() -> None:
-    """Log once in a process that a recipe still sets the staleness bound under its older key."""
-    logger.warning("recipe.samples.max-artifact-lag moved to recipe.algorithm.max-artifact-lag; Reef reads it there")
 
 
 def check_max_artifact_lag(value: object, setting: str) -> int:
@@ -168,17 +156,6 @@ class PipelineSettings:
     def with_samples_config(self, config: Mapping[str, Any]) -> PipelineSettings:
         """The same stages, with each key of ``config`` in place of that key of the samples class's config."""
         return replace(self, samples=replace(self.samples, config={**self.samples.config, **config}))
-
-    def with_max_artifact_lag(self, bound: int | None) -> PipelineSettings:
-        """The same stages with the staleness bound ``bound``. A samples config that still holds the bound under its
-        older key (``OLDER_LAG_KEYS``) gives the bound instead, and loses the key, so the samples class does not
-        parse it."""
-        config = dict(self.samples.config)
-        older = [config.pop(key) for key in OLDER_LAG_KEYS if key in config]
-        if older:
-            warn_older_lag_key()
-            bound = check_max_artifact_lag(older[-1], "recipe.samples.max-artifact-lag")
-        return replace(self, samples=replace(self.samples, config=config), max_artifact_lag=bound)
 
 
 def pipeline_section(value: object) -> dict[str, Any]:

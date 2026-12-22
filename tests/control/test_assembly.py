@@ -355,7 +355,7 @@ def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
     ).start() as dispatcher:
         dispatcher.lifecycle.control_lease_lost()
         assert dispatcher.lifecycle.lease_lost.is_set()
-        assert not dispatcher.local_workers.cycles_run()
+        assert not dispatcher.lifecycle.local_workers.cycles_run()
 
 
 @pytest.mark.parametrize("wait_for_control", [False, True])
