@@ -8,7 +8,8 @@ training start.
 ``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate. A round cannot
 ask a person for a review. So ``propose`` refuses an artifact whose reviewed parts differ from those of the active
 artifact (``unreviewed_changes``). What made the artifact does not matter: an import, or a training that the
-activation rule held back.
+activation rule held back. A person can activate another artifact before the round is decided, so the decision compares
+again (``ScenarioServing.activate_round_artifact``).
 
 An import has a ``key``. The new artifact's ID follows from the run and the key, and its
 ``"import"`` commit keeps the fingerprint of the request as the ``version`` of the files' source. The one commit makes
@@ -25,15 +26,14 @@ from pathlib import Path
 
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.harness import harness_descriptor
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round, require_phase, scenario_runs
 from reef.control.recipe.round_store import fingerprint_of
+from reef.control.scenario.harness_parts import harness_descriptor, unreviewed_changes
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
-from reef.evaluation.activation import AlwaysActivate
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.tree import require_text as require_file_text
 from reef.harness.tree.validate import validate_tree
@@ -193,22 +193,6 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
                 "person's review, and a round cannot ask for a review yet"
             )
         compared = (serving,)
-
-
-def unreviewed_changes(current: Scenario, component: str, before: Artifact | None, after: Artifact) -> list[str]:
-    """The names of the reviewed parts of which ``component``'s files in the snapshot ``after`` add, change or remove a
-    file of those in ``before``, or of an empty tree when ``before`` is None; sorted. It reads the files of both.
-
-    The reviewed parts are each part of the adapter's tree with ``review: true``, whatever the activation rule, and
-    the ``review_kinds`` of the scenario's ``always`` rule.
-    """
-    layout, rule = harness_descriptor(current).layout, current.activation_rule
-    reviewed = {name for name, part in layout.parts.items() if part.review}
-    if isinstance(rule, AlwaysActivate):
-        reviewed |= rule.review_kinds
-    old = HarnessTree({} if before is None else component_files(current.components, before, component))
-    changes = old.diff(HarnessTree(component_files(current.components, after, component))).changes
-    return sorted(reviewed & set(layout.part_names(changes).values()))
 
 
 __all__ = ["MAX_TREE_BYTES", "import_artifact", "propose", "read_tree"]
