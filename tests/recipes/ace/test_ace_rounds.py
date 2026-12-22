@@ -776,7 +776,8 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
     ace = rounds(model="big", models={"big": {"url": "http://two.test", "model": "big-model", "timeout_s": 2}})
     ace.accept(*session("a", "First."))
-    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES))
+    # A proxy of the developer would take the call.
+    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES, no_proxy="*", NO_PROXY="*"))
     # A call that went on to the second address would say that there is no route.
     assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
     assert waits is not None and waits.resume is not None and waits.resume.at is not None
