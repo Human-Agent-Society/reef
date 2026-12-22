@@ -90,12 +90,12 @@ With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.int
 settings, which the [minimal recipe](../../minimal/README.md#run-the-example) gives: an address that Reef binds to and
 one that the containers reach.
 
-Export the token, then start Reef in the same shell. The deployment file requires the token, so Reef does not start
-without one:
+Write the token to a file that only you can read, then start Reef with it. The deployment file requires the token, so
+Reef does not start without one:
 
 ```bash
-export REEF_TOKEN=$(openssl rand -hex 32)
-echo "$REEF_TOKEN"   # the other shells need it
+(umask 077 && openssl rand -hex 32 > ~/.reef-autoenvscaling-token)
+export REEF_TOKEN=$(cat ~/.reef-autoenvscaling-token)
 reef serve -c my-serve.yaml
 ```
 
@@ -103,7 +103,7 @@ In another shell, create the scenario with the model, upload the converted seeds
 1000 in one request, and hold the benchmark in the split `train`. Nothing trains on it until a round does:
 
 ```bash
-export REEF_TOKEN=<the token of the first shell> REEF_URL=http://127.0.0.1:8900
+export REEF_TOKEN=$(cat ~/.reef-autoenvscaling-token) REEF_URL=http://127.0.0.1:8900
 reef_api() { curl -sS --fail-with-body -H "Authorization: Bearer $REEF_TOKEN" "$@"; }
 reef_api -H "Content-Type: application/json" -d '{"name": "autoenvscaling", "model": "Qwen/Qwen3.5-9B"}' \
   "$REEF_URL/reef/scenarios"
@@ -150,8 +150,9 @@ jobs in a row. A new run starts from the first seed again.
 `reef recipe status autoenvscaling` shows the runs. The log of each round names each seed with its result. The value
 `progress` of the script's state holds the counts of the results and the last 256 parents.
 
-`reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the job's
-request, the last one of the list, and cancel it. This cancels a request that waits and a job that runs:
+`reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the
+request whose ID starts with `recipe:round:RUN_ID:`, with the ID of the stopped run, and cancel it. The list also holds
+the requests of other callers. This cancels a request that waits and a job that runs:
 
 ```bash
 reef_api "$REEF_URL/reef/scenarios/autoenvscaling/requests"
