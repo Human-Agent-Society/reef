@@ -92,7 +92,6 @@ from reef.inference.api.served_models import (
     provider_response,
     read_object,
     row_for_model,
-    startup_error,
 )
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
@@ -104,7 +103,7 @@ from reef.inference.contracts import (
     RuntimeLoadMismatchError,
 )
 from reef.inference.replicas import EngineReplicas, StartupSteps
-from reef.inference.startup import reported_steps
+from reef.inference.startup import reported_steps, startup_error
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServingStatus

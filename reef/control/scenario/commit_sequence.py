@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from reef.artifact.repository import Repository
 from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioStore
@@ -52,6 +53,7 @@ class CommitSequence:
         repository: Repository,
         store: ScenarioStore,
         root_source: RootSource,
+        root_artifacts: ArtifactSelection,
         commit_number: int,
         recovered_head_record: CommitRecord | None,
     ) -> None:
@@ -75,6 +77,7 @@ class CommitSequence:
             store=store,
             publication_lock=self.publication_lock,
             root_source=root_source,
+            root_artifacts=root_artifacts,
         )
         records = (
             (() if recovered_head_record is None else (recovered_head_record,))

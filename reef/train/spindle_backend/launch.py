@@ -8,24 +8,16 @@ Spindle's sampler serves it by default and Reef's engines can load it too.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from typing import Any
 
-from reef.core.errors import DeployConfigError
 from reef.train.component import TrainingBackendFacts, TrainingComponent, TrainingComponentFactory
-from reef.train.deployment import InProcessTrainingDeployment
 from reef.train.spindle_backend.facts import SpindleFullFacts
 from reef.train.spindle_backend.settings import SpindleFullSettings
-from reef.train.tinker_backend.launch import service_settings, settings_values
+from reef.train.tinker_backend.launch import TinkerServiceDeployment, settings_values
 
 
-def spindle_full_settings(options: Mapping[str, Any]) -> SpindleFullSettings:
-    """Parse ``training.options`` into the Spindle full-parameter settings."""
-    return service_settings(options, SpindleFullSettings)
-
-
-class SpindleFullDeployment(InProcessTrainingDeployment):
+class SpindleFullDeployment(TinkerServiceDeployment[SpindleFullSettings]):
     """Train all the parameters on a Spindle deployment in the Reef server; serve through Spindle's sampler.
 
     The deployment's model is the base's repo (``training.options.base``), which the Spindle deployment's
@@ -35,28 +27,13 @@ class SpindleFullDeployment(InProcessTrainingDeployment):
     component_type = "reef.train.spindle_backend.launch:spindle_full_component_factory"
     requires_local_model = False
     default_serving = "trainer"
-
-    def prepare(self, config: dict[str, Any], settings: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-        spindle = spindle_full_settings(settings["training_backend_options"])
-        if not os.environ.get(spindle.api_key_env, "").strip():
-            raise DeployConfigError(f"Spindle requires the environment variable {spindle.api_key_env}")
-        return super().prepare(config, settings)
+    service_name = "Spindle"
+    settings_type = SpindleFullSettings
+    parameterization = "full"
 
     def configured_model(self, settings: Mapping[str, Any]) -> str | None:
         """The repository of ``training.options.base``."""
-        return spindle_full_settings(settings["training_backend_options"]).base_revision.repo
-
-    def trainer_serving_config(self, settings: Mapping[str, Any]) -> dict[str, Any]:
-        """Spindle's sampler, which serves each full-parameter snapshot with the training settings' key."""
-        spindle = spindle_full_settings(settings["training_backend_options"])
-        return {
-            "type": "tinker",
-            "api_key_env": spindle.api_key_env,
-            "project_id": spindle.project_id,
-            "base_url": spindle.base_url,
-            "timeout_s": spindle.inference_timeout_s,
-            "parameterization": "full",
-        }
+        return self.service_settings(settings).base_revision.repo
 
 
 class SpindleFullComponentFactory(TrainingComponentFactory):

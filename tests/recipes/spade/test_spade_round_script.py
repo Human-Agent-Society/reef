@@ -22,15 +22,18 @@ import pytest
 import yaml
 from aiohttp import web
 from tests.recipes.spade.rounds import RECIPE, SCENARIO, Rounds, ScoringLab, reply, task_name
+from tests.support.polling import wait_until
 from tests.support.served_app import Served
 from tests.support.task_service_stubs import StandInGenerator, generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.control.operations import recipe_evaluations, recipe_tasks
+from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
+from reef.inference.startup import StartupFailedError
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks import generation as generation_module
 from reef.samples.generated_tasks.generation import (
@@ -640,6 +643,85 @@ def test_a_task_without_a_reward_with_its_hint_is_not_measured(
     assert f"{FIRST}: without hint +0.50, with hint not measured" in rounds.designer.prompts[2]
 
 
+@pytest.mark.integration
+def test_the_plays_with_the_hint_wait_until_the_new_version_serves(start: Callable[..., Rounds]) -> None:
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.settle()
+    rounds.runtime.loads.clear()
+    rounds.step()
+    second = rounds.serving()
+    assert second != first
+    # Reef's own refusal, since the first version still answers.
+    waits = rounds.step()
+    assert f"model_not_ready: scenario 'spade' does not serve its active artifact {second} yet" in waits.stdout
+    since = rounds.progress()["play"]["first_wait"]
+    for _ in range(3):
+        rounds.step()
+    play = rounds.progress()["play"]
+    # Waits are no attempts, however many there are.
+    assert (play["attempt"], play["first_wait"]) == (1, since) and "at" in (rounds.resume() or {})
+    assert [arm for arm, _ in rounds.lab.rollouts].count("hint") == 0
+    rounds.runtime.loads.set()
+    rounds.play()
+    report = rounds.report(0)
+    assert [entry["score"] for entry in report["proposals"]] == [0.5, 0.5] and report["error"] == ""
+    assert [entry["artifacts"] for entry in report["proposals"]] == [[first, second]] * 2
+    # Each play ran on the new version.
+    assert rounds.designer.artifact_ids[-2:] == [second, second]
+
+
+@pytest.mark.integration
+def test_a_version_that_does_not_load_ends_the_plays_with_the_hint_with_its_reason(
+    start: Callable[..., Rounds],
+) -> None:
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.settle()
+    rounds.runtime.load_error = StartupFailedError("the weights are broken")
+    rounds.step()
+    failed = rounds.dispatcher.coordination.serving_requests.current_request
+    wait_until(lambda: failed(SCENARIO).state == "failed")
+    # The test does not wait for the version (``settle``).
+    rounds.runtime.loads.clear()
+    rounds.step()
+    play = rounds.progress()["play"]
+    # The round before the limit waits, and the one at the limit goes on.
+    rounds.change_progress(play={**play, "first_wait": play["first_wait"] - 57})
+    rounds.step()
+    assert "at" in (rounds.resume() or {}) and rounds.progress()["step"] == "hint"
+    rounds.step()
+    report = rounds.report(0)
+    assert "the active version did not load in 60 rounds: model_not_ready:" in report["error"]
+    assert [entry["score"] for entry in report["proposals"]] == [None, None]
+    assert "the weights are broken" in report["error"]
+
+
+@pytest.mark.integration
+def test_another_conflict_of_the_plays_with_the_hint_fails_the_round(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluate = recipe_evaluations.evaluate
+
+    def refusing(dispatcher, evaluations, credential, body):
+        if body["key"].startswith("hint-"):
+            raise ActionConflictError("src used the key for another evaluate request")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
+    rounds.step()
+    rounds.step(error="action_conflict")
+
+
 class LateLab(ScoringLab):
     """A lab whose first play of ``FIRST`` with its hint gives no reward, as when the served model changes."""
 
@@ -1039,6 +1121,7 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"model_api": "other"}, "model_api is one of"),
         ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
         ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),
+        ({"model_url": "http://model", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
 def test_a_config_that_cannot_run_fails_the_round_with_its_reason(
