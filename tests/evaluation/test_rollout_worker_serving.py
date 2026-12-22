@@ -308,6 +308,10 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
             "a rollout without a model runs an agent that calls no model",
         ),
         ({"artifact_id": None}, "artifact_id must be a non-empty string"),
+        (
+            {"served": {"artifact_id": "a", "url": "http://engine", "model_name": "m"}},
+            "served is the ServedArtifact that a rollout of a harness tree calls",
+        ),
         ({"task_digest": "abc"}, "task_digest must be a files digest"),
     ],
 )

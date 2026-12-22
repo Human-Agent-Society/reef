@@ -506,7 +506,7 @@ class EvaluationReads(EvaluationCallReads):
             for stored in evaluations
             if stored.finished_at is not None and not self.ended_progress.read(scenario, stored)[0]
         ]
-        stored_progress: dict[str, dict[str, JsonValue] | None] = {}
+        stored_progress: dict[str, tuple[float, dict[str, JsonValue] | None]] = {}
         if unread:
             with self.source.evaluation_store(scenario) as store:
                 stored_progress = store.ended_progress(unread)
@@ -514,7 +514,11 @@ class EvaluationReads(EvaluationCallReads):
         for stored in evaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
-                progress = stored_progress[stored.evaluation_id]
+                finished_at, progress = stored_progress[stored.evaluation_id]
+                if stored.finished_at != finished_at:
+                    # The queue and the stored progress now describe a later attempt.
+                    views.append({**stored.to_json(include_task_digests=include_task_digests), "progress": None})
+                    continue
                 if progress is not None and "trial_end_known" not in progress:
                     # Progress that an older Reef kept has no trial-end counts: none of its rollouts has a known end.
                     unknown: dict[str, JsonValue] = {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
@@ -551,8 +555,7 @@ class EvaluationReads(EvaluationCallReads):
                             cast(float | None, row["mean_score"]) for row in benchmarks
                         ),
                     }
-                if stored.finished_at is not None:
-                    self.ended_progress.add(scenario, stored.evaluation_id, stored.finished_at, progress)
+                self.ended_progress.add(scenario, stored.evaluation_id, finished_at, progress)
             elif not kept:
                 items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)

@@ -610,7 +610,7 @@ def test_a_rollout_that_the_queue_loss_ended_has_no_cause_of_its_earlier_attempt
             [row] = [row for row in rows or [] if row["state"] == "failed"]
             assert (row["error"], row["cause"]) == (ROLLOUTS_LOST_ERROR, "harness_error")
             with dispatcher.lifecycle.access.locked("s") as current:
-                progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id]
+                progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
             assert progress is not None and progress["failed_by_cause"] == {"harness_error": 1}
 
     asyncio.run(run())

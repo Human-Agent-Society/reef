@@ -234,6 +234,7 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             cooldowns=self.cooldowns,
             session_key=session_key,
             serving_config=rollout.serving_config,
+            live_route=rollout.served is not None,
         ) as endpoint:
             yield CandidateEndpoint(endpoint.url, None)
 

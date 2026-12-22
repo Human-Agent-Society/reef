@@ -63,7 +63,7 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(
                     reader.status_json("math", [stored])
             assert reader.status_json("math", [stored])[0]["progress"] is None
         with reads.evaluation_store("math") as evaluations:
-            assert evaluations.ended_progress(["e1"]) == {"e1": None}
+            assert evaluations.ended_progress(["e1"]) == {"e1": (2, None)}
         # The data store keeps the items of the owner; the scenario has none yet.
         assert list(reads.data.query("acme", kind="record", scenario="math")) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
@@ -99,3 +99,26 @@ def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path
         assert reader.trajectories_json("math", "missing", 0, 0) is None
         (trajectory,) = reader.trajectories_json("math", "eval", 0, 0)
         assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"
+
+
+@pytest.mark.unit
+def test_status_does_not_mix_progress_from_two_ends_of_an_evaluation(tmp_path: Path) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
+    with scenario_session(deployment, "math", owner="acme") as session:
+        store = session.evaluations
+        store.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        first = store.fail("e1", error="first", finished_at=2)
+        store.reopen("e1")
+        second = store.fail("e1", error="second", finished_at=3)
+        assert store.keep_ended_progress("e1", 3, {"total": 1, "scored": 0, "benchmarks": []})
+
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as reads,
+    ):
+        reader = EvaluationReads(reads, coordination.work_queue, reads.data)
+        assert reader.status_json("math", [first])[0]["progress"] is None
+        assert reader.status_json("math", [second])[0]["progress"]["total"] == 1

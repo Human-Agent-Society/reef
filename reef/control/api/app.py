@@ -416,6 +416,7 @@ def assemble_evaluations(
         dispatcher.data,
         task_sandbox_provider=task_sandbox_provider,
         sources=ArtifactSources.from_setting(()) if sources is None else sources,
+        served_models=dispatcher.coordination.served_models,
         requires_prepared_templates=requires_prepared_templates,
         pin_task_files=pin_task_files,
     )

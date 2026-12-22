@@ -78,7 +78,8 @@ class ArtifactEvaluationRequest:
     commands get, where a value holds no ``${``, which Harbor would fill from Reef's own environment, and
     ``config``, which maps the name of each of the adapter's config targets to a JSON object that merges into the
     tree's ``config/<target>.json``); or ``model``, the
-    non-empty name of the deployment's model binding that a harness artifact runs on. ``task_names`` names distinct eval tasks, or is empty for every eval task.
+    non-empty name of the model that a harness artifact runs on. A client names ``active``, the model that the scenario
+    serves now, and the stored request holds the name that the scenario served it under. ``task_names`` names distinct eval tasks, or is empty for every eval task.
     ``benchmark`` is None, or the non-empty name of the benchmark of the scenario's owner whose tasks the evaluation
     runs in place of the scenario's eval tasks. Such an evaluation never activates its artifact, because its tasks can
     be tasks that the scenario trains on. It has no ``collection``.

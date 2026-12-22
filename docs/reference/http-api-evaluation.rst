@@ -4,7 +4,12 @@ HTTP API: evaluation
 An artifact evaluation runs a model artifact on the Harbor tasks of the scenario's ``eval`` split; what the scenario
 serves does not change. Each rollout runs one task once in a sandbox and stores its score. Its model calls are record
 items of the owner that never train and outlive record retention. The runtime needs ``serves_any_artifact`` (Tinker
-has it); a harness artifact or a scenario with a harness returns 400. Reads send ``Cache-Control: no-store``.
+has it); a model artifact of a scenario with a harness returns 400. Reads send ``Cache-Control: no-store``.
+
+An evaluation of a harness artifact runs the artifact's tree in each task's container, on the model that the scenario
+serves now. No candidate starts, so any runtime that serves the scenario can answer. The adapter must install with npm,
+uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with: when the
+scenario stops serving that model, the remaining rollouts fail.
 
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
@@ -40,8 +45,12 @@ Starts an evaluation.
        the settings that control accepted, even if the scenario serves no traffic or its settings change later.
        The evaluation does not change the saved settings or the live routes.
 
-   ``harness`` : object : required
-       The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
+   ``model`` : string
+       For a harness artifact, in place of ``harness``: ``active``, the model that the scenario serves now. The stored
+       request holds the name of that model.
+
+   ``harness`` : object
+       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 
@@ -165,7 +174,6 @@ Starts an evaluation.
        and a 12-digit hexadecimal hash of the name pair.
        Reef rejects task MCP servers that require custom HTTP headers.
        An item harness cannot run automatic evaluation or activation.
-       ``model`` in place of ``harness`` is reserved for harness artifacts.
 
    ``task_names`` : list : all
        Distinct eval tasks; or ``collection``, a `collection <http-api-data-items.rst#collections>`__ of the owner, in
@@ -213,8 +221,8 @@ present only when the request named one.
 .. container:: errors
 
    400
-       An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, or
-       a runtime that cannot serve the artifact.
+       An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, a
+       runtime that cannot serve the artifact, or a harness artifact of a scenario that serves no model.
    409
        A known ``start_id`` with another body.
    501

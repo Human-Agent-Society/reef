@@ -291,10 +291,12 @@ class EvaluationStore(ABC):
         store may read them without the requests and the results, which can be large."""
         return tuple((stored.evaluation_id, stored.finished_at) for stored in self.newest_for_list(limit=limit))
 
-    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
-        """The progress that ``keep_ended_progress`` kept for the evaluations of ``evaluation_ids``, by evaluation
-        ID: only for an evaluation that still has the ``finished_at`` of the kept progress. A store that keeps no
-        progress gives none."""
+    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
+        """Map each requested ID with saved progress to its current finish time and progress.
+
+        Omit missing or reopened evaluations and entries for an earlier finish. A saved None means
+        there were no rollouts. Readers must match the returned time to their evaluation snapshot.
+        """
         return {}
 
     def keep_ended_progress(

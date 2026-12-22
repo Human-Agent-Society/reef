@@ -988,7 +988,10 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
 
     def kept(evaluation_id: str) -> dict[str, object]:
         with dispatcher.lifecycle.access.locked("s") as current:
-            return dict(current.store.evaluations.ended_progress([evaluation_id]))
+            return {
+                key: progress
+                for key, (_, progress) in current.store.evaluations.ended_progress([evaluation_id]).items()
+            }
 
     def counted(service: EvaluationReads) -> list[str]:
         reads: list[str] = []
@@ -1044,7 +1047,9 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
             with dispatcher.lifecycle.access.locked("s") as current:
                 store = current.store.evaluations
                 store.keep_ended_progress(stored.evaluation_id, stored.finished_at + 1, {"total": 9})
-                assert store.ended_progress([stored.evaluation_id]) == {stored.evaluation_id: progress}
+                assert store.ended_progress([stored.evaluation_id]) == {
+                    stored.evaluation_id: (stored.finished_at, progress)
+                }
                 store.reopen(stored.evaluation_id)
                 assert store.ended_progress([stored.evaluation_id]) == {}
 

@@ -1353,7 +1353,7 @@ def test_collection_average_controls_progress_and_activation(
                 with dispatcher.lifecycle.access.locked("s") as current:
                     store = current.store.evaluations
                     stored = store.read(evaluation_id)
-                    kept = store.ended_progress([evaluation_id])[evaluation_id]
+                    kept = store.ended_progress([evaluation_id])[evaluation_id][1]
                     older = {key: value for key, value in kept.items() if key not in newer}
                     older["benchmarks"] = [
                         {key: value for key, value in row.items() if key not in newer} for row in kept["benchmarks"]

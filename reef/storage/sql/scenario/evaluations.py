@@ -525,13 +525,13 @@ class SQLEvaluationStore(KeyedEvaluationStore):
             )
         return tuple(stored_evaluation(row) for row in rows)
 
-    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
+    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
         if not evaluation_ids:
             return {}
         table = self.table.table
         with self.database._transaction(write=False) as connection:
             rows = connection.execute(
-                select(table.c.evaluation_id, self.progress.c.progress_json)
+                select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
                 .join(self.progress, self.progress.c.sequence == table.c.sequence)
                 .where(
                     self.table.condition(),
@@ -540,7 +540,9 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                     self.progress.c.finished_at == table.c.finished_at,
                 )
             ).all()
-        return {str(evaluation_id): json.loads(progress_json) for evaluation_id, progress_json in rows}
+        return {
+            str(evaluation_id): (float(end), json.loads(progress_json)) for evaluation_id, end, progress_json in rows
+        }
 
     def keep_ended_progress(
         self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
