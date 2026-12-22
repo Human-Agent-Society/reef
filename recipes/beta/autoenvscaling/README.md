@@ -51,7 +51,8 @@ session the stage where it stopped (`STAGE_*` in [`generator.py`](generator.py))
 ### From seed tasks
 
 Convert unzipped TMax-15K tasks, or extracted TMax v1.1 tasks with `--harbor` ([`tmax.py`](tmax.py)); 6,844 of the
-13,565 v1.1 tasks convert. Then start a deployment and mount its recipe file on the scenario:
+13,565 v1.1 tasks convert. Then start a deployment, with `REEF_TOKEN` and `REEF_AUTOENVSCALING_STATE_DIR` set as above, and
+mount its recipe file on the scenario:
 
 ```bash
 python -m recipes.beta.autoenvscaling.tmax --harbor --tasks tmax-v11-tasks --out /data/tmax-seeds
@@ -89,13 +90,20 @@ With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.int
 settings, which the [minimal recipe](../../minimal/README.md#run-the-example) gives: an address that Reef binds to and
 one that the containers reach.
 
-Start Reef with the token in `REEF_TOKEN`, such as one from `openssl rand -hex 32`. Create the scenario with the model,
-upload the converted seeds as the benchmark `tmax-seeds`, at most 1000 in one request, and hold the benchmark in the split
-`train`. Nothing trains on it until a round does:
+Export the token, then start Reef in the same shell. The deployment file requires the token, so Reef does not start
+without one:
 
 ```bash
-: "${REEF_TOKEN:?the service token of this Reef}"
-export REEF_URL=http://127.0.0.1:8900
+export REEF_TOKEN=$(openssl rand -hex 32)
+echo "$REEF_TOKEN"   # the other shells need it
+reef serve -c my-serve.yaml
+```
+
+In another shell, create the scenario with the model, upload the converted seeds as the benchmark `tmax-seeds`, at most
+1000 in one request, and hold the benchmark in the split `train`. Nothing trains on it until a round does:
+
+```bash
+export REEF_TOKEN=<the token of the first shell> REEF_URL=http://127.0.0.1:8900
 reef_api() { curl -sS --fail-with-body -H "Authorization: Bearer $REEF_TOKEN" "$@"; }
 reef_api -H "Content-Type: application/json" -d '{"name": "autoenvscaling", "model": "Qwen/Qwen3.5-9B"}' \
   "$REEF_URL/reef/scenarios"
@@ -141,6 +149,16 @@ jobs in a row. A new run starts from the first seed again.
 
 `reef recipe status autoenvscaling` shows the runs. The log of each round names each seed with its result. The value
 `progress` of the script's state holds the counts of the results and the last 256 parents.
+
+`reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the job's
+request, the last one of the list, and cancel it. This cancels a request that waits and a job that runs:
+
+```bash
+reef_api "$REEF_URL/reef/scenarios/autoenvscaling/requests"
+reef_api -X POST "$REEF_URL/reef/scenarios/autoenvscaling/requests/REQUEST_ID/cancel"
+```
+
+An artifact that serves already stays.
 
 ### Train from saved tasks
 

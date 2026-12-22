@@ -401,7 +401,8 @@ def test_a_seed_that_is_deleted_or_held_out_leaves_the_others_to_train(start: Ca
     rounds.step()
     assert rounds.job() == ["e", "g"] and rounds.progress()["results"]["lost"] == 2
     # The lost registration used a job's number. The job that replaced it ends as any other.
-    assert (rounds.progress()["job"]["number"], len(rounds.component.submitted)) == (2, 1)
+    rounds.settle()
+    assert (rounds.progress()["job"]["number"], len(rounds.component.submitted)) == (2, 2)
     rounds.end_job({"e": (1.0,), "g": (0.0,)})
     rounds.step()
     assert rounds.run_state()[0] == "finished"

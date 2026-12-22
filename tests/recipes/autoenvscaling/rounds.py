@@ -3,11 +3,13 @@ lab that gives each check its score, and a trainer whose jobs a test ends."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -26,6 +28,7 @@ from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_rec
 from reef.control.recipe.round_training import round_request_id, train_action_progress
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
@@ -73,13 +76,18 @@ runpy.run_path(script, run_name="__main__")
 class ScoringLab(TaskLab):
     """Gives each check its score: ``scores`` maps ``(agent, seed)`` to a score, or None for a sandbox that never
     starts. Without an entry, a seed is as TMax converts one: its solution does nothing, and scores 0. ``checks`` holds
-    each check that ran."""
+    each check that ran. A check waits while ``is_open`` is clear, as while the script of a round runs: no evaluation ends
+    in the round that starts it."""
 
     def __init__(self, scores: Mapping[tuple[str, str], float | None] | None = None) -> None:
         self.scores = dict(scores or {})
         self.checks: list[tuple[str, str]] = []
+        self.is_open = threading.Event()
+        self.is_open.set()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        while not self.is_open.is_set():
+            await asyncio.sleep(0.01)
         check = (str(agent["name"]), task_path.name)
         self.checks.append(check)
         score = self.scores.get(check, 0.0)
@@ -204,7 +212,7 @@ class Rounds:
         fails only when ``is_failing``, or when it stops (``stop_after``)."""
         self.settle()
         self.pass_time()
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None, f"no round is due: {self.resume()}"
         work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
@@ -220,7 +228,11 @@ class Rounds:
         }
         script = str(self.recipe / "src" / "run.py")
         command = [sys.executable, *(["-c", STOPPED_SCRIPT] if self.stop_call else []), script, *self.stop_call]
-        finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+        self.lab.is_open.clear()
+        try:
+            finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+        finally:
+            self.lab.is_open.set()
         error = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
@@ -229,8 +241,20 @@ class Rounds:
             self.stops += 1
         else:
             assert (finished.returncode != 0) == is_failing, finished.stderr
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         return finished
+
+    def step_loop(self) -> None:
+        """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop
+        decides the round again at its next step."""
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                self.loop.step_scenario(SCENARIO)
+                return
+            except CommitPendingError:
+                assert time.monotonic() < deadline, "the trainer did not commit its result"
+                time.sleep(0.05)
 
     def settle(self) -> None:
         """Wait until every evaluation ended and each filed job runs in the component."""
@@ -298,7 +322,7 @@ class Rounds:
 
     def run_state(self) -> tuple[str, str | None]:
         """The state of the run, and why it ended."""
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
             run = scenario_recipe_runs(current).read(self.run.run_id)
         assert run is not None
