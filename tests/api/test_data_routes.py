@@ -192,6 +192,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "name": "coding",
             "collections": [],
             "average": "task",
+            "synced": True,
             **coding,
         }
         everything = {"benchmarks": ["extra"], "collections": ["coding"], "average": "benchmark"}
@@ -235,13 +236,17 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             {"scenario": "math", "kind": "benchmark", "name": "lite", "split": "eval", "item_count": 1},
             {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 2},
         ]
-        # The scenario holds the benchmarks, so it uses their tasks, and no task item changed.
+        # The scenario holds the collection, so it uses the tasks of its benchmarks, and no task item changed.
         used = await (await client.get(f"{base}?kind=task&scenario=math", headers=AUTH)).json()
         assert {item["id"]: item["metadata"]["scenarios"] for item in used["items"]} == {"add": {}, "sort": {}}
         held = "/reef/namespaces/acme/scenarios/math/benchmarks"
         holds = await (await client.get(held, headers=AUTH)).json()
-        assert holds["kind"] == "benchmark"
-        assert [(hold["name"], hold["split"]) for hold in holds["holds"]] == [("full", "eval"), ("lite", "eval")]
+        assert (holds["kind"], holds["holds"]) == ("benchmark", [])
+        held_collections = "/reef/namespaces/acme/scenarios/math/collections"
+        holds = await (await client.get(held_collections, headers=AUTH)).json()
+        assert holds["holds"] == [
+            {"scenario": "math", "kind": "collection", "name": "coding", "split": "eval", "item_count": 2}
+        ]
         # A task in two held benchmarks is used once through each.
         tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
         assert sorted((task["name"], task["split"], task["benchmark"]) for task in tasks) == [
@@ -342,15 +347,76 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         assert (await client.post(f"{stored}/coding/scenarios", headers=AUTH, json=bad_split)).status == 400
         assert (await client.post(f"{stored}/coding/scenarios", headers=AUTH, json={"scenario": "math"})).status == 400
 
-        # A collection that another one names stays; a deleted collection changes no task.
+        # A collection that another one names or a scenario holds stays; a deleted collection changes no task.
         assert (await client.delete(f"{stored}/coding", headers=AUTH)).status == 400
         assert (await client.delete(f"{stored}/all", headers=AUTH)).status == 200
+        assert (await client.delete(f"{stored}/coding", headers=AUTH)).status == 400
+        released = await (await client.delete(f"{held_collections}/coding?split=eval", headers=AUTH)).json()
+        assert released["released"] is True
         assert (await client.delete(f"{stored}/coding", headers=AUTH)).status == 200
         for method in ("GET", "DELETE"):
             assert (await client.request(method, f"{stored}/coding", headers=AUTH)).status == 404
         missing = {"scenario": "math", "split": "eval"}
         assert (await client.post(f"{stored}/coding/scenarios", headers=AUTH, json=missing)).status == 404
         assert len((await (await client.get(f"{base}?benchmark=full", headers=AUTH)).json())["items"]) == 2
+
+    served(dispatcher, check)
+
+
+def test_a_scenario_that_holds_a_collection_follows_a_change_to_the_collection(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for port, name in enumerate(("add", "sort", "sum"), start=9000):
+            tar.add(write_harbor_task(task_for(name, "record-1", port), tmp_path / name), arcname=name)
+
+    async def check(client: TestClient) -> None:
+        base, stored = "/reef/namespaces/acme/data", "/reef/namespaces/acme/collections"
+        held = "/reef/namespaces/acme/scenarios/math/collections"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        response = await client.post(
+            f"{base}/tasks", headers={**AUTH, "Content-Type": "application/gzip"}, data=buffer.getvalue()
+        )
+        assert response.status == 201, await response.text()
+        for item_id, benchmarks in (("add", ["lite"]), ("sort", ["full"]), ("sum", ["extra"])):
+            patch = {"ids": [item_id], "patch": {"benchmarks": benchmarks}}
+            assert (await client.post(f"{base}/metadata", headers=AUTH, json=patch)).status == 200
+        assert (await client.put(f"{stored}/inner", headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        assert (await client.put(f"{stored}/outer", headers=AUTH, json={"collections": ["inner"]})).status == 200
+
+        async def benchmarks() -> list[tuple[str, str]]:
+            tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
+            return sorted((task["name"], task["benchmark"]) for task in tasks)
+
+        hold = await client.put(f"{held}/outer", headers=AUTH, json={"split": "eval"})
+        assert hold.status == 200, await hold.text()
+        assert (await hold.json())["item_count"] == 1
+        assert await benchmarks() == [("add", "lite")]
+        # A benchmark that joins a collection under the held one joins the scenario, and the save syncs it.
+        saved = await client.put(f"{stored}/inner", headers=AUTH, json={"benchmarks": ["lite", "full"]})
+        assert (await saved.json())["synced"] is True
+        assert await benchmarks() == [("add", "lite"), ("sort", "full")]
+        # A benchmark that leaves it leaves the scenario. A call of the collection route again changes nothing.
+        await client.put(f"{stored}/inner", headers=AUTH, json={"benchmarks": ["full"]})
+        assert await benchmarks() == [("sort", "full")]
+        again = await client.post(
+            f"{stored}/outer/scenarios", headers=AUTH, json={"scenario": "math", "split": "eval"}
+        )
+        assert (await again.json())["holds"] == [
+            {"scenario": "math", "kind": "benchmark", "name": "full", "split": "eval", "item_count": 1}
+        ]
+        listed = await (await client.get(held, headers=AUTH)).json()
+        assert [(hold["name"], hold["split"]) for hold in listed["holds"]] == [("outer", "eval")]
+
+        # A held collection stays, and a scenario cannot hold an unknown collection or one in another split.
+        assert (await client.delete(f"{stored}/outer", headers=AUTH)).status == 400
+        assert (await client.put(f"{held}/missing", headers=AUTH, json={"split": "eval"})).status == 404
+        assert (await client.put(f"{held}/outer", headers=AUTH, json={"split": "dev"})).status == 400
+        assert (await client.delete(f"{held}/outer", headers=AUTH)).status == 400
+        released = await (await client.delete(f"{held}/outer?split=eval", headers=AUTH)).json()
+        assert (released["released"], released["synced"]) == (True, True)
+        assert await benchmarks() == []
+        assert (await client.delete(f"{stored}/outer", headers=AUTH)).status == 200
 
     served(dispatcher, check)
 

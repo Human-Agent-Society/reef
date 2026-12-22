@@ -150,6 +150,11 @@
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets"
   },
   {
+    "operation": "data.get_holds",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections"
+  },
+  {
     "operation": "data.put_hold",
     "method": "PUT",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}"
@@ -160,6 +165,11 @@
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}"
   },
   {
+    "operation": "data.put_hold",
+    "method": "PUT",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}"
+  },
+  {
     "operation": "data.delete_hold",
     "method": "DELETE",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}"
@@ -168,6 +178,11 @@
     "operation": "data.delete_hold",
     "method": "DELETE",
     "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}"
+  },
+  {
+    "operation": "data.delete_hold",
+    "method": "DELETE",
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}"
   },
   {
     "operation": "evaluations.get_newest",

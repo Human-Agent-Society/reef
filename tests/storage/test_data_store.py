@@ -48,7 +48,7 @@ from reef.storage.data.items import (
 from reef.storage.data.job_data import JOB_DATA_PREFIX
 from reef.storage.data.local_tasks import LocalTaskFileStore, files_digest
 from reef.storage.data.sets import ScenarioHold
-from reef.storage.data.task_collections import TaskCollection, collection_benchmarks
+from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
     evaluation_call_item,
@@ -718,8 +718,15 @@ def test_an_owner_stores_replaces_and_removes_its_collections(store):
     assert store.task_collections.read_all("globex") == ()
     store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite",)))
     assert [collection.benchmarks for collection in store.task_collections.read_all("acme")] == [(), ("lite",)]
-    assert store.task_collections.delete("acme", "coding") and not store.task_collections.delete("acme", "coding")
-    assert [collection.name for collection in store.task_collections.read_all("acme")] == ["all"]
+    # A write keeps the collections without a cycle and without an unknown name, and a named collection stays.
+    with pytest.raises(ValueError, match="coding -> all -> coding make a cycle"):
+        store.task_collections.write("acme", TaskCollection("coding", collections=("all",)))
+    with pytest.raises(ValueError, match="no collection 'missing'"):
+        store.task_collections.write("acme", TaskCollection("open", collections=("missing",)))
+    with pytest.raises(ValueError, match=r"\['all'\] name the collection 'coding'"):
+        store.task_collections.delete("acme", "coding")
+    assert store.task_collections.delete("acme", "all") and not store.task_collections.delete("acme", "all")
+    assert [collection.name for collection in store.task_collections.read_all("acme")] == ["coding"]
 
 
 def test_a_collection_has_its_benchmarks_and_those_of_the_collections_it_names():
@@ -2264,7 +2271,7 @@ def test_a_scenario_that_holds_a_benchmark_uses_its_tasks_without_a_write_to_the
         ("coding", "benchmark", "", "train"),
         ("", "benchmark", "math", "train"),
         ("coding", "benchmark", "math", "test"),
-        ("coding", "collection", "math", "train"),
+        ("coding", "set", "math", "train"),
         ("coding", "trajectory_set", "day-1", "eval"),
     ):
         with pytest.raises(ValueError, match="a hold"):
@@ -2381,6 +2388,70 @@ def test_a_scenario_that_holds_a_trajectory_set_uses_its_trajectories(store, tmp
     ]
     assert store.holds.release("acme", "coding", "trajectory_set", "day-1", "train")
     assert uses_of(store, "coding", kind="trajectory") == [] and uses_of(store, "coding") == [("add", "eval", "day-1")]
+
+
+def test_a_scenario_that_holds_a_collection_follows_the_benchmarks_of_the_collection(store, tmp_path):
+    store.create(
+        "acme",
+        [
+            benchmark_task(tmp_path, "add", "lite"),
+            benchmark_task(tmp_path, "sort", "full", "lite"),
+            benchmark_task(tmp_path, "sum", "extra"),
+        ],
+    )
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite",)))
+    store.task_collections.write("acme", TaskCollection("all", benchmarks=("extra",), collections=("coding",)))
+
+    # The hold of "all" holds its own benchmark and that of the collection under it. A task counts once.
+    held = store.holds.hold("acme", "review", "collection", "all", "eval")
+    assert held == ScenarioHold("review", "collection", "all", "eval", 3)
+    assert uses_of(store, "review") == [("sum", "eval", "extra"), ("add", "eval", "lite"), ("sort", "eval", "lite")]
+    assert store.holds.of_scenario("acme", "review") == (held,)
+    assert store.holds.holders("acme", "benchmark", ["lite"]) == ("review",)
+    assert store.holds.holders("acme", "benchmark", ["full"]) == ()
+    assert store.holds.holders("acme", "collection", ["all"]) == ("review",)
+    assert store.holds.holders("acme", "collection", ["coding"]) == ()
+
+    # A benchmark that joins the collection under it joins the scenario, in the split of the hold.
+    last = store.uses.last_sequence("acme", "review")
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("lite", "full")))
+    assert uses_of(store, "review", after=last) == [("sort", "eval", "full")]
+    # A task that joins a held benchmark joins the scenario too.
+    store.create("acme", [benchmark_task(tmp_path, "mul", "full")])
+    assert uses_of(store, "review", after=last)[-1] == ("mul", "eval", "full")
+    # A benchmark that leaves the collection leaves the scenario.
+    store.task_collections.write("acme", TaskCollection("coding", benchmarks=("full",)))
+    assert uses_of(store, "review") == [("sum", "eval", "extra"), ("sort", "eval", "full"), ("mul", "eval", "full")]
+
+    # A benchmark that the scenario holds itself and through the collection gives one use. The release of the
+    # collection keeps the benchmark that the scenario holds itself, and a hold in the other split is apart.
+    last = store.uses.last_sequence("acme", "review")
+    store.holds.hold("acme", "review", "benchmark", "full", "eval")
+    assert store.uses.last_sequence("acme", "review") == last
+    store.holds.hold("acme", "review", "collection", "coding", "train")
+    assert uses_of(store, "review", after=last) == [("sort", "train", "full"), ("mul", "train", "full")]
+    assert store.holds.release("acme", "review", "collection", "all", "eval")
+    assert not store.holds.release("acme", "review", "collection", "all", "eval")
+    assert uses_of(store, "review") == [
+        ("sort", "eval", "full"),
+        ("mul", "eval", "full"),
+        ("sort", "train", "full"),
+        ("mul", "train", "full"),
+    ]
+    assert [(hold.kind, hold.name, hold.split) for hold in store.holds.of_scenario("acme", "review")] == [
+        ("benchmark", "full", "eval"),
+        ("collection", "coding", "train"),
+    ]
+
+    # A held collection stays until its holds end, and a scenario cannot hold an unknown collection.
+    assert store.task_collections.delete("acme", "all")
+    with pytest.raises(ValueError, match=r"\['review'\] hold the collection 'coding'"):
+        store.task_collections.delete("acme", "coding")
+    with pytest.raises(CollectionNotFoundError):
+        store.holds.hold("acme", "review", "collection", "missing", "eval")
+    assert store.holds.release("acme", "review", "collection", "coding", "train")
+    assert store.task_collections.delete("acme", "coding")
+    assert uses_of(store, "review") == [("sort", "eval", "full"), ("mul", "eval", "full")]
 
 
 def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks(store, tmp_path):
@@ -2510,7 +2581,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2653,7 +2724,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2718,9 +2789,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2752,7 +2823,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):

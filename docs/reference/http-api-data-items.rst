@@ -449,7 +449,7 @@ Removes a deleted item for good.
 Collections
 -----------
 
-A collection names benchmarks and other collections of one owner, for an assignment or an
+A collection names benchmarks and other collections of one owner, for a scenario that holds it or an
 `evaluation <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__.
 
 List collections
@@ -477,13 +477,16 @@ Create or replace a collection
 
    **Served by:** `data <services.rst#data>`__
 
-Creates or replaces a collection.
+Creates or replaces a collection. A scenario that holds this collection, or a collection that contains it, then holds
+the benchmarks that the collection has now. It starts to use the tasks of a new benchmark, and stops to use the tasks
+of a removed benchmark. Reef syncs each of these scenarios before it answers.
 
 **Request:** JSON body ``{benchmarks, collections, average}``. Both lists default to empty; ``collections`` names
 other collections of the owner. ``average`` is ``task`` (default: average all rollouts) or ``benchmark`` (average the
 benchmark means).
 
-**Response:** 200 with ``{owner, name, benchmarks, collections, average}``.
+**Response:** 200 with ``{owner, name, benchmarks, collections, average, synced}``. ``synced`` is false when a sync of
+a scenario that holds the collection did not end in time; the sync then runs later.
 
 **Errors:**
 
@@ -528,9 +531,10 @@ Deletes a collection; its tasks stay.
 .. container:: errors
 
    400
-       Another collection names it.
+       Another collection names it, or a scenario holds it. End the
+       `collection hold <#delete-reef-namespaces-owner-scenarios-scenario-collections-name>`__ first.
 
-Hold a collection's benchmarks
+Add a collection to a scenario
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. container:: endpoint
@@ -539,11 +543,14 @@ Hold a collection's benchmarks
 
    **Served by:** `data <services.rst#data>`__
 
-Makes a scenario hold each benchmark that the collection has now; later additions are not held.
+Makes a scenario hold the collection in one split, as
+`Hold a collection <#put-reef-namespaces-owner-scenarios-scenario-collections-name>`__ does. A second call changes nothing.
 
 **Request:** JSON body ``{scenario, split}``; ``split`` is ``train`` or ``eval``.
 
-**Response:** 200 with ``{owner, name, scenario, split, holds, task_count, synced}``.
+**Response:** 200 with ``{owner, name, scenario, split, holds, task_count, synced}``. ``holds`` lists the benchmarks
+that the collection gives the scenario now, each ``{scenario, kind, name, split, item_count}`` with ``kind``
+``benchmark``. ``task_count`` counts each task of them once.
 
 **Errors:**
 
@@ -551,13 +558,20 @@ Makes a scenario hold each benchmark that the collection has now; later addition
 
    400
        An invalid split or scenario, or a collection without benchmarks.
+   404
+       The owner has no such collection.
 
 Sets that a scenario holds
 --------------------------
 
 A scenario that holds a benchmark or a trajectory set uses its items without a change to their metadata, and
-membership follows the items. An item that is held and assigned directly counts once; a task in both splits is in
-both. Holds of a scenario of another owner, or that the recipe cannot train on, return 400.
+membership follows the items. A scenario that holds a collection holds each benchmark of the collection and of the
+collections that it contains. This membership follows the collection: a benchmark that joins it later is held, and
+a benchmark that leaves it is no longer held.
+
+An item that is held and assigned directly counts once; a task in both splits is in both. A benchmark that the
+scenario holds directly and through a collection is held once. When one of these holds ends, the other hold stays.
+Holds of a scenario of another owner, or that the recipe cannot train on, return 400.
 
 List held benchmarks
 ~~~~~~~~~~~~~~~~~~~~
@@ -568,7 +582,7 @@ List held benchmarks
 
    **Served by:** `data <services.rst#data>`__
 
-Lists the held benchmarks.
+Lists the benchmarks that the scenario holds directly. The benchmarks of a held collection are not in this list.
 
 **Request:** no body.
 
@@ -648,5 +662,60 @@ End a trajectory set hold
 Ends a trajectory set's hold.
 
 **Request:** no body; ``split`` absent or ``train``.
+
+**Response:** as for a benchmark.
+
+List held collections
+~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/scenarios/{scenario}/collections``
+
+   **Served by:** `data <services.rst#data>`__
+
+Lists the held collections, as for benchmarks. ``item_count`` counts each task of the collection's benchmarks once.
+
+**Request:** no body.
+
+**Response:** 200 with ``{owner, scenario, kind, holds}``.
+
+Hold a collection
+~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Holds a collection in one split. The scenario then holds each benchmark of the collection, also after a later change
+to the collection or to a collection that it contains. A ``train`` hold needs a recipe that trains on imported tasks,
+as for a benchmark.
+
+**Request:** JSON body ``{"split": "train"}`` or ``{"split": "eval"}``.
+
+**Response:** as for a benchmark.
+
+**Errors:**
+
+.. container:: errors
+
+   404
+       The owner has no such collection.
+
+End a collection hold
+~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``DELETE /reef/namespaces/{owner}/scenarios/{scenario}/collections/{name}``
+
+   **Served by:** `data <services.rst#data>`__
+
+Ends a collection's hold in one split. The scenario keeps a benchmark that it also holds directly or through another
+collection.
+
+**Request:** query ``split`` (required).
 
 **Response:** as for a benchmark.

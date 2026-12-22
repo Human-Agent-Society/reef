@@ -345,10 +345,8 @@ def list_tasks(
         open_round(current, credential)
     data, owner = owner_data(dispatcher, credential.scenario)
     store = data.require_store()
-    held = any(
-        (hold.kind, hold.name) == (BENCHMARK, benchmark)
-        for hold in store.holds.of_scenario(owner, credential.scenario)
-    )
+    # A scenario holds a benchmark itself or through a collection that it holds.
+    held = credential.scenario in store.holds.holders(owner, BENCHMARK, [benchmark])
     stored: tuple[StoredSet, ...] = () if held else store.stored_sets.read(owner, BENCHMARK, names=[benchmark])
     if not held and not any(made_by_run(each.attributes.get("source"), credential) for each in stored):
         raise SetNotFoundError(

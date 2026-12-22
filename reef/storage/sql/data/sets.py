@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -12,22 +13,30 @@ from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.items import ItemGroup
 from reef.storage.data.queries import check_sets
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
+from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
 
-#: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
-#: scenario has this name.
+#: The name of the lock that serializes the writes of the holds of an owner, of its collections and of the benchmarks
+#: of its items. No scenario has this name.
 HOLDS_LOCK = "\x00benchmark-holds"
+
+#: A set whose items a scenario uses through its holds: the set's kind (a key of ``HOLD_ITEM_KINDS``), its name and
+#: the split of the uses.
+HeldSet = tuple[str, str, str]
 
 
 class ItemSets(ScenarioHolds):
     """The sets of the items of a data store, their holds by scenarios, and the task collections.
 
     Values: ``database`` is the data store's database. ``data_item_set`` has one row for each set of each item
-    (``held_sets``), and ``data_scenario_hold`` one row for each hold of a set by a scenario in a split. A write of a
-    hold or of the sets of an item holds ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``).
+    (``held_sets``), and ``data_scenario_hold`` one row for each hold of a set or a collection by a scenario in a
+    split. A write of a hold, of a collection or of the sets of an item holds ``HOLDS_LOCK`` of the owner
+    (``SQLDataDatabase.lock_scenarios``).
 
     Purpose: ``SQLDataStore`` gives it as ``DataStore.holds``, and delegates the listing of sets to it. The item
     writes write the rows of the sets of their items with ``insert_sets``, and read the holds with ``holds_of``.
+    ``SQLTaskCollections`` reads the collections with ``collections_of`` and changes the uses of a collection's
+    holders with ``effective_holds`` and ``follow_holds``.
     """
 
     def __init__(self, database: SQLDataDatabase) -> None:
@@ -102,7 +111,100 @@ class ItemSets(ScenarioHolds):
                 )
             ):
                 found.setdefault((kind, row.name), set()).add((row.scenario, row.split))
+        benchmarks = set(sets.get("benchmark", ()))
+        if benchmarks:
+            # A scenario that holds a collection holds each of its benchmarks.
+            rows = connection.execute(
+                select(holds.c.name, holds.c.scenario, holds.c.split).where(
+                    holds.c.owner == owner, holds.c.kind == "collection"
+                )
+            ).all()
+            collections = self.collections_of(connection, owner) if rows else {}
+            for row in rows:
+                for benchmark in benchmarks.intersection(collection_benchmarks(collections, row.name)):
+                    found.setdefault(("benchmark", benchmark), set()).add((row.scenario, row.split))
         return found
+
+    def collections_of(self, connection: Connection, owner: str) -> dict[str, TaskCollection]:
+        """The collections of ``owner`` by name, in name order, read in the caller's transaction."""
+        table = self.database.collections_table
+        statement = select(table.c.collection_json).where(table.c.owner == owner).order_by(table.c.name)
+        stored = (TaskCollection.from_json(json.loads(value)) for value in connection.execute(statement).scalars())
+        return {collection.name: collection for collection in stored}
+
+    def effective_holds(
+        self,
+        connection: Connection,
+        owner: str,
+        scenarios: Iterable[str],
+        collections: Mapping[str, TaskCollection],
+    ) -> dict[str, set[HeldSet]]:
+        """The sets whose items each scenario of ``scenarios`` of ``owner`` uses through its holds, by scenario: each
+        benchmark and trajectory set that it holds, and each benchmark of each collection that it holds
+        (``collection_benchmarks`` of ``collections``, the collections of ``owner``), each in the split of the
+        hold. A benchmark that two holds give in one split is one ``HeldSet``."""
+        holds = self.database.holds_table
+        found: dict[str, set[HeldSet]] = {scenario: set() for scenario in scenarios}
+        if not found:
+            return found
+        for row in connection.execute(
+            select(holds.c.scenario, holds.c.kind, holds.c.name, holds.c.split).where(
+                holds.c.owner == owner, holds.c.scenario.in_(sorted(found))
+            )
+        ):
+            if row.kind == "collection":
+                benchmarks = collection_benchmarks(collections, row.name)
+                found[row.scenario].update(("benchmark", benchmark, row.split) for benchmark in benchmarks)
+            else:
+                found[row.scenario].add((row.kind, row.name, row.split))
+        return found
+
+    def follow_holds(
+        self,
+        connection: Connection,
+        owner: str,
+        before: Mapping[str, set[HeldSet]],
+        collections: Mapping[str, TaskCollection],
+    ) -> None:
+        """Make the uses of each scenario of ``before`` follow its holds after a write of its holds or of the
+        collections of ``owner``. ``before`` maps the scenario to its ``effective_holds`` before the write, and
+        ``collections`` are the collections of ``owner`` after it. A set that the scenario holds now and did not hold
+        gives it a use of each of its items, in the order of the items. A set that it held and does not hold now ends
+        the uses of its items through the set. The caller holds ``HOLDS_LOCK`` and the locks of the scenarios."""
+        after = self.effective_holds(connection, owner, before, collections)
+        items, uses, item_sets = self.database.items_table, self.database.uses_table, self.database.item_sets_table
+        for scenario in sorted(before):
+            for kind, name, split in sorted(after[scenario] - before[scenario]):
+                # One statement writes the use of each member, in the order of the items.
+                begun = (
+                    select(
+                        literal(owner),
+                        item_sets.c.item_id,
+                        literal(scenario),
+                        literal(name),
+                        literal(split),
+                        item_sets.c.sequence,
+                    )
+                    .where(item_sets.c.owner == owner, item_sets.c.kind == kind, item_sets.c.name == name)
+                    .order_by(item_sets.c.sequence)
+                )
+                connection.execute(
+                    insert(uses).from_select(
+                        ["owner", "item_id", "scenario", "held_set", "split", "item_sequence"], begun
+                    )
+                )
+            for kind, name, split in sorted(before[scenario] - after[scenario]):
+                # A benchmark and a trajectory set can have one name: only the items of this kind lose their use.
+                members = select(items.c.item_id).where(items.c.owner == owner, items.c.kind == HOLD_ITEM_KINDS[kind])
+                connection.execute(
+                    delete(uses).where(
+                        uses.c.owner == owner,
+                        uses.c.scenario == scenario,
+                        uses.c.held_set == name,
+                        uses.c.split == split,
+                        uses.c.item_id.in_(members),
+                    )
+                )
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, set[str]]:
         check_owner(owner)
@@ -143,15 +245,30 @@ class ItemSets(ScenarioHolds):
         )
         return {str(row[0]): int(row[1]) for row in connection.execute(statement)}
 
+    def collection_count(self, connection: Connection, owner: str, benchmarks: Iterable[str]) -> int:
+        """The number of distinct task items of ``owner`` in the benchmarks ``benchmarks``: a task of two of them
+        counts once."""
+        wanted = sorted(set(benchmarks))
+        if not wanted:
+            return 0
+        item_sets = self.database.item_sets_table
+        statement = select(func.count(item_sets.c.item_id.distinct())).where(
+            item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(wanted)
+        )
+        return int(connection.execute(statement).scalar_one())
+
     def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
         check_owner(owner)
         check_hold(scenario, kind, name, split)
-        uses, holds = self.database.uses_table, self.database.holds_table
+        holds = self.database.holds_table
         with self.database.transaction() as connection:
-            # No item joins or leaves the set until this commits, and each new use gets its sequence under the
-            # scenario's lock (RFC #1219).
+            # No item joins or leaves the set, and no collection changes, until this commits, and each new use gets
+            # its sequence under the scenario's lock (RFC #1219).
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
             self.database.lock_scenarios(connection, owner, [scenario])
+            collections = self.collections_of(connection, owner)
+            if kind == "collection" and name not in collections:
+                raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
             held = connection.execute(
                 select(holds.c.split).where(
                     holds.c.owner == owner,
@@ -162,37 +279,26 @@ class ItemSets(ScenarioHolds):
                 )
             ).first()
             if held is None:
+                before = self.effective_holds(connection, owner, [scenario], collections)
                 connection.execute(
                     insert(holds).values(owner=owner, scenario=scenario, kind=kind, name=name, split=split)
                 )
-                # One statement writes the use of each member, in the order of the items.
-                item_sets = self.database.item_sets_table
-                begun = (
-                    select(
-                        literal(owner),
-                        item_sets.c.item_id,
-                        literal(scenario),
-                        literal(name),
-                        literal(split),
-                        item_sets.c.sequence,
-                    )
-                    .where(item_sets.c.owner == owner, item_sets.c.kind == kind, item_sets.c.name == name)
-                    .order_by(item_sets.c.sequence)
-                )
-                connection.execute(
-                    insert(uses).from_select(
-                        ["owner", "item_id", "scenario", "held_set", "split", "item_sequence"], begun
-                    )
-                )
-            return ScenarioHold(scenario, kind, name, split, self.set_count(connection, owner, kind, name))
+                self.follow_holds(connection, owner, before, collections)
+            if kind == "collection":
+                count = self.collection_count(connection, owner, collection_benchmarks(collections, name))
+            else:
+                count = self.set_count(connection, owner, kind, name)
+            return ScenarioHold(scenario, kind, name, split, count)
 
     def release(self, owner: str, scenario: str, kind: str, name: str, split: str) -> bool:
         check_owner(owner)
         check_hold(scenario, kind, name, split)
-        items, uses, holds = self.database.items_table, self.database.uses_table, self.database.holds_table
+        holds = self.database.holds_table
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
             self.database.lock_scenarios(connection, owner, [scenario])
+            collections = self.collections_of(connection, owner)
+            before = self.effective_holds(connection, owner, [scenario], collections)
             ended = connection.execute(
                 delete(holds).where(
                     holds.c.owner == owner,
@@ -202,17 +308,9 @@ class ItemSets(ScenarioHolds):
                     holds.c.split == split,
                 )
             ).rowcount
-            # A benchmark and a trajectory set can have one name: only the items of this kind lose their use.
-            members = select(items.c.item_id).where(items.c.owner == owner, items.c.kind == HOLD_ITEM_KINDS[kind])
-            connection.execute(
-                delete(uses).where(
-                    uses.c.owner == owner,
-                    uses.c.scenario == scenario,
-                    uses.c.held_set == name,
-                    uses.c.split == split,
-                    uses.c.item_id.in_(members),
-                )
-            )
+            if ended > 0:
+                # The uses of a benchmark that another hold of the scenario gives stay.
+                self.follow_holds(connection, owner, before, collections)
             return ended > 0
 
     def of_scenario(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
@@ -227,7 +325,13 @@ class ItemSets(ScenarioHolds):
             rows = connection.execute(statement).all()
             counts = {
                 kind: self.set_counts(connection, owner, kind, [row.name for row in rows if row.kind == kind])
-                for kind in {row.kind for row in rows}
+                for kind in {row.kind for row in rows} - {"collection"}
+            }
+            held = {row.name for row in rows if row.kind == "collection"}
+            collections = self.collections_of(connection, owner) if held else {}
+            counts["collection"] = {
+                name: self.collection_count(connection, owner, collection_benchmarks(collections, name))
+                for name in held
             }
         return tuple(
             ScenarioHold(scenario, row.kind, row.name, row.split, counts[row.kind].get(row.name, 0)) for row in rows

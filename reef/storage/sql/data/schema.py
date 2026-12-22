@@ -167,8 +167,9 @@ def data_tables(
     delete in seconds since the epoch. Its ``sequence`` is the item's, not a new one. ``data_item_set`` has one row
     for each set that an item is in (``held_sets``): the owner, the
     set's kind and name, and the item's sequence and ID. It changes with the item's metadata in one transaction.
-    ``data_scenario_hold`` has one row per hold of a set by a scenario of an owner, with the set's kind and name and
-    the hold's split (``ScenarioHolds.hold``); a scenario can hold one benchmark in both splits. ``data_collection`` has one row
+    ``data_scenario_hold`` has one row per hold of a set or a collection by a scenario of an owner, with the kind
+    (``HOLD_KINDS``) and the name of the set or collection and the hold's split (``ScenarioHolds.hold``); a scenario
+    can hold one benchmark or collection in both splits. ``data_collection`` has one row
     per ``TaskCollection`` of an owner, with its JSON. ``data_scenario`` has the current generation of each
     scenario of an owner (``DataStore.scenario_generation``). ``data_record_loss`` has the ``RecordLoss`` of each
     origin scenario of an owner whose record items ``RecordRetention.prune`` deleted. ``data_job_directory`` has the key of each job data directory and the time that a job last used it.
@@ -631,6 +632,16 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
+class CollectionHolds(SchemaStep):
+    """Version 9 to 10 of the data tables: a row of ``data_scenario_hold`` can have the kind ``collection`` (RFC
+    #2658). The step moves no row: each earlier hold stays a hold of its benchmark or trajectory set. The version
+    changes all the same, so that an earlier Reef refuses the tables: it would refuse a collection hold when it lists
+    the holds of its scenario, and its writes of items and collections would not follow the hold."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        return None
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -641,6 +652,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
+    CollectionHolds(),
 )
 
 

@@ -11,7 +11,7 @@ from reef.core.http.routes import Route, check_routes
 from reef.core.work.data import DATA_EXPORT_KIND, DATA_IMPORT_KIND
 
 TRANSFER_KINDS = {"imports": DATA_IMPORT_KIND, "exports": DATA_EXPORT_KIND}
-HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set"}
+HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set", "collections": "collection"}
 
 DATA = "/reef/namespaces/{owner}/data"
 TRANSFER = DATA + "/{transfer:" + "|".join(TRANSFER_KINDS) + "}"

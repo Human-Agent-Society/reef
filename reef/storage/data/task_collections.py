@@ -42,8 +42,8 @@ class TaskCollection:
     has no benchmark, and a client can add them later. ``collections`` names other collections of the same owner,
     and does not have ``name``. ``average`` is ``task`` or ``benchmark``: how an evaluation on the collection
     computes its mean score (``EvaluationCollection``).
-    Purpose: a client stores it (``TaskCollectionStore.write``); the collection routes and an evaluation on the
-    collection read its benchmarks (``collection_benchmarks``).
+    Purpose: a client stores it (``TaskCollectionStore.write``); the collection routes, an evaluation on the
+    collection and a scenario that holds the collection read its benchmarks (``collection_benchmarks``).
     """
 
     name: str
@@ -107,12 +107,26 @@ def collection_benchmarks(stored: Mapping[str, TaskCollection], name: str) -> tu
     return tuple(found)
 
 
+def containing_collections(stored: Mapping[str, TaskCollection], name: str) -> tuple[str, ...]:
+    """The names of the collections of ``stored`` that have the collection ``name`` under them, ``name`` included,
+    in name order. ``stored`` maps each collection of one owner by its name and has no cycle
+    (``collection_benchmarks``). A change to the collection ``name`` changes the benchmarks of each of them."""
+    found = {name}
+    grown = True
+    while grown:
+        above = {other for other, collection in stored.items() if found.intersection(collection.collections)}
+        grown = not above <= found
+        found |= above
+    return tuple(sorted(found))
+
+
 class TaskCollectionStore(ABC):
     """The collections of the owners of one data store (``DataStore.task_collections``).
 
-    No operation changes an item. The store keeps each collection as it is given; the service checks that the
-    collections of an owner name each other without a cycle (``reef.control.operations.collections``). An invalid
-    owner is a ``ValueError``.
+    No operation changes an item. A write keeps the collections of an owner without a cycle and without a name of an
+    unknown collection (``collection_benchmarks``). An invalid owner is a ``ValueError``. A scenario can hold a
+    collection (``ScenarioHolds.hold``): a write then changes the uses of the scenario as the benchmarks of the
+    collection change.
     """
 
     @abstractmethod
@@ -121,11 +135,27 @@ class TaskCollectionStore(ABC):
 
     @abstractmethod
     def write(self, owner: str, collection: TaskCollection) -> None:
-        """Store ``collection``, in place of the collection of ``owner`` with its name if there is one."""
+        """Store ``collection``, in place of the collection of ``owner`` with its name if there is one.
+
+        Raise ``ValueError`` when ``collection`` names a collection that ``owner`` does not store, or makes a cycle.
+        In the same transaction, each scenario that holds ``collection`` or a collection above it
+        (``containing_collections``) starts to use the tasks of each benchmark that it now holds, and stops the uses
+        of each benchmark that it no longer holds (``ScenarioHolds``).
+        """
 
     @abstractmethod
     def delete(self, owner: str, name: str) -> bool:
-        """Remove the collection ``name`` of ``owner`` and return True, or return False for an unknown name."""
+        """Remove the collection ``name`` of ``owner`` and return True, or return False for an unknown name.
+
+        Raise ``ValueError`` while another collection of ``owner`` names it, or a scenario holds it.
+        """
 
 
-__all__ = ["CollectionNotFoundError", "TaskCollection", "TaskCollectionStore", "check_names", "collection_benchmarks"]
+__all__ = [
+    "CollectionNotFoundError",
+    "TaskCollection",
+    "TaskCollectionStore",
+    "check_names",
+    "collection_benchmarks",
+    "containing_collections",
+]

@@ -415,7 +415,7 @@ second item/set model. They remain hosted by Data with their public URL shapes:
 * ``/reef/namespaces/{owner}/data/sets/{kind}`` and named-set routes: set
   creation, membership and reads.
 * ``/reef/namespaces/{owner}/collections`` and scenario hold routes: collection
-  definitions, scenario assignments, and held sets.
+  definitions, scenario assignments, and held sets and collections.
 * Deleted-item routes: retained-item listing, restoration and explicit purge.
 * ``/reef/scenarios/{scenario}/samples`` and task-store read routes: existing
   sample listings, generated tasks, documents and state-document reads.

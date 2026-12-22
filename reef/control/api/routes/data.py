@@ -453,8 +453,8 @@ def register_collection_routes(app: web.Application, data: DataAccess) -> None:
 
 
 def register_hold_routes(app: web.Application, data: DataAccess) -> None:
-    """The routes of the benchmarks and trajectory sets that a scenario holds: list the holds, hold a set, and end a
-    hold."""
+    """The routes of the benchmarks, trajectory sets and collections that a scenario holds: list the holds, hold a
+    set or a collection, and end a hold."""
 
     async def holds(request: web.Request) -> web.Response:
         owner, scenario = request.match_info["owner"], request.match_info["scenario"]
@@ -462,7 +462,7 @@ def register_hold_routes(app: web.Application, data: DataAccess) -> None:
         return web.json_response(await asyncio.to_thread(list_holds, data, owner, scenario, kind))
 
     async def hold(request: web.Request) -> web.Response:
-        """Hold one benchmark or trajectory set, or end its hold, by the method."""
+        """Hold one benchmark, trajectory set or collection, or end its hold, by the method."""
         names = (
             request.match_info["owner"],
             request.match_info["scenario"],
