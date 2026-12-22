@@ -19,10 +19,12 @@ Control's round loop runs each running run, one round at a time:
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
 #. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
-   without tests serves the last candidate of the round. A choice that waits for a person's review does not serve
-   (`Propose a candidate`_). An artifact that a round trained (`Train`_) or imported (`Import an
-   artifact`_) serves only in this way, or when a person activates it: the scenario's activation rule does not apply
-   to it.
+   without tests serves the last candidate of the round. When another artifact of the recipe's ``target`` was
+   activated since the attempt of the round opened, for example by a person, that artifact stays active and the choice
+   does not serve. Nor does a choice that waits for a person's review (`Propose a candidate`_). The outcome of such a
+   round is ``kept``, its reason says why, and the next round starts from the active artifact. An artifact that a
+   round trained (`Train`_) or imported (`Import an artifact`_) serves only in this way, or when a person activates
+   it: the scenario's activation rule does not apply to it.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
@@ -257,9 +259,8 @@ for a review yet. So a harness artifact that adds, changes or removes a file of 
 message names the parts. Reef compares the artifact with the active harness artifact. It does not matter how the
 artifact was made: by an import or by a training. Without an active one, Reef compares with an empty harness.
 
-Reef compares again when it decides the round, since a person can activate another artifact after the proposal. If the
-chosen artifact then changes such a part, it does not serve, and the artifact that the person activated stays active.
-The round's outcome is ``kept``, its reason names the parts, and the run goes on with the next round.
+Reef compares again when it decides the round, since the active artifact at the proposal can be another one. If the
+chosen artifact then changes such a part, it does not serve, and the round's reason names the parts.
 
 List the scenario's records
 ---------------------------

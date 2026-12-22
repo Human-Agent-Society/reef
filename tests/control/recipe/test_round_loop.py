@@ -40,7 +40,9 @@ class RecordedActivation(RoundActivation):
     def __init__(self) -> None:
         self.served: list[tuple[str, str, str | None]] = []
 
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
         self.served.append((scenario, artifact_id, component))
 
 
@@ -231,7 +233,9 @@ def test_a_run_that_failed_before_its_round_closed_opens_no_other_round(tmp_path
 @pytest.mark.integration
 def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
     class RefusedActivation(RecordedActivation):
-        def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        def activate_round_artifact(
+            self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+        ) -> None:
             raise RoundChoiceError(f"{artifact_id} is no weights artifact")
 
     dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
@@ -253,7 +257,9 @@ def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_step(tmp_path: Path) -> None:
     class LostLease(RecordedActivation):
-        def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+        def activate_round_artifact(
+            self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+        ) -> None:
             self.served.append((scenario, artifact_id, component))
             if len(self.served) == 1:
                 # The choice is active; publishing it failed, such as when another instance took the lease.
@@ -286,9 +292,9 @@ def test_the_dispatcher_refuses_a_choice_that_the_scenario_does_not_list(tmp_pat
     try:
         before = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
         with pytest.raises(RoundChoiceError):
-            dispatcher.serving.activate_round_artifact("s", "artifact:" + "0" * 32, None)
+            dispatcher.serving.activate_round_artifact("s", "artifact:" + "0" * 32, None, before)
         assert dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id() == before
-        dispatcher.serving.activate_round_artifact("s", before, None)
+        dispatcher.serving.activate_round_artifact("s", before, None, before)
     finally:
         dispatcher.close()
 

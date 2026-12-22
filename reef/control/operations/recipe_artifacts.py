@@ -8,8 +8,8 @@ training start.
 ``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate. A round cannot
 ask a person for a review. So ``propose`` refuses an artifact whose reviewed parts differ from those of the active
 artifact (``unreviewed_changes``). What made the artifact does not matter: an import, or a training that the
-activation rule held back. A person can activate another artifact before the round is decided, so the decision compares
-again (``ScenarioServing.activate_round_artifact``).
+activation rule held back. The artifact that is active when the round is decided can be another one than ``propose``
+compared, so the decision compares again (``ScenarioServing.activate_round_artifact``).
 
 An import has a ``key``. The new artifact's ID follows from the run and the key, and its
 ``"import"`` commit keeps the fingerprint of the request as the ``version`` of the files' source. The one commit makes
