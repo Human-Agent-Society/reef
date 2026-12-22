@@ -707,23 +707,20 @@ class AnsweringReef:
         self.serving: str | None = None
         self.artifacts: dict[str, str | None] = {}
 
-    def request(self, method: str, path: str) -> dict[str, Any]:
-        assert method == "GET" and path.startswith("/evaluations/") and path.endswith("?limit=1")
-        return {"model_artifact_id": self.artifacts[path.removeprefix("/evaluations/").removesuffix("?limit=1")]}
-
     def evaluate(self, *, key: str, model: str, harness: str, rollouts_per_task: int, **_: Any) -> SimpleNamespace:
         assert (model, harness) == ("active", "terminus-2")
         self.keys.append(key)
         answer = self.answers.pop(0)
         if isinstance(answer, ReefClientError):
             raise answer
-        self.artifacts.setdefault(key, self.serving)
+        artifact = self.artifacts.setdefault(key, self.serving)
         if answer is None:
             return SimpleNamespace(ended=False)
         if isinstance(answer, str):
-            return SimpleNamespace(ended=True, tasks=[], error=answer)
+            return SimpleNamespace(ended=True, model_artifact_id=artifact, tasks=[], error=answer)
         assert len(answer) == rollouts_per_task
-        return SimpleNamespace(ended=True, tasks=[{"rollouts": [{"score": score, "error": None} for score in answer]}])
+        rollouts = [{"score": score, "error": None} for score in answer]
+        return SimpleNamespace(ended=True, model_artifact_id=artifact, tasks=[{"rollouts": rollouts}])
 
 
 @pytest.fixture
