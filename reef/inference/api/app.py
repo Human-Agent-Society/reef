@@ -81,7 +81,7 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
         path = checked(request.match_info["route"])
         credential = round_credential(request)
         if credential is not None:
-            # A recipe's round script calls the model. Its token says when it expires, not whether its round still runs.
+            # A recipe's round script calls the model. Its token does not say whether its round still runs.
             await asyncio.to_thread(require_open_round, replica.storage, credential)
         return await replica.answer(request, path, scenario=request.match_info["scenario"], record=False, rollout=True)
 

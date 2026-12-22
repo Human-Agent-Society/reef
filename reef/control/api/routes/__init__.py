@@ -53,7 +53,7 @@ def register_routes(
     # Control commits a harness import itself.
     register_harness_routes(app, request_handling=request_handling, imports=DirectImports(request_handling.dispatcher))
     register_record_routes(app, request_handling=request_handling)
-    # A round's scripts reach control alone: it keeps the rounds.
+    # Control keeps the rounds, so it alone answers the round routes.
     register_recipe_round_routes(app, request_handling=request_handling)
     if request_handling.dispatcher.services.runs_data:
         register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)

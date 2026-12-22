@@ -143,8 +143,9 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
    client = OpenAI(base_url=os.environ["REEF_MODEL_GATEWAY_URL"] + "/v1", api_key=os.environ["REEF_RECIPE_TOKEN"])
    answer = client.chat.completions.create(model="active", messages=[{"role": "user", "content": "..."}])
 
-- These are the scenario's `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__. Reef makes no record
-  of them, so a recipe never trains on its own calls. They do not stream: ``"stream": true`` returns 400.
+- These are the scenario's
+  `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__. Reef makes no
+  record of them, so a recipe never trains on its own calls. They do not stream: ``"stream": true`` returns 400.
 - ``model`` is ``active``, the artifact that serves, or the ID of another artifact that the scenario serves beside it.
 - The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). A
   token of a round that ended, or of a run that stopped, gets 403 ``round_closed``. The tests' token opens no model call

@@ -118,7 +118,7 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         stores=(
             "coordination store: reads served models; the engine owner writes them",
-            "scenario storage: appends records",
+            "scenario storage: appends records, and reads whether the round of a recipe script's model call is open",
             "artifact repository: stages snapshots in ``storage.artifact-cache-dir``",
         ),
         recipe="The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.",

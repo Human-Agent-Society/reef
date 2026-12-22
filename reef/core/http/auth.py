@@ -167,7 +167,7 @@ def evaluation_token_for(tokens: str | Iterable[str] | None) -> str | None:
     return hmac.new(token_digest(accepted[0]), EVALUATION_TOKEN_CONTEXT, hashlib.sha256).hexdigest()
 
 
-#: What a round token's HMAC covers before its claims, so the token is good for what ``round_token_opens`` allows alone.
+#: What a round token's HMAC covers before its claims, so the token is good only for what ``round_token_opens`` allows.
 ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
 ROUND_TOKEN_PREFIX = "reef-round."
 RoundPhase = Literal["src", "tests"]
@@ -341,12 +341,17 @@ def round_token_opens(request: web.Request, credential: str, accepted: tuple[byt
     """Whether ``credential`` is a valid, unexpired round token that opens the route of ``request``.
 
     Input: a request, the credential it presented, and the digests of the accepted service tokens. Output: True only
-    when the raw path is a ``ROUND_ROUTES`` path, or the request is a POST of a ``ROUND_MODEL_ROUTES`` path and the
-    token is of ``src``; ``credential`` is a ``round_token_for`` token whose signature matches one accepted digest;
-    the token has not expired; and its scenario is the scenario that the router read from the path. On True, the
-    function stores the token's claims in the request under ``ROUND_CREDENTIAL``: the handler checks with them that
-    the round is open, which the token does not say. A token that is not valid base64url gives False. It raises
-    nothing for a token that Reef did not sign.
+    when all of these hold:
+
+    - The raw path is a ``ROUND_ROUTES`` path, or the request is a POST of a ``ROUND_MODEL_ROUTES`` path with a token
+      of ``src``.
+    - ``credential`` is a ``round_token_for`` token whose signature matches one accepted digest.
+    - The token has not expired.
+    - Its scenario is the scenario that the router read from the path.
+
+    On True, the function stores the token's claims in the request under ``ROUND_CREDENTIAL``. The token does not say
+    whether its round is open: the handler checks that with the claims. A token that is not valid base64url gives
+    False. The function raises nothing for a token that Reef did not sign.
     """
     raw_path = request.rel_url.raw_path
     calls_model = request.method == "POST" and ROUND_MODEL_ROUTES.match(raw_path) is not None
