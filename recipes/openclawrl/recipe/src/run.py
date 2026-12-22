@@ -9,7 +9,8 @@ or 0, and hindsight hints: what the next state shows would have improved the rep
 Each round does four things, in this order:
 
 1. When the round before started a training job, wait for it to end, and propose its artifact once it finished. A
-   recipe without tests serves the last candidate of a round, so each new version serves.
+   recipe without tests serves the last candidate of a round once the round ends, so a round with a proposal ends
+   here, and the next one reads on with the new version.
 2. Read the model calls after the cursor, in their order, and find the turn that each call follows (``link``). A
    main turn is a call that ships its tools, or that the harness declares main (``x-reef-tag-turn-type``). The turn
    that a call follows is, in this order: the turn that it names in ``x-reef-parent``; the newest turn of its
@@ -25,10 +26,9 @@ Each round does four things, in this order:
    turn with hints only. Register each turn that trains as its own trajectory set at once, and keep its set in the
    pending list.
 4. When ``job_samples`` pending turns are fresh, train the built-in ``openclawrl`` objective on them. A turn is
-   fresh when the version that answered it is one of the newest ``max_artifact_lag + 1`` versions that serve; the
-   version that this round proposes counts as serving. The next round opens when the job ends. Without a job, it
-   opens when the calls that a job is missing came after the cursor, or at once when the round stopped reading
-   after ``judge_budget_s``.
+   fresh when the version that answered it is the serving one, or one of the ``max_artifact_lag`` versions that served
+   before it. The next round opens when the job ends. Without a job, it opens when the calls that a job is missing
+   came after the cursor, or at once when the round stopped reading after ``judge_budget_s``.
 
 The state value ``progress`` holds what the next step needs: the cursor, the open tagged sessions, the turns that wait
 for their next state (each for at most ``session_ttl_s``), the pending sets, the served versions, the job and
@@ -212,14 +212,12 @@ class Links:
         return followed if is_next_state else None
 
 
-def served_versions(known: list[str], proposed: str | None) -> list[str]:
-    """The versions that serve, oldest first, the newest last: ``known``, those of the round before, then the version
-    that serves now and the version that this round proposes, which serves once Reef decides the round. At most
-    ``max_artifact_lag + 1`` of them."""
-    versions = list(known)
-    for version in (reef.round.serving_artifact, proposed):
-        if version is not None and (not versions or versions[-1] != version):
-            versions.append(version)
+def served_versions(known: list[str]) -> list[str]:
+    """The versions that served, oldest first, and last the one that serves now: at most ``max_artifact_lag + 1``.
+    ``known`` holds those of the round before."""
+    versions, serving = list(known), reef.round.serving_artifact
+    if serving is not None and (not versions or versions[-1] != serving):
+        versions.append(serving)
     return versions[-(max_artifact_lag + 1) :]
 
 
@@ -301,7 +299,7 @@ if plan is None:
             plan["ended"] = training_key
             if training.state == "finished" and training.artifact_id is not None:
                 plan["propose"] = training.artifact_id
-    plan["versions"] = served_versions(progress.get("versions", []), plan["propose"])
+    plan["versions"] = served_versions(progress.get("versions", []))
     reef.state.set(f"round-{number}", plan)
 if plan["wait"] is not None:
     reef.resume_when(done=plan["wait"])
@@ -310,8 +308,6 @@ if started is not None and started != plan["ended"]:
     # An earlier attempt of this round started a job: the next round opens when it ends.
     reef.resume_when(done=started)
     raise SystemExit(0)
-if plan["propose"] is not None:
-    reef.propose(plan["propose"])
 versions = plan["versions"]
 
 prm = None
@@ -346,6 +342,11 @@ def save(training: str | None = None) -> None:
 
 
 save()
+if plan["propose"] is not None:
+    # The candidate serves once Reef decides this round: end it now, and read on in the next one.
+    reef.propose(plan["propose"])
+    reef.resume_when(new_records=1, after_sequence=cursor, request_type="inference")
+    raise SystemExit(0)
 while True:
     # 4. Train once job_samples pending turns are fresh. A repeat of the round repeats the same train call.
     if len(pending) >= job_samples:
