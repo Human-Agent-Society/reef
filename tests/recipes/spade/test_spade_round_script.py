@@ -471,12 +471,16 @@ def test_a_play_with_the_hint_runs_on_the_served_model_with_the_options_of_the_a
     start: Callable[..., Rounds],
 ) -> None:
     options = {"max_turns": 7, "temperature": 0.5, "enable_summarize": False}
-    rounds = start(hint_agent_options=options)
+    calls = {"enable_thinking": False, "max_reply_tokens": 900, "score_full_context": True}
+    rounds = start(hint_agent_options={**options, **calls})
     first = rounds.serving()
     rounds.play()
     # The version that the last job made serves then, and answers.
     assert rounds.designer.artifact_ids[-2:] == [rounds.serving()] * 2 and rounds.serving() != first
     assert [{name: agent[name] for name in options} for agent in rounds.lab.agents] == [options] * 2
+    fields = rounds.lab.agents[0]["llm_kwargs"]
+    assert fields["max_tokens"] == 900
+    assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 @pytest.mark.integration
@@ -910,7 +914,7 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
         ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
         ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
-        ({"hint_agent_options": {"enable_thinking": False}}, "hint_agent_options is an object of"),
+        ({"hint_agent_options": {"score_full_context": True}}, "needs enable_summarize false"),
         ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
         ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
         ({"model_timeout_seconds": 7200}, "at most 3000"),
@@ -936,5 +940,8 @@ def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
     assert set(config) <= set(yaml.safe_load((RECIPE / "recipe.yml").read_text())["config"])
     assert (config["description"], config["generations"]) == (samples["description"], samples["rounds"])
     assert config["job_tasks"] == file["jobs"]["buffer-size"]
+    # The plays with the hint run as the training agent does.
+    fields = config["job_parameters"]["rollout"]["agent"]["kwargs"]["llm_kwargs"]["extra_body"]
+    assert fields == {"chat_template_kwargs": config["hint_agent_options"]}
     for name in ("count", "hint_plays", "skills"):
         assert config[name] == generator[name]

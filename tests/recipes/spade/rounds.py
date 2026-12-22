@@ -115,7 +115,7 @@ class ScoringLab(TaskLab):
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         name = task_name(task_path.name)
-        arm = {"oracle": "oracle", "nop": "nop"}.get(str(agent["name"]), "hint")
+        arm = {"oracle": "oracle", "nop": "nop"}.get(str(agent.get("name")), "hint")
         turn = self.rollouts.count((arm, name))
         self.rollouts.append((arm, name))
         if arm == "hint":

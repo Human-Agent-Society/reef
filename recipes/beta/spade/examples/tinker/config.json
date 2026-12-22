@@ -4,6 +4,7 @@
   "count": 8,
   "skills": ["inspection", "repair"],
   "hint_plays": 2,
+  "hint_agent_options": {"enable_thinking": false},
   "job_tasks": 2,
   "job_parameters": {
     "rollout": {

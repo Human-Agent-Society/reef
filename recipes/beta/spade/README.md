@@ -57,13 +57,13 @@ own network: with http, the key and the prompts travel as clear text.
 The reward without the hint comes from the agent of the training job, and the reward with it from Reef's `terminus-2`.
 The regret measures the hint only when both are the same agent:
 
-- Set `max_turns`, `temperature` and `enable_summarize` in `hint_agent_options` to the values of the training agent.
-  Slime's default training agent runs without summarization, so set `{"enable_summarize": false}` there.
-- A round cannot set the model options of that agent, such as thinking off. With SGLang or vLLM engines, set
-  `chat_template_kwargs` in [`inference.handler-config`](../../../docs/reference/configuration-inference.rst): it holds
-  for every call that does not set its own. Tinker has no such setting. There, `config.json` trains with thinking off, as
-  the example must, and the plays with the hint run with the model's default, which is thinking on for Qwen3. So with
-  Qwen3 on Tinker, the regret measures the hint and the thinking together.
+- Set `hint_agent_options` to the options of the training agent. The keys are the
+  [options of terminus-2](../../../docs/reference/http-api-evaluation.rst#options-of-terminus-2). `config.json` turns
+  thinking off on both sides.
+- Slime's default training agent runs without summarization, and its run ends for the verifier when the context is
+  full. Set `{"enable_summarize": false, "score_full_context": true}` there.
+- A training agent with other settings, or one that is not `terminus-2`, has no equal here. The regret then measures the
+  difference of the agents too.
 
 ## Run the example
 
@@ -141,7 +141,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `objective` (`group_mean_baseline`) and `job_parameters`: the training of each job, such as Tinker's `rollout`.
 - `hint_plays` (2) and `hint_concurrency` (2): the rollouts of each trained task with its hint, 0 to 64, and the most
   of them at once. An evaluation plays them on the model that the scenario serves, with Reef's `terminus-2` agent.
-- `hint_agent_options` (none): the options of that agent, of `max_turns`, `temperature` and `enable_summarize` alone
+- `hint_agent_options` (none): the options of that agent
   ([one agent for both sides](#one-agent-for-both-sides-of-the-regret)).
 
 The example: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the

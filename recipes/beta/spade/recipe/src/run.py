@@ -51,6 +51,9 @@ AGENT_OPTIONS: dict[str, tuple[type, float, float]] = {
     "max_turns": (int, 1, 1000),
     "temperature": (float, 0, 2),
     "enable_summarize": (bool, False, True),
+    "enable_thinking": (bool, False, True),
+    "max_reply_tokens": (int, 1, 131_072),
+    "score_full_context": (bool, False, True),
 }
 #: The seconds after which a round starts no Designer call, and the longest that one call may take: together they end
 #: before ``timeout_sec`` of ``recipe.yml``.
@@ -111,6 +114,8 @@ for option, value in hint_agent_options.items():
     if not is_kind or not lowest <= value <= highest:
         rule = "true or false" if kind is bool else f"{kind.__name__} from {lowest} to {highest}"
         raise SystemExit(f"{option} of hint_agent_options is {rule}")
+if hint_agent_options.get("score_full_context") and hint_agent_options.get("enable_summarize", True):
+    raise SystemExit("score_full_context of hint_agent_options needs enable_summarize false")
 if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
 if not 0 < float(config["model_timeout_seconds"]) <= MAX_CALL_SECONDS:
