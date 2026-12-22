@@ -28,10 +28,9 @@ from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun
+from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
@@ -178,15 +177,15 @@ class Rounds:
 
     def record(self) -> dict[str, Any]:
         """The current round, as control keeps it."""
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            current = scenario_rounds(self.dispatcher, "s", self.run.run_id).current()
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            current = scenario_recipe_rounds(current, self.run.run_id).current()
         assert current is not None
         return current.document()
 
     def state(self) -> dict[str, Any]:
         """The state of the script."""
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            rounds = scenario_rounds(self.dispatcher, "s", self.run.run_id)
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            rounds = scenario_recipe_rounds(current, self.run.run_id)
             return {key: rounds.read_state("state", key) for key in rounds.state_keys("state")}
 
     def banks(self) -> list[list[dict[str, Any]]]:
@@ -288,8 +287,8 @@ def start(tmp_path: Path, model: ScriptedModel) -> Iterator[Any]:
         sources = DirectorySources(tmp_path / "sources")
         sources.put(source_digest(data), data)
         manifest = read_recipe_manifest(RECIPE)
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            started = scenario_runs(dispatcher, "s").start(
+        with dispatcher.lifecycle.access.locked("s") as current:
+            started = scenario_recipe_runs(current).start(
                 source_digest(data),
                 manifest.target,
                 {**manifest.config, **(config or {})},
@@ -513,8 +512,8 @@ def test_a_model_that_does_not_answer_now_delays_the_round_and_loses_no_reply(st
 
 def open_now(rounds: Rounds) -> None:
     """Let the time of the current round's resume condition pass."""
-    with rounds.dispatcher.lifecycle.registry.lock_for("s"):
-        store = scenario_rounds(rounds.dispatcher, "s", rounds.run.run_id)
+    with rounds.dispatcher.lifecycle.access.locked("s") as current:
+        store = scenario_recipe_rounds(current, rounds.run.run_id)
         record = store.current()
         assert record is not None and record.resume is not None
         store.write(replace(record, resume=replace(record.resume, at=1.0)))
@@ -647,8 +646,8 @@ def test_the_bank_follows_the_harness_that_serves(start: Any) -> None:
     rounds.notes(judged("failure"), extracted("Three"))
     assert [item["slug"] for item in rounds.bank()] == ["one", "three"]
     # A new run starts with an empty state, and reads the bank from the skills that serve.
-    with rounds.dispatcher.lifecycle.registry.lock_for("s"):
-        runs = scenario_runs(rounds.dispatcher, "s")
+    with rounds.dispatcher.lifecycle.access.locked("s") as current:
+        runs = scenario_recipe_runs(current)
         runs.end(rounds.run, "stopped", "test")
         rounds.run = runs.start(rounds.run.source, "harness", rounds.run.config, actions=rounds.run.actions)
     replies = [reply for title in ("One", "Two", "Four") for reply in (judged("success"), extracted(title))]
