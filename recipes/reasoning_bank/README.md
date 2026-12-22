@@ -46,8 +46,8 @@ describes. Each round:
    extractor. The model that the scenario serves does both, and Reef keeps no record of these calls.
 3. Leaves out an item with a credential or an instruction override, and adds the others to the bank.
 4. Imports the serving harness with the bank as its `skills/rb-*` skills, and proposes it. The recipe has no tests, so
-   the proposal serves. If a person activates another harness during the round, and it is still active at the end, that
-   one stays. A proposal that a person activated already counts as served.
+   the proposal serves. It replaces only the harness that served when the round's attempt opened: any other harness that
+   is active at the end stays. A proposal that a person activated already counts as served.
 
 The bank belongs to the harness that serves it. When a person goes back to an earlier harness, or a new run starts, the
 next round goes on from the skills of the harness that serves then. When the round that ends a job keeps the person's
