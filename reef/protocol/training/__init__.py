@@ -9,7 +9,7 @@ The job_data module defines job inputs and outcomes.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Self
 
 from reef.protocol.base import JsonValue, MessageError
@@ -18,12 +18,20 @@ from reef.protocol.training.job_data import JobData, JobOutcome, trajectories, t
 from reef.protocol.training.requests import TrainingRequest
 
 
+#: The most times that one job trains each trajectory of a set.
+MAX_REPEAT = 100
+
+
 @dataclass(frozen=True)
 class TrainingSource:
     """One selector of a training request.
 
     Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
     Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
+    ``repeat`` sets how much of a trajectory set trains. An integer from 1 to ``MAX_REPEAT`` is the number of times that
+    the job trains each trajectory. A fraction between 0 and 1 is the share of the trajectories that the job trains
+    once. A benchmark has ``repeat`` 1. It is an option of the selection and no part of its identity, so two sources
+    that differ only in ``repeat`` are equal.
 
     Pass the result of ``selector()`` in the ``sets`` list of a train call.
     """
@@ -31,6 +39,7 @@ class TrainingSource:
     kind: str
     name: str
     scenario: str | None = None
+    repeat: int | float = field(default=1, compare=False)
 
     def __post_init__(self) -> None:
         if self.kind not in ("set", "benchmark"):
@@ -41,23 +50,32 @@ class TrainingSource:
             self.kind != "set" or not isinstance(self.scenario, str) or not self.scenario
         ):
             raise MessageError("only a trajectory set can name a non-empty scenario")
+        is_count = type(self.repeat) is int and 1 <= self.repeat <= MAX_REPEAT
+        is_share = type(self.repeat) is float and 0 < self.repeat < 1
+        if not (is_count or is_share):
+            raise MessageError(f"repeat must be an integer from 1 to {MAX_REPEAT} or a fraction between 0 and 1")
+        if self.repeat != 1 and self.kind != "set":
+            raise MessageError("only a trajectory set can repeat")
 
     def selector(self) -> dict[str, JsonValue]:
         """The public selector. Only the queue stores the positions of resolved samples."""
         if self.kind == "benchmark":
             return {"benchmark": self.name}
-        return {"name": self.name, **({"scenario": self.scenario} if self.scenario else {})}
+        return {"name": self.name, **self.options()}
+
+    def options(self) -> dict[str, JsonValue]:
+        """The optional fields that this source sets, as both JSON forms hold them."""
+        return {
+            **({"scenario": self.scenario} if self.scenario else {}),
+            **({"repeat": self.repeat} if self.repeat != 1 else {}),
+        }
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "kind": self.kind,
-            "name": self.name,
-            **({"scenario": self.scenario} if self.scenario else {}),
-        }
+        return {"kind": self.kind, "name": self.name, **self.options()}
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> Self:
-        return cls(value.get("kind", ""), value.get("name", ""), value.get("scenario"))
+        return cls(value.get("kind", ""), value.get("name", ""), value.get("scenario"), value.get("repeat", 1))
 
 
 def command_sets(body: Mapping[str, Any]) -> tuple[TrainingSource, ...]:
@@ -81,9 +99,10 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
             raise MessageError("each set must be an object")
         if set(chosen) == {"benchmark"}:
             sets.append(TrainingSource("benchmark", chosen["benchmark"]))
-        elif "name" in chosen and chosen.keys() <= {"name", "scenario"}:
+        elif "name" in chosen and chosen.keys() <= {"name", "scenario", "repeat"}:
             scenario = chosen.get("scenario")
-            sets.append(TrainingSource("set", chosen["name"], None if scenario == "" else scenario))
+            repeat = chosen.get("repeat", 1)
+            sets.append(TrainingSource("set", chosen["name"], None if scenario == "" else scenario, repeat))
         else:
             raise MessageError("each set must name a trajectory set or benchmark")
     if len(set(sets)) != len(sets):
@@ -94,6 +113,7 @@ def request_sets(value: object) -> tuple[TrainingSource, ...]:
 
 
 __all__ = [
+    "MAX_REPEAT",
     "JobData",
     "JobDataKind",
     "JobOutcome",

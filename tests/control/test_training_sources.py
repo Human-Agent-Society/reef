@@ -2,9 +2,10 @@
 
 import pytest
 
-from reef.control.ingest import replay_selection, resolve_selection
+from reef.control.ingest import member_share, replay_selection, resolve_selection
 from reef.control.trainers.memory_store import memory_data_store
 from reef.core.training_request import TrainingRequest, request_parameter
+from reef.protocol.base import MessageError
 from reef.protocol.training import request_sets
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.records import RecordConflictError
@@ -51,3 +52,72 @@ def test_invalid_positions_do_not_enter_a_request(positions):
 def test_set_references_cannot_select_an_unknown_group_or_mix_kinds(sets):
     with pytest.raises(ValueError):
         request_sets(sets)
+
+
+def trajectory_samples(**sets):
+    samples = memory_samples("s", memory_data_store())
+    names = sorted({name for members in sets.values() for name in members})
+    trajectory = {"schema_version": "ATIF-v1.7", "agent": {"name": "a", "version": "1"}, "steps": [{"step_id": 1}]}
+    for name in names:
+        held = [key for key, members in sets.items() if name in members]
+        samples.data.create("s", [NewItem(name, trajectory, {"kind": "trajectory", "trajectory_sets": held})])
+    return samples
+
+
+def test_repeat_is_kept_with_the_selection_and_compared_on_a_retry():
+    samples = trajectory_samples(short="ab", long="cd")
+    request = TrainingRequest("fit", "", "", id="fit")
+    sets = request_sets([{"name": "short", "repeat": 3}, {"name": "long"}])
+    saved = resolve_selection(request, sets, samples)
+    assert saved.samples == ("a", "b", "c", "d")
+    assert saved.repeated_samples == {"a": 3, "b": 3}
+    assert saved.to_json()["sources"] == [
+        {"kind": "set", "name": "short", "repeat": 3, "positions": [0, 1]},
+        {"kind": "set", "name": "long", "positions": [2, 3]},
+    ]
+    stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
+    assert stored.repeated_samples == saved.repeated_samples
+    assert replay_selection(request, sets, stored) == saved
+    with pytest.raises(RecordConflictError):
+        replay_selection(request, request_sets([{"name": "short", "repeat": 4}, {"name": "long"}]), stored)
+
+
+def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
+    samples = trajectory_samples(long="abcdefghij")
+    request = TrainingRequest("fit", "", "", id="fit")
+    sets = request_sets([{"name": "long", "repeat": 0.3}])
+    saved = resolve_selection(request, sets, samples)
+    assert len(saved.samples) == 3
+    assert list(saved.samples) == sorted(saved.samples)
+    assert saved.repeated_samples == {}
+    assert resolve_selection(request, sets, samples) == saved
+    assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 0.01}]), samples).samples) == 1
+
+
+def test_a_share_keeps_a_comparison_group_whole():
+    groups = {f"{group}{index}": group for group in "abcdef" for index in range(4)}
+    chosen = member_share(groups, 0.5, "seed")
+    assert len(chosen) == 12
+    assert len({groups[item] for item in chosen}) == 3
+
+
+def test_sets_that_share_a_trajectory_need_the_same_repeat():
+    samples = trajectory_samples(one="ab", two="bc")
+    request = TrainingRequest("fit", "", "", id="fit")
+    with pytest.raises(ValueError, match="another repeat"):
+        resolve_selection(request, request_sets([{"name": "one", "repeat": 2}, {"name": "two"}]), samples)
+    same = request_sets([{"name": "one", "repeat": 2}, {"name": "two", "repeat": 2}])
+    assert resolve_selection(request, same, samples).repeated_samples == {"a": 2, "b": 2, "c": 2}
+
+
+@pytest.mark.parametrize("repeat", [0, -1, 101, 1.5, 2.0, 0.0, float("nan"), True, "2", None])
+def test_a_repeat_outside_its_range_is_refused(repeat):
+    with pytest.raises(MessageError, match="repeat must be"):
+        request_sets([{"name": "a", "repeat": repeat}])
+
+
+def test_one_set_cannot_appear_with_two_repeats_and_a_benchmark_cannot_repeat():
+    with pytest.raises(MessageError, match="twice"):
+        request_sets([{"name": "a", "repeat": 2}, {"name": "a", "repeat": 3}])
+    with pytest.raises(MessageError):
+        request_sets([{"benchmark": "a", "repeat": 2}])
