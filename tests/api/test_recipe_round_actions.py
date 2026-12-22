@@ -321,7 +321,6 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 
             monkeypatch.setattr(sets, "create", stopped)
             interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
-            assert (await client.get(f"{ROUND}/sets/k2", headers=src)).status == 404
             assert interrupted.status == 500
             monkeypatch.setattr(sets, "create", create)
             with dispatcher.lifecycle.access.locked("s") as current:
@@ -333,6 +332,10 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
             assert other.status == 409
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
+            # The items are written, so the key alone makes the set that the stopped call did not make.
+            read = await client.get(f"{ROUND}/sets/k2", headers=src)
+            assert read.status == 200 and (await read.json())["set"] == plan.set_name
+            assert dispatcher.data.store.stored_sets.read("s", "trajectory_set", names=[plan.set_name])
             finished = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
             assert finished.status == 200 and (await finished.json())["set"] == plan.set_name
             monkeypatch.setattr(records, "read_for_audit", kept)
@@ -344,6 +347,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             body = {"key": "k4", "records": ["i1", "i2"]}
             assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
             monkeypatch.setattr(dispatcher.data.store, "create", data_create)
+            assert (await client.get(f"{ROUND}/sets/k4", headers=src)).status == 404
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i2" else kept(s, r))
             retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
             assert retried.status == 200, await retried.text()

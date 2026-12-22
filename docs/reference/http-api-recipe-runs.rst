@@ -370,11 +370,12 @@ Read a trajectory set
 
 **Request:** No body. Only ``src`` reads a set.
 
-An attempt that stopped after `Register a trajectory set`_ finds its set here, also when retention removed the records
-that the same request would need again.
+An attempt that stopped during or after `Register a trajectory set`_ finds its set here, also when retention removed
+the records that the same request would need again. When the trajectories were written and the call stopped before it
+made the set, this makes the set.
 
-**Response:** 200 with the answer that the registration with ``key`` gave. A key with which the run made no set
-returns 404.
+**Response:** 200 with the answer that the registration with ``key`` gave. A key with which the run wrote no
+set returns 404.
 
 Register tasks
 --------------

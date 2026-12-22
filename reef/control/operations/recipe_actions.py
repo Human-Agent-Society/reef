@@ -55,6 +55,7 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import ReportContext, report_score
 from reef.storage.data.items import NewItem
 from reef.storage.data.sets import StoredSet, check_set_attributes
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 logger = logging.getLogger(__name__)
@@ -222,15 +223,10 @@ def register_set(
     if found and plan is not None:
         # The set is made last: its items and the plan are there.
         return plan.result()
-    # The items are written in one transaction: either all of a plan's items are in its set, or none is.
-    # A plan of no item is written as soon as it is kept.
-    written = plan is not None and (
-        plan.trajectory_count == 0 or bool(data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1))
-    )
-    if plan is None or not written:
+    if plan is None or not items_written(data, owner, plan):
         trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, chosen)
         name = plan.set_name if plan is not None else found[0].name if found else uuid.uuid4().hex
-        plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
+        plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped), title)
         # A title that the set refuses fails here, before the plan or an item is written.
         check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
         with dispatcher.lifecycle.access.locked(scenario) as current:
@@ -261,16 +257,29 @@ def register_set(
                     for name, trajectory, group_id in trajectories
                 ],
             )
+    # Another call may have made the set first: it must be of the same request.
+    request_of(publish_set(data, owner, plan, scenario, run_id, key))
+    return plan.result()
+
+
+def items_written(data: DataStore, owner: str, plan: SetPlan) -> bool:
+    """Whether the items of ``plan`` are written. One transaction writes them, so either all are, or none is. A plan of
+    no item is written as soon as it is kept."""
+    return plan.trajectory_count == 0 or bool(
+        data.query(owner, kind="trajectory", trajectory_set=plan.set_name, limit=1)
+    )
+
+
+def publish_set(data: DataStore, owner: str, plan: SetPlan, scenario: str, run_id: str, key: str) -> StoredSet:
+    """The stored set of ``plan``, made when it does not exist yet. The items of the plan are written."""
     made, _ = data.stored_sets.create(
         owner,
         TRAJECTORY_SET,
         name=plan.set_name,
-        source_key=source_key,
-        attributes={"title": title, "source": set_source(plan, scenario, run_id, key)},
+        source_key=f"recipe-round:{scenario}:{run_id}:{key}",
+        attributes={"title": plan.title or key, "source": set_source(plan, scenario, run_id, key)},
     )
-    # Another call made the set first: it must be of the same request.
-    request_of(made)
-    return plan.result()
+    return made
 
 
 def set_source(plan: SetPlan, scenario: str, run_id: str, key: str) -> dict[str, JsonValue]:
@@ -443,24 +452,19 @@ def candidate_documents(candidates: tuple[tuple[str, TeacherRequest], ...]) -> l
 
 
 def registered_set(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
-    """The result of the ``register_set`` action ``key`` of the run, as its call answered it. It needs no record, so a
-    script that stopped after the call finds the set again when the scenario no longer keeps the records.
-    ``MissingResourceError`` when the run made no set with the key."""
+    """The result of the ``register_set`` action ``key`` of the run, as its call answered it, or would have. It needs
+    no record, so a script that stopped during or after the call finds the set when the scenario no longer keeps the
+    records: with the items written, it makes the set that a stopped call did not make.
+    ``MissingResourceError`` when the run wrote no items with the key."""
     scenario, run_id = credential.scenario, credential.run_id
     permitted_run(dispatcher, credential, "register_set")
     data = dispatcher.data.store
     owner = dispatcher.settings.scenario_owner(scenario)
     with dispatcher.lifecycle.access.locked(scenario) as current:
         plan = scenario_recipe_rounds(current, run_id).set_plan(action_key(key))
-    # The set is made last: with it, its plan holds.
-    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
-    if (
-        data is None
-        or owner is None
-        or plan is None
-        or not data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
-    ):
+    if data is None or owner is None or plan is None or not items_written(data, owner, plan):
         raise MissingResourceError(f"the run registered no set with the key {key!r}")
+    publish_set(data, owner, plan, scenario, run_id, key)
     return plan.result()
 
 
