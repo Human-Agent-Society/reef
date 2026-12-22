@@ -106,7 +106,7 @@ class TrainingCommits:
             # The recipe's activation decides whether the step's artifact serves. The training record keeps the
             # result. The artifact has no ID yet, so the event names the commit. The commit of the job's submission
             # named its training request.
-            job = committed_jobs(self._host._store.history()).get(result.training_job_id or "")
+            job = committed_jobs(self.commits.store.history()).get(result.training_job_id or "")
             activated = self.activates(
                 ArtifactMade(
                     f"{self.commits.name}:commit:{next_commit_number}",

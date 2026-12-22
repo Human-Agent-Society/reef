@@ -51,7 +51,7 @@ class ScenarioArtifactCatalog:
         snapshot of a checkpoint also carries the artifacts of the other components, which that trainer did not make.
         A record of a scenario with one trainer names no component."""
         ids = record.artifact_ids or {}
-        return ids.get(record.component or self.committer.trainers[0].component)
+        return ids.get(record.component or self.commit_artifacts.trainers[0].component)
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         """Whether an isolated job published this artifact."""

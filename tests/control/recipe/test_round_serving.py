@@ -72,7 +72,7 @@ class RoundRun:
             tmp_path, Recipe(activation=activation), live=live_objects(self.component, runtime)
         )
         self.dispatcher.lifecycle.round_loop.stop()
-        self.current = self.dispatcher.registry.get_or_create("s")
+        self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
         self.root = self.active()
         files = {
             "recipe.yml": manifest,
@@ -84,8 +84,13 @@ class RoundRun:
         data = tar_gz(files)
         sources = DirectorySources(tmp_path / "sources")
         sources.put(source_digest(data), data)
-        self.loop = RoundLoop(self.dispatcher.registry, self.dispatcher.queue, sources, self.dispatcher.serving)
-        with self.dispatcher.registry.lock_for("s"):
+        self.loop = RoundLoop(
+            self.dispatcher.lifecycle.registry,
+            self.dispatcher.coordination.work_queue,
+            sources,
+            self.dispatcher.serving,
+        )
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
             self.run: RecipeRun = scenario_recipe_runs(self.current).start(
                 source_digest(data), "weights", {}, actions=("register_set", "train")
             )
@@ -135,16 +140,16 @@ class RoundRun:
         return self.ended_job(round_request_id(self.run.run_id, key))
 
     def propose(self, artifact_id: str) -> None:
-        with self.dispatcher.registry.lock_for("s"):
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
             rounds = scenario_recipe_rounds(self.current, self.run.run_id)
             rounds.propose(rounds.current(), artifact_id)
 
     def end_trial(self, check: RoundCheckResult | None) -> None:
         """End the trial of round 0 with the result ``check`` of the tests, and decide the round."""
-        item = self.dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None
         result = RoundTrialResult(None, check).to_json()
-        self.dispatcher.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result, claim=item)
+        self.dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result, claim=item)
         self.step()
 
 
@@ -190,7 +195,7 @@ def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) ->
         run.component.released.clear()
         run.file_training("job")
         assert became_true(lambda: len(run.component.submitted) == 1, timeout_seconds=30)
-        with run.dispatcher.registry.lock_for("s"):
+        with run.dispatcher.lifecycle.registry.lock_for("s"):
             scenario_recipe_runs(run.current).end(run.run, "stopped", "a person stopped the run")
         run.component.released.set()
         run.ended_job(round_request_id(run.run.run_id, "job"))
@@ -220,7 +225,7 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
         run.dispatcher.records.accept_request("s", body, request_id="ordinary")
         ordinary = run.ended_job("ordinary")
-        results = EvaluationResults(run.dispatcher)
+        results = EvaluationResults(run.dispatcher.evaluation_reads, run.dispatcher.serving, 3600)
         passed = PolicyEvaluation(
             harness=PolicyHarness("terminus-2"),
             model=PolicyModel("served"),
@@ -229,7 +234,7 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         activates = {}
         for artifact_id in (of_round, ordinary):
             request = ArtifactEvaluationRequest(artifact_id, "weights", harness={"name": "terminus-2"})
-            with run.dispatcher.registry.lock_for("s"):
+            with run.dispatcher.lifecycle.registry.lock_for("s"):
                 run.current.store.evaluations.create(
                     evaluation_id=f"evaluation-{artifact_id}", owner="test", request=request, created_at=time.time()
                 )
@@ -252,7 +257,7 @@ def test_a_checkpoint_of_the_weights_did_not_make_the_harness_that_its_snapshot_
     catalog = ScenarioArtifactCatalog(
         store=SimpleNamespace(history=lambda: (checkpoint,)),
         components=None,
-        committer=SimpleNamespace(trainers=(SimpleNamespace(component="weights"),)),
+        artifacts=SimpleNamespace(trainers=(SimpleNamespace(component="weights"),)),
         snapshot_queries=None,
     )
     assert catalog.made_artifact_id(checkpoint) == "w1"
