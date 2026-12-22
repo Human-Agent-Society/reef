@@ -41,7 +41,8 @@ Upload the Harbor tasks as a benchmark
 ([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
 `PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
 
-Then name the proposer in a copy of the directory, because a round reaches only the hosts of its `recipe.yml`:
+Then name the proposer in a copy of the directory. `recipe.yml` lists the hosts that a round may reach. Docker does not
+enforce the list, so also check the `model_url` of the run, which gets the key and the search:
 
 ```bash
 cp -R recipes/meta_harness/recipe my-search
