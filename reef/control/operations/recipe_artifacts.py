@@ -53,28 +53,21 @@ def file_component(current: Scenario) -> str:
     return component
 
 
-def stored_files(current: Scenario, artifact_id: str, component: str) -> dict[str, str]:
-    """The files of the artifact ``artifact_id`` of ``component``, as it stores them. The read can fetch the files, so
-    the caller does not hold the scenario's lock. Every way into the component checks that its files are UTF-8 text,
-    so the read leaves none out."""
-    _, snapshot = current.resolve_artifact(artifact_id, component)
-    return component_files(current.components, snapshot, component)
-
-
 def read_tree(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: str) -> dict[str, JsonValue]:
     """The files of the artifact ``artifact_id`` of the scenario's file component, and the facts of its tree:
     ``{artifact_id, files, adapter, parts, config_targets}`` (``AdapterDescriptor.tree_facts``).
 
     ``files`` maps each path to its text, as the artifact stores them. ``ArtifactNotFoundError`` for an artifact that
-    the component does not list. The files are read after the scenario's lock is free.
+    the component does not list. The files are read after the scenario's lock is free, since the read can fetch them.
     """
     with dispatcher.lifecycle.registry.lock_for(credential.scenario):
         open_round(dispatcher, credential)
         current = dispatcher.lifecycle.registry.require(credential.scenario)
-    component = file_component(current)
-    descriptor = harness_descriptor(current)
-    files = stored_files(current, artifact_id, component)
-    return {"artifact_id": artifact_id, "files": dict(files), **descriptor.tree_facts()}
+        component = file_component(current)
+        _, snapshot = current.resolve_artifact(artifact_id, component)
+    # Every way into the component checks that its files are UTF-8 text, so the read leaves none out.
+    files = component_files(current.components, snapshot, component)
+    return {"artifact_id": artifact_id, "files": dict(files), **harness_descriptor(current).tree_facts()}
 
 
 def import_artifact(
@@ -131,6 +124,8 @@ def import_artifact(
         component = file_component(current)
         if run.target != component:
             raise ValueError(f"an import makes a {component} artifact; the recipe trains {run.target}")
+        # A component without a layout takes no import.
+        current.components.import_target(component)
         listed = current.artifact_catalog.artifacts()
         if not any((row["artifact_id"], row["component"]) == (parent, component) for row in listed):
             raise ArtifactNotFoundError(f"scenario {current.name!r} has no {component} artifact {parent!r}")
@@ -189,7 +184,9 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
             serving = current.artifact_status()[component]["active"]
             if compared == (serving,):
                 return rounds.propose(record, artifact_id).document()
-        waiting = unreviewed_changes(current, component, artifact_id, serving)
+            before = None if serving is None else current.resolve_artifact(serving, component)[1]
+            after = current.resolve_artifact(artifact_id, component)[1]
+        waiting = unreviewed_changes(current, component, before, after)
         if waiting:
             raise ValueError(
                 f"artifact {artifact_id} changes {', '.join(waiting)} of the active artifact: such a change waits for a "
@@ -198,9 +195,9 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
         compared = (serving,)
 
 
-def unreviewed_changes(current: Scenario, component: str, artifact_id: str, serving: str | None) -> list[str]:
-    """The names of the reviewed parts of which the artifact ``artifact_id`` of ``component`` adds, changes or removes
-    a file of the artifact ``serving``, or of an empty tree when ``serving`` is None; sorted.
+def unreviewed_changes(current: Scenario, component: str, before: Artifact | None, after: Artifact) -> list[str]:
+    """The names of the reviewed parts of which ``component``'s files in the snapshot ``after`` add, change or remove a
+    file of those in ``before``, or of an empty tree when ``before`` is None; sorted. It reads the files of both.
 
     The reviewed parts are each part of the adapter's tree with ``review: true``, whatever the activation rule, and
     the ``review_kinds`` of the scenario's ``always`` rule.
@@ -209,8 +206,8 @@ def unreviewed_changes(current: Scenario, component: str, artifact_id: str, serv
     reviewed = {name for name, part in layout.parts.items() if part.review}
     if isinstance(rule, AlwaysActivate):
         reviewed |= rule.review_kinds
-    before = HarnessTree({} if serving is None else stored_files(current, serving, component))
-    changes = before.diff(HarnessTree(stored_files(current, artifact_id, component))).changes
+    old = HarnessTree({} if before is None else component_files(current.components, before, component))
+    changes = old.diff(HarnessTree(component_files(current.components, after, component))).changes
     return sorted(reviewed & set(layout.part_names(changes).values()))
 
 
