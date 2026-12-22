@@ -101,7 +101,7 @@ The manifest
 - ``src.entry`` is the script below ``src/``. Harbor stops it after ``src.timeout_sec`` seconds.
 - ``config`` is a JSON object that the script reads. A run can replace its keys (`Run the recipe`_).
 - ``permissions.actions`` lists the actions of the round API that ``src`` may take, and ``permissions.objectives``
-  the built-in objectives that it may train. Reef refuses any other action or objective (403).
+  the built-in objectives that it may train. The action ``evaluate`` holds for the tests too. Reef refuses any other action or objective (403).
 
 Optional keys add ``tests`` (``entry`` below ``tests/`` and ``timeout_sec``), the resources of the container
 (``environment``), files that a round carries to the next one (``carry``), more hosts and secrets for ``src``
