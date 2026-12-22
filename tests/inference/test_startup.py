@@ -52,6 +52,7 @@ from reef.core.work.inference import (
     ScheduledStop,
 )
 from reef.core.work.queue import NewWork
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import (
     FixedEngineClients,
@@ -444,7 +445,9 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
     assert abandoned is not None
     queue.start(SERVING_QUEUE, abandoned.id, "previous-process")
     expired = queue.maintenance.requeue_expired(now=abandoned.lease_expires_at + 1)
-    assert {(item.queue, item.id): item.state for item in expired} == {
+    # The samples worker can hold a selection of the new scenario now, which this time expires too.
+    recovered = {(item.queue, item.id): item.state for item in expired if item.queue != SAMPLES_QUEUE}
+    assert recovered == {
         (INFERENCE_OWNER_QUEUE, previous_owner.id): "queued",
         (SERVING_QUEUE, abandoned.id): "queued",
     }
