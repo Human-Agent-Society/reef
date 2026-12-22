@@ -63,7 +63,7 @@ class ScenarioArtifactCatalog:
         """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
         of no job, such as an import. A checkpoint of another component also carries the artifact, and did not make it.
         """
-        records = self.snapshot_queries.records()
+        records = self.store.history()
         for record in records:
             ids = record.artifact_ids if record.trained_artifact else None
             if not ids or artifact_id not in (
