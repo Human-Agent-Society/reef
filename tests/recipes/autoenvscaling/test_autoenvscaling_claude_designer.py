@@ -82,7 +82,7 @@ SAFEGUARDS_TEXT = (
 @pytest.fixture(autouse=True)
 def quick_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(task_check, "POLL_SECONDS", 0.01)
-    monkeypatch.setattr(task_check, "WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(task_check, "WAIT_SECONDS", 30.0)
 
 
 @pytest.fixture
@@ -207,7 +207,9 @@ def test_runs_pinned_claude_headless_with_token_in_environment(tmp_path: Path, r
 
 
 @pytest.mark.unit
-def test_task_check_script_waits_and_rechecks(tmp_path: Path) -> None:
+def test_task_check_script_waits_and_rechecks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The check that the test holds outlasts the wait of the script.
+    monkeypatch.setattr(task_check, "WAIT_SECONDS", 0.3)
     release = threading.Event()
     held = CountingChecks(release=release)
     tools = AgentTools(tmp_path, CredentialChecks(held, token=TOKEN))
@@ -222,6 +224,7 @@ def test_task_check_script_waits_and_rechecks(tmp_path: Path) -> None:
         # Asked again while the check runs, the command waits for that one and starts no other.
         assert "check_id: 1\n" in checked([], {**environ, "REEF_DESIGNER_FINISH_SECONDS": "60"})
         release.set()
+        monkeypatch.setattr(task_check, "WAIT_SECONDS", 30.0)
         done = checked(["--wait", "1"], {**environ, "REEF_DESIGNER_FINISH_SECONDS": "60"})
         assert '"state": "done"' in done and '"passed": true' in done and held.count == 1
         assert "check_id must name a check this run started" in checked(
