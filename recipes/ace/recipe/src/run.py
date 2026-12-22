@@ -43,13 +43,15 @@ from runs import Run, read_run
 
 #: The file of the harness that holds the playbook: the rules that every session of the agent reads.
 RULES_FILE = "rules.md"
-#: The seconds until the next round when a model does not answer, and the rounds that one run waits for it. The job
-#: then goes on without the run, so that a run whose calls always run out of time stops no later one.
+#: The seconds until the next round when a model does not answer, and the rounds without an answer after which the job
+#: goes on without the run, so that a run whose calls always run out of time stops no later one.
 RETRY_SECONDS = 300
 MAX_WAITS = 12
-#: The seconds after which a round starts no other run, but leaves the rest of the job to the next round: Reef stops a
+#: The seconds after which a round starts no other run, but leaves the rest of the job to the next round, and the most
+#: seconds that the two model calls of one run may take. Both together leave time to import the harness: Reef stops a
 #: script at ``src.timeout_sec`` and counts the attempt as failed.
 ROUND_SECONDS = 1800
+RUN_SECONDS = 1500
 #: The marks of the calls that the script remembers, so that a second report on a call teaches nothing.
 REMEMBERED_CALLS = 2000
 #: These limits keep ``progress`` below the 1 MiB that Reef takes as one state value: the most runs of one round, and
@@ -82,6 +84,8 @@ serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add a playbook to")
 model = model_of(reef, str(config.get("model", "served")), config)
+if 2 * model.timeout_s > RUN_SECONDS:
+    raise SystemExit(f"timeout_s of the model is at most {RUN_SECONDS // 2}: a run makes two calls in one round")
 
 
 def save_progress() -> None:
@@ -139,8 +143,9 @@ def new_job(runs: Sequence[int]) -> dict[str, Any]:
 
     ``parent`` is the harness that serves. ``done`` counts the reports that the job is through with, ``runs_found``
     the runs among them and ``read`` those that the Reflector read. ``counts`` holds the counts of the notes, and
-    ``skipped`` the first ``LISTED_SKIPS`` runs without a usable reply. ``waits`` counts the rounds that the next run
-    waited for the model. ``round`` is the round that finished the job, and None before.
+    ``skipped`` the first ``LISTED_SKIPS`` runs without a usable reply. ``first_wait`` is the first of the
+    rounds in a row in which the next run got no answer of the model, or None. ``round`` is the round that finished the
+    job, and None before.
     """
     save_playbook(playbook_in(files.get(RULES_FILE, ""), progress["next_number"]))
     return {
@@ -151,7 +156,7 @@ def new_job(runs: Sequence[int]) -> dict[str, Any]:
         "read": 0,
         "counts": {},
         "skipped": [],
-        "waits": 0,
+        "first_wait": None,
         "round": None,
     }
 
@@ -281,20 +286,22 @@ for sequence in job["runs"][job["done"] :]:
             try:
                 playbook, counts, reason = learn(run, playbook)
             except ModelUnavailableError as exc:
-                job["waits"] += 1
-                if job["waits"] < MAX_WAITS:
+                if job["first_wait"] is None:
+                    job["first_wait"] = number
+                # The number of the round counts, so an attempt that runs again does not count its round twice.
+                if number - job["first_wait"] + 1 < MAX_WAITS:
                     save_progress()
                     print(f"{exc}: the next round goes on in {RETRY_SECONDS} s")
                     reef.resume_when(at=time.time() + RETRY_SECONDS)
                     raise SystemExit(0) from None
-                counts, reason = Counter(), str(exc)
+                counts, reason = Counter(), f"no answer in {MAX_WAITS} rounds: {exc}"
             job["counts"] = dict(Counter(job["counts"]) + counts)
             job["read"] += 1
             if reason is not None:
                 skip(run.record, reason)
             save_playbook(playbook)
         job["runs_found"] += 1
-    job.update(done=job["done"] + 1, waits=0)
+    job.update(done=job["done"] + 1, first_wait=None)
     save_progress()
 
 pruned = playbook.pruned(prune_margin)

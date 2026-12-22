@@ -652,6 +652,38 @@ def test_the_base_rules_come_once_also_after_a_lost_attempt(rounds: Callable[...
     assert "From a." in ace.rules() and BASE_RULES not in ace.rules()
 
 
+@pytest.mark.integration
+def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
+    rounds: Callable[..., AceRounds], tmp_path: Path
+) -> None:
+    ace = rounds(job_samples=3)
+    ace.accept(*session("a", "First."), *session("b", "Second."), *session("c", "Third."))
+    for number in range(11):
+        if number == 5:
+            # An attempt that stops after it saved the wait does not count its round twice.
+            lost = ace.round(503, environ=stopping(tmp_path, LOST, LOST_AFTER="set", LOST_CALL=1))
+            assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2
+        assert ace.passed(503).candidates == () and ace.state()["progress"]["job"]["done"] == 0
+        open_next_round_now(ace)
+    # The next run waits from the start again.
+    ace.passed(503, 503)
+    open_next_round_now(ace)
+    ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
+    reason = "no answer in 12 rounds: the model active answered HTTP 503"
+    assert ace.notes()["skipped"] == [{"trace": "i-a", "reason": reason}]
+    assert (ace.notes()["runs"], ace.notes()["added"]) == (3, 2)
+
+
+@pytest.mark.unit
+def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
+    script = (RECIPE / "src" / "run.py").read_text()
+    seconds = dict(re.findall(r"^(ROUND_SECONDS|RUN_SECONDS) = (\d+)$", script, re.MULTILINE))
+    limit = read_recipe_manifest(RECIPE).src.timeout_seconds
+    assert 2 * int(seconds["ROUND_SECONDS"]) == limit
+    # Five minutes remain to import the harness.
+    assert int(seconds["ROUND_SECONDS"]) + int(seconds["RUN_SECONDS"]) == limit - 300
+
+
 #: A module of this name on the path of the script makes its clock run 1000 seconds ahead at each look.
 FAST_CLOCK = """\
 import itertools, time
@@ -868,8 +900,14 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
         ({"model": "big"}, {}, "models has no entry 'big'"),
         (
             {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "ACE_API_KEY"}}},
-            {},
+            # Empty, not absent: the developer may have exported the variable.
+            {"ACE_API_KEY": ""},
             "list it in src.secrets",
+        ),
+        (
+            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "timeout_s": 751}}},
+            {},
+            "timeout_s of the model is at most 750",
         ),
     ],
 )

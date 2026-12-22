@@ -36,7 +36,8 @@ config:
   # of models.
   model: served
   # Models outside Reef by name: {url, model, api_key_env, api, timeout_s}. api is openai (the default), responses or
-  # anthropic; url goes without /v1; api_key_env is a name of src.secrets.
+  # anthropic; url goes without /v1; api_key_env is a name of src.secrets. timeout_s is the
+  # seconds of one call: 600, or at most 750.
   models: {}
   # The API of the model that the scenario serves.
   served_api: openai
