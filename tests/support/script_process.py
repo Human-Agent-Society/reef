@@ -58,7 +58,12 @@ class ScriptServer:
         # macOS stops a forked child that reads its proxy settings, unless this is set.
         environ = {**FIRST_ENVIRON, "PYTHONHASHSEED": str(hash_seed), "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}
         self.process = subprocess.Popen(
-            [sys.executable, __file__], env=environ, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            [sys.executable, __file__],
+            env=environ,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
         self.lock = threading.Lock()
 
@@ -120,7 +125,9 @@ class ScriptServer:
             return subprocess.CompletedProcess(list(arguments), code, stdout, stderr)
 
     def close(self) -> None:
-        self.process.kill()
+        # The group of the server holds the script that it runs.
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
         self.process.wait()
 
 

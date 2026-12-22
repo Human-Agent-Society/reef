@@ -23,8 +23,8 @@ PROGRAMS = {
     "end": "import os; os._exit(9)",
     "exit function": "import atexit; atexit.register(print, 'done'); print('first')",
     "signal": "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
-    "thread": "import threading, time\ndef late():\n    time.sleep(0.02)\n    print('late')\n"
-    "threading.Thread(target=late).start()\nprint('first')",
+    "thread": "import threading\nbegan = threading.Event()\ndef late():\n    began.wait()\n    print('late')\n"
+    "threading.Thread(target=late).start()\nprint('first')\nbegan.set()",
     "name": "import sys; print(__name__, sys.argv, sys.path[0], 'pytest' in sys.modules)",
     "environment": "import os; print(os.environ.get('GIVEN'), 'HOME' in os.environ, os.getcwd())",
 }
