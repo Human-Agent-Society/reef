@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import socketserver
 import sys
 from collections.abc import Iterator
@@ -18,6 +19,16 @@ QUICK_POLL_SECONDS = {
     "reef.control.workers.training": ("POLL_SECONDS", 0.05),
     "reef.evaluation.service.worker": ("SERVE_POLL_S", 0.05),
 }
+
+
+def pytest_collection_finish() -> None:
+    """Free what the collection no longer uses, and take the rest out of every later garbage collection.
+
+    A worker of the full suite holds the 12,000 collected tests and the modules that they import until it ends. A full
+    collection of that heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than
+    a lease or a timeout of one or two seconds. A collection in a test now looks only at what the tests made."""
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(scope="session", autouse=True)

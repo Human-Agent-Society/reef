@@ -24,6 +24,7 @@ from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.records import AgentRecord
@@ -87,6 +88,7 @@ def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
     """Wait until the scenario's trainer has finished ``expected`` jobs."""
     wait_until(
         lambda: dispatcher.lifecycle.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
+        timeout_seconds=60.0,
         message=f"math did not finish exactly {expected} training jobs",
     )
 
@@ -94,11 +96,12 @@ def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
 def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
     """Poll each queue in the training path quickly.
 
-    Every batch needs samples and a job check before training. Leaving either
-    queue at its production interval adds a wait to each of the sequential jobs.
+    Every batch needs samples and a job check before training, and the start of
+    the last checkpoint's serving. Leaving any of these queues at its production
+    interval adds a wait to each of the sequential jobs.
     """
     for worker in dispatcher.workers.snapshot():
-        if isinstance(worker, (SamplesWorker, TrainingCheckWorker, TrainingJobWorker)):
+        if isinstance(worker, (SamplesWorker, ServingWorker, TrainingCheckWorker, TrainingJobWorker)):
             worker.poll_seconds = 0.01
 
 
