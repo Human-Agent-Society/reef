@@ -53,9 +53,11 @@ The bank belongs to the harness that serves it. When a person goes back to an ea
 next round goes on from the skills of the harness that serves then. When the round that ends a job keeps the person's
 harness, the items of the job do not enter the bank. A job that is not finished keeps its items, and goes on from the
 bank of the harness that serves then. A new run also learns again from the runs that the scenario still keeps. A model
-that is busy or starts delays the round by a minute, and the next round goes on with the runs that it did not learn
-from. When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since
-a round cannot ask for a review.
+that is busy or starts delays the round by five minutes, and the next round goes on with the runs that it did not learn
+from. After 12 rounds in a row without an answer, the job goes on without the run, and the round's notes say so. Each
+round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A job that takes longer than half an hour
+goes on in the next round. When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses
+each proposal, since a round cannot ask for a review.
 
 On Linux, Docker does not know the name `host.docker.internal`: [Minimal recipe](../minimal/README.md#run-the-example)
 says what to set.
@@ -123,8 +125,11 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   `openai`, `responses` or `anthropic`.
 - `models`: models outside Reef, such as
   `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}`. Copy the directory
-  and add the host to `src.egress` and the key's name to `src.secrets` of its `recipe.yml`.
-- `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`: as for the built-in method.
+  and add the host to `src.egress` and the key's name to `src.secrets` of its `recipe.yml`. `timeout_s` is the seconds of
+  one call. Those of the judge and the extractor are at most 1500 together, so that both calls of a run end before Reef
+  stops the round.
+- `success_score`, `max_items_per_trace`, `max_items` and `max_traces_per_step`: as for the built-in method. The bank also
+  holds at most 500 KB of items as JSON: the oldest items past that leave, and the notes name them.
 
 The example mounts a recipe file. The [settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
 `recipe.config.evolution` keys.

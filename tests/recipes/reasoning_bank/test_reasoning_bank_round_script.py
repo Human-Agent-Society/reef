@@ -510,6 +510,76 @@ def test_a_model_that_does_not_answer_now_delays_the_round_and_loses_no_reply(st
     assert [item["outcome"] for item in rounds.bank()] == ["success", "failure"]
 
 
+@pytest.mark.integration
+def test_a_run_whose_model_never_answers_is_left_out_after_its_waits(start: Any) -> None:
+    rounds = start({"job_samples": 3})
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(3)))
+    # The extractor does not answer for the first run. Each of the first 11 rounds ends without a harness. An attempt
+    # that stops after it saved the wait does not count its round twice.
+    for number in range(11):
+        if number == 5:
+            assert rounds.step(judged("success"), 429, stop_after="PUT /state/src/progress").returncode != 0
+        assert rounds.step(judged("success"), 429).returncode == 0
+        assert rounds.files() == dict(SEED.files) and rounds.record()["resume"]["at"] > 0
+        open_now(rounds)
+    # The next run waits from the start again.
+    assert rounds.step(judged("success"), 429, 429).returncode == 0
+    open_now(rounds)
+    notes = rounds.notes(judged("success"), extracted("Two"), judged("failure"), extracted("Three"))
+    reason = "no answer in 12 rounds: the model active answered HTTP 429"
+    assert notes["skipped"] == [{"record": "i0", "reason": reason}]
+    assert (notes["runs"], notes["judged"], notes["added"]) == (3, 3, ["two", "three"])
+
+
+#: Makes the clock of the script run 1000 seconds ahead at each look, as a ``sitecustomize`` module.
+FAST_CLOCK = """\
+import itertools, time
+
+seconds = itertools.count(0, 1000)
+time.monotonic = lambda: float(next(seconds))
+"""
+
+
+@pytest.mark.integration
+def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, tmp_path: Path) -> None:
+    (tmp_path / "clock").mkdir()
+    (tmp_path / "clock" / "sitecustomize.py").write_text(FAST_CLOCK)
+    clock = {"PYTHONPATH": f"{tmp_path / 'clock'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    rounds = start({"job_samples": 5}, extra=clock)
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(5)))
+    # Half an hour passes in each round before its second run.
+    for number, title in enumerate(("One", "Two", "Three", "Four")):
+        finished = rounds.step(judged("success"), extracted(title))
+        assert finished.returncode == 0 and f"{number + 1} of 5 runs are done" in finished.stdout, finished.stderr
+        assert (rounds.record()["round"], rounds.record()["attempt"]) == (number, 1)
+        assert rounds.files() == dict(SEED.files)
+    notes = rounds.notes(judged("success"), extracted("Five"))
+    assert (notes["runs"], notes["added"]) == (5, ["one", "two", "three", "four", "five"])
+
+
+@pytest.mark.unit
+def test_the_last_run_of_a_round_ends_before_reef_stops_the_script() -> None:
+    script = (RECIPE / "src" / "run.py").read_text()
+    seconds = dict(re.findall(r"^(ROUND_SECONDS|RUN_SECONDS) = (\d+)$", script, re.MULTILINE))
+    limit = read_recipe_manifest(RECIPE).src.timeout_seconds
+    assert 2 * int(seconds["ROUND_SECONDS"]) == limit
+    # Five minutes remain to import the harness.
+    assert int(seconds["ROUND_SECONDS"]) + int(seconds["RUN_SECONDS"]) == limit - 300
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("timeout_s", "refused"), [(900, False), (901, True)])
+def test_models_whose_calls_do_not_fit_in_a_round_are_refused(
+    start: Any, model: ScriptedModel, timeout_s: int, refused: bool
+) -> None:
+    outside = {"url": model.url, "model": "big-model", "timeout_s": timeout_s}
+    # The judge is the served model, with 600 seconds.
+    rounds = start({"extract_model": "big", "models": {"big": outside}})
+    finished = rounds.step()
+    assert (finished.returncode != 0) == refused
+    assert ("at most 1500 together" in finished.stderr) == refused
+
+
 def open_now(rounds: Rounds) -> None:
     """Let the time of the current round's resume condition pass."""
     with rounds.dispatcher.lifecycle.access.locked("s") as current:
@@ -729,6 +799,7 @@ def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedMod
     rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
     rounds.accept(recorded_call("i1", "one"))
     assert rounds.notes(judged("success"), extracted("One"))["added"] == ["one"]
-    rounds.extra.clear()
+    # Empty, not absent: the developer may have exported the variable.
+    rounds.extra["BIG_MODEL_KEY"] = ""
     rounds.accept(recorded_call("i2", "two"))
     assert "BIG_MODEL_KEY" in rounds.step().stderr
