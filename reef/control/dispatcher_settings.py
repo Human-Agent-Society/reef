@@ -127,11 +127,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 current = registry.get_loaded(scenario)
                 if current is None or registry.storage.read_settings(scenario).owner != owner:
                     continue
-                self.work.request_samples(current, "data")
-                self.work.local_workers.wake(current)
-                for component_trainer in current.trainers:
-                    if not component_trainer.trainer.trains:
-                        component_trainer.trainer.data.read_new_records()
+                self.work.consume_new_records(current, "data")
 
     def set_evaluation_and_activation(
         self,
