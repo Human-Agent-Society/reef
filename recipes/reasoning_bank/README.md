@@ -46,14 +46,16 @@ describes. Each round:
    extractor. The model that the scenario serves does both, and Reef keeps no record of these calls.
 3. Leaves out an item with a credential or an instruction override, and adds the others to the bank.
 4. Imports the serving harness with the bank as its `skills/rb-*` skills, and proposes it. The recipe has no tests, so
-   the proposal serves, unless a person activated another harness during the round: that one stays.
+   the proposal serves. If a person activates another harness during the round, and it is still active at the end, that
+   one stays. A proposal that a person activated already counts as served.
 
 The bank belongs to the harness that serves it. When a person goes back to an earlier harness, or a new run starts, the
-next round goes on from the skills of the harness that serves then. When the person does so during a round, the items
-that this round learned do not enter the bank. A new run also learns again from the runs that the scenario still keeps.
-A model that is busy or starts delays the round by a minute, and the next round goes on with the runs that it did not
-learn from. When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal,
-since a round cannot ask for a review.
+next round goes on from the skills of the harness that serves then. When the round that ends a job keeps the person's
+harness, the items of the job do not enter the bank. A job that is not finished keeps its items, and goes on from the
+bank of the harness that serves then. A new run also learns again from the runs that the scenario still keeps. A model
+that is busy or starts delays the round by a minute, and the next round goes on with the runs that it did not learn
+from. When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since
+a round cannot ask for a review.
 
 On Linux, Docker does not know the name `host.docker.internal`: [Minimal recipe](../minimal/README.md#run-the-example)
 says what to set.

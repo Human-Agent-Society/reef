@@ -10,9 +10,9 @@ For each loaded scenario with a running recipe run, one step of the loop does th
 - The trial ended with an error, or its item failed: run the round again as its next attempt, up to
   ``MAX_ATTEMPTS``; then the run fails.
 - The trial ended: decide the round. The candidate that the tests activate serves, when ``src`` proposed it; a recipe
-  without tests serves the last candidate of the round. The round keeps what serves when another artifact was
-  activated since its attempt opened, or when its choice waits for a person's review. The round's summary and carried
-  files go to the next round.
+  without tests serves the last candidate of the round. The round keeps what serves when that is neither
+  its choice nor the artifact that served when its attempt opened, or when its choice waits for a person's review. The
+  round's summary and carried files go to the next round.
 
 A run also ends when its budget's deadline passes, or when a person stops it; the next step then closes its open
 round: it cancels the round's trial and decides the round as failed. The loop keeps nothing in memory but the
@@ -78,9 +78,9 @@ class RoundChoiceError(ReefError):
 
 
 class RoundKeepsActiveError(ReefError):
-    """The artifact that a round chose does not serve, and the active artifact stays. Either another artifact was
-    activated while the round was open, or the choice changes a part of the active artifact that waits for a person's
-    review. The message says which.
+    """The artifact that a round chose does not serve, and the active artifact stays. Either the active one
+    is neither the choice nor the artifact that it may replace, or the choice changes a part of the active artifact that
+    waits for a person's review. The message says which.
 
     Purpose: ``RoundActivation`` raises it; the loop then decides the round and keeps what serves.
     """
@@ -355,7 +355,7 @@ class RoundLoop(IntervalWorker):
         choice that cannot serve fails the attempt (``retry``).
 
         The scripts made the choice from what served when the attempt opened. So the choice replaces only that
-        artifact: when another one was activated meanwhile, that one stays and the round is ``kept``
+        artifact: when another one is active at the decision, that one stays and the round is ``kept``
         (``RoundKeepsActiveError``), as when the choice waits for a person's review. No attempt fails then: the scripts
         did their work, and the next round starts from what is active.
 

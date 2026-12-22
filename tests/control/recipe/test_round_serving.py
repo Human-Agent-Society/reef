@@ -73,11 +73,21 @@ class RoundRun:
     """The scenario ``s`` of a dispatcher with a stub trainer, and a started run of a recipe that the round loop
     ``loop`` runs; round 0 is open. ``root`` is the artifact that the scenario started with."""
 
-    def __init__(self, tmp_path: Path, manifest: bytes, activation: PluginReference | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        manifest: bytes,
+        activation: PluginReference | None = None,
+        *,
+        keeps_history: bool = True,
+    ) -> None:
         self.component = HeldComponent(tmp_path)
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(
-            tmp_path, Recipe(activation=activation), live=live_objects(self.component, runtime)
+            tmp_path,
+            Recipe(activation=activation),
+            live=live_objects(self.component, runtime),
+            keeps_history=keeps_history,
         )
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
@@ -288,6 +298,26 @@ def test_a_choice_that_a_person_activated_first_stays_served_after_the_person_go
         run.step()
         assert run.active() == run.root
         assert (run.summary().outcome, run.summary().served_artifact) == ("served", choice)
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_a_scenario_without_a_history_serves_its_first_artifact_again(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY, keeps_history=False)
+    try:
+        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
+        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
+        trained = run.ended_job("ordinary")
+        assert run.active() == trained != run.root
+        run.end_trial(None)
+        run.step()
+        assert run.record().serving_artifact == trained
+        run.propose(run.root)
+        run.end_trial(None)
+        # Nothing was activated meanwhile, so the choice replaces the trained artifact.
+        assert run.active() == run.root
+        assert (run.summary().outcome, run.summary().served_artifact) == ("served", run.root)
     finally:
         run.close()
 
