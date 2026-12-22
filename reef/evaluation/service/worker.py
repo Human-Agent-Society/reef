@@ -440,12 +440,15 @@ class EvaluationRolloutWorker(QueueWorker):
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
     ) -> ServedArtifact | None:
         """Use the dedicated server that control prepared or ask inference to serve the candidate. Return the value that
-        reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
+        reaches it: None for a runtime with no address. A rollout that calls the model that the scenario serves gives
+        that route at once (``EvaluationRollout.served``), and nothing starts. Raise ``ReefError`` when inference fails or takes too long, so
         that the rollout fails and does not score 0.
 
         The serve items for one server run in order. The rollouts of an evaluation wait for one start
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
+        if rollout.served is not None:
+            return rollout.served
         if rollout.dedicated:
             # Control admits these rollouts only after the evaluation's serving item has finished.
             # Evaluations accepted before this protocol have no such item.

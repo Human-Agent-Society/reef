@@ -20,8 +20,8 @@ their rollouts and the calls of their rollouts; settlement uses the same reader 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
-the scenario's owner names, also from another scenario. It refuses a harness artifact, and a model artifact on any
-other runtime. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
+the scenario's owner names, also from another scenario. It refuses a model artifact on any other runtime. A harness
+artifact runs in the task's container and calls the model that the scenario serves now. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
 artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario.
 """
 
@@ -111,6 +111,7 @@ class ArtifactEvaluations:
             dispatcher.data,
             task_sandbox_provider=task_sandbox_provider,
             sources=ArtifactSources.from_setting(()) if sources is None else sources,
+            served_models=dispatcher.coordination.served_models,
             requires_prepared_templates=requires_prepared_templates,
             pin_task_files=pin_task_files,
         )

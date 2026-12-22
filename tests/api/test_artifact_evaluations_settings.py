@@ -74,9 +74,11 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
             assert response.status == 400 and message in await response.text(), await response.text()
             if harness:
-                body = {"artifact_id": artifact_id, "model": "served", "component": "harness"}
-                refused = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
-                assert refused.status == 400 and "harness artifact yet" in await refused.text()
+                # The harness side is evaluated with a model, not with a harness.
+                refused = await client.post(
+                    "/reef/scenarios/s/evaluations", headers=AUTH, json={**body, "component": "harness"}
+                )
+                assert refused.status == 400 and "name its model" in await refused.text()
 
     current = ArtifactRuntime(any_artifact=False)
     asyncio.run(

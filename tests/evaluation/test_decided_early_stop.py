@@ -177,6 +177,7 @@ def evaluation_control(queue: Any, scenario: SimpleNamespace) -> ArtifactEvaluat
         serving=SimpleNamespace(registry=registry),
         data=DataAccess(None, queue, None),
         evaluation_reads=EvaluationReads(access, queue, None, None),
+        coordination=SimpleNamespace(served_models=None),
     )
     return ArtifactEvaluations(cast(Dispatcher, dispatcher))
 
