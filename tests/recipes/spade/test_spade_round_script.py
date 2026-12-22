@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import importlib
 import json
+import os
 import re
 import time
 import tomllib
@@ -605,6 +606,44 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         assert (len(rounds.progress()["proposals"]), rounds.progress()["failures"]) == (1, 1)
         rounds.play()
         assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == ["", ""] and len(model.bodies) == 3
+
+
+#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
+#: then fails.
+TWO_ADDRESSES = """\
+import socket, time
+
+look_up = socket.getaddrinfo
+
+
+def getaddrinfo(host, port, *arguments, **named):
+    if host != "two.test":
+        return look_up(host, port, *arguments, **named)
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
+
+
+class Socket(socket.socket):
+    def connect(self, address):
+        if address[0].startswith("192.0.2."):
+            time.sleep(5)
+            raise OSError("no route to the host")
+        return super().connect(address)
+
+
+socket.getaddrinfo, socket.socket = getaddrinfo, Socket
+"""
+
+
+@pytest.mark.integration
+def test_the_time_of_a_call_covers_every_address_of_the_host(start: Callable[..., Rounds], tmp_path: Path) -> None:
+    (tmp_path / "patched").mkdir()
+    (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
+    path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    rounds = start(environ={"PYTHONPATH": path}, model_url="http://two.test", model_timeout_seconds=2, count=1)
+    finished = rounds.step()
+    # A call that went on to the second address would say that there is no route.
+    assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
+    assert set(rounds.resume() or {}) == {"at"}
 
 
 @pytest.mark.integration
