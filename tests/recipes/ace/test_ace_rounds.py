@@ -28,6 +28,7 @@ from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe, job_
 from tests.support.harness_service import harness_dispatcher
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
@@ -253,8 +254,8 @@ class AceRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
-        self.output = subprocess.run(
-            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+        self.output = run_script(
+            [str(self.recipe / self.manifest.src.entry)],
             env={
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -264,8 +265,6 @@ class AceRounds:
                 "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
                 **(environ or {}),
             },
-            capture_output=True,
-            text=True,
             timeout=120,
         )
         error = None if self.output.returncode == 0 else "src failed"
@@ -808,7 +807,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
 #: then fails.
 TWO_ADDRESSES = """\
-import socket, time
+import select, socket
 
 look_up = socket.getaddrinfo
 
@@ -822,7 +821,7 @@ def getaddrinfo(host, port, *arguments, **named):
 class Socket(socket.socket):
     def connect(self, address):
         if address[0].startswith("192.0.2."):
-            time.sleep(5)
+            select.select([], [], [], 5)
             raise OSError("no route to the host")
         return super().connect(address)
 

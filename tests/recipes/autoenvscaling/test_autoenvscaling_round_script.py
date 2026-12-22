@@ -18,6 +18,7 @@ from tests.control.recipe.support import rounds as pipeline_of
 from tests.control.recipe.support import submit_job
 from tests.recipes.autoenvscaling.rounds import RECIPE, SEEDS, Rounds, ScoringLab
 from tests.recipes.autoenvscaling.support import parents, report, state
+from tests.support.script_stops import Stop
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
 from recipes.beta.autoenvscaling import (
@@ -459,26 +460,47 @@ def test_a_benchmark_without_a_usable_seed_fails_the_round(start: Callable[..., 
 # --------------------------------------------------------------------------------------------- attempts after a stop
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("call", "count"),
-    [
-        *((("PUT", "/state/src/progress"), count) for count in range(1, 8)),
-        *((("POST", "/tasks"), count) for count in (1, 2)),
-        *((("POST", "/evaluations"), count) for count in (1, 2, 3)),
-        (("GET", "/evaluations"), 2),
-        (("POST", "/train"), 1),
-        (("POST", "/resume"), 1),
-        (("POST", "/resume"), 2),
-    ],
+PROGRESS = "/state/src/progress"
+#: The stops of one run that checks and trains four seeds, in turn. Together the runs stop after each kind of write in
+#: each step.
+RUNS_WITH_STOPS = (
+    (
+        Stop("PUT", PROGRESS),
+        Stop("POST", "/evaluations"),
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/tasks", key="job-"),
+    ),
+    (
+        Stop("POST", "/tasks", key="seeds-"),
+        Stop("PUT", PROGRESS),
+        Stop("PUT", PROGRESS),
+        Stop("PUT", PROGRESS, 2),
+        Stop("POST", "/train"),
+    ),
+    (
+        Stop("POST", "/resume"),
+        Stop("POST", "/evaluations", 2),
+    ),
+    (
+        Stop("PUT", PROGRESS, 6),
+        Stop("PUT", PROGRESS),
+    ),
+    (
+        Stop("GET", "/evaluations", 2),
+        Stop("POST", "/resume"),
+    ),
 )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("stops", RUNS_WITH_STOPS)
 def test_an_attempt_after_a_stop_checks_and_trains_each_seed_once(
-    start: Callable[..., Rounds], call: tuple[str, str], count: int
+    start: Callable[..., Rounds], stops: tuple[Stop, ...]
 ) -> None:
     lab = ScoringLab({("oracle", "a"): 1.0, ("oracle", "c"): 1.0, ("nop", "c"): 1.0})
     rounds = start([seed(name) for name in "abcd"], lab, count=4, min_job_tasks=3, job_tasks=3)
-    rounds.stop_after(*call, count)
-    drain(rounds, lambda: rounds.stops == 1 and has_job(rounds))
+    rounds.script_stops.add(*stops)
+    drain(rounds, lambda: rounds.stops == len(stops) and has_job(rounds))
     rounds.settle()
     assert rounds.job() == ["a", "b", "d"] and len(rounds.component.submitted) == 1
     assert sorted(lab.checks) == [("nop", "a"), ("nop", "c"), *(("oracle", name) for name in "abcd")]

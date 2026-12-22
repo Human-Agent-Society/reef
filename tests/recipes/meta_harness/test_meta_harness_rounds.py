@@ -12,6 +12,7 @@ evaluation that fails or goes away, a proposer that does not answer, and a tree 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -20,7 +21,6 @@ import os
 import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -40,6 +40,7 @@ from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
@@ -382,8 +383,8 @@ class MetaHarnessRounds:
         round_file = self.tmp_path / "round.json"
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
-        self.output = subprocess.run(
-            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+        self.output = run_script(
+            [str(self.recipe / self.manifest.src.entry)],
             env={
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -393,8 +394,6 @@ class MetaHarnessRounds:
                 "PROPOSER_KEY": KEY,
                 **(environ or {}),
             },
-            capture_output=True,
-            text=True,
             timeout=300,
         )
         if not held:
@@ -608,13 +607,12 @@ def result_of(run: MetaHarnessRounds) -> dict[str, Any]:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("after", [1, 3, 5, 7, 9])
 def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
-    rounds, endpoint: Endpoint, tmp_path: Path, after: int
+    endpoint: Endpoint, tmp_path: Path
 ) -> None:
-    clean = rounds(iterations=4)
-    small_search(clean)
-    expected = result_of(clean)
+    with contextlib.closing(MetaHarnessRounds(tmp_path / "clean", endpoint, iterations=4)) as run:
+        small_search(run)
+        expected = result_of(run)
     assert expected["serving"] == tree(3) and [each["selected"] for each in expected["trees"]] == [
         None,
         True,
@@ -623,17 +621,17 @@ def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
     ]
     asked = endpoint.states()
     assert len(asked) == 4
-    endpoint.requests.clear()
 
     (tmp_path / "sitecustomize.py").write_text(CRASH)
     path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    run = rounds(iterations=4)
-    # The first attempt ends after one write and the second after the next one; the third one goes through.
-    lost = small_search(
-        run, lambda attempt: {"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 1000)[attempt])}
-    )
-    assert lost and result_of(run) == expected
-    assert [state["population"] for state in endpoint.states()] == [state["population"] for state in asked]
+    for after in (1, 3, 5, 7, 9):
+        endpoint.requests.clear()
+        # The first attempt ends after one write and the second after the next one; the third one goes through.
+        environs = [{"PYTHONPATH": path, "CRASH_AFTER": str(write)} for write in (after, after + 1, 1000)]
+        with contextlib.closing(MetaHarnessRounds(tmp_path / f"after-{after}", endpoint, iterations=4)) as run:
+            lost = small_search(run, environs.__getitem__)
+            assert lost and result_of(run) == expected, after
+        assert [state["population"] for state in endpoint.states()] == [state["population"] for state in asked]
 
 
 @pytest.mark.integration
@@ -787,8 +785,15 @@ def test_a_harness_that_a_person_serves_before_the_decision_stays(rounds, endpoi
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("write", range(1, 11))
-@pytest.mark.parametrize("stage", ["proposal", "comparison", "loss"])
+@pytest.mark.parametrize(
+    ("stage", "write"),
+    # Every write of the round, and an attempt that ends as usual.
+    [
+        (stage, write)
+        for stage, writes in (("proposal", 10), ("comparison", 5), ("loss", 10))
+        for write in range(1, writes + 1)
+    ],
+)
 def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt(
     rounds, endpoint: Endpoint, tmp_path: Path, stage: str, write: int
 ) -> None:

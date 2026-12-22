@@ -259,7 +259,7 @@ def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., R
             if rounds.stops == before + count - 1:
                 rounds.stop_after("PUT", "/state/src/progress", count)
                 rounds.step()
-        rounds.stop_call = []
+        rounds.script_stops.waiting.clear()
         if rounds.stops == before + 2 and not has_job(rounds):
             rounds.step()
         stops += 1
@@ -281,7 +281,7 @@ def test_an_attempt_after_a_stop_repeats_no_call(start: Callable[..., Rounds]) -
     for call in ("/tasks", "/evaluations"):
         rounds.stop_after("POST", call)
         rounds.step()
-    rounds.stop_call = []
+    rounds.script_stops.waiting.clear()
     drain(rounds, lambda: has_job(rounds))
     assert rounds.output.count("stopped after") == 6
     check_one_variant(rounds, designers)

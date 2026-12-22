@@ -25,6 +25,7 @@ from tests.control.recipe.support import rounds as pipeline_of
 from tests.control.recipe.support import submit_job
 from tests.recipes.continual_envs.rounds import RECIPE, CheckLab, ProgressStore, Rounds, task_name
 from tests.recipes.continual_envs.support import MemoryGenerationService, report
+from tests.support.script_stops import Stop
 from tests.support.task_service_stubs import generator_state, task_for
 
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
@@ -657,36 +658,77 @@ def test_a_run_gives_its_tasks_over_several_rounds_and_a_stuck_one_is_cancelled(
 # --------------------------------------------------------------------------------------------- attempts after a stop
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("call", "count"),
-    [
-        # Each save writes a piece of the progress, and then the value that names the pieces.
-        *((("PUT", "/state/src/progress"), count) for count in range(1, 23)),
-        (("PUT", "/state/src/source-"), 1),
-        (("PUT", "/state/src/records-"), 1),
-        (("DELETE", "/state/src/"), 1),
-        (("DELETE", "/state/src/"), 2),
-        (("PUT", "/state/src/call-"), 1),
-        (("PUT", "/state/src/name-"), 1),
-        (("PUT", "/state/src/name-"), 2),
-        (("POST", "/tasks"), 1),
-        (("POST", "/tasks"), 2),
-        (("POST", "/evaluations"), 1),
-        (("POST", "/evaluations"), 3),
-        (("POST", "/train"), 1),
-        (("POST", "/resume"), 1),
-        (("POST", "/resume"), 2),
-    ],
+PROGRESS = "/state/src/progress"
+#: The stops of one run that builds and trains two tasks, in turn. Together the runs stop after each write of another
+#: kind. Each save writes a piece of the progress, and then the value that names the pieces. After a stop between the two,
+#: the state is that of the save before, so two such stops are enough.
+RUNS_WITH_STOPS = (
+    (
+        Stop("PUT", "/state/src/call-"),
+        Stop("PUT", PROGRESS, 2),
+        Stop("PUT", PROGRESS, 14),
+        Stop("PUT", "/state/src/name-"),
+        Stop("POST", "/tasks", key="job-"),
+    ),
+    (
+        Stop("PUT", "/state/src/source-"),
+        Stop("PUT", PROGRESS, 4),
+        Stop("PUT", PROGRESS, 14),
+        Stop("PUT", "/state/src/name-", 2),
+        Stop("POST", "/train"),
+    ),
+    (
+        Stop("PUT", "/state/src/records-"),
+        Stop("PUT", PROGRESS, 6),
+        Stop("POST", "/evaluations", 3),
+        Stop("PUT", PROGRESS, 4),
+    ),
+    (
+        Stop("PUT", PROGRESS),
+        Stop("PUT", PROGRESS, 8),
+        Stop("PUT", PROGRESS, 12),
+        Stop("PUT", PROGRESS, 4),
+    ),
+    (
+        Stop("POST", "/tasks", key="tasks-"),
+        Stop("DELETE", "/state/src/"),
+        Stop("POST", "/resume", 2),
+        Stop("PUT", PROGRESS, 8),
+    ),
+    (
+        Stop("PUT", PROGRESS, 10),
+        Stop("DELETE", "/state/src/", 2),
+        Stop("POST", "/resume", 3),
+    ),
+    (
+        Stop("PUT", PROGRESS, 12),
+        Stop("POST", "/evaluations"),
+    ),
+    (
+        Stop("PUT", PROGRESS, 14),
+        Stop("POST", "/resume"),
+    ),
+    # Between the two writes of a save: of the one before the start of the run, and of the one that has its ID.
+    (
+        Stop("PUT", PROGRESS, 3),
+        Stop("PUT", PROGRESS, 3),
+    ),
 )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("stops", RUNS_WITH_STOPS)
 def test_an_attempt_after_a_stop_makes_each_run_task_and_job_once(
-    start: Callable[..., Rounds], call: tuple[str, str], count: int
+    start: Callable[..., Rounds], stops: tuple[Stop, ...]
 ) -> None:
     service = NamedTasks(("one", "two"))
     rounds = start(service)
     rounds.accept(*failed_window("a", "b"))
-    rounds.stop_after(*call, count)
-    drain(rounds, lambda: rounds.stops == 1 and rounds.job() is not None and rounds.progress()["job"]["filed"])
+    rounds.script_stops.add(*stops)
+    drain(
+        rounds,
+        lambda: rounds.stops == len(stops) and rounds.job() is not None and rounds.progress()["job"]["filed"],
+    )
     rounds.settle()
     assert len(service.started) == 1 and rounds.job() == ["one", "two"]
     assert len(rounds.component.submitted) == 1 and rounds.accepted() == ["one", "two"]

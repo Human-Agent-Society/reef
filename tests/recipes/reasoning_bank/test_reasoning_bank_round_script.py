@@ -8,7 +8,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -24,6 +23,7 @@ from tests.support.harness_jobs import MODEL, PI_SEED, IdleMethod, harness_recip
 from tests.support.harness_methods import QueueChat
 from tests.support.harness_service import harness_dispatcher
 from tests.support.records import recorded_call, report
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 
@@ -179,11 +179,11 @@ class Rounds:
             "REEF_ROUND_FILE": str(round_file),
         }
         script = RECIPE / "src" / "run.py"
-        command = [sys.executable, str(script)]
+        command = [str(script)]
         if stop_after is not None:
-            command = [sys.executable, "-c", STOPPED_SCRIPT, str(script), *stop_after.split(" ")]
+            command = ["-c", STOPPED_SCRIPT, str(script), *stop_after.split(" ")]
         self.model.replies = list(replies)
-        finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+        finished = run_script(command, env=environ, timeout=120)
         error = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-300:]}"
         result = RoundTrialResult(error)
         self.dispatcher.coordination.work_queue.finish(
@@ -611,7 +611,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
 #: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
 #: then fails.
 TWO_ADDRESSES = """\
-import socket, time
+import select, socket
 
 look_up = socket.getaddrinfo
 
@@ -625,7 +625,7 @@ def getaddrinfo(host, port, *arguments, **named):
 class Socket(socket.socket):
     def connect(self, address):
         if address[0].startswith("192.0.2."):
-            time.sleep(5)
+            select.select([], [], [], 5)
             raise OSError("no route to the host")
         return super().connect(address)
 
