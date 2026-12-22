@@ -1,0 +1,420 @@
+"""Calls in the Messages API and the Responses API on a backend that serves Chat Completions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import pytest
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
+from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
+
+from reef.core.errors import UpstreamStatusError, inference_aborted
+from reef.inference.contracts import InferenceArtifact, InferenceHandler, converted_apis
+from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, NativeCall, model_call
+from reef.inference.http import InferenceProxyRuntime
+from reef.inference.local_engine import LocalEngineRuntime
+
+BOTH = pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
+
+
+def prepared(backend: InferenceHandler, path: str, **fields: Any):
+    return model_call(
+        backend, path, {**BODIES[path], **fields}, model_name="engine-name", serving_config={"top_p": 0.9}
+    )
+
+
+def artifact() -> InferenceArtifact:
+    return InferenceArtifact("r1", serving_config={"top_p": 0.9})
+
+
+def send(backend: InferenceHandler, path: str, **fields: Any) -> dict[str, Any]:
+    return asyncio.run(prepared(backend, path, **fields).send(artifact()))
+
+
+def stream(backend: InferenceHandler, path: str, **fields: Any) -> list[dict[str, Any]]:
+    """The JSON events of a streamed call, which is read to its end and closed."""
+
+    async def read() -> bytes:
+        opened = await prepared(backend, path, stream=True, **fields).open_stream(artifact())
+        try:
+            return b"".join([part async for part in opened.chunks])
+        finally:
+            await opened.close()
+
+    return [json.loads(frame_data(frame)) for frame in SSEFrameDecoder().feed(asyncio.run(read()))]
+
+
+def test_a_backend_with_chat_completions_is_callable_in_every_dialect():
+    assert converted_apis(("openai",)) == ("openai", "responses", "anthropic")
+    assert converted_apis(("anthropic", "openai")) == ("anthropic", "openai", "responses")
+    assert converted_apis(("anthropic",)) == ("anthropic",)
+
+
+def test_the_built_in_engines_accept_every_dialect():
+    engine = LocalEngineRuntime(
+        command=["serve", "{model_path}", "{served_model_name}"],
+        base_url="http://127.0.0.1:1",
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    assert engine.inference_handler.native_apis == ("openai",)
+    # Only a call through Reef is converted: the engine's own endpoint serves one dialect.
+    assert (engine.apis, engine.client_apis) == (("openai",), ("openai", "responses", "anthropic"))
+    # A provider whose dialects are not configured keeps its calls as they are, and claims one dialect.
+    assert InferenceProxyRuntime(base_url="http://provider").client_apis == ("openai",)
+
+
+def test_a_call_that_the_backend_serves_itself_is_not_converted():
+    undeclared = InferenceProxyRuntime(base_url="http://provider").inference_handler
+    declared = InferenceProxyRuntime(base_url="http://provider", apis=("openai", "anthropic")).inference_handler
+    chat_free = InferenceProxyRuntime(base_url="http://provider", apis=("anthropic",)).inference_handler
+    for handler, path in (
+        (undeclared, MESSAGES_PATH),
+        (undeclared, RESPONSES_PATH),
+        (declared, MESSAGES_PATH),
+        (chat_free, RESPONSES_PATH),
+        (ChatBackend(), "/v1/chat/completions"),
+        (ChatBackend(), "/v1/messages/count_tokens"),
+    ):
+        assert isinstance(model_call(handler, path, {}, model_name=None, serving_config={}), NativeCall)
+    assert not isinstance(
+        model_call(declared, RESPONSES_PATH, RESPONSES_BODY, model_name=None, serving_config={}), NativeCall
+    )
+
+
+def test_a_buffered_message_keeps_reasoning_tools_and_cached_tokens():
+    reply = send(ChatBackend(), MESSAGES_PATH)
+    assert reply["content"] == [
+        {"type": "thinking", "thinking": "let me think", "signature": ""},
+        {"type": "text", "text": "Hello"},
+        {"type": "tool_use", "id": "call_a", "name": "shell", "input": {"cmd": "ls"}},
+        {"type": "tool_use", "id": "call_b", "name": "apply_patch", "input": {"content": PATCH}},
+    ]
+    assert reply["stop_reason"] == "tool_use"
+    usage = reply["usage"]
+    assert (usage["input_tokens"], usage["cache_read_input_tokens"], usage["output_tokens"]) == (36, 64, 20)
+
+
+def test_a_streamed_message_builds_the_same_reply():
+    events = stream(ChatBackend(), MESSAGES_PATH)
+    assert events[0]["type"] == "message_start" and events[-1]["type"] == "message_stop"
+    blocks = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
+    assert blocks == ["thinking", "text", "tool_use", "tool_use"]
+    arguments: dict[int, str] = {}
+    for event in events:
+        if event["type"] == "content_block_delta" and event["delta"]["type"] == "input_json_delta":
+            arguments[event["index"]] = arguments.get(event["index"], "") + event["delta"]["partial_json"]
+    assert [json.loads(value) for value in arguments.values()] == [{"cmd": "ls"}, {"content": PATCH}]
+    final = next(event for event in events if event["type"] == "message_delta")
+    assert final["delta"]["stop_reason"] == "tool_use" and final["usage"]["output_tokens"] == 20
+
+
+def test_a_buffered_response_returns_a_custom_tool_call_as_text():
+    reply = send(ChatBackend(), RESPONSES_PATH)
+    reasoning, message, shell, patch = reply["output"]
+    assert reasoning["summary"] == [{"type": "summary_text", "text": "let me think"}]
+    assert message["content"][0]["text"] == "Hello"
+    assert (shell["type"], shell["call_id"], json.loads(shell["arguments"])) == (
+        "function_call",
+        "call_a",
+        {"cmd": "ls"},
+    )
+    assert (patch["type"], patch["call_id"], patch["input"]) == ("custom_tool_call", "call_b", PATCH)
+    assert reply["status"] == "completed" and reply["usage"]["input_tokens_details"]["cached_tokens"] == 64
+
+
+def test_the_items_of_a_streamed_response_go_back_as_the_next_turn():
+    """Codex builds its history from the finished items of the stream. The next call must carry the reasoning, the
+    text and both tool calls in one assistant message, each tool result after it."""
+    backend = ChatBackend()
+    events = stream(backend, RESPONSES_PATH, reasoning={"effort": "low"})
+    assert [event["sequence_number"] for event in events] == list(range(len(events)))
+    assert events[0]["type"] == "response.created" and events[-1]["type"] == "response.completed"
+    started = next(event["item"] for event in events if event["type"] == "response.output_item.added")
+    assert (started["type"], started["summary"]) == ("reasoning", [])
+    items = [event["item"] for event in events if event["type"] == "response.output_item.done"]
+    assert sorted(item["type"] for item in items) == ["custom_tool_call", "function_call", "message", "reasoning"]
+    reasoning = events[-1]["response"]["output"][0]
+    assert reasoning["type"] == "reasoning" and reasoning["summary"][0]["text"] == "let me think"
+
+    send(
+        backend,
+        RESPONSES_PATH,
+        input=[
+            *RESPONSES_BODY["input"],
+            *items,
+            {"type": "function_call_output", "call_id": "call_a", "output": "files"},
+            {"type": "custom_tool_call_output", "call_id": "call_b", "output": "done"},
+        ],
+    )
+    user, assistant, files, done = backend.bodies[-1]["messages"]
+    assert user == {"role": "user", "content": "hi"}
+    assert (assistant["content"], assistant["reasoning_content"]) == ("Hello", "let me think")
+    calls = [(call["id"], json.loads(call["function"]["arguments"])) for call in assistant["tool_calls"]]
+    assert calls == [("call_a", {"cmd": "ls"}), ("call_b", {"content": PATCH})]
+    assert (files["tool_call_id"], files["content"]) == ("call_a", "files")
+    assert (done["tool_call_id"], done["content"]) == ("call_b", "done")
+
+
+def test_the_history_of_a_message_call_reaches_the_backend():
+    backend = ChatBackend()
+    send(
+        backend,
+        MESSAGES_PATH,
+        system=[
+            {"type": "text", "text": "x-anthropic-billing-header: cch=1a2b;"},
+            {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}},
+        ],
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": ""},
+                    {"type": "tool_use", "id": "t1", "name": "shell", "input": {"cmd": "ls"}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "files"}]},
+                    {"type": "text", "text": "go on"},
+                ],
+            },
+        ],
+    )
+    system, look, assistant, result, go_on = backend.bodies[0]["messages"]
+    assert system == {"role": "system", "content": "Be brief."}
+    assert look["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    assert assistant["reasoning_content"] == "hmm" and "thinking_blocks" not in assistant
+    assert (result["role"], result["tool_call_id"], result["content"]) == ("tool", "t1", "files")
+    assert go_on == {"role": "user", "content": "go on"}
+
+
+@BOTH
+def test_the_backend_gets_its_own_values_and_the_record_keeps_the_dialect(path):
+    backend = ChatBackend()
+    call = prepared(backend, path, temperature=1.0, min_p=0.1)
+    asyncio.run(call.send(artifact()))
+    body = backend.bodies[0]
+    assert (body["model"], body["temperature"], body["top_p"], body["min_p"]) == ("engine-name", 0.2, 0.9, 0.1)
+    assert call.recorded == {**BODIES[path], "temperature": 0.2, "top_p": 0.9, "min_p": 0.1}
+
+
+@BOTH
+def test_a_field_that_litellm_reads_as_its_own_setting_goes_to_the_backend(path):
+    """A client must not steer LiteLLM: these fields would send the call elsewhere or answer it without a model."""
+    backend = ChatBackend()
+    reply = send(backend, path, api_base="http://elsewhere", mock_response="mocked", num_retries=3)
+    assert "mocked" not in json.dumps(reply)
+    assert len(backend.bodies) == 1 and backend.bodies[0]["api_base"] == "http://elsewhere"
+
+
+def test_only_the_client_sets_a_reasoning_effort():
+    backend = ChatBackend()
+    send(backend, MESSAGES_PATH, thinking={"type": "enabled", "budget_tokens": 1024})
+    send(backend, MESSAGES_PATH, output_config={"effort": "low"})
+    send(backend, RESPONSES_PATH, reasoning={"summary": "auto"})
+    send(backend, RESPONSES_PATH, reasoning={"effort": "low"})
+    # Claude Code and Codex send an effort by default. One that the backend does not know must not fail the call.
+    send(backend, MESSAGES_PATH, output_config={"effort": "max"})
+    send(backend, RESPONSES_PATH, reasoning={"effort": "max"})
+    assert [body.get("reasoning_effort") for body in backend.bodies] == [None, "low", None, "low", None, None]
+
+
+@BOTH
+def test_a_body_that_the_handler_refuses_is_a_400(path):
+    backend = ChatBackend()
+    with pytest.raises(UpstreamStatusError, match="seed is fixed") as refused:
+        send(backend, path, seed=1)
+    assert refused.value.status == 400 and backend.bodies == []
+
+
+def test_a_tool_of_a_namespace_keeps_its_namespace():
+    """Codex groups its sub-agent tools in a namespace."""
+    backend = ChatBackend()
+    backend.choice = {
+        "index": 0,
+        "finish_reason": "tool_calls",
+        "message": {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "agents__spawn", "arguments": "{}"}}
+            ],
+        },
+    }
+    spawn = {"type": "function", "name": "spawn", "parameters": {"type": "object", "properties": {}}}
+    tools = [{"type": "namespace", "name": "agents", "description": "Sub-agents.", "tools": [spawn]}]
+    (item,) = send(backend, RESPONSES_PATH, tools=tools)["output"]
+    assert (item["type"], item["namespace"], item["name"]) == ("function_call", "agents", "spawn")
+    output = {"type": "function_call_output", "call_id": "call_a", "output": "started"}
+    send(backend, RESPONSES_PATH, tools=tools, input=[*RESPONSES_BODY["input"], item, output])
+    assert backend.bodies[0]["tools"][0]["function"]["name"] == "agents__spawn"
+    assert backend.bodies[1]["messages"][1]["tool_calls"][0]["function"]["name"] == "agents__spawn"
+
+
+def test_a_json_schema_reaches_the_backend_from_both_dialects():
+    backend = ChatBackend()
+    schema = {"type": "object", "properties": {}}
+    send(backend, MESSAGES_PATH, output_config={"format": {"type": "json_schema", "schema": schema}})
+    send(backend, RESPONSES_PATH, text={"format": {"type": "json_schema", "name": "out", "schema": schema}})
+    assert [body["response_format"]["json_schema"]["schema"] for body in backend.bodies] == [schema, schema]
+
+
+@pytest.mark.parametrize(
+    ("path", "fields", "named"),
+    [
+        (MESSAGES_PATH, {"mcp_servers": []}, "mcp_servers"),
+        (MESSAGES_PATH, {"max_tokens": None}, "max_tokens"),
+        (MESSAGES_PATH, {"messages": []}, "messages"),
+        (MESSAGES_PATH, {"messages": "hi"}, "messages"),
+        (MESSAGES_PATH, {"messages": [{"role": "tool", "content": "x"}]}, "role 'tool'"),
+        (MESSAGES_PATH, {"messages": [{"role": "user", "content": [{"type": "document"}]}]}, "'document'"),
+        (MESSAGES_PATH, {"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "web_search_20250305"),
+        (MESSAGES_PATH, {"output_config": {"format": {"type": "xml"}}}, "output_config.format"),
+        (RESPONSES_PATH, {"previous_response_id": "resp_1"}, "previous_response_id"),
+        (RESPONSES_PATH, {"input": []}, "input"),
+        (RESPONSES_PATH, {"input": [{"type": "item_reference", "id": "x"}]}, "'item_reference'"),
+        (RESPONSES_PATH, {"tools": [{"type": "web_search"}]}, "'web_search'"),
+        (RESPONSES_PATH, {"tools": [{"type": "namespace", "tools": [{"type": "mcp"}]}]}, "'mcp'"),
+    ],
+)
+def test_a_request_that_chat_completions_cannot_express_is_a_400_that_names_it(path, fields, named):
+    backend = ChatBackend()
+    with pytest.raises(UpstreamStatusError) as refused:
+        send(backend, path, **fields)
+    assert refused.value.status == 400 and named in str(refused.value)
+    assert backend.bodies == []
+
+
+@BOTH
+@pytest.mark.parametrize("streams", [False, True])
+def test_a_refusal_of_the_backend_is_raised_unchanged_after_one_call(path, streams):
+    refusal = UpstreamStatusError("the context is too long", status=429, retry_after_seconds=7.0)
+    backend = ChatBackend(refusal=refusal)
+    with pytest.raises(UpstreamStatusError) as raised:
+        (stream if streams else send)(backend, path)
+    assert raised.value is refusal and len(backend.bodies) == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "ending",
+    [
+        ConnectionResetError("reset"),
+        b'data: {"error": {"message": "engine died"}}\n\n',
+        None,
+    ],
+    ids=["transport", "error-frame", "no-done"],
+)
+def test_a_stream_that_fails_ends_with_an_error_and_without_a_terminal_event(path, ending):
+    backend = ChatBackend(frames=[*answer_chunks()[:5], *([] if ending is None else [ending])])
+    events = stream(backend, path)
+    assert events[-1]["type"] == "error"
+    assert not {"message_stop", "response.completed", "response.incomplete"} & {event["type"] for event in events}
+    assert backend.closed == 1
+
+
+@BOTH
+def test_a_stream_that_fails_before_its_first_frame_raises_the_backends_error(path):
+    lost = ConnectionResetError("reset")
+    backend = ChatBackend(frames=[lost])
+    with pytest.raises(ConnectionResetError) as raised:
+        stream(backend, path)
+    assert raised.value is lost and backend.closed == 1
+
+
+@BOTH
+def test_a_client_that_leaves_closes_the_backends_stream(path):
+    backend = ChatBackend()
+
+    async def leave() -> None:
+        opened = await prepared(backend, path, stream=True).open_stream(artifact())
+        await anext(aiter(opened.chunks))
+        await opened.close()
+
+    asyncio.run(leave())
+    assert backend.closed == 1 and backend.sent_frames < len(backend.frames)
+
+
+@BOTH
+def test_a_model_may_repeat_a_token(path):
+    frames = [*[chunk({"content": "ha"}) for _ in range(300)], chunk({}, "stop"), b"data: [DONE]\n\n"]
+    events = stream(ChatBackend(frames=frames), path)
+    assert events[-1]["type"] in ("message_stop", "response.completed")
+
+
+def test_a_reply_cut_by_the_token_limit_says_so():
+    frames = answer_chunks("length")
+    messages, responses = (stream(ChatBackend(frames=frames), path) for path in (MESSAGES_PATH, RESPONSES_PATH))
+    assert messages[-2]["delta"]["stop_reason"] == "max_tokens"
+    assert responses[-1]["type"] == "response.incomplete"
+
+
+@BOTH
+def test_an_engine_abort_keeps_its_name(path):
+    backend = ChatBackend()
+    backend.choice = {"index": 0, "finish_reason": "abort", "message": {"role": "assistant", "content": "par"}}
+    assert inference_aborted(send(backend, path))
+
+
+def test_the_requested_log_probabilities_come_back():
+    backend = ChatBackend()
+    entries = [{"token": "Hello", "logprob": -0.5, "bytes": None, "top_logprobs": []}]
+    backend.choice = {
+        "index": 0,
+        "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "Hello"},
+        "logprobs": {"content": entries},
+        "token_ids": [7],
+    }
+    message = send(backend, MESSAGES_PATH, logprobs=True, return_token_ids=True)
+    response = send(backend, RESPONSES_PATH, include=["message.output_text.logprobs"])
+    assert (message["logprobs"], message["token_ids"]) == ({"content": entries}, [7])
+    assert response["output"][0]["content"][0]["logprobs"] == entries
+    assert [body["logprobs"] for body in backend.bodies] == [True, True]
+
+
+def test_the_requested_log_probabilities_come_back_at_the_end_of_a_stream():
+    entries = [{"token": token, "logprob": -0.5, "bytes": None, "top_logprobs": []} for token in ("Hel", "lo")]
+    choices = [
+        [{"index": 0, "delta": {"content": entry["token"]}, "logprobs": {"content": [entry]}, "token_ids": [7 + n]}]
+        for n, entry in enumerate(entries)
+    ]
+    frames = [
+        chunk({"role": "assistant"}, prompt_token_ids=[1, 2]),
+        *(chunk(choices=choice) for choice in choices),
+        chunk({}, "stop"),
+        chunk(usage=USAGE),
+        b"data: [DONE]\n\n",
+    ]
+    message = stream(ChatBackend(frames=frames), MESSAGES_PATH, logprobs=True, return_token_ids=True)[-2]
+    assert message["type"] == "message_delta" and message["logprobs"] == {"content": entries}
+    assert (message["prompt_token_ids"], message["token_ids"]) == ([1, 2], [7, 8])
+    include = ["message.output_text.logprobs"]
+    response = stream(ChatBackend(frames=frames), RESPONSES_PATH, include=include)[-1]["response"]
+    assert response["output"][0]["content"][0]["logprobs"] == entries
+
+
+@BOTH
+def test_a_call_can_be_sent_again(path):
+    backend = ChatBackend(refusal=UpstreamStatusError("busy", status=503))
+    call = prepared(backend, path)
+
+    async def twice() -> dict[str, Any]:
+        with pytest.raises(UpstreamStatusError):
+            await call.send(artifact())
+        backend.refusal = None
+        return await call.send(artifact())
+
+    assert asyncio.run(twice())["model"]
+    assert backend.bodies[0] == backend.bodies[1]

@@ -63,11 +63,14 @@ class HarnessModels:
                 "in the deployment config"
             )
         descriptor = get_adapter(self.adapter)
+        through_reef = self.service_url is not None and scenario is not None
+        apis = self.runtime.client_apis if through_reef else self.runtime.apis
         try:
             binding = ModelBinding.from_runtime(
                 self.runtime,
                 model=model or self.model_name,
-                descriptor=descriptor if len(self.runtime.apis) > 1 else None,
+                descriptor=descriptor if len(apis) > 1 else None,
+                through_reef=through_reef,
             )
         except (ValueError, ModelBindingError) as exc:
             raise ConfigError(str(exc)) from exc

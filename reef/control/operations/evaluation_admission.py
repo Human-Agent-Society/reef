@@ -79,7 +79,7 @@ class CheckedEvaluation:
     """A request that the scenario can run, with the policy that its rollouts run.
 
     Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names,
-    ``apis`` are the runtime's supported API dialects in preference order (first entry is the primary ``api``), and
+    ``apis`` are the API dialects in which the harness can call the runtime, in preference order (first entry is the primary ``api``), and
     ``serving_config`` the serving fields of its engine; ``model`` and ``serving_config`` are None for an evaluation
     of the tasks alone. ``served`` is the route of the model that the scenario serves, for a harness artifact and for
     an evaluation of that model; else None. For a harness artifact, ``adapter`` is the adapter of the harness, and
@@ -242,7 +242,7 @@ class EvaluationAdmission:
             runtime.serving_config(fields)
         serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
         model = runtime.evaluation_model(artifact, serving_config=serving_config)
-        return CheckedEvaluation(request, model, runtime.apis, serving_config)
+        return CheckedEvaluation(request, model, runtime.client_apis, serving_config)
 
     def checked_harness(
         self,
@@ -260,7 +260,7 @@ class EvaluationAdmission:
         files = current.components.components[component].files
         if not isinstance(files, HarnessFiles):
             raise ValueError(f"component {component!r} names no harness adapter")
-        selected_api = select_adapter_api(files.descriptor, runtime.apis)
+        selected_api = select_adapter_api(files.descriptor, runtime.client_apis)
         checked = self.checked_served(current, runtime, request)
         _, snapshot = current.resolve_artifact(artifact_id, component)
         return replace(
@@ -298,7 +298,7 @@ class EvaluationAdmission:
         return CheckedEvaluation(
             replace(request, model=served.model_name),
             PolicyModel(served.model_name),
-            runtime.apis,
+            runtime.client_apis,
             serving_config,
             served,
         )

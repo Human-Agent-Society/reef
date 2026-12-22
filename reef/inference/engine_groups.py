@@ -28,7 +28,7 @@ from typing import Any, Generic, TypeVar
 from reef.artifact.artifact import Artifact
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import InferenceHandler, InferenceRuntime, full_weight_name
+from reef.inference.contracts import InferenceHandler, InferenceRuntime, converted_apis, full_weight_name
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, SavedWeightServingRuntime
 from reef.protocol.base import JsonValue, ReefError
 
@@ -207,6 +207,11 @@ class LaunchedGroupsRuntime(InferenceRuntime, Generic[GroupT]):
     @property
     def inference_handler(self) -> InferenceHandler:
         return self.launcher.inference_handler
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        native = self.launcher.inference_handler.native_apis
+        return self.apis if native is None else converted_apis(native)
 
     @property
     def model_path(self) -> str:

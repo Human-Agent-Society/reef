@@ -28,6 +28,9 @@ dependencies = [
     # generator service play Harbor tasks with reef-eval.
     "harbor==0.30.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
+    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Earlier versions lose the
+    # reasoning of a streamed response.
+    "litellm>=1.108.3",
     "pyyaml",
     "reef-client>=0.18",
     "reef-eval>=0.1.1",
