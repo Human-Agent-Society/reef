@@ -230,9 +230,15 @@ class AceRounds:
         _, artifact = self.current.resolve_artifact(artifact_id or self.serving(), "harness")
         return component_files(self.current.components, artifact, "harness")
 
-    def round(self, *replies: str | int | bytes, environ: Mapping[str, str] | None = None) -> RoundRecord | None:
+    def round(
+        self,
+        *replies: str | int | bytes,
+        environ: Mapping[str, str] | None = None,
+        meanwhile: Callable[[], object] = lambda: None,
+    ) -> RoundRecord | None:
         """Run the next round to its decision, with the model's ``replies``, and return its record; None when no round
-        opens. An attempt whose script fails stays undecided, and the next call runs the next attempt."""
+        opens. An attempt whose script fails stays undecided, and the next call runs the next attempt.
+        ``meanwhile`` runs once the script ended, before the next attempt opens."""
         self.endpoint.replies = list(replies)
         self.loop.step_scenario("s")
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
@@ -261,6 +267,7 @@ class AceRounds:
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
         )
+        meanwhile()
         self.loop.step_scenario("s")
         with self.dispatcher.lifecycle.access.locked("s") as current:
             return scenario_recipe_rounds(current, self.run.run_id).current()
@@ -666,6 +673,25 @@ def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
 
 
 @pytest.mark.integration
+def test_an_attempt_after_a_lost_one_starts_from_the_harness_that_a_person_activated_meanwhile(
+    rounds: Callable[..., AceRounds], tmp_path: Path
+) -> None:
+    ace = rounds()
+    ace.accept(*session("a", "First."))
+    lost = ace.round(
+        reflection(),
+        curation("From a."),
+        environ=stopping(tmp_path, LOST, LOST_AFTER="resume_when", LOST_CALL=1),
+        meanwhile=lambda: activate_files(ace, {**PI_SEED.files, "rules.md": "Mine.\n"}),
+    )
+    assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2
+    again = ace.passed(reflection(), curation("From a."))
+    assert again.candidates == (ace.serving(),)
+    assert ace.rules().startswith("Mine.\n") and "From a." in ace.rules()
+    assert ace.tree()["config/primary.json"] == PI_SEED.files["config/primary.json"]
+
+
+@pytest.mark.integration
 def test_the_base_rules_come_once_also_after_a_lost_attempt(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
     ace = rounds(base_rules=BASE_RULES)
     lost = ace.round(environ=stopping(tmp_path, LOST, LOST_AFTER="set", LOST_CALL=1))
@@ -718,6 +744,42 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     open_next_round_now(ace)
     ace.passed(reflection(), curation("From b."))
     assert "From a." in ace.rules() and "From b." in ace.rules()
+
+
+#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
+#: then fails.
+TWO_ADDRESSES = """\
+import socket, time
+
+look_up = socket.getaddrinfo
+
+
+def getaddrinfo(host, port, *arguments, **named):
+    if host != "two.test":
+        return look_up(host, port, *arguments, **named)
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
+
+
+class Socket(socket.socket):
+    def connect(self, address):
+        if address[0].startswith("192.0.2."):
+            time.sleep(5)
+            raise OSError("no route to the host")
+        return super().connect(address)
+
+
+socket.getaddrinfo, socket.socket = getaddrinfo, Socket
+"""
+
+
+@pytest.mark.integration
+def test_the_time_of_a_call_covers_every_address_of_the_host(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
+    ace = rounds(model="big", models={"big": {"url": "http://two.test", "model": "big-model", "timeout_s": 2}})
+    ace.accept(*session("a", "First."))
+    waits = ace.round(environ=stopping(tmp_path, TWO_ADDRESSES))
+    # A call that went on to the second address would say that there is no route.
+    assert ace.output.returncode == 0 and "no whole reply in 2 seconds" in ace.output.stdout, ace.output.stderr
+    assert waits is not None and waits.resume is not None and waits.resume.at is not None
 
 
 @pytest.mark.unit
