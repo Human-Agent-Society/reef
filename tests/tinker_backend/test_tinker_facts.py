@@ -204,11 +204,11 @@ def test_the_facts_need_no_sdk_or_training_framework(tmp_path) -> None:
         "from reef.train.component import training_backend_facts; "
         f"tinker = {{'type': {TinkerDeployment.component_type!r}, 'state_dir': {str(tmp_path)!r}}}; "
         f"facts = training_backend_facts(tinker, model_path={MODEL!r}, environ={{}}); "
-        "assert (facts.name, facts.builtin_algorithms) == ('tinker', {'sft', 'tttd'}), facts; "
+        "assert (facts.name, facts.builtin_algorithms) == ('tinker', {'sft', 'group_mean_baseline', 'tttd'}), facts; "
         f"spindle = {{**tinker, 'type': {SpindleFullDeployment.component_type!r}, 'base': {BASE!r}, "
         f"'base_url': {SPINDLE!r}, 'release_repo': 'org/releases'}}; "
         f"facts = training_backend_facts(spindle, model_path={SPINDLE_MODEL!r}, environ={{}}); "
         # Spindle runs Tinker's job loop, and so Tinker's built-in algorithms.
-        "assert (facts.name, facts.builtin_algorithms) == ('spindle_full', {'sft', 'tttd'}), facts"
+        "assert (facts.name, facts.builtin_algorithms) == ('spindle_full', {'sft', 'group_mean_baseline', 'tttd'}), facts"
     )
     subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)

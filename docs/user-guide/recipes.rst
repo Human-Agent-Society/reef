@@ -107,6 +107,11 @@ Algorithms
      - Weights (LoRA)
      - Groups of scored attempts at one hard problem
      - `TTT-Discover <../../recipes/tttd/README.md>`__
+   * - ``group_mean_baseline``
+     - Tinker
+     - Weights (LoRA)
+     - Groups of scored attempts, such as the rollouts of each task of a task job
+     - `Algorithm <recipes/recipe-classes.rst#algorithm>`__
    * - ``openclawrl``
      - Slime
      - Weights

@@ -323,9 +323,10 @@ size, the optimizer and the loss (`Set Slime's options <../reference/configurati
 
 Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. The
 scenarios of a deployment take turns on its training GPUs, each in a save root of its own. Of the built-in
-algorithms, Tinker has only ``sft`` and ``tttd`` (`TTT-Discover <../../recipes/tttd/README.md>`__). ``sao``,
-``sdft``, ``sdpo``, ``opd``, ``opsd``, ``openclawrl`` and ``slime_dataset`` need Slime. Reef refuses to mount a
-recipe file that names an algorithm that the backend does not have.
+algorithms, Tinker has only ``sft``, ``group_mean_baseline`` and ``tttd`` (`TTT-Discover
+<../../recipes/tttd/README.md>`__). ``sao``, ``sdft``, ``sdpo``, ``opd``, ``opsd``, ``openclawrl`` and
+``slime_dataset`` need Slime, and ``group_mean_baseline`` needs Tinker or Spindle. Reef refuses to mount a recipe
+file that names an algorithm that the backend does not have.
 `Evolve a model <evolve-your-model.rst>`__ has the GPU image and the checkpoint settings,
 `Training backends <../developer-guide/production-interfaces.rst#training-backend>`__ the base class of your own
 backend, and `Training settings <../reference/configuration-settings.rst#training>`__ every key.
