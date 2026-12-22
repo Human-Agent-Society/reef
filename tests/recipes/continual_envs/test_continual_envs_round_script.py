@@ -8,6 +8,7 @@ import contextlib
 import json
 import shutil
 import signal
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -715,10 +716,14 @@ def test_a_task_names_only_the_sessions_of_its_run(tmp_path: Path) -> None:
 
 
 class Trickle(BaseHTTPRequestHandler):
-    """Answers with a byte every 0.05 seconds, without an end: the headers for ``/headers``, else the body, with the
-    status that the path names."""
+    """Answers ``/whole`` at once. Else it answers with a byte every 0.05 seconds, without an end: the headers for
+    ``/headers``, else the body, with the status that the path names."""
 
     def do_GET(self) -> None:
+        if self.path == "/whole":
+            self.send_response(200)
+            self.end_headers()
+            return
         if self.path != "/headers":
             self.send_response(int(self.path.strip("/")))
             self.end_headers()
@@ -731,24 +736,54 @@ class Trickle(BaseHTTPRequestHandler):
         return
 
 
-@pytest.mark.unit
-def test_a_slow_answer_ends_at_the_deadline_of_its_call(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def trickle_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
+    """The port of a ``Trickle`` server on 127.0.0.1, for calls with a deadline of 0.5 seconds."""
     monkeypatch.setattr(service_module, "CALL_TIMEOUT_SECONDS", 0.5)
-    before = signal.getsignal(signal.SIGALRM)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        for path in ("200", "404", "headers"):
-            started = time.monotonic()
-            with pytest.raises(service_module.ServiceDownError, match="no complete answer after"):
-                service_module.GenerationService(url, "token").fetch(f"{url}/{path}", {})
-            assert time.monotonic() - started < 10
-        assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-    finally:
-        server.shutdown()
-        server.server_close()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.unit
+def test_a_slow_answer_ends_at_the_deadline_of_its_call(trickle_port: int) -> None:
+    before = signal.getsignal(signal.SIGALRM)
+    url = f"http://127.0.0.1:{trickle_port}"
+    for path in ("200", "404", "headers"):
+        started = time.monotonic()
+        with pytest.raises(service_module.ServiceDownError, match="no complete answer after"):
+            service_module.GenerationService(url, "token").fetch(f"{url}/{path}", {})
+        assert time.monotonic() - started < 10
+    assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+@pytest.mark.unit
+def test_the_deadline_of_a_call_covers_every_address_of_its_host(
+    trickle_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connected = []
+
+    class FirstAddressHangs(socket.socket):
+        def connect(self, address: Any) -> None:
+            connected.append(address[0])
+            if address[0] == "192.0.2.1":
+                time.sleep(30)
+            super().connect(address)
+
+    # The second address of the host answers. The call has no time left to ask it.
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, trickle_port)) for host in ("192.0.2.1", "127.0.0.1")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    monkeypatch.setattr(socket, "socket", FirstAddressHangs)
+    url = f"http://service.test:{trickle_port}"
+    service = service_module.GenerationService(url, "token")
+    with pytest.raises(service_module.ServiceDownError, match="no complete answer after"):
+        service.fetch(f"{url}/whole", {})
+    assert connected == ["192.0.2.1"]
+    found.pop(0)
+    assert service.fetch(f"{url}/whole", {})[0] == 200
 
 
 @pytest.mark.unit

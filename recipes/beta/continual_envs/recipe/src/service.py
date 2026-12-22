@@ -227,19 +227,24 @@ class GenerationService:
                     if exc.code >= 500:
                         raise ServiceDownError(f"{where} answered {exc.code}") from exc
                     return exc.code, exc.headers, exc.read()
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, DeadlineError) as exc:
             raise ServiceDownError(f"{where} did not reach the generation service: {exc!r}") from exc
+
+
+class DeadlineError(Exception):
+    """The time of a ``deadline`` block is over. It is no ``OSError``: the library takes one in a connection as the
+    failure of one address of the host and tries the next one, and the timer does not fire again."""
 
 
 @contextmanager
 def deadline(seconds: float) -> Iterator[None]:
-    """Raise ``TimeoutError`` in the block once it took ``seconds``.
+    """Raise ``DeadlineError`` in the block once it took ``seconds``.
 
     The timeout of a socket starts again with each byte that comes, so a slow answer would never end. The timer
     interrupts the read that waits. It works in the main thread alone, where the script runs."""
 
     def _expire(signal_number: int, frame: FrameType | None) -> None:
-        raise TimeoutError(f"no complete answer after {seconds} s")
+        raise DeadlineError(f"no complete answer after {seconds} s")
 
     before = signal.signal(signal.SIGALRM, _expire)
     signal.setitimer(signal.ITIMER_REAL, seconds)
