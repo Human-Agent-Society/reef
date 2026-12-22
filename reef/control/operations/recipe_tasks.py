@@ -167,15 +167,16 @@ def register_tasks(
     through four writes, each safe to send again:
 
     #. Its plan (``TaskSetPlan``), once the whole request is checked. A refused request writes nothing.
+    #. The scenario's hold of the benchmark, when the request has a split. It comes before the tasks, so no task of
+       the benchmark is ever without its split.
     #. The new items, or the membership of the existing ones, in one transaction.
-    #. The scenario's hold, when the request has a split.
     #. The stored set, last.
 
     So a call with a key whose plan has another fingerprint is refused before it writes anything
     (``ActionConflictError``), a call whose set exists answers the plan's result, and any other call finishes what a
-    stopped one left. The scenario's lock is held for the round and the plan. For tasks that exist, it is held until
-    the scenario holds the benchmark too: two requests at one time cannot put a task in both splits. No file is read
-    or written under it.
+    stopped one left. The scenario's lock is held for the round, the plan and the hold. For tasks that exist, it is held
+    until they are in the benchmark: two requests at one time cannot put a task in both splits. No file is read or
+    written under it.
     """
     permitted_run(dispatcher, credential, "register_tasks")
     request = TaskRequest.of(body)
@@ -249,10 +250,10 @@ def write_task_set(
             item_ids = {name: name if directories is None else directories[name].name for name in identities}
             plan = TaskSetPlan(fingerprint, uuid.uuid4().hex, item_ids)
             rounds.write_task_set_plan(key, plan)
+        if request.split is not None:
+            store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
         if directories is None:
             store.join_set(owner, BENCHMARK, plan.set_name, list(plan.tasks.values()))
-            if request.split is not None:
-                store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
     if directories is not None:
         made = {"scenario": scenario, "run_id": run_id, "key": key}
         store.create(
@@ -266,8 +267,6 @@ def write_task_set(
                 for name, directory in directories.items()
             ],
         )
-        if request.split is not None:
-            store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
     if request.split is not None:
         sync_touched(data, owner, [scenario])
     store.stored_sets.create(owner, BENCHMARK, name=plan.set_name, source_key=source_key, attributes=attributes)
@@ -336,7 +335,7 @@ def list_tasks(
 
     The scenario holds the benchmark, or the run registered it; ``SetNotFoundError`` for another one. ``splits`` lists
     the splits in which the scenario uses the task, by any benchmark: none for a task that it does not use. ``next`` is
-    the ``after`` of the next page, or None after the last task.
+    the ``after`` of the next page, or None after a page of fewer than ``limit`` tasks.
     """
     with dispatcher.registry.lock_for(credential.scenario):
         open_round(dispatcher, credential)

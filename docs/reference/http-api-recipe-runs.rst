@@ -414,7 +414,8 @@ too, without the files of its tasks.
 **Response:** 200 with ``{"benchmark": "...", "tasks": [...], "next": ...}``. Each task is ``{"id": "...", "name":
 "...", "splits": [...]}``, in the order stored. ``name`` is the name that the task was registered with, or else the last
 part of its ID. ``splits`` lists the splits in which the scenario uses the task, by any benchmark: ``train``,
-``eval``, both or none. ``next`` is the ``after`` of the next page, or null after the last task.
+``eval``, both or none. ``next`` is the ``after`` of the next page, or null after a page of fewer than ``limit`` tasks.
+A full page can be the last one: the page after it is then empty.
 
 Download a task
 ---------------

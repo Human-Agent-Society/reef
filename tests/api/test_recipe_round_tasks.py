@@ -270,6 +270,10 @@ def test_the_same_request_finishes_a_call_that_stopped(
         assert store.stored_sets.read("s", "benchmark", names=[plan.set_name]) == ()
         # Another request may not take the key of the stopped one.
         await opened.register(409, **{**body, "split": "eval"})
+        if stop == "stored_set":
+            # The tasks were in their split as soon as they existed: no request can put one in the other split.
+            refusal = await opened.register(400, key="other", split="eval", tasks=list(plan.tasks.values()))
+            assert "in the split train" in refusal
         made = await opened.register(**body)
         assert made == plan.result()
         assert set(selected(opened.dispatcher, made["set"])) == set(made["tasks"].values())
