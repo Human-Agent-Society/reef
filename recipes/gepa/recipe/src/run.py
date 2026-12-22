@@ -47,18 +47,28 @@ reef = Reef.from_env()
 config = reef.config
 
 
+def setting(name: str, kind: type, default: object) -> object:
+    """The config value ``name`` as a ``kind``; ``SettingsError`` for a value that gives none."""
+    value = config.get(name, default)
+    try:
+        return kind(value)
+    except (TypeError, ValueError) as exc:
+        raise SettingsError(f"the config value {name} cannot be {value!r}: {exc}") from exc
+
+
 class Settings:
     """The config of the recipe. ``SettingsError`` for a value that GEPA cannot run with."""
 
     def __init__(self) -> None:
         self.train_benchmark = str(config.get("train_benchmark") or "")
         self.validation_benchmark = str(config.get("validation_benchmark") or "")
-        self.minibatch_size = int(config.get("minibatch_size", 3))
-        self.validation_rollouts = int(config.get("validation_rollouts", 1))
-        self.max_metric_calls = int(config.get("max_metric_calls", 150))
+        self.minibatch_size = setting("minibatch_size", int, 3)
+        self.validation_rollouts = setting("validation_rollouts", int, 1)
+        self.max_metric_calls = setting("max_metric_calls", int, 150)
         self.skip_perfect_score = bool(config.get("skip_perfect_score", True))
-        self.perfect_score = float(config.get("perfect_score", 1.0))
-        self.components = [str(name) for name in config.get("components", ("rules", "skill"))]
+        self.perfect_score = setting("perfect_score", float, 1.0)
+        self.components = [str(name) for name in setting("components", list, ("rules", "skill"))]
+        self.seed = setting("seed", int, 0)
         self.base_rules = str(config.get("base_rules") or "").strip()
         if not self.train_benchmark or not self.validation_benchmark:
             raise SettingsError("set train_benchmark and validation_benchmark to benchmarks that the scenario uses")
@@ -74,15 +84,16 @@ class Search:
     Values: ``archive`` holds the candidates. ``train`` and ``validation`` list ``[task ID, name]`` of the tasks of each
     benchmark, as they were when the run started. ``step`` is the open iteration, or None: its ``phase``, the function
     that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact, head}``
-    that a round proposed, where ``head`` is the harness that the artifact was compared with, ``waited`` the numbers of the rounds in which the iteration got no answer of the model, and ``adds_base_rules`` whether the
-    harness may still get ``base_rules``.
+    that a round proposed, where ``head`` is the harness that the artifact was compared with. ``waited`` holds the
+    numbers of the rounds in which the iteration got no answer of the model. ``adds_base_rules`` says whether the harness
+    may still get ``base_rules``.
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         index = reef.state.get(INDEX)
         if index is None:
-            self.archive = Archive(seed=int(config.get("seed", 0)))
+            self.archive = Archive(seed=settings.seed)
             self.step: dict | None = None
             self.proposed: dict | None = None
             self.waited, self.adds_base_rules = [], bool(settings.base_rules)
@@ -305,10 +316,11 @@ def reflection(search: Search, evaluation: Evaluation, runs: list[tuple[str, int
 
 
 def compare(search: Search, serving: str) -> bool:
-    """Accept the child when it beats its parent on the minibatch. A child whose every run failed scores 0."""
+    """Accept the child when it beats its parent on the minibatch. A failed run of the child counts as 0, or as the
+    score of the parent when that is lower, so it never helps the child (``paired_means``)."""
     archive, step = search.archive, search.step
     row, child = step["row"], step["evaluations"]["child"]["artifact"]
-    scores = [0.0] * len(step["minibatch"])
+    scored: list[float | None] = [None] * len(step["minibatch"])
     try:
         evaluation = search.ended("child")
     except NoScoresError as exc:
@@ -316,7 +328,9 @@ def compare(search: Search, serving: str) -> bool:
     else:
         if evaluation is None:
             return False
-        scores = [score_of(rollout) for rollout in rollouts_of(evaluation, search.minibatch_places()[2])]
+        scored = [rollout["score"] for rollout in rollouts_of(evaluation, search.minibatch_places()[2])]
+    pairs = zip(scored, row["parent_scores"], strict=True)
+    scores = [min(0.0, parent) if score is None else float(score) for score, parent in pairs]
     archive.metric_calls += len(scores)
     row["child_scores"] = scores
     summary = f"the child scored {sum(scores):g} on the minibatch and its parent {sum(row['parent_scores']):g}"

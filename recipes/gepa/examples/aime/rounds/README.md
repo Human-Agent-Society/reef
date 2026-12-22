@@ -61,8 +61,14 @@ reef recipe run aime recipes/gepa/work/recipe --config @recipes/gepa/examples/ai
 reef recipe status aime
 ```
 
-The run ends when it spent 150 metric calls, and `reef recipe status` then gives the reason. The scenario serves the
-version with the best mean on the validation problems.
+The run checks its budget of 150 metric calls only before each iteration. The 45 validation runs of the first harness
+count from the start, and an iteration takes up to 51 calls: two minibatches of 3 and a validation pass of 45. So the run
+can end with 198 calls, for example when 17 children lose and the next one goes to validation. A harness that a person
+activates adds 45 more. `reef recipe status` gives the reason when the run ended.
+
+A child replaces the harness that serves when its mean is higher over the validation runs that have a score of that
+harness. [Differences of the recipe directory](../../../README.md#differences-of-the-recipe-directory) says how failed
+runs count.
 
 ## Score the held-out problems
 

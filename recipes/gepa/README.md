@@ -145,7 +145,8 @@ and accepts and archives by the same rules. It differs in these points:
 - The child serves when its mean is higher over the validation runs that have a score of the harness that serves. A
   failed run of the child counts there as 0, or as the other score when that is lower. The child itself can cause such
   a failure, for example with work that keeps the verifier busy until its time is over. The built-in method leaves out
-  every pair with a failed run, so a child can win there on the runs that are left.
+  every pair with a failed run, so a child can win there on the runs that are left. A failed run of the child counts
+  in the same way on the minibatch, where the built-in method always takes 0.
 - An evaluation that failed or was cancelled runs again, up to three times. Then a child loses; for the harness that
   serves or a parent, the run ends.
 - A model that does not answer loses no iteration: the next round asks again after five minutes. After 12 such rounds,
