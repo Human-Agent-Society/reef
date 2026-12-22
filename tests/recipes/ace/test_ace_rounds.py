@@ -725,20 +725,24 @@ def test_an_attempt_after_a_lost_one_starts_from_the_harness_that_a_person_activ
 
 
 @pytest.mark.integration
-def test_the_base_rules_come_once_also_after_a_lost_attempt(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
+def test_a_harness_without_rules_gets_the_base_rules_also_after_a_lost_attempt(
+    rounds: Callable[..., AceRounds], tmp_path: Path
+) -> None:
     ace = rounds(base_rules=BASE_RULES)
     lost = ace.round(environ=stopping(tmp_path, LOST, LOST_AFTER="set", LOST_CALL=1))
     assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2
     assert ace.passed().candidates == (ace.serving(),) and ace.rules() == BASE_RULES
-    # A person removes the rules: no later round adds the base rules again.
+    # A person removes the rules: the next round adds the base rules again.
     activate_files(ace, WITHOUT_RULES)
     ace.accept(*session("a", "First."))
     ace.passed(reflection(), curation("From a."))
-    assert "From a." in ace.rules() and BASE_RULES not in ace.rules()
+    assert ace.rules().startswith(BASE_RULES) and "From a." in ace.rules()
 
 
 @pytest.mark.integration
-def test_the_base_rules_come_until_a_version_serves(rounds: Callable[..., AceRounds]) -> None:
+def test_the_base_rules_come_again_after_a_version_that_was_not_put_in_service(
+    rounds: Callable[..., AceRounds]
+) -> None:
     ace = rounds(base_rules=BASE_RULES)
     # A person activates another harness without rules while the first round runs, so the version of the round is kept.
     kept = ace.round(meanwhile=lambda: activate_files(ace, WITHOUT_RULES))

@@ -117,7 +117,8 @@ Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config
 key):
 
 - `job_samples` (1), `max_traces_per_step`, `sections`, `max_bullets` and `prune_margin`: as above.
-- `base_rules`: the rules of a harness that has none, until a version of the run serves; empty adds none.
+- `base_rules`: the rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them
+  in the next round too.
 - `model`: the model of the Reflector and the Curator, `served` or a name of `models`. `served_api` is the API of the
   served model: `openai`, `responses` or `anthropic`.
 - `models`: models outside Reef, such as `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env":

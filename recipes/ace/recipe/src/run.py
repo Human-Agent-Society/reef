@@ -13,7 +13,7 @@ does these things, in this order:
    block of ``rules.md``. The text outside the block stays.
 4. Import the serving harness with this ``rules.md`` and propose it. A recipe without tests serves the proposal.
 
-Until a version of this run serves, a harness without rules also gets the text of ``base_rules``.
+A harness without rules also gets the text of ``base_rules``.
 
 What the script keeps in its state:
 
@@ -240,8 +240,7 @@ progress = {
     **reef.state.get("progress", {}),
 }
 rules = files.get(RULES_FILE, "")
-# Every version of this run has rules, so a harness without them never got the base rules, or a person removed them.
-if base_rules and not rules.strip() and not any(past.outcome == "served" for past in reef.round.history):
+if base_rules and not rules.strip():
     rules = f"{base_rules}\n"
 job = progress["job"]
 if job is not None and job["round"] not in (None, number):
