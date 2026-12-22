@@ -640,7 +640,9 @@ def test_the_time_of_a_call_covers_every_address_of_the_host(start: Any, tmp_pat
     (tmp_path / "patched" / "sitecustomize.py").write_text(TWO_ADDRESSES)
     path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     outside = {"url": "http://two.test", "model": "big-model", "timeout_s": 2}
-    rounds = start({"judge_model": "big", "models": {"big": outside}}, extra={"PYTHONPATH": path})
+    # A proxy of the developer would take the call.
+    extra = {"PYTHONPATH": path, "no_proxy": "*", "NO_PROXY": "*"}
+    rounds = start({"judge_model": "big", "models": {"big": outside}}, extra=extra)
     rounds.accept(recorded_call("i1", "one"))
     finished = rounds.step()
     # A call that went on to the second address would say that there is no route.
