@@ -462,6 +462,35 @@ def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
     assert "outside of the workspace: 'hint.txt'" in str(task_check.task_document(alias))
 
 
+@pytest.mark.integration
+def test_a_finished_task_that_no_code_expects_refuses_its_variant_alone(start: Callable[..., Rounds]) -> None:
+    # The agent asked for no check, so this is the first time that the script reads the task.
+    agent = "write_task(9500)\nwith (TASK / 'environment' / 'Dockerfile').open('a') as dockerfile:\n"
+    rounds = start(agent + "    dockerfile.write('COPY ' + '[' * 100_000 + ' /x\\n')\n", "b")
+    drain(rounds, lambda: has_job(rounds))
+    assert rounds.job() == ["b"] and rounds.progress()["results"] == {"variant_refused": 1}
+
+
+@pytest.mark.unit
+def test_any_error_of_an_agents_text_is_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(SRC))
+    import variants
+
+    designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
+    parent = ("a", {"task.toml": b'version = "1.0"\n'})
+    # The part of a Variants that reads a task.
+    reader = SimpleNamespace(designer=designer, parent=lambda slot: parent)
+    slot = variants.new_slot(0, {"task": "a", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"})
+    deep: list[Any] = []
+    for _ in range(100_000):
+        deep = [deep]
+    with pytest.raises(variants.AdmissionError, match="the task cannot be read: RecursionError"):
+        variants.Variants.admitted(reader, slot, {**DOCUMENT, "tests": deep})
+    monkeypatch.setattr(variants, "task_files", lambda document: document["missing"])
+    with pytest.raises(variants.AdmissionError, match="the task cannot be read: KeyError"):
+        variants.Variants.admitted(reader, slot, dict(DOCUMENT))
+
+
 @pytest.mark.unit
 def test_a_text_that_no_output_can_hold_is_printed_with_marks() -> None:
     designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)

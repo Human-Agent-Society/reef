@@ -45,7 +45,7 @@ jobs:
           smoke=false
           while IFS= read -r file; do
             case "$file" in
-              reef/harness/*|recipes/beta/reefine/*|recipes/meta_harness/examples/terminal_bench/reef_terminus/*|reef/train/harness_backend/*|tests/smoke/*|.github/workflows/harness-smoke.yml)
+              reef/harness/*|recipes/beta/reefine/*|recipes/meta_harness/terminus/*|reef/train/harness_backend/*|tests/smoke/*|.github/workflows/harness-smoke.yml)
                 smoke=true ;;
             esac
           done <<< "$files"
@@ -290,7 +290,7 @@ jobs:
         env:
           REEF_REAL_HERMES_BINARY: ${{ runner.temp }}/hermes/venv/bin/hermes
 
-  # The same guard for the Terminal-Bench campaign's Terminus 2 adapter
+  # The same guard for the Terminus 2 adapter in recipes/meta_harness/terminus
   # (tests/recipes/meta_harness/test_terminus_agent.py),
   # whose real dependency is a Python package rather than a pinned binary: that
   # harbor still accepts the trial the runner builds and resolves its skill

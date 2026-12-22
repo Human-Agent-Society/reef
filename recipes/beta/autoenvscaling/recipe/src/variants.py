@@ -5,7 +5,8 @@ import json
 import tempfile
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +82,18 @@ def new_slot(number: int, parent: Mapping[str, Any]) -> dict[str, Any]:
 
 class TokenHeldError(AdmissionError):
     """The task holds the token of Claude Code."""
+
+
+@contextmanager
+def reading_agent_text() -> Iterator[None]:
+    """Refuses the variant for each error of its block, which reads what an agent wrote and calls nothing outside. An
+    error that no code expects would end the round, and each further attempt would meet it again."""
+    try:
+        yield
+    except AdmissionError:
+        raise
+    except Exception as exc:
+        raise AdmissionError(f"the task cannot be read: {type(exc).__name__}: {exc}") from None
 
 
 class Variants:
@@ -299,18 +312,20 @@ class Variants:
     def admitted(self, slot: Mapping[str, Any], document: object) -> dict[str, str]:
         """The files of the variant that ``document`` holds, with its ``task.toml``. Every task that Reef gets from an
         agent comes through here. ``TokenHeldError`` when a name or a text of ``document`` holds the token."""
-        # As JSON of the decoded document: the agent can write a request in which escapes hide the token.
-        if self.designer.token in json.dumps(document):
-            raise TokenHeldError("the task holds the token of Claude Code")
+        with reading_agent_text():
+            # As JSON of the decoded document: the agent can write a request in which escapes hide the token.
+            if self.designer.token in json.dumps(document):
+                raise TokenHeldError("the task holds the token of Claude Code")
         name, stored = self.parent(slot)
-        parent = {path: data.decode(errors="replace") for path, data in stored.items()}
-        files = task_files(document)
-        if content_of(files) == content_of(parent):
-            raise AdmissionError("the task is the same as its parent")
-        config = tomllib.loads(parent["task.toml"])
-        seed = (config.get("metadata") or {}).get("seed_task", name)
-        metadata = {"parent_task": name, "variant": slot["parent"]["direction"], "seed_task": seed}
-        return {**files, "task.toml": task_toml(config, metadata)}
+        with reading_agent_text():
+            parent = {path: data.decode(errors="replace") for path, data in stored.items()}
+            files = task_files(document)
+            if content_of(files) == content_of(parent):
+                raise AdmissionError("the task is the same as its parent")
+            config = tomllib.loads(parent["task.toml"])
+            seed = (config.get("metadata") or {}).get("seed_task", name)
+            metadata = {"parent_task": name, "variant": slot["parent"]["direction"], "seed_task": seed}
+            return {**files, "task.toml": task_toml(config, metadata)}
 
     def register(self, slot: dict[str, Any], files: Mapping[str, str]) -> None:
         """Store the task ``files`` as the slot's candidate. Nothing trains on it."""
@@ -321,8 +336,8 @@ class Variants:
                 for path, text in files.items():
                     (root / path).parent.mkdir(parents=True, exist_ok=True)
                     (root / path).write_text(text, encoding="utf-8")
-            except OSError as exc:
-                # The agent can write a request by hand, with a file and a directory of one name.
+            except (OSError, ValueError) as exc:
+                # The agent can write a request by hand, with a file and a directory of one name or a text that is none.
                 raise AdmissionError(f"the files of the task cannot be written: {exc}") from None
             try:
                 made = self.reef.register_tasks(key=f"variant-{slot['number']}-{digest}", directories=[root])

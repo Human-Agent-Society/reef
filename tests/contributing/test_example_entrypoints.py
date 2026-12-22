@@ -21,7 +21,8 @@ REEF_EVAL_EXAMPLE_DIRS = (
     *EXAMPLE_DIRS.values(),
     ROOT / "recipes" / "openclawrl" / "examples" / "openclawrl",
     ROOT / "recipes" / "sdpo" / "examples" / "sciknoweval",
-    ROOT / "recipes" / "meta_harness" / "examples" / "terminal_bench",
+    # The terminus adapter, whose runner calls reef-eval beside Reef.
+    ROOT / "recipes" / "meta_harness" / "terminus",
 )
 
 
@@ -32,7 +33,8 @@ def test_reef_eval_examples_declare_their_runtime_dependency(example_dir: Path) 
     assert project["requires-python"] == ">=3.12"
     # Some run.sh files make an ephemeral uv environment for the driver with the "harbor" extra of reef-eval. The
     # other examples install beside Reef, where that extra replaces Reef's Harbor version with the version it pins.
-    ephemeral = "reef-eval[harbor]" in (example_dir / "run.sh").read_text(encoding="utf-8")
+    launcher = example_dir / "run.sh"
+    ephemeral = launcher.is_file() and "reef-eval[harbor]" in launcher.read_text(encoding="utf-8")
     requirements = {found.name: found for found in map(Requirement, project["dependencies"])}
     assert requirements["reef-eval"].extras == ({"harbor"} if ephemeral else set())
     if not ephemeral:

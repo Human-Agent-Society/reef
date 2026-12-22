@@ -1,9 +1,12 @@
 # Meta-Harness with a coding agent as the proposer
 
 This folder runs the upstream form of Meta-Harness: a coding agent with the filesystem of the search proposes each
-tree. It is a method made of prompts (`reef.plugins.training_backend:AgentMethod`), not Python code.
-Reef's built-in method `meta_harness` is the same search with one model call per job, which sees an excerpt of the
+tree. It is a method made of prompts (`reef.plugins.training_backend:AgentMethod`), not Python code. The
+[recipe directory](../README.md) runs the same search with one model call for each proposal, which sees an excerpt of the
 history in its prompt.
+
+It needs a deployment with a coding agent and a sandbox for it, a proposer model in `harness.models`, and evaluation tasks
+with a scorer. A scenario mounts it with a recipe file; it does not run as a recipe directory.
 
 ## How a job runs
 
@@ -17,8 +20,8 @@ In each job, the deployment's coding agent:
 
 ## Configure it
 
-Start the jobs and select as for `MetaHarness`: a training request starts each job, and the `compare` policy on means
-selects. The recipe file (`recipe.yaml`) sets both:
+A training request starts each job, and the `compare` policy on means selects. Add your `tasks` and a `scorer` to
+`evaluation`. The recipe file (`recipe.yaml`) sets these:
 
 ```yaml
 # The recipe file: the recipe section that a scenario mounts.
