@@ -123,8 +123,10 @@ for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the sc
    FROM python:3.12-slim
    RUN pip install --no-cache-dir "reef-client>=0.9"
 
-Install every package of the script in the image. While a round runs, the container reaches only Reef's round API,
-the model gateway and the hosts of ``src.egress``.
+Install every package of the script in the image. While a round runs, the script reaches only Reef's round API, the
+model that its scenario serves and the hosts of ``src.egress``. To call the served model, use an OpenAI or Anthropic
+client with ``REEF_MODEL_GATEWAY_URL`` and the round's token
+(`Call the served model <../reference/http-api-recipe-runs.rst#call-the-served-model>`__).
 
 The round script
 ~~~~~~~~~~~~~~~~

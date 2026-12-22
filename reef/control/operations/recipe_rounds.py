@@ -13,7 +13,9 @@ from typing import Literal
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.round_access import current_round, require_stage
 from reef.control.recipe.round_store import (
+    RUNS_STORE_NAME,
     RecipeRun,
     RoundRecord,
     ScenarioRecipeRuns,
@@ -25,13 +27,6 @@ from reef.control.scenario.live_objects import component_objectives
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.protocol.base import JsonValue
-
-
-class RoundClosedError(RequestStatusError):
-    """A round token whose round, attempt or phase is not the current one: the round moved on, or never opened."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, code="round_closed", status=403)
 
 
 class RoundPermissionError(RequestStatusError):
@@ -59,17 +54,11 @@ def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[Sce
     so the first call with a tests token of a round in ``src`` moves the round to ``tests``: from then on, ``src``'s
     token opens nothing. ``RoundClosedError`` otherwise. The caller holds the scenario's lock.
     """
-    running = scenario_runs(dispatcher, credential.scenario).running()
-    if running is None or running.run_id != credential.run_id:
-        raise RoundClosedError(f"recipe run {credential.run_id} does not run")
-    rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
-    record = rounds.current()
-    if record is None or (record.round, record.attempt) != (credential.round, credential.attempt):
-        raise RoundClosedError(f"round {credential.round}, attempt {credential.attempt} is not the current round")
+    store = dispatcher.registry.require(credential.scenario).store.tasks.open(RUNS_STORE_NAME)
+    rounds, record = current_round(store, credential)
     if credential.phase == "tests" and record.stage == "src":
         record = rounds.advance(record, "tests")
-    if record.stage != credential.phase:
-        raise RoundClosedError(f"round {record.round} is in the {record.stage} stage, not {credential.phase}")
+    require_stage(record, credential)
     return rounds, record
 
 

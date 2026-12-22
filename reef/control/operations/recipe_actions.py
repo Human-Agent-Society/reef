@@ -31,13 +31,13 @@ from typing import Any
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_rounds import (
-    RoundClosedError,
     RoundPermissionError,
     open_round,
     require_phase,
     scenario_rounds,
     scenario_runs,
 )
+from reef.control.recipe.round_access import RoundClosedError
 from reef.control.recipe.round_store import (
     STATE_KEY_PATTERN,
     RecipeRun,

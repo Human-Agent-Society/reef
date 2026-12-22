@@ -16,7 +16,8 @@ Routes:
   ``x-reef-client-records-cut``, a stream that the client cuts gets no record here: the client appends the record of
   what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
-  evaluation rollout's call to the active model; no record.
+  evaluation rollout's call to the active model; no record. The first also answers the ``src`` script of a recipe's
+  round while the round runs it (``reef.control.recipe.round_access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
 - ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state.

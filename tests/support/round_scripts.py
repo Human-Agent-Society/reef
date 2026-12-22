@@ -24,7 +24,7 @@ from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.recipe_rounds import RoundWork
@@ -45,13 +45,14 @@ class SavingComponent(UploadComponent):
 
 class ServedReef:
     """A Reef app with a stub trainer, served on a port of this host: its ``dispatcher``, and the jobs that its
-    trainer ran, in ``batches``."""
+    trainer ran, in ``batches``. The engine at ``model_url`` answers the calls to the served model; the default is an
+    address that no engine answers at."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, *, model_url: str = "http://inference-runtime") -> None:
         self.batches: list[RecordedJob] = []
         component = SavingComponent(self.batches, DefaultStart())
         component.checkpoint_root = tmp_path / "checkpoints"
-        runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+        runtime = StubInferenceRuntime(model_url, shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
@@ -71,12 +72,13 @@ class ServedReef:
 
 
 def run_round(
-    tmp_path: Path, reef: ServedReef, recipe: str, config: dict, *, serving_artifact: str | None = None
+    tmp_path: Path, reef: ServedReef, recipe: str | Path, config: dict, *, serving_artifact: str | None = None
 ) -> str:
     """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
-    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID."""
+    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``recipe`` is the
+    name of a recipe of ``recipes/``, or a recipe directory."""
     dispatcher, served = reef.dispatcher, reef.served
-    directory = REPO_ROOT / "recipes" / recipe / "recipe"
+    directory = recipe if isinstance(recipe, Path) else REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
     current = dispatcher.lifecycle.registry.get_or_create("s")
     target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
@@ -107,6 +109,7 @@ def run_round(
     environ = {
         **os.environ,
         "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{served.port}", "s"),
+        "REEF_MODEL_GATEWAY_URL": served_model_url(f"http://127.0.0.1:{served.port}", "s"),
         "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
         "REEF_ROUND_FILE": str(round_file),
     }

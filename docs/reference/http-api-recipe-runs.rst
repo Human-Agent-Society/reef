@@ -107,9 +107,9 @@ The round routes
 The scripts of a round call these routes. Each script gets a round token and the base URL of these routes in its
 environment (``REEF_RECIPE_TOKEN``, and ``REEF_RECIPE_API_URL``, the base URL of the round routes of the run's
 scenario, such as ``https://reef.example.com/reef/scenarios/demo/rounds/v1``). The helper ``reef_client.recipe`` of
-the ``reef-client`` package reads both and calls the routes. A round token opens only the routes of its own
-scenario, only while its run runs, its round and attempt are the current ones and the round runs the token's
-script. The round's ``stage`` is ``src`` while ``src`` runs, then ``tests``, then ``decided``; a token of a run or a
+the ``reef-client`` package reads both and calls the routes. A round token opens only these routes of its own
+scenario, and for ``src`` the calls to the model that the scenario serves (`Call the served model`_). It opens them
+only while its run runs, its round and attempt are the current ones and the round runs the token's script. The round's ``stage`` is ``src`` while ``src`` runs, then ``tests``, then ``decided``; a token of a run or a
 stage that ended gets 403 ``round_closed``.
 
 ``src`` reads and writes its own state, ``state/src``. The tests read it, and read and write their own state,
@@ -125,6 +125,37 @@ attempt or round, so a script that runs again after a failure can repeat its cal
 is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
 same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
 writes nothing.
+
+Call the served model
+---------------------
+
+``src`` can call the model that its own scenario serves, for example to write a reflection or a new task.
+``REEF_MODEL_GATEWAY_URL`` in its environment is the base URL of these calls, such as
+``https://reef.example.com/reef/scenarios/demo/evaluation``, and ``REEF_RECIPE_TOKEN`` is the key. An OpenAI client
+takes the URL with ``/v1``, and an Anthropic client takes it as it is:
+
+.. code:: python
+
+   import os
+
+   from openai import OpenAI
+
+   client = OpenAI(base_url=os.environ["REEF_MODEL_GATEWAY_URL"] + "/v1", api_key=os.environ["REEF_RECIPE_TOKEN"])
+   answer = client.chat.completions.create(model="active", messages=[{"role": "user", "content": "..."}])
+
+- These are the scenario's
+  `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__. Reef makes no
+  record of them, so a recipe never trains on its own calls. They do not stream: ``"stream": true`` returns 400.
+- ``model`` is ``active``, the artifact that serves, or the ID of another artifact that the scenario serves beside it.
+- The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
+  expired token gets 401 too. Before that, a token of a round that ended, or of a run that stopped, gets 403
+  ``round_closed``. The tests' token opens no model call
+  (401), and the tests do not get the variable.
+- When the scenario serves no model, the variable is absent. While the model starts, a call returns 503.
+- The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
+  ``reef.served-url`` to one that the round's sandbox reaches.
+
+A model outside Reef needs its host in ``src.egress`` and its key in ``src.secrets`` of ``recipe.yml``.
 
 Read the round
 --------------

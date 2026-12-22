@@ -494,6 +494,8 @@ def add_server_workers(
                 sources=live.recipe_sources,
                 tokens=settings.tokens,
                 recipe_api_url=settings.recipe_api_url,
+                served_url=settings.served_url,
+                serving=dispatcher.coordination.serving_requests,
                 harbor=settings.recipe_harbor,
                 environment=settings.task_sandbox_provider,
                 work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
