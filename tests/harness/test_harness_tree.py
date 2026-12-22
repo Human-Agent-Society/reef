@@ -47,7 +47,9 @@ def test_a_relative_posix_path_is_a_tree_key(path: str) -> None:
     assert normalized_path(path) == path
 
 
-@pytest.mark.parametrize("path", ["", "/etc/passwd", "a//b", "./a", "a/../b", "a\\b", "a\x00b", "a/", 3])
+@pytest.mark.parametrize(
+    "path", ["", "/etc/passwd", "a//b", "./a", "a/../b", "a\\b", "a\x00b", "a/", 3, "a/" + "é" * 128]
+)
 def test_any_other_path_is_refused(path) -> None:
     with pytest.raises(ValueError):
         normalized_path(path)

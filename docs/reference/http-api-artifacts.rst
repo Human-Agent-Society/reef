@@ -27,8 +27,9 @@ Lists the artifacts, newest first.
        The artifact and its component.
 
    ``parent_artifact_id`` : string or null
-       In this scenario: a training job's start, or the active artifact before a sync. Creation and imports have
-       none.
+       In this scenario: a training job's start, the active artifact before a sync, or the artifact that a recipe
+       round edited (`Import an artifact <http-api-recipe-runs.rst#import-an-artifact>`__). Creation and other
+       imports have none.
 
    ``operation`` : string
        ``creation``, ``training``, ``import``, ``sync``, or ``recovery`` for one restored without a durable commit
@@ -50,7 +51,8 @@ Lists the artifacts, newest first.
        training step used.
 
    ``source`` : object
-       Imports: ``{uri, version}``, and ``item`` for an item import. Creation: ``{kind: "default", inputs}`` or
+       Imports: ``{uri, version}``, and ``item`` for an item import. The ``uri`` of a recipe round's import is
+       ``recipe-round:<run_id>:<key>``. Creation: ``{kind: "default", inputs}`` or
        ``{kind: "item", item, uri, version}``.
 
 List or download artifact files

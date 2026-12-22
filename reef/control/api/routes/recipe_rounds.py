@@ -6,7 +6,8 @@ Every route needs a round token (``reef.core.http.auth.round_token_for``) whose 
 candidates; the tests read it, and read and write their own state (``state/tests``). Both read the round and the
 scenario's records, read where a training stands, and set when the next round opens or finish the run. ``src`` alone
 registers trajectory sets and trains (``reef.control.operations.recipe_actions``), and registers tasks, which both
-read (``reef.control.operations.recipe_tasks``).
+read (``reef.control.operations.recipe_tasks``). Both read the files of an artifact. ``src`` alone imports edited
+files as a new one and proposes candidates (``reef.control.operations.recipe_artifacts``).
 """
 
 from __future__ import annotations
@@ -16,17 +17,10 @@ from functools import partial
 
 from aiohttp import web
 
-from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import archive_response, query_int
-from reef.control.operations import recipe_actions, recipe_tasks
-from reef.control.operations.recipe_rounds import (
-    RoundPermissionError,
-    open_round,
-    require_phase,
-    start_recipe_run,
-    stop_recipe_run,
-)
+from reef.control.operations import recipe_actions, recipe_artifacts, recipe_tasks
+from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, start_recipe_run, stop_recipe_run
 from reef.control.recipe.round_store import StateNamespace, scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
 from reef.core.http.payload import read_object
@@ -84,22 +78,6 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
             rounds, _ = open_round(current, credential)
             rounds.write_state(check_access(credential, owner, writes=True), key, value)
 
-    def propose(credential: RoundCredential, artifact_id: str) -> dict[str, JsonValue]:
-        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
-            rounds, record = open_round(current, credential)
-            require_phase(credential, "src", "propose a candidate")
-            # An artifact of the component that the recipe trains; one of another scenario, or none, is refused.
-            catalog = current.artifact_catalog.artifacts()
-            row = next((row for row in catalog if row["artifact_id"] == artifact_id), None)
-            if row is None:
-                raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
-            run = scenario_recipe_runs(current).running()
-            if run is not None and row["component"] not in (None, run.target):
-                raise ValueError(
-                    f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"
-                )
-            return rounds.propose(record, artifact_id).document()
-
     async def get_round(request: web.Request) -> web.Response:
         record = await asyncio.to_thread(read_round, credential_of(request))
         return web.json_response(record, headers={"Cache-Control": "no-store"})
@@ -132,7 +110,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         if set(body) != {"artifact_id"}:
             raise ValueError("the body is an object with the one key artifact_id")
         artifact_id = require_text(body["artifact_id"], "artifact_id")
-        record = await asyncio.to_thread(propose, credential, artifact_id)
+        record = await asyncio.to_thread(recipe_artifacts.propose, dispatcher, credential, artifact_id)
         return web.json_response(record)
 
     async def get_records(request: web.Request) -> web.Response:
@@ -200,6 +178,19 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         progress = await asyncio.to_thread(recipe_actions.training, dispatcher, credential, request.match_info["key"])
         return web.json_response(progress, headers={"Cache-Control": "no-store"})
 
+    async def get_artifact_tree(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        artifact_id = request.match_info["artifact_id"]
+        tree = await asyncio.to_thread(recipe_artifacts.read_tree, dispatcher, credential, artifact_id)
+        return web.json_response(tree, headers={"Cache-Control": "no-store"})
+
+    async def post_artifact(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(
+            await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body)
+        )
+
     async def post_resume(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
@@ -261,5 +252,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
     add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
     add_public_route(app, "recipe_rounds.post_train", post_train)
     add_public_route(app, "recipe_rounds.get_training", get_training)
+    add_public_route(app, "recipe_rounds.get_artifact_tree", get_artifact_tree)
+    add_public_route(app, "recipe_rounds.post_artifact", post_artifact)
     add_public_route(app, "recipe_rounds.post_resume", post_resume)
     add_public_route(app, "recipe_rounds.post_finish", post_finish)

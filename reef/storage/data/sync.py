@@ -21,7 +21,8 @@ class ScenarioUses(ABC):
 
     ``scenario_owner(scenario)`` is the owner of ``scenario`` in the data store, or None when the scenario does not
     exist. ``check_use(scenario, trajectories, train_tasks)`` raises ``ValueError`` unless ``scenario`` can train
-    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``.
+    on new trajectories when ``trajectories``, and on train tasks when ``train_tasks``. A scenario that mounts no recipe
+    takes any train task.
 
     Purpose: DispatcherSettings implements it; the data writes (``reef.control.operations.data``) call it before they store.
     """

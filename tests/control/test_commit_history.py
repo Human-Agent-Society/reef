@@ -207,6 +207,17 @@ def test_activations_and_training_starts_carry_no_trainer_state(operation, chang
 
 
 @pytest.mark.unit
+def test_an_import_names_its_source_and_may_name_its_parent() -> None:
+    source = {"uri": "recipe-round:r:k", "version": "v"}
+    for metrics in ({"source": source}, {"source": source, "parent_artifact_id": "artifact:a"}):
+        record = operation_record("import", 1, "r1", checkpoint=True, metrics=metrics)
+        assert CommitRecord.from_dict(record.to_dict()).metrics == metrics
+    for refused in (None, {}, {"source": source, "loss": 1.0}, {"source": source, "parent_artifact_id": ""}):
+        with pytest.raises(CommitHistoryError, match="an import commit's"):
+            operation_record("import", 1, "r1", checkpoint=True, metrics=refused)
+
+
+@pytest.mark.unit
 def test_each_operation_names_its_artifact_exactly() -> None:
     # A one-component activation names the snapshot that made the artifact; a composed one names the snapshot it
     # published, with the component and the manifest.
