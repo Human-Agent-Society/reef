@@ -67,6 +67,7 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
         reads.close()
 
 
+@pytest.mark.integration
 def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path) -> None:
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest("a", "weights", {"name": "native"}, task_names=("add",))

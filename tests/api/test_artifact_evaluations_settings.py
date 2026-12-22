@@ -855,6 +855,19 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 assert await asyncio.to_thread(entered[0].wait, 8)
                 evaluations.cancel("s", evaluation_id)
                 assert evaluations.reads.preparation(evaluation_id).cancelled
+                # Replay a cancellation interrupted between its terminal write and its progress write.
+                evaluations.results.close()
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    store = current.store.evaluations
+                    previous = store.read(evaluation_id)
+                    store.reopen(evaluation_id)
+                    store.fail(evaluation_id, error=previous.error, finished_at=time.time(), stop_reason="cancelled")
+                    assert store.ended_progress([evaluation_id]) == {}
+                evaluations.results.settle("s", evaluation_id)
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
+                    assert (progress["total"], progress["ended"]) == (2, 0)
+                evaluations.results.open()
                 evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()

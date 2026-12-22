@@ -140,10 +140,10 @@ class EvaluationResults:
                 # Failure of this scan must not stall ordinary rollout settlement.
                 try:
                     starts = self.reads.queue.items(
-                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed",), payload=False
+                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed", "finished"), payload=False
                     )
                 except Exception:
-                    logger.exception("could not read failed evaluation server starts")
+                    logger.exception("could not read evaluation server starts")
                     replay_preparations_at = time.time() + DUE_SETTLE_RETRY_SECONDS
                 else:
                     for start in starts:
@@ -362,7 +362,16 @@ class EvaluationResults:
                 items = self.reads.rollouts(evaluation_id, scenario, payload=False)
                 if not items:
                     start = self.reads.preparation(evaluation_id)
-                    if start is None or start.state != "failed" or stored.error != f"{SERVER_FAILURE}{start.error}":
+                    if start is None or not start.final:
+                        return
+                    failed_start = start.state == "failed" and stored.error == f"{SERVER_FAILURE}{start.error}"
+                    # A cancellation can race with readiness. Only infer zero published rollouts
+                    # while the sweeper still protects every item of this end.
+                    cancelled = (
+                        evaluation_stop_reason(stored) == "cancelled"
+                        and stored.finished_at > time.time() - self.work_retention_seconds
+                    )
+                    if not (failed_start or cancelled):
                         return
                 else:
                     if not all(rollout_ended(item) for item in items):

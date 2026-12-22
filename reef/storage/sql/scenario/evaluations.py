@@ -31,6 +31,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from reef.core.errors import ServiceUnavailableError
 
@@ -544,7 +545,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                         self.progress.c.finished_at == table.c.finished_at,
                     )
                 ).all()
-        except OperationalError as exc:
+        except (OperationalError, PoolTimeoutError) as exc:
             raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
         return {
             str(evaluation_id): (float(end), json.loads(progress_json)) for evaluation_id, end, progress_json in rows
@@ -586,7 +587,7 @@ class SQLEvaluationStore(KeyedEvaluationStore):
                         progress_json=json.dumps(progress, ensure_ascii=False),
                     )
                 )
-        except OperationalError as exc:
+        except (OperationalError, PoolTimeoutError) as exc:
             raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
         return True
 

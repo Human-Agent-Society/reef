@@ -1287,6 +1287,7 @@ def test_package_exports_only_the_version_without_loading_services() -> None:
     )
 
 
+@pytest.mark.unit
 def test_dispatcher_callers_use_the_owning_services() -> None:
     """Reject removed dispatcher attributes in production and in tests that assemble a real deployment."""
     retired = {"registry", "access", "data_store", "candidates", "errors", "local_workers"}
