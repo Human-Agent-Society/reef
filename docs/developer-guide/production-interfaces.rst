@@ -676,7 +676,7 @@ when a person activates it. Control calls it at two moments:
 #. An evaluation of a version finishes: control calls ``activates_evaluated(artifact_id, evaluation)``, and
    activates the version when the answer is true.
 
-Control does not call it for a version that a recipe round trained: the round decides whether that version serves.
+Control does not call it for a version that a recipe round trained or imported: the round decides whether that version serves.
 
 A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
 <../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.

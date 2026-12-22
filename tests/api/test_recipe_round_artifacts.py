@@ -21,9 +21,11 @@ from tests.support.recipe_sources import tar_gz
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.components import ComponentSpec
+from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_artifacts
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_access import RoundClosedError
@@ -31,6 +33,8 @@ from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RecipeRun
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult
@@ -40,7 +44,8 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles, HarnessLayout
-from reef.harness.tree.tree import TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
 TOKEN = "service-token"
 ROUND = "/reef/scenarios/s/rounds/v1"
@@ -473,6 +478,47 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
         with pytest.raises(RoundClosedError):
             recipe_artifacts.propose(dispatcher, src_credential(run), creation["artifact_id"])
         assert candidates(dispatcher, run) == ()
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Path) -> None:
+    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
+    dispatcher = pi_dispatcher(tmp_path, activation=rule)
+    run = open_run(dispatcher)
+    (creation,) = rows(dispatcher)
+    files = {**PI_SEED.files, "rules.md": "Be brief.\n"}
+    given, stored = tmp_path / "given", tmp_path / "stored"
+    HarnessTree(files).write(given)
+    stored.mkdir()
+    try:
+        body = {"key": "k", "files": files, "parent_artifact_id": creation["artifact_id"]}
+        of_round = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
+        # A person's import of the same files still follows the rule.
+        of_person = dispatcher.artifacts.import_artifact(
+            "s",
+            DirectorySource(given, source_version="", link=False),
+            None,
+            source={"uri": given.as_uri(), "version": ""},
+            directory=stored,
+        ).artifact_id
+        scenario = dispatcher.lifecycle.registry.require("s")
+        results = EvaluationResults(dispatcher.evaluation_reads, dispatcher.serving, 3600)
+        passed = PolicyEvaluation(
+            harness=PolicyHarness("pi"),
+            model=PolicyModel("served"),
+            scores=RolloutScores.by_task(["task-1"], [RolloutScore(1.0)]),
+        )
+        activates = {}
+        for artifact_id in (of_round, of_person):
+            request = ArtifactEvaluationRequest(artifact_id, "harness", model="served")
+            with dispatcher.lifecycle.registry.lock_for("s"):
+                scenario.store.evaluations.create(
+                    evaluation_id=f"evaluation-{artifact_id}", owner="test", request=request, created_at=time.time()
+                )
+                activates[artifact_id] = results.end(scenario, f"evaluation-{artifact_id}", request, passed)
+        assert activates == {of_round: False, of_person: True}
     finally:
         dispatcher.close()
 

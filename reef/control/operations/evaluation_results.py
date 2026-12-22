@@ -462,6 +462,7 @@ class EvaluationResults:
                         result,
                         mean_score,
                         current.artifact_catalog.training_request_id(request.artifact_id),
+                        current.artifact_catalog.source_uri(request.artifact_id),
                     )
                     try:
                         activates = isinstance(current.activation.handle(evaluated), Activate)

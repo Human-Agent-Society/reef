@@ -33,6 +33,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.http.records import ROUND_SOURCE_PREFIX
 from reef.evaluation.activation import AlwaysActivate
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.tree import require_text as require_file_text
@@ -105,7 +106,7 @@ def import_artifact(
         )
     tree = HarnessTree(texts)
     fingerprint = fingerprint_of({"key": key, "files": dict(tree.files), "parent_artifact_id": parent})
-    source = f"recipe-round:{credential.run_id}:{key}"
+    source = f"{ROUND_SOURCE_PREFIX}{credential.run_id}:{key}"
     # The form of every new artifact's ID. The run ID is unique, so no other run gives this ID.
     artifact_id = f"artifact:{hashlib.sha256(source.encode()).hexdigest()[:32]}"
 

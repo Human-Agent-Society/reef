@@ -557,7 +557,8 @@ not in the new artifact. The paths and the texts hold at most 16 MiB of UTF-8 in
 The artifacts of the other components stay.
 
 An import changes neither what serves nor the training start. ``src`` proposes the artifact (`Propose a candidate`_),
-and it serves when the round is decided for it. An imported artifact stays in the
+and it serves when the round is decided for it. The scenario's activation rule does not apply to it, also after an
+evaluation of it. An imported artifact stays in the
 artifact list when the round keeps another one, when its attempt fails and when the run ends.
 
 An import may change a part that waits for a review, which ``src`` cannot propose: a person reads the artifact and
