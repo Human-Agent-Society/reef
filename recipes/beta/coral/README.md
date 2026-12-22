@@ -14,9 +14,9 @@ the model, and later attempts run on the new weights. The recipe is beta
   - CORAL at the commit that the adapter is written against, the CLI of a CORAL agent runtime on `PATH`, such as
     `opencode`, and a CORAL task.
 
-## Run the recipe
+## Run the example
 
-`recipe/` is a recipe directory: Reef runs its script in rounds. The other modules of this directory run on your side.
+There is no example task: you bring a CORAL task of your own. `recipe/` is a recipe directory: Reef runs its script in rounds. The other modules of this directory run on your side.
 They connect CORAL to Reef and report its attempts.
 
 ### 1. Start Reef
@@ -35,8 +35,8 @@ Write Slime's options of each job to `coral-config.json`, such as:
   "job_parameters": {
     "options": {
       "num-rollout": 100000000,
-      "rollout-batch-size": 2,
-      "n-samples-per-prompt": 2,
+      "rollout-batch-size": 1,
+      "n-samples-per-prompt": 4,
       "global-batch-size": 4,
       "optimizer": "adam",
       "lr": 4e-5,
@@ -49,7 +49,8 @@ Write Slime's options of each job to `coral-config.json`, such as:
 }
 ```
 
-`tttd` needs a `kl-coef` above 0. Then start the recipe on the scenario of the CORAL run, from the root of the
+These options train one group of four attempts in each job, the recipe's defaults. `tttd` needs a `kl-coef` above 0.
+Then start the recipe on the scenario of the CORAL run, from the root of the
 checkout:
 
 ```bash
@@ -81,7 +82,7 @@ agents:
     config: "./litellm_config.yaml"
 run:
   stop:
-    max_real_attempts: 8    # CORAL stops the run after this many attempts
+    max_real_attempts: 32    # CORAL stops the run after this many attempts; a group needs four of one parent
 ```
 
 In `litellm_config.yaml`, beside it, make Reef the only upstream. `return_response_headers` lets the adapter read
@@ -214,11 +215,13 @@ Known limitations:
 
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
-- `group_size`: the scored attempts of one parent that make a group, at least 2 (2).
-- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`. A
-  group whose attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
+- `group_size`: the scored attempts of one parent that make a group, at least 3 (4). `tttd` has no finite advantages
+  for a group of two.
+- `job_samples`: the attempts of one job, in complete groups (4). Set a multiple of `group_size`. A group whose
+  attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
-  `lr` and `kl-coef`. Set `global-batch-size` to `job_samples`, and `n-samples-per-prompt` to `group_size`.
+  `lr` and `kl-coef`. Set `global-batch-size` to `job_samples`, `n-samples-per-prompt` to `group_size`, and
+  `rollout-batch-size` to the groups of one job, `job_samples` divided by `group_size`.
 
 Deployment file (`serve.yaml`, [the deployment file](../../../docs/reference/configuration.rst)):
 
@@ -230,6 +233,29 @@ See the [settings reference](../../../docs/reference/configuration-settings.rst)
 ## Results
 
 No measured results. The tests check the wiring, not learning.
+
+## Move from `CoralRecipe`
+
+The recipe class `recipes.beta.coral.recipe:CoralRecipe` is gone. A scenario that still mounts it does not load.
+
+1. Before you upgrade Reef, unmount the recipe from each such scenario. The scenario keeps its records and versions:
+
+   ```bash
+   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
+   ```
+
+2. Move the settings of the recipe file to `config` of the recipe directory (`--config`):
+
+   | Recipe file | Recipe directory |
+   |---|---|
+   | `recipe.samples.group-size` (4) | `group_size` (4), at least 3 |
+   | `recipe.jobs.job-samples` | `job_samples` (4) |
+   | `recipe.config.job-parameters` | `job_parameters` |
+
+3. After the upgrade, start the recipe directory on a new scenario, and name that scenario in `run_coral.py`. On the
+   old scenario, the first round would start at the oldest report that Reef keeps, and could train again what
+   `CoralRecipe` already trained. The new scenario starts from the model of `--model`.
 
 ## Files
 
