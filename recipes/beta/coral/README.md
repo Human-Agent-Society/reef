@@ -152,8 +152,7 @@ try:
 finally:
     manager.stop_all()
     stop.set()
-    reporting.join(timeout=60)
-    watcher.poll_once()  # what was graded while the run stopped
+    reporting.join()  # the watcher reports once more what was graded while the run stopped
 ```
 
 Run it with the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
