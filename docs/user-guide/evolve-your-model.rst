@@ -75,8 +75,8 @@ The manifest
   algorithm (`The algorithm: the self-teacher and the KL loss`_). A deployment adds Slime's ``options`` with
   ``--config`` (`Run it`_).
 
-The image, ``environment/Dockerfile``, holds Python and ``reef-client`` like ``minimal``'s. SDFT needs version 0.13 or
-later, whose ``register_set`` takes a teacher request and a reward for each record.
+The image, ``environment/Dockerfile``, holds Python and ``reef-client`` like ``minimal``'s. SDFT needs version 0.16 or
+later, whose ``registered_set`` finds a set by its key.
 
 The script
 ----------
