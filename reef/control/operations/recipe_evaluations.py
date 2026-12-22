@@ -396,15 +396,13 @@ def answered_view(scenario: str, evaluation_id: str, call: EvaluationCall) -> di
 def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
     """The newest of ``messages``, in their order: as many as ``MAX_MESSAGES_CHARACTERS`` of JSON hold without a gap.
 
-    Each text of a message, and each text argument of its tool calls, has at most its last
+    Each text in a message, also in the arguments of its tool calls, has at most its last
     ``MAX_MESSAGE_TEXT_CHARACTERS`` first, so that one long file or tool result does not push out the other messages.
     """
     newest: list[JsonValue] = []
     size = 0
     for message in reversed(messages):
         short = short_texts(message)
-        if isinstance(short.get("tool_calls"), list):
-            short["tool_calls"] = [with_short_arguments(call) for call in short["tool_calls"]]
         # Two characters separate two messages of the answer.
         size += len(json.dumps(short)) + 2
         if size > MAX_MESSAGES_CHARACTERS:
@@ -413,19 +411,15 @@ def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
     return newest[::-1]
 
 
-def with_short_arguments(call: Mapping[str, Any]) -> dict[str, Any]:
-    """The tool call ``call`` with ``short_texts`` of its arguments."""
-    function = call.get("function")
-    if not isinstance(function, Mapping) or not isinstance(function.get("arguments"), Mapping):
-        return dict(call)
-    return {**call, "function": {**function, "arguments": short_texts(function["arguments"])}}
-
-
-def short_texts(value: Mapping[str, Any]) -> dict[str, Any]:
-    """``value`` with the last ``MAX_MESSAGE_TEXT_CHARACTERS`` of each text."""
-    return {
-        name: item[-MAX_MESSAGE_TEXT_CHARACTERS:] if isinstance(item, str) else item for name, item in value.items()
-    }
+def short_texts(value: Any) -> Any:
+    """The JSON value ``value`` with the last ``MAX_MESSAGE_TEXT_CHARACTERS`` of each text in it, at any depth."""
+    if isinstance(value, str):
+        return value[-MAX_MESSAGE_TEXT_CHARACTERS:]
+    if isinstance(value, Mapping):
+        return {name: short_texts(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [short_texts(item) for item in value]
+    return value
 
 
 __all__ = ["evaluate", "evaluation", "rollout"]

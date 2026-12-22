@@ -611,8 +611,8 @@ With ``messages=true``, a script also reads what the agent did:
   last one alone.
 - ``messages_left_out``: how many of its oldest messages the answer leaves out.
 
-The answer has the newest messages that fit in 262,144 characters of JSON. Before that, Reef cuts each text of a message,
-and each text argument of a tool call, to its last 8,192 characters. When retention or a person removed the last call,
+The answer has the newest messages that fit in 262,144 characters of JSON. Before that, Reef cuts each text in a message,
+also in the arguments of a tool call, to its last 8,192 characters. When retention or a person removed the last call,
 the answer has the newest one that Reef still keeps.
 
 Read the files of an artifact

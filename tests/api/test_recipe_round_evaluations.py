@@ -403,11 +403,15 @@ def test_the_messages_of_an_answer_stay_within_their_limit() -> None:
     wide = [{"role": "tool", "content": "\U0001f600" * 20_000}] * 100
     newest = recipe_evaluations.newest_messages(wide)
     assert 0 < len(newest) < 100 and len(json.dumps(newest)) <= recipe_evaluations.MAX_MESSAGES_CHARACTERS
-    call = {"id": "c", "function": {"name": "write", "arguments": {"path": "a", "text": "b" * 50_000 + "end"}}}
+    call = {
+        "id": "c",
+        "function": {"name": "write", "arguments": {"path": "a", "edits": [{"text": "b" * 50_000 + "end"}]}},
+    }
     asked = {"role": "assistant", "content": None, "reasoning_content": "r" * 50_000, "tool_calls": [call]}
     [short] = recipe_evaluations.newest_messages([asked])
     arguments = short["tool_calls"][0]["function"]["arguments"]
-    assert arguments == {"path": "a", "text": "b" * (limit - 3) + "end"} and len(short["reasoning_content"]) == limit
+    assert arguments == {"path": "a", "edits": [{"text": "b" * (limit - 3) + "end"}]}
+    assert len(short["reasoning_content"]) == limit
     # An argument that no cut makes small leaves the message and the older ones out.
     call["function"]["arguments"]["many"] = list(range(100_000))
     assert recipe_evaluations.newest_messages([asked, *wide[:1]]) == recipe_evaluations.newest_messages(wide[:1])
