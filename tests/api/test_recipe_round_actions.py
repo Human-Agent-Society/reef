@@ -538,7 +538,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
             assert by_name["r0.0"]["teacher"] == {**teacher, "tools": None, "max_prompt_tokens": 0}
             # Each trajectory has the time of its last call.
-            created = {number: dispatcher.registry.require("s").records.read("s", f"i{number}") for number in range(2)}
+            created = {number: dispatcher.lifecycle.registry.require("s").records.read("s", f"i{number}") for number in range(2)}
             for number, weight in ((0, 1.0), (1, 0.0)):
                 assert by_name[f"r{number}.0"]["training"] == {
                     "distill_sample_weight": weight,
@@ -587,7 +587,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             own = [{"record": "i0", "teacher": {"messages": None, "max_tokens": 64}, "reward": 0}]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "own", "records": own})
             assert made.status == 200, await made.text()
-            (item,) = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
             assert dict(item.content)["extra"]["reef"]["teacher"] == {
                 "messages": None,
                 "tools": None,
@@ -794,7 +794,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 report("unscored", "a2", scenario="s", score=None),
             ):
                 dispatcher.records.accept_record(record)
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -803,7 +803,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, **body})
                 assert made.status == 200, await made.text()
                 result = await made.json()
-                return result, list(dispatcher.data_store.query("s", trajectory_set=result["set"], kind="trajectory"))
+                return result, list(dispatcher.data.store.query("s", trajectory_set=result["set"], kind="trajectory"))
 
             # The samples class of a scored rollout makes the same sample of the same calls.
             scored = {"class": "reef.plugins.samples:ScoredRolloutSamples"}
@@ -859,7 +859,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
             assert nothing_written(dispatcher, started.run_id, "bad")
 
             # Retention removed a call: the record gives nothing, rather than a part of its sample.
-            records = dispatcher.registry.require("s").records
+            records = dispatcher.lifecycle.registry.require("s").records
             read = records.read_many
             monkeypatch.setattr(
                 records, "read_many", lambda s, ids: {key: item for key, item in read(s, ids).items() if key != "a1"}
