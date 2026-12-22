@@ -129,8 +129,8 @@ def trial_result(
     if runner.policy_model is None:
         # The agent calls no model, so no call can be missing. A trial without a reward did not reach the end of its
         # verifier: the attempt fails with the reason, and the rollout is retried as any other failed attempt.
-        if result.is_infrastructure_failure:
-            unscored = ReefError(f"the trial gave no reward: {result.error}")
+        if result.reward is None:
+            unscored = ReefError(f"the trial gave no reward: {result.error or 'its verifier wrote none'}")
     elif not calls.answered:
         # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
         # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and

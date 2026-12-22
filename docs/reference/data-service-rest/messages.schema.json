@@ -1870,6 +1870,49 @@
           ]
         },
         {
+          "oneOf": [
+            {
+              "properties": {
+                "artifact_id": {
+                  "type": "string"
+                },
+                "component": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "properties": {
+                "artifact_id": {
+                  "type": "null"
+                },
+                "component": {
+                  "type": "null"
+                },
+                "model": {
+                  "type": "null"
+                },
+                "selection": {
+                  "maxProperties": 0
+                },
+                "agent": {
+                  "enum": [
+                    {
+                      "name": "oracle"
+                    },
+                    {
+                      "name": "nop"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
           "if": {
             "properties": {
               "requires_prepared_templates": {

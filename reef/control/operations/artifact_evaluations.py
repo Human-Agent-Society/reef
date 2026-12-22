@@ -32,6 +32,7 @@ import json
 import logging
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
@@ -174,9 +175,12 @@ class ArtifactEvaluations:
             body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.admission.accept(
-                scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
-            )
+            # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
+            # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
+            with self.access.locked(scenario) if settings.benchmark is not None else nullcontext():
+                return self.admission.accept(
+                    scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+                )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}

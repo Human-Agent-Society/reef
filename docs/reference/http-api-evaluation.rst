@@ -8,7 +8,8 @@ has it); a harness artifact or a scenario with a harness returns 400. Reads send
 
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
-every scenario, whatever its runtime.
+every scenario, whatever its runtime. Upgrade every evaluation worker before you start such an evaluation: an older
+worker refuses its rollouts.
 
 Start an evaluation
 -------------------

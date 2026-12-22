@@ -37,10 +37,11 @@ ROUTE = "/reef/scenarios/s/evaluations"
 class SolutionLab(TaskLab):
     """Scores 1 for the oracle agent and 0 for nop, as the verifier of a sound task does, and keeps each agent
     configuration. The first trial of each task of ``failing``
-    starts no sandbox. Each verifier writes one judge call."""
+    gives no reward, and ``error``, which can be empty. Each verifier writes one judge call."""
 
-    def __init__(self, trials: Path, failing: frozenset[str] = frozenset()) -> None:
+    def __init__(self, trials: Path, failing: frozenset[str] = frozenset(), error: str = "") -> None:
         self.trials = trials
+        self.error = error
         self.failing = set(failing)
         self.agents: list[dict[str, Any]] = []
 
@@ -48,7 +49,7 @@ class SolutionLab(TaskLab):
         self.agents.append(dict(agent))
         if task_path.name in self.failing:
             self.failing.remove(task_path.name)
-            return RolloutRow(rewards={}, error="the sandbox did not start")
+            return RolloutRow(rewards={}, error=self.error)
         judge = self.trials / key / "verifier" / "judge"
         judge.mkdir(parents=True)
         call = {"request": {"model": "judge", "messages": []}, "response": None, "started_at": 5.0, "duration_s": 0.5}
@@ -83,7 +84,9 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
 ) -> None:
     live = served_weights_live(ArtifactRuntime(any_artifact=False)) if runtime == "current_artifact_only" else None
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
-    lab = SolutionLab(tmp_path / "trials", frozenset({"sort"}))
+    # The first trial of "sort" gives no reward, with and without an error text.
+    error = "the sandbox did not start" if runtime == "none" else ""
+    lab = SolutionLab(tmp_path / "trials", frozenset({"sort"}), error)
 
     async def run() -> None:
         server, _ = evaluating_server(dispatcher, lab)
@@ -217,5 +220,29 @@ def test_a_named_benchmark_runs_tasks_outside_the_eval_split_and_activates_nothi
             ordinary = await evaluated({})
             assert ordinary["task_names"] == ["add"] and "benchmark" not in ordinary
             assert activated == [artifact_id]
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_an_open_evaluation_of_a_benchmark_keeps_the_owner_of_its_scenario(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            await upload(client, tmp_path, "s", {"benchmarks": ["practice"]}, "add")
+            body = {"harness": {"name": "oracle"}, "benchmark": "practice"}
+            started = await client.post(ROUTE, headers=AUTH, json=body)
+            assert started.status == 202, await started.text()
+            moved = {"name": "s", "owner": "team"}
+            held = await client.post("/reef/scenarios", headers=AUTH, json=moved)
+            assert held.status == 400 and "runs an evaluation of a benchmark" in await held.text()
+            evaluation_id = (await started.json())["evaluation_id"]
+            assert (await client.post(f"{ROUTE}/{evaluation_id}/cancel", headers=AUTH)).status == 200
+            changed = await client.post("/reef/scenarios", headers=AUTH, json=moved)
+            assert changed.status in (200, 201), await changed.text()
+            # The new owner stores no such benchmark.
+            assert "practice" in await refused(client, body)
 
     asyncio.run(run())
