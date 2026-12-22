@@ -736,12 +736,12 @@ def test_an_attempt_after_a_stop_starts_from_the_harness_that_a_person_activated
         rounds.notes(judged("success"), extracted(title))
         serving.append(rounds.serving())
     rounds.accept(recorded_call("i2", "t"))
-    activate = rounds.dispatcher.serving.activate_round_artifact
+    activate = rounds.dispatcher.serving.activate
     stopped = rounds.step(
         judged("success"),
         extracted("Three"),
         stop_after="POST /resume",
-        meanwhile=lambda: activate("s", serving[0], None),
+        meanwhile=lambda: activate("s", serving[0]),
     )
     assert stopped.returncode != 0 and rounds.serving() == serving[0]
     # The item of the harness that no longer serves is not in the bank, and no model is asked again.
