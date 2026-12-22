@@ -34,6 +34,8 @@ from reef_client.recipe import Reef
 ROOT_GROUP = "__coral_root__"
 #: The most records that one register_set takes.
 SET_RECORDS = 1000
+#: The most calls that the records of one register_set name together.
+SET_CALLS = 10_000
 
 reef = Reef.from_env()
 config = reef.config
@@ -98,10 +100,18 @@ def attempt_of(report: dict) -> dict | None:
 
 
 def group_trains(group: list[dict]) -> bool:
-    """Whether the complete group ``group`` trains: the scenario keeps each call of its attempts, and one artifact
-    served them all. The scores of attempts of several versions do not compare."""
+    """Whether the complete group ``group`` trains: the scenario keeps each call of its attempts, one artifact served
+    them all, and one set holds their calls. The scores of attempts of several versions do not compare."""
+    if any(attempt["calls"] is None for attempt in group):
+        return False
     artifacts = set().union(*(attempt["artifacts"] for attempt in group))
-    return all(attempt["calls"] is not None for attempt in group) and len(artifacts - {None}) <= 1
+    if len(artifacts - {None}) > 1:
+        return False
+    calls = sum(len(attempt["calls"]) for attempt in group)
+    if calls > SET_CALLS:
+        commits = ", ".join(attempt["commit"] for attempt in group)
+        print(f"the group of {commits} does not train: its {calls} calls are more than the {SET_CALLS} of one set")
+    return calls <= SET_CALLS
 
 
 def fewest_reports(ready: int, open_groups: dict[str, list[dict]]) -> int:
@@ -136,6 +146,8 @@ def make_plan() -> dict:
     open_groups: dict[str, list[dict]] = {}
     numbers: dict[str, int] = {}
     ready: list[dict] = []
+    # The sequence of the report that completed the last of these groups.
+    ready_through = plan["through"]
     # The commits that have an attempt: the first report of a commit counts.
     seen: set[str] = set()
     # The last report read: a round without a job waits for reports after it.
@@ -155,6 +167,11 @@ def make_plan() -> dict:
         index = numbers[attempt["parent"]] = numbers.get(attempt["parent"], -1) + 1
         if not group_trains(group):
             continue
+        if sum(len(member["calls"]) for member in [*ready, *group]) > SET_CALLS:
+            # One set cannot hold this group too: the job trains the groups before it. The next round reads on after
+            # them, as it does for each group that is still open when a job starts.
+            plan["train"], plan["through"] = ready, ready_through
+            return plan
         name = f"{attempt['parent']}#{index}"
         ready.extend(
             {"agent_record_id": member["report"], "calls": member["calls"], "group": name} for member in group
@@ -162,6 +179,7 @@ def make_plan() -> dict:
         if len(ready) >= job_samples:
             plan["train"], plan["through"] = ready, plan["read"]
             return plan
+        ready_through = plan["read"]
     plan["missing"] = fewest_reports(len(ready), open_groups)
     return plan
 

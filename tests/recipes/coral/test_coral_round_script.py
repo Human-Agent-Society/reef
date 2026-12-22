@@ -7,6 +7,7 @@ recipe file makes (``recipes/beta/coral/examples/coral_demo/recipe.yaml``, ``Cor
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
+from reef.control.operations.recipe_rounds import scenario_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 
@@ -141,6 +143,44 @@ def test_a_group_whose_earlier_call_ran_on_another_version_never_trains(reef: Se
 def test_sizes_that_one_set_cannot_hold_fail_before_a_report_is_read(reef: ServedReef, tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="at most 1000"):
         run_round(tmp_path, reef, "beta/coral", {"group_size": 3, "job_samples": 999})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("most_calls", "trained"), [(4, [0.1, 0.9]), (7, [0.1, 0.9]), (8, [0.1, 0.2, 0.8, 0.9])])
+def test_a_job_ends_before_the_group_whose_calls_one_set_cannot_hold(
+    reef: ServedReef, tmp_path: Path, most_calls: int, trained: list[float]
+) -> None:
+    # Each group has four calls. The recipe with a smaller limit stands for groups of thousands of calls.
+    recipe = tmp_path / "recipe"
+    shutil.copytree(RECIPE, recipe)
+    script = recipe / "src" / "run.py"
+    script.write_text(script.read_text().replace("SET_CALLS = 10_000", f"SET_CALLS = {most_calls}"))
+    for commit, parent, score in (("a", "p", 0.1), ("b", "p", 0.9), ("c", "q", 0.2), ("d", "q", 0.8)):
+        accept_attempt(reef, commit, parent, score)
+    run_id = run_round(tmp_path, reef, recipe, {"group_size": 2, "job_samples": 4})
+
+    assert sorted(trajectory_reward(sample) for sample in reef.wait_for_job().samples) == trained
+    # The next round reads the group that is left.
+    last = reef.dispatcher.lifecycle.registry.require("s").records.read_for_audit(
+        "s", "r-b" if len(trained) == 2 else "r-d"
+    )
+    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+        through = scenario_rounds(reef.dispatcher, "s", run_id).read_state("state", "through")
+    assert last is not None and through == last.sequence
+
+
+@pytest.mark.integration
+def test_a_group_whose_calls_no_set_can_hold_never_trains(reef: ServedReef, tmp_path: Path) -> None:
+    recipe = tmp_path / "recipe"
+    shutil.copytree(RECIPE, recipe)
+    script = recipe / "src" / "run.py"
+    script.write_text(script.read_text().replace("SET_CALLS = 10_000", "SET_CALLS = 3"))
+    accept_attempt(reef, "a", None, 0.1)
+    accept_attempt(reef, "b", None, 0.9)
+    run_id = run_round(tmp_path, reef, recipe, {"group_size": 2, "job_samples": 2})
+    resume = current_resume(reef, run_id)
+    assert resume is not None and resume.new_records == 2
+    assert not reef.batches
 
 
 @pytest.mark.integration
