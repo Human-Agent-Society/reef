@@ -99,26 +99,11 @@ class ServingLease(LeaseExtender):
     def open_runtime(self) -> None:
         """Open once across serving slots. A partial open can be retried until ownership ends."""
         started = time.monotonic()
-        try:
-            opened = self.lifecycle.open(self.item.changed_sequence, self.stopped, self.lease_lost)
-        finally:
-            if self.stopped.is_set() or self.lease_lost.is_set():
-                self.shutdown_runtime()
+        opened = self.lifecycle.open(self.item.changed_sequence, self.stopped, self.lease_lost)
         if self.stopped.is_set() or self.lease_lost.is_set():
             raise WorkLeaseLostError("inference ownership ended during runtime startup")
         if opened:
             logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
-
-    def shutdown_runtime(self) -> None:
-        """Fence admission on loss and close engines started by this lease. A failed shutdown can retry."""
-        if self.lease_lost.is_set():
-            self.lifecycle.runtime.close_admission()
-        try:
-            self.lifecycle.shutdown(self.item.changed_sequence)
-        except InferenceOwnerLostError:
-            self.lease_lost.set()
-            self.stopped.set()
-            self.lifecycle.runtime.close_admission()
 
     def fence(self) -> None:
         """Stop renewal and shut down when the receiver has accepted a newer owner."""
@@ -128,7 +113,7 @@ class ServingLease(LeaseExtender):
             return
         self.lease_lost.set()
         try:
-            self.shutdown_runtime()
+            self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
         except Exception:
             logger.exception("cleanup of the superseded inference owner failed")
 
@@ -154,10 +139,10 @@ class ServingLease(LeaseExtender):
                 renewal.__enter__()
         try:
             try:
-                self.shutdown_runtime()
+                self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
             except Exception:
                 logger.warning("retrying shutdown of inference worker %s", self.worker_id, exc_info=True)
-                self.shutdown_runtime()
+                self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
         finally:
             renewal.stop()
         self.lease_lost.set()
@@ -174,7 +159,7 @@ class ServingLease(LeaseExtender):
         super().run()
         if self.lease_lost.is_set():
             self.stopped.set()
-            self.shutdown_runtime()
+            self.lifecycle.shutdown_lease(self.item.changed_sequence, self.stopped, self.lease_lost)
 
 
 class QueueStartupReporter(StartupReporter):

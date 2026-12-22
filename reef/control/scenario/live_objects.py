@@ -92,7 +92,8 @@ class RuntimeLifecycle:
         """Open once for a live lease. Return whether this call started the engines.
 
         A worker draining during startup sees the opening event without waiting for the lock.
-        The lease cleans up after cancellation and retains responsibility for retrying a failed close.
+        A cancelled startup closes its own engines before another slot can enter. A slot that
+        finds an open runtime leaves cleanup to the lease after all active slots drain.
         """
         with self.lock:
             if stopped.is_set() or lost.is_set():
@@ -117,6 +118,19 @@ class RuntimeLifecycle:
                 return True
             finally:
                 self.opening.clear()
+                if self.sequence == sequence and (stopped.is_set() or lost.is_set()):
+                    self.shutdown_lease(sequence, stopped, lost)
+
+    def shutdown_lease(self, sequence: int, stopped: Event, lost: Event) -> None:
+        """Close this lease's engines. Fence admission if the lease or receiver reports a takeover."""
+        if lost.is_set():
+            self.runtime.close_admission()
+        try:
+            self.shutdown(sequence)
+        except InferenceOwnerLostError:
+            lost.set()
+            stopped.set()
+            self.runtime.close_admission()
 
     def needs_shutdown(self, sequence: int) -> bool:
         """Whether this lease still owns engines that may need cleanup, including a failed start."""

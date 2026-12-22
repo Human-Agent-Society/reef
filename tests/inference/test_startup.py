@@ -128,6 +128,7 @@ class Answer(InferenceHandler):
         return {"choices": [{"message": {"content": "ready"}}]}
 
 
+@pytest.mark.unit
 def test_one_lease_opens_once_and_only_its_owner_can_close():
     runtime = PausedRuntime()
     owner = RuntimeLifecycle(runtime)
@@ -648,6 +649,27 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
     owner.stop()
     assert runtime.shutdowns == 1 and worker.stopped.is_set()
     assert not worker.run_once()
+
+
+@pytest.mark.unit
+def test_a_late_slot_cannot_close_the_runtime_while_an_activation_drains(startup):
+    control, worker, runtime, _ = startup
+    control.lifecycle.create_scenario("math")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active = executor.submit(worker.run_once)
+        try:
+            assert runtime.entered.wait(5)
+            owner = worker.owner
+            assert owner is not None
+            worker.begin_stop()
+            with pytest.raises(WorkLeaseLostError):
+                owner.open_runtime()
+            assert runtime.shutdowns == 0
+        finally:
+            runtime.release.set()
+        active.result(timeout=5)
+    worker.stop()
+    assert runtime.shutdowns == 1
 
 
 @pytest.mark.unit
