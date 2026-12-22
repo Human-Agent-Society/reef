@@ -38,6 +38,43 @@ from reef.protocol.base import JsonValue, ReefError
 
 # -- Identities and errors ----------------------------------------------------
 
+#: The provider wire dialects that Reef forwards and binds to, in canonical order.
+PROVIDER_APIS: tuple[str, ...] = ("openai", "responses", "anthropic")
+
+
+def normalize_provider_apis(
+    api: str | None = None,
+    apis: Sequence[str] | None = None,
+    *,
+    label: str = "api",
+) -> tuple[str, ...]:
+    """Validate and order one runtime's supported provider API dialects.
+
+    When both ``api`` and ``apis`` are None, returns ``("openai",)``. When ``apis`` is None, returns ``(api,)``.
+    When ``apis`` is given, it must be a non-empty sequence of dialect names from :data:`PROVIDER_APIS` (not a
+    bare string or bytes); duplicates are removed while preserving first-seen order. When both ``api`` and
+    ``apis`` are given, ``api`` must appear in ``apis`` and is placed first.
+    """
+    if api is not None and (not isinstance(api, str) or api not in PROVIDER_APIS):
+        raise ValueError(f"{label} must be one of {PROVIDER_APIS}, got {api!r}")
+    if apis is None:
+        return ("openai",) if api is None else (api,)
+    if isinstance(apis, (str, bytes)) or not isinstance(apis, Sequence):
+        raise ValueError(f"{label}s must be a sequence of dialects from {PROVIDER_APIS}")
+    ordered: list[str] = []
+    for entry in apis:
+        if not isinstance(entry, str) or entry not in PROVIDER_APIS:
+            raise ValueError(f"{label}s entries must be in {PROVIDER_APIS}, got {entry!r}")
+        if entry not in ordered:
+            ordered.append(entry)
+    if not ordered:
+        raise ValueError(f"{label}s must list at least one dialect from {PROVIDER_APIS}")
+    if api is None:
+        return tuple(ordered)
+    if api not in ordered:
+        raise ValueError(f"primary {label} {api!r} must appear in {label}s {tuple(ordered)!r}")
+    return (api, *(entry for entry in ordered if entry != api))
+
 
 def new_runtime_load_id_incarnation() -> str:
     """Return a fresh namespace for Reef's serving-version sequence."""
@@ -676,9 +713,19 @@ class InferenceRuntime(ABC):
 
     @property
     def api(self) -> str:
-        """The API dialect in which Reef's training side calls the model itself: ``openai`` (Chat Completions),
+        """The primary API dialect in which Reef calls the model itself: ``openai`` (Chat Completions),
         ``responses`` or ``anthropic``. The default is ``openai``: an engine serves Chat Completions."""
         return "openai"
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects that this runtime serves, in preference order, starting with ``api``.
+
+        Values: a non-empty tuple of distinct dialect names from :data:`PROVIDER_APIS` whose first entry equals
+        ``api``. The default is ``(self.api,)``. A runtime behind a multi-protocol endpoint overrides ``apis`` to
+        list every dialect it accepts, so each harness adapter selects the first dialect it supports.
+        """
+        return (self.api,)
 
     @property
     def provider_key(self) -> str | None:

@@ -82,6 +82,7 @@ def upstream_runtime(settings: ServiceSettings) -> InferenceRuntime | None:
         base_url=settings.upstream_url,
         api_key=settings.upstream_api_key or None,
         api=settings.upstream_api,
+        apis=settings.upstream_apis or None,
         inference_timeout_s=settings.inference_timeout_s,
     )
 

@@ -20,7 +20,7 @@ from reef.core.errors import DeployConfigError
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
-from reef.inference.http import PROVIDER_APIS
+from reef.inference.contracts import PROVIDER_APIS, normalize_provider_apis
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 
 
@@ -123,7 +123,7 @@ def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> None
         raise DeployConfigError(
             "standalone inference launches one engine; inference.num-gpus must equal inference.tensor-parallel-size"
         )
-    if settings.upstream_url or settings.upstream_api != "openai":
+    if settings.upstream_url or settings.upstream_api != "openai" or settings.upstream_apis:
         raise DeployConfigError("a local inference engine cannot be combined with upstream provider selection")
     reserved = {token[2:] for token in definition.command if token.startswith("--")}
     extra_args = native_arguments(settings.inference_options, reserved=reserved | set(definition.reserved_options))
@@ -337,6 +337,15 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
         )
     if settings.upstream_api not in PROVIDER_APIS:
         raise DeployConfigError("--inference.upstream-api must be openai, responses, or anthropic")
+    if settings.upstream_apis:
+        try:
+            normalize_provider_apis(
+                api=settings.upstream_api,
+                apis=settings.upstream_apis,
+                label="--inference.upstream-api",
+            )
+        except ValueError as exc:
+            raise DeployConfigError(str(exc)) from exc
     if settings.inference_timeout_s <= 0:
         raise DeployConfigError("--inference.timeout-s must be positive")
     config["processes"] = [reef_server_process(config, settings)]
