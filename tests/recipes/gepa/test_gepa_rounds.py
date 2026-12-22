@@ -582,13 +582,8 @@ Reef.request = request
 """
 
 
-#: The writes after which the first two attempts of each round end, for each search. Together they are after each kind of
-#: write of a round, when the evaluations of a lost attempt still run and when they ended.
-LOST_WRITES = {False: ((1, 2), (3, 4), (5, 5)), True: ((1, 2), (3, 4), (5, 6))}
-
-
 @pytest.mark.integration
-@pytest.mark.parametrize("evaluations_end", LOST_WRITES)
+@pytest.mark.parametrize("evaluations_end", [False, True])
 def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
     model: SearchModel, tmp_path: Path, evaluations_end: bool
 ) -> None:
@@ -615,21 +610,23 @@ def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_no
 
     (tmp_path / "sitecustomize.py").write_text(CRASH)
     path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    for writes in LOST_WRITES[evaluations_end]:
-        with contextlib.closing(GepaRounds(tmp_path / f"after-{writes}", model, max_metric_calls=30)) as run:
+    for after in (1, 3, 5, 7):
+        with contextlib.closing(GepaRounds(tmp_path / f"after-{after}", model, max_metric_calls=30)) as run:
             small_search(run)
             crashes = attempt = 0
-            # In each round, the first two attempts end after ``writes``, and the third runs through. When an evaluation
-            # of a lost attempt ended before the next attempt, that round goes on with its scores. So the search can take
-            # fewer rounds, and only its end is compared.
-            while run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((*writes, 0)[attempt])}) is not None:
+            # In each round, the first attempt ends after ``after`` writes, the second after one more, and the third runs
+            # through. When an evaluation of a lost attempt ended before the next attempt, that round goes on with its
+            # scores. So the search can take fewer rounds, and only its end is compared.
+            while (
+                run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None
+            ):
                 assert run.output.returncode in (0, 9), run.output.stderr
                 attempt = attempt + 1 if run.output.returncode else 0
                 crashes += run.output.returncode == 9
                 if evaluations_end:
                     run.idle()
             # No evaluation ran twice, and the search is the same.
-            assert result_of(run) == whole_search, writes
+            assert result_of(run) == whole_search, after
             assert crashes
 
 
@@ -1184,9 +1181,9 @@ def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate()
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("after", [(), (1, 3), (2, 4), (3, 3), (4, 2)])
+@pytest.mark.parametrize("write", [0, 1, 2, 3, 4, 5, 6])
 def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_person_activates_it(
-    rounds, tmp_path: Path, after: tuple[int, ...]
+    rounds, tmp_path: Path, write: int
 ) -> None:
     run = rounds()
     run.script((0.25, 0.25), better=(0.5, 0.5), other=(0.75, 0.75), best=(1.0, 1.0))
@@ -1199,16 +1196,17 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     run.lab.broken = set()
     run.dispatcher.serving.activate("s", run.state("candidate-1")["artifact"])
     # The open iteration goes on against the seed, so its child does not serve. The next one has the candidate as its head.
-    # The first attempts of each round end after the writes ``after``: together, after each of the first six writes.
+    # The first attempt of each round stops after its ``write``th write, and 0 stops none.
     (tmp_path / "sitecustomize.py").write_text(CRASH)
     path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    crashes = attempt = 0
+    crashes = 0
     while run.rules() != "best":
-        assert run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str((*after, 0)[attempt])}) is not None
+        assert run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}) is not None
         assert run.output.returncode in (0, 9), run.output.stderr
-        attempt = attempt + 1 if run.output.returncode else 0
-        crashes += run.output.returncode == 9
-    assert bool(crashes) == bool(after)
+        if run.output.returncode:
+            crashes += 1
+            run.passed()
+    assert bool(crashes) == bool(write)
     assert run.candidates()[1]["runs"] == [[0.5]] * 4
     # Three iterations of two minibatches and a validation, the validation of the seed, and the repeated one.
     assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
