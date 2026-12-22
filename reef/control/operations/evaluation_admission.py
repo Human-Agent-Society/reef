@@ -237,7 +237,13 @@ class EvaluationAdmission:
         if not isinstance(files, HarnessFiles):
             raise ValueError(f"component {component!r} names no harness adapter")
         check_adapter(files.descriptor, runtime.api)
-        served = self.served_models.read(ScenarioModel(current.name))
+        # The route and its serving fields are two reads: a model published between them changes the sequence.
+        while True:
+            sequence = self.served_models.changed_sequence()
+            served = self.served_models.read(ScenarioModel(current.name))
+            serving_config = self.served_models.read_serving_config(current.name)
+            if self.served_models.changed_sequence() == sequence:
+                break
         if served is None:
             raise ReefError(f"scenario {current.name!r} serves no model now, so none can answer the harness")
         if request.model not in (ACTIVE, served.model_name):
@@ -252,7 +258,7 @@ class EvaluationAdmission:
             replace(request, model=served.model_name),
             PolicyModel(served.model_name),
             runtime.api,
-            self.served_models.read_serving_config(current.name),
+            serving_config,
             served,
             files.descriptor,
             current.components.component_artifact(snapshot, component),
