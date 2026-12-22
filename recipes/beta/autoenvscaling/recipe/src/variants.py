@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from admission import AdmissionError, content_of, digest_of, files_of, task_files, task_toml
-from claude import TOTAL_SECONDS, Designer, ModelRefusedError, NoAnswerError, OutageError
+from claude import TOTAL_SECONDS, Designer, NoAnswerError, OutageError, RunRefusedError
 from contamination import ReferenceTasks
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
@@ -33,9 +33,9 @@ LONGEST_PAUSE = 300
 #: The checks of a finished variant that may give no score, and the seconds between two.
 CHECK_ATTEMPTS = 3
 OUTAGE_SECONDS = 300
-#: The seconds after which a run that E2B no longer shows counts as lost: a little more than a run can take.
+#: The seconds after which a run that did not end counts as lost: a little more than a run can take.
 LOST_SECONDS = TOTAL_SECONDS + 1800
-#: The most characters of an error that the agent reads, and of the reason that the state keeps.
+#: The most characters of an error that the agent reads, and of the reason of an end in the log.
 ERROR_CHARACTERS = 3000
 REASON_CHARACTERS = 500
 
@@ -45,11 +45,11 @@ def new_slot(number: int, parent: Mapping[str, Any]) -> dict[str, Any]:
 
     ``stage`` is ``waits``, ``runs`` while the Designer writes, ``last`` while the finished task is checked, and
     ``ended``, with ``result`` (``variant``, ``variant_refused``, ``variant_outage`` or ``variant_held_token``),
-    ``reason``, and ``task`` and ``benchmark``, the item ID of an accepted variant and its benchmark, else None. ``is_open`` says that its sandbox may run.
-    ``after`` is the time of the next look, and ``until`` the one after which the run counts as lost. ``answered`` counts
-    the checks that the agent got an answer for, and ``used`` those that ran. ``candidate`` is the task in check:
-    ``{digest, benchmark, task, evaluation, agent, attempt, oracle}``. ``passed`` is the last one that passed:
-    ``{digest, task, benchmark}``."""
+    ``reason``, which the state does not keep, and ``task`` and ``benchmark``, the item ID of an accepted variant and its
+    benchmark, else None. ``is_open`` says that its sandbox may run. ``after`` is the time of the next look, and ``until``
+    the one after which the run counts as lost. ``answered`` counts the checks that the agent got an answer for, and
+    ``used`` those that ran. ``candidate`` is the task in check: ``{digest, benchmark, task, evaluation, agent, attempt,
+    oracle}``. ``passed`` is the last one that passed: ``{digest, task, benchmark}``."""
     return {
         "number": number,
         "parent": dict(parent),
@@ -68,6 +68,10 @@ def new_slot(number: int, parent: Mapping[str, Any]) -> dict[str, Any]:
         "task": None,
         "benchmark": None,
     }
+
+
+class TokenHeldError(AdmissionError):
+    """The task holds the token of Claude Code."""
 
 
 class Variants:
@@ -125,13 +129,17 @@ class Variants:
                 self.check_last(slot)
         except OutageError as exc:
             self.end(slot, "variant_outage", str(exc))
-        except (AdmissionError, ModelRefusedError) as exc:
+        except TokenHeldError:
+            reason = "its task holds the token of Claude Code, which may have left the sandbox: make a new token"
+            self.end(slot, "variant_held_token", reason)
+        except (AdmissionError, RunRefusedError) as exc:
             self.end(slot, "variant_refused", str(exc))
         except NoAnswerError as exc:
             print(f"no look at {self.name(slot)}: {exc}")
             self.wait(slot, is_change=False)
-            if time.time() >= slot["until"]:
-                self.end(slot, "variant_outage", str(exc))
+        if slot["stage"] == "runs" and time.time() >= slot["until"]:
+            # Whatever E2B says: a run whose own clock died never ends.
+            self.end(slot, "variant_outage", "the run did not end in its time")
 
     def end(self, slot: dict[str, Any], result: str, reason: str = "") -> None:
         reason = self.designer.redacted(reason)[:REASON_CHARACTERS]
@@ -189,12 +197,12 @@ class Variants:
 
     def new_check(self, slot: dict[str, Any], request: str) -> dict[str, Any] | None:
         """Start the check that the agent asked for, or give its result when none can run."""
-        if self.designer.token in request:
-            return {"ran": False, "passed": False, "error": TOKEN_REFUSAL}
         if slot["used"] >= self.max_checks:
             return {"ran": False, "error": f"all {self.max_checks} checks are used; finish with the task as it stands"}
         try:
             self.register(slot, self.admitted(slot, json.loads(request)))
+        except TokenHeldError:
+            return {"ran": False, "passed": False, "error": TOKEN_REFUSAL}
         except (ValueError, RecursionError) as exc:
             # The document is no JSON, or no task.
             return {
@@ -206,7 +214,11 @@ class Variants:
         return self.checked(slot)
 
     def admitted(self, slot: Mapping[str, Any], document: object) -> dict[str, str]:
-        """The files of the variant that ``document`` holds, with its ``task.toml``."""
+        """The files of the variant that ``document`` holds, with its ``task.toml``. Every task that Reef gets from an
+        agent comes through here. ``TokenHeldError`` when a name or a text of ``document`` holds the token."""
+        # As JSON of the decoded document: the agent can write a request in which escapes hide the token.
+        if self.designer.token in json.dumps(document):
+            raise TokenHeldError("the task holds the token of Claude Code")
         name, stored = self.parent(slot)
         parent = {path: data.decode(errors="replace") for path, data in stored.items()}
         files = task_files(document)
@@ -282,12 +294,15 @@ class Variants:
 
     def take_end(self, slot: dict[str, Any], end: Mapping[str, Any]) -> None:
         """Take the task that the run left: refuse it, accept it when it is the last one that passed, or check it."""
-        if self.designer.token in json.dumps(end["task"]):
-            reason = "its task holds the token of Claude Code, which may have left the sandbox: make a new token"
-            self.end(slot, "variant_held_token", reason)
-            return
+        try:
+            files = self.admitted(slot, end["task"])
+        except TokenHeldError:
+            raise
+        except AdmissionError:
+            # A run that failed leaves no whole task, and its failure is the reason then.
+            self.designer.check_end(end)
+            raise
         self.designer.check_end(end)
-        files = self.admitted(slot, end["task"])
         defect = None if self.references is None else self.references.defect(files["instruction.md"])
         if defect is not None:
             if self.is_refusing:

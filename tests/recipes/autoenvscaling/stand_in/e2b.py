@@ -86,8 +86,14 @@ class Template:
         done("build")
 
 
+class FileType(Enum):
+    FILE = "file"
+    SYMLINK = "symlink"
+
+
 @dataclass(frozen=True)
 class EntryInfo:
+    type: FileType
     size: int
 
 
@@ -103,7 +109,8 @@ class Files:
         return self.place(path).exists()
 
     def get_info(self, path: str) -> EntryInfo:
-        return EntryInfo(self.place(path).stat().st_size)
+        place = self.place(path)
+        return EntryInfo(FileType.SYMLINK if place.is_symlink() else FileType.FILE, place.stat().st_size)
 
     def read(self, path: str, *, format: str) -> bytearray:
         fail("read")
@@ -137,7 +144,9 @@ class Commands:
         fail("run")
         (self.root.parent / "envs.json").write_text(json.dumps(dict(envs)))
         environ = {"PATH": f"{HOME}/bin:{SYSTEM_PATH}", **envs}
-        subprocess.run(["/bin/bash", "-c", command.replace(ROOT, str(self.root))], env=environ, check=True)
+        # A start that fails waits three seconds for its sign here, and not twenty.
+        command = command.replace(ROOT, str(self.root)).replace("seq 100", "seq 15")
+        subprocess.run(["/bin/bash", "-c", command], env=environ, check=True)
         done("run")
 
 

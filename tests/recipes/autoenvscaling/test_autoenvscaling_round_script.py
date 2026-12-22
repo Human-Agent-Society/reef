@@ -531,7 +531,7 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
 ) -> None:
     # The modules of src/ import each other by their own names, as the script does.
     monkeypatch.syspath_prepend(str(RECIPE / "src"))
-    from variants import REASON_CHARACTERS, new_slot
+    from variants import new_slot
 
     config = {"pool_capacity": 440, "review_window": 14, "count": 100}
     rounds = start([seed("a"), seed("b")], **config)
@@ -551,7 +551,8 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
             "reviews": 10**6,
         },
         job={"number": 10**6, "tasks": names, "filed": True},
-        job_error="\u4e00" * 500,
+        # A character outside of the BMP has twelve bytes as JSON.
+        job_error="\U0001f600" * 500,
         parents=[parent] * limits.MAX_PARENTS,
     )
     slot = new_slot(10**6, parent)
@@ -565,8 +566,8 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
         task=names[0],
         benchmark="f" * 32,
     )
-    # The state cuts a reason to this many characters, each up to six bytes as JSON.
-    slot.update(stage="runs", result="variant_held_token", reason="\u4e00" * REASON_CHARACTERS)
+    # The state never has the reason, a text of an agent.
+    slot.update(stage="runs", result="variant_held_token")
     checked = {"digest": "f" * 16, "benchmark": "f" * 32, "task": names[0]}
     slot.update(passed=checked, candidate={**checked, "attempt": 3, "evaluation": 10**6, "agent": "oracle"})
     slot["candidate"]["oracle"] = -number

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,15 +26,13 @@ from tests.recipes.autoenvscaling.support import (
     ClaudeExecutor,
     NoChecks,
     ScriptedClaudeSession,
-    result_json,
-    state,
-    write_workspace_task,
-)
-from tests.recipes.autoenvscaling.test_autoenvscaling_seeds import (
     SeedDesigner,
     SnapshotClaudeSession,
+    result_json,
     run_tasks,
     seed_task,
+    state,
+    write_workspace_task,
 )
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
@@ -138,6 +137,12 @@ def task_of(rounds: Rounds, item: str) -> dict[str, bytes]:
     return admission.files_of(rounds.store.task_path(stored))
 
 
+def registered(rounds: Rounds) -> list[str]:
+    """The items of the variants that the run stored."""
+    items = rounds.store.query(SCENARIO, kind="task", content=False)
+    return [item.item_id for item in items if "-variant-" in item.item_id]
+
+
 def designers_of(rounds: Rounds) -> Designers:
     assert rounds.designers is not None
     return rounds.designers
@@ -169,6 +174,9 @@ check("--wait", "9")
     # The finished task is the one that passed, so it needs no further check.
     assert checks == [("oracle", "variant-00000"), ("oracle", "variant-00000"), ("nop", "variant-00000")]
     assert designers.events() == ["create", "run", "rename", "rename", "kill"]
+
+    # One registration for each task that was checked.
+    assert len(registered(rounds)) == 2
 
     # The variant trains before the seed of its batch, and nothing else of the run is in the split train.
     [variant, seed] = rounds.job() or []
@@ -362,6 +370,59 @@ def test_the_keys_are_in_no_log_and_no_state(start: Callable[..., Rounds]) -> No
 
 
 @pytest.mark.integration
+def test_a_token_that_escapes_hide_is_never_registered(start: Callable[..., Rounds]) -> None:
+    # json.dumps writes no letter as an escape, but the agent can, and Reef would get the token.
+    agent = """
+import re
+sys.path.append(str(Path("../tools").resolve()))
+from task_check import task_document
+
+write_task(9500, instruction=os.environ["CLAUDE_CODE_OAUTH_TOKEN"])
+text = json.dumps(task_document(TASK)).replace("sk-ant", "\\\\u0073k-ant")
+assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] not in text
+part = Path("../checks/part")
+part.write_text(text)
+part.rename("../checks/1.request.json")
+check("--wait", "1")
+"""
+    rounds = start(agent)
+    drain(rounds, lambda: rounds.run_state()[0] == "finished")
+    assert "a file in ./task/ holds this run's credential" in designers_of(rounds).printed()
+    assert rounds.progress()["results"] == {"variant_held_token": 1} and rounds.lab.checks == []
+    assert registered(rounds) == []
+
+
+@pytest.mark.integration
+def test_a_request_that_is_a_link_refuses_the_variant(start: Callable[..., Rounds]) -> None:
+    rounds = start("Path('../checks/1.request.json').symlink_to('/dev/zero')\ncheck('--wait', '1')\n")
+    drain(rounds, lambda: rounds.run_state()[0] == "finished")
+    assert "the run left a checks/1.request.json that is no file" in rounds.output
+    # The agent did it, so it is no outage that brings the parent back.
+    assert rounds.progress()["results"] == {"variant_refused": 1} and rounds.progress()["parents"] == []
+
+
+@pytest.mark.unit
+def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
+    task = write_workspace_task(tmp_path / "workspace" / "task", 9500)
+    (tmp_path / "workspace" / "notes.txt").write_text("shared")
+    (task / "tests" / "notes.txt").symlink_to("../../notes.txt")
+    assert "shared" in json.dumps(task_check.task_document(task))
+    (tmp_path / "environ").write_text(CLAUDE_TOKEN)
+    (task / "tests" / "data.txt").symlink_to(tmp_path / "environ")
+    document = task_check.task_document(task)
+    with pytest.raises(admission.AdmissionError, match=r"links to a file outside of the workspace: 'tests/data\.txt'"):
+        admission.task_files(document)
+    assert CLAUDE_TOKEN not in json.dumps(document)
+
+
+@pytest.mark.unit
+def test_a_text_that_no_output_can_hold_is_printed_with_marks() -> None:
+    designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
+    # The name of a file with a byte that is no UTF-8.
+    assert designer.redacted(f"tests/\udcff {CLAUDE_TOKEN}") == "tests/? [redacted]"
+
+
+@pytest.mark.integration
 def test_a_run_without_variants_needs_no_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("CLAUDE_CODE_OAUTH_TOKEN", "E2B_API_KEY"):
         monkeypatch.delenv(name, raising=False)
@@ -498,13 +559,18 @@ def test_the_slots_are_those_of_the_recipe_classes(start: Callable[..., Rounds],
 # ------------------------------------------------------------------------------------------------- the agent's time
 
 
-def run_agent(tmp_path: Path, script: str, *, agent_seconds: float, total_seconds: float) -> Path:
-    """Start ``run_claude.py`` with ``script`` as Claude Code, and return the directory of its run."""
+def run_agent(tmp_path: Path, script: str, *, agent_seconds: float, total_seconds: float, **changes: str) -> Path:
+    """Write a run of ``run_claude.py`` with ``script`` as Claude Code, and return its directory. ``changes`` maps a
+    setting of ``run_claude.py`` to its value here."""
     root = tmp_path / "run"
-    for name in ("tools", "checks", "workspace/task"):
+    for name in ("tools", "checks", "answers", "workspace/task"):
         (root / name).mkdir(parents=True)
+    changes = {"POLL_SECONDS": "0.02", **changes}
     for path in (SRC / "sandbox").glob("*.py"):
-        (root / "tools" / path.name).write_text(path.read_text().replace("POLL_SECONDS = 1.0", "POLL_SECONDS = 0.02"))
+        text = path.read_text()
+        for name, value in changes.items():
+            text = re.sub(rf"(?m)^{name} = .*$", f"{name} = {value}", text)
+        (root / "tools" / path.name).write_text(text)
     run = {
         "argv": [sys.executable, "-c", script],
         "token_variable": "TOKEN",
@@ -518,40 +584,132 @@ def run_agent(tmp_path: Path, script: str, *, agent_seconds: float, total_second
 
 def supervise(root: Path) -> subprocess.Popen[bytes]:
     command = [sys.executable, str(root / "tools" / "run_claude.py")]
-    return subprocess.Popen(command, env={"TOKEN": "t"})
+    return subprocess.Popen(command, env={"TOKEN": "the-token"})
 
 
-ASKING = "import pathlib, time; pathlib.Path('../checks/1.request.json').write_text('{}'); "
+def end_of(root: Path) -> dict[str, Any]:
+    end: dict[str, Any] = json.loads((root / "end.json").read_text())
+    return end
+
+
+def wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "the run did not go on"
+        time.sleep(0.01)
+
+
+def made_directory(path: Path) -> bool:
+    try:
+        path.mkdir()
+    except FileExistsError:
+        return False
+    return True
+
+
+def is_alive(pid: int) -> bool:
+    return subprocess.run(["kill", "-0", str(pid)], capture_output=True, check=False).returncode == 0
+
+
+ASKING = "import pathlib, time; pathlib.Path('../checks/{}.request.json').write_text('{{}}'); "
+#: Writes its process ID, then works without an end.
+WORKING = "import os, pathlib, time; pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)"
 
 
 @pytest.mark.integration
 def test_the_time_that_an_agent_waits_for_a_check_does_not_count(tmp_path: Path) -> None:
-    waiting = "\nwhile not pathlib.Path('../checks/1.answer.json').exists(): time.sleep(0.01)\nprint('went on')"
-    root = run_agent(tmp_path, ASKING + waiting, agent_seconds=0.6, total_seconds=30)
+    waiting = "\nwhile not pathlib.Path('../answers/1.json').exists(): time.sleep(0.01)\nprint('went on')"
+    root = run_agent(tmp_path, ASKING.format(1) + waiting, agent_seconds=0.6, total_seconds=30)
     process = supervise(root)
     time.sleep(1.5)
     assert process.poll() is None, "the run ended while its check ran"
-    (root / "checks" / "1.answer.json").write_text("{}")
+    (root / "answers" / "1.json").write_text("{}")
     assert process.wait(10) == 0
-    end = json.loads((root / "end.json").read_text())
-    assert (end["is_timeout"], end["exit_code"], end["stdout"]) == (False, 0, "went on\n")
+    assert (end_of(root)["is_timeout"], end_of(root)["exit_code"], end_of(root)["stdout"]) == (False, 0, "went on\n")
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("script", "agent_seconds", "total_seconds"),
-    [("import time; time.sleep(60)", 0.5, 60), (ASKING + "time.sleep(60)", 60, 0.5)],
-    ids=("agent", "total"),
+    ("script", "agent_seconds", "total_seconds", "check_seconds"),
+    [
+        ("import time; time.sleep(60)", 0.5, 60, "60"),
+        (ASKING.format(1) + "time.sleep(60)", 60, 0.5, "60"),
+        # Only the request that a round answers next stops the time, and only for so long.
+        (ASKING.format(9999) + "time.sleep(60)", 0.5, 60, "60"),
+        (ASKING.format(1) + "time.sleep(60)", 0.3, 60, "0.3"),
+    ],
+    ids=("agent", "total", "another request", "a check without an end"),
 )
 def test_a_run_ends_when_its_time_is_up(
-    tmp_path: Path, script: str, agent_seconds: float, total_seconds: float
+    tmp_path: Path, script: str, agent_seconds: float, total_seconds: float, check_seconds: str
 ) -> None:
-    root = run_agent(tmp_path, script, agent_seconds=agent_seconds, total_seconds=total_seconds)
+    root = run_agent(
+        tmp_path, script, agent_seconds=agent_seconds, total_seconds=total_seconds, CHECK_SECONDS=check_seconds
+    )
     write_workspace_task(root / "workspace" / "task", 9500)
     assert supervise(root).wait(10) == 0
-    end = json.loads((root / "end.json").read_text())
     # What the agent left stands.
-    assert end["is_timeout"] and end["task"]["instruction"].startswith("A service on this machine")
+    assert end_of(root)["is_timeout"] and end_of(root)["task"]["instruction"].startswith("A service on this machine")
+
+
+# ---------------------------------------------------------------------------------------------- a run that breaks down
+
+
+@pytest.mark.integration
+def test_a_run_that_fails_before_or_after_its_start_writes_its_end(tmp_path: Path) -> None:
+    root = run_agent(tmp_path / "before", WORKING, agent_seconds=60, total_seconds=60)
+    run = json.loads((root / "run.json").read_text())
+    (root / "run.json").write_text(json.dumps({**run, "argv": ["/missing/bwrap"]}))
+    assert supervise(root).wait(10) == 0
+    assert "FileNotFoundError" in end_of(root)["error"] and not (root / "started").exists()
+
+    root = run_agent(tmp_path / "after", WORKING, agent_seconds=60, total_seconds=60)
+    process = supervise(root)
+    wait_until((root / "workspace" / "pid").exists)
+    # The clock cannot be written any more: a directory has the name of its file, once that is not there for a moment.
+    wait_until(lambda: made_directory(root / "seconds-left.json.part"))
+    assert process.wait(10) == 0
+    assert "Error: " in end_of(root)["error"] and end_of(root)["task"] == {}
+    assert not is_alive(int((root / "workspace" / "pid").read_text())), "the agent goes on"
+
+
+@pytest.mark.integration
+def test_a_second_start_of_a_run_starts_no_second_agent(tmp_path: Path) -> None:
+    root = run_agent(tmp_path, WORKING, agent_seconds=60, total_seconds=1.0)
+    first = supervise(root)
+    wait_until((root / "workspace" / "pid").exists)
+    pid = (root / "workspace" / "pid").read_text()
+    assert supervise(root).wait(10) == 0 and first.poll() is None
+    assert first.wait(10) == 0 and (root / "workspace" / "pid").read_text() == pid
+
+
+@pytest.mark.integration
+def test_a_sandbox_in_which_nothing_starts_is_an_outage_at_once(start: Callable[..., Rounds]) -> None:
+    rounds = start(GOOD_AGENT)
+    designers = designers_of(rounds)
+    (designers.programs / "python3").write_text("#!/bin/sh\nexit 1\n")
+    rounds.step()
+    assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events() == ["create", "kill"]
+    assert [parent["task"] for parent in rounds.progress()["parents"]] == ["a"]
+
+
+@pytest.mark.integration
+def test_a_run_whose_clock_died_ends_at_its_time(start: Callable[..., Rounds]) -> None:
+    rounds = start("Path('hold').touch()\nwait_for('go')\n")
+    designers = designers_of(rounds)
+    rounds.step()
+    designers.settle()
+    [root] = designers.roots()
+    subprocess.run(["pkill", "-9", "-f", str(root / "tools")], check=True)
+    # E2B answers, the sandbox lives, and nothing will ever come.
+    rounds.step()
+    assert slots(rounds)[0]["stage"] == "runs"
+    [slot] = slots(rounds)
+    batch = {**rounds.progress()["batch"], "variants": [{**slot, "until": time.time()}]}
+    write_progress(rounds, {**rounds.progress(), "batch": batch})
+    rounds.step()
+    assert "the run did not end in its time" in rounds.output
+    assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events()[-1] == "kill"
 
 
 @pytest.mark.unit
@@ -561,7 +719,12 @@ def test_the_check_command_says_when_to_finish(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(task_check, "WAIT_SECONDS", 0.0)
     (tmp_path / "left.json").write_text("421")
-    environ = {"REEF_DESIGNER_CHECKS": str(tmp_path), "REEF_DESIGNER_CLOCK": str(tmp_path / "left.json")}
+    (tmp_path / "answers").mkdir()
+    environ = {
+        "REEF_DESIGNER_CHECKS": str(tmp_path),
+        "REEF_DESIGNER_ANSWERS": str(tmp_path / "answers"),
+        "REEF_DESIGNER_CLOCK": str(tmp_path / "left.json"),
+    }
     assert task_check.main([], environ) == 0
     assert capsys.readouterr().out == (
         "state: running\ncheck_id: 1\n"
@@ -572,7 +735,7 @@ def test_the_check_command_says_when_to_finish(
     (tmp_path / "left.json").write_text("420")
     task_check.main([], environ)
     assert "check_id: 1\n" in (printed := capsys.readouterr().out) and printed.endswith(task_check.FINISH_TEXT + "\n")
-    (tmp_path / "1.answer.json").write_text('{"state": "done"}')
+    (tmp_path / "answers" / "1.json").write_text('{"state": "done"}')
     task_check.main([], environ)
     assert (tmp_path / "2.request.json").exists()
 
@@ -619,7 +782,9 @@ def test_claude_code_gets_the_inputs_and_the_rules_of_the_recipe_classes(
         assert (root / name).read_text().strip() == (run / name).read_text().strip()
     settings = "claude/settings.json"
     assert json.loads((root / settings).read_text()) == json.loads((run / settings).read_text())
-    # The command line and the environment, each with the directory of its own run.
+    # The command line and the environment, each with the directory of its own run. One rule is new.
+    denied = seen["argv"].index("--disallowedTools")
+    assert seen["argv"].pop(denied + 1) == "Read(//proc/**)" and seen["argv"].pop(denied) == "--disallowedTools"
     assert seen["argv"] == [word.replace(str(run), str(root)) for word in session.argv[1:]]
     environ = {name: value.replace(str(run), str(root)) for name, value in session.launch_env.items()}
     own = {name for name in environ if name.startswith("REEF_DESIGNER_")}
@@ -757,7 +922,7 @@ def test_a_run_ends_as_it_does_with_the_recipe_classes(tmp_path: Path, stdout: s
         designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
         try:
             designer.check_end({"stdout": stdout, "stderr": "", "exit_code": 1, "is_timeout": is_timeout})
-        except claude.ModelRefusedError:
+        except claude.RunRefusedError:
             return "refused"
         except claude.OutageError:
             return "outage"
@@ -769,7 +934,12 @@ def test_a_run_ends_as_it_does_with_the_recipe_classes(tmp_path: Path, stdout: s
 @pytest.mark.unit
 def test_a_task_that_is_too_large_is_refused_in_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write_workspace_task(tmp_path, 9500)
-    monkeypatch.setattr(task_check, "TASK_BYTES", 100)
-    document = task_check.task_document(tmp_path)
-    with pytest.raises(admission.AdmissionError, match="the task has more than 100 bytes"):
-        admission.task_files(document)
+    monkeypatch.setattr(task_check, "TASK_BYTES", 2000)
+    assert "error" not in task_check.task_document(tmp_path)
+    # Each byte of a binary file has six bytes as JSON.
+    (tmp_path / "tests" / "data.bin").write_bytes(b"\xff" * 400)
+    with pytest.raises(admission.AdmissionError, match="the task has more than 2000 bytes as JSON"):
+        admission.task_files(task_check.task_document(tmp_path))
+    (tmp_path / "tests" / "data.bin").write_bytes(b"\xff" * 2000)
+    with pytest.raises(admission.AdmissionError, match=r"the task has more than 2000 bytes$"):
+        admission.task_files(task_check.task_document(tmp_path))

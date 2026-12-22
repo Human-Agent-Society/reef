@@ -371,6 +371,8 @@ def end_variant(slot: dict[str, Any]) -> None:
     """Take the end of the variant in ``slot``. An outage says nothing about the variant, so the parent gives another
     one later."""
     add_result(slot["result"], slot["task"] or f"variant {slot['number']} of {slot['parent']['task']}", slot["reason"])
+    # The log has it. The state keeps no text of an agent.
+    slot["reason"] = ""
     if slot["result"] != "variant_outage":
         progress["outages"] = 0
         return

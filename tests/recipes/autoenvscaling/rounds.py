@@ -166,7 +166,7 @@ class Designers:
         for root in self.roots():
             while (root / "started").exists() and not (root.parent / "killed").exists():
                 requests = {path.name.split(".")[0] for path in root.glob("checks/*.request.json")}
-                answers = {path.name.split(".")[0] for path in root.glob("checks/*.answer.json")}
+                answers = {path.name.split(".")[0] for path in root.glob("answers/*.json")}
                 if (root / "end.json").exists() or requests - answers or (root / "workspace" / "hold").exists():
                     break
                 assert time.monotonic() < deadline, (root / "stderr.txt").read_text()

@@ -23,6 +23,9 @@ PACKAGE = "@anthropic-ai/claude-code@2.1.257"
 TEMPLATE = "reef-claude-2-1-257-runs-v1"
 ROOT = "/home/user/reef"
 TOOLS = "Read,Glob,Grep,Write,Edit,Bash"
+#: The agent must not read the token from the environment of Claude Code itself. Its Bash runs in a process namespace of
+#: its own (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB), and this rule holds for its tools that read files.
+DENIED = "Read(//proc/**)"
 #: The whole file system is read-only for Claude Code, except its workspace, its checks and its own state.
 WRITABLE = ("workspace", "checks", "claude", "home")
 JAIL = "bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session --ro-bind / /"
@@ -31,10 +34,13 @@ SANDBOX_SECONDS = 3600
 #: The seconds that one call to a sandbox may take in all, and the build of the template.
 CALL_SECONDS = 60.0
 BUILD_SECONDS = 900.0
+#: The seconds in which a run must say that Claude Code started.
+START_SECONDS = 20
 #: The seconds after which a run ends, whatever its agent does.
 TOTAL_SECONDS = 10_800
-#: The most bytes of a file that a round reads from the sandbox.
-FILE_BYTES = 64_000_000
+#: The most bytes of a file that a round reads from the sandbox: more than task_check.py writes, and little enough for the
+#: memory of a round when the agent writes the file itself.
+FILE_BYTES = 16_000_000
 ERROR_CHARACTERS = 500
 OUTPUT_STYLE = (
     "---\nname: Reef\ndescription: The rules of the Reef harness release\n"
@@ -52,8 +58,8 @@ class NoAnswerError(Exception):
     """The sandbox service did not answer now. The run goes on."""
 
 
-class ModelRefusedError(Exception):
-    """The model provider refused the content of the run, and would refuse it again."""
+class RunRefusedError(Exception):
+    """The run itself is at fault: the model provider refused its content, or it left a file that no round reads."""
 
 
 class OutOfTimeError(Exception):
@@ -107,8 +113,10 @@ class Designer:
         self.agent_seconds = agent_seconds
 
     def redacted(self, text: str) -> str:
-        """``text`` without the keys. Cut a text only after this, so that no part of a key stays."""
-        return text.replace(self.token, "[redacted]").replace(self.api_key, "[redacted]")
+        """``text`` without the keys, and with a mark for each character that no output can hold, as from the name of a
+        file. Cut a text only after this, so that no part of a key stays."""
+        text = text.replace(self.token, "[redacted]").replace(self.api_key, "[redacted]")
+        return text.encode("utf-8", "replace").decode()
 
     @contextmanager
     def call(self, error: type[Exception], seconds: float = CALL_SECONDS) -> Iterator[None]:
@@ -116,7 +124,7 @@ class Designer:
         try:
             with deadline(seconds):
                 yield
-        except (OutageError, NoAnswerError):
+        except (OutageError, NoAnswerError, RunRefusedError):
             raise
         except Exception as exc:
             # The SDK's errors have no common class.
@@ -134,7 +142,8 @@ class Designer:
 
     def start(self, name: str, files: Mapping[str, str | bytes], prompt: str, rules: str) -> None:
         """Start the run ``name``, unless it started already. ``files`` are the files of its inputs and its workspace.
-        ``OutageError`` when it did not start."""
+        ``OutageError`` when it did not start: ``run_claude.py`` says when it did, or that it failed. A second start of
+        one run, as after a stop in between, starts no second Claude Code."""
         import e2b
 
         with self.call(OutageError, BUILD_SECONDS):
@@ -154,11 +163,12 @@ class Designer:
                 return
             entries = {**files, **self.own_files(prompt, rules)}
             sandbox.files.write_files([{"path": f"{ROOT}/{path}", "data": data} for path, data in entries.items()])
-            # mkdir makes the second of two starts end here.
-            folders = " ".join(f"{ROOT}/{path}" for path in WRITABLE)
+            folders = " ".join(f"{ROOT}/{path}" for path in (*WRITABLE, "answers"))
+            has_started = f"[ -e {ROOT}/started ] || [ -e {ROOT}/end.json ]"
             sandbox.commands.run(
-                f"mkdir -p {folders} && mkdir {ROOT}/started && "
-                f"(setsid nohup python3 {ROOT}/tools/run_claude.py >/dev/null 2>&1 </dev/null &)",
+                f"mkdir -p {folders} && "
+                f"(setsid nohup python3 {ROOT}/tools/run_claude.py >/dev/null 2>&1 </dev/null &) ; "
+                f"for _ in $(seq {START_SECONDS * 5}); do {{ {has_started}; }} && exit 0; sleep 0.2; done; exit 1",
                 envs={TOKEN_VARIABLE: self.token},
             )
 
@@ -170,9 +180,10 @@ class Designer:
         jail = [*shlex.split(JAIL), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", *binds]
         claude = ["claude", "-p", prompt, "--output-format", "json", "--model", self.model]
         limits = ["--max-turns", str(self.max_turns), "--tools", TOOLS, "--allowedTools", TOOLS]
+        denied = ["--disallowedTools", DENIED]
         plugin = ["--disable-slash-commands", "--strict-mcp-config", "--plugin-dir", f"{ROOT}/plugin"]
         run = {
-            "argv": [*jail, "--chdir", f"{ROOT}/workspace", "--", *claude, *limits, *plugin],
+            "argv": [*jail, "--chdir", f"{ROOT}/workspace", "--", *claude, *limits, *denied, *plugin],
             "token_variable": TOKEN_VARIABLE,
             "env": {
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -183,12 +194,13 @@ class Designer:
                 "DISABLE_TELEMETRY": "1",
                 "DISABLE_ERROR_REPORTING": "1",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                # Claude Code removes its token from its Bash, hook and MCP subprocesses.
+                # Claude Code removes its token from its Bash, hook and MCP subprocesses, and hides itself from Bash.
                 "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
                 "BASH_DEFAULT_TIMEOUT_MS": "600000",
                 "BASH_MAX_TIMEOUT_MS": "600000",
                 "REEF_DESIGNER_CHECK": f"{ROOT}/tools/task_check.py",
                 "REEF_DESIGNER_CHECKS": f"{ROOT}/checks",
+                "REEF_DESIGNER_ANSWERS": f"{ROOT}/answers",
                 "REEF_DESIGNER_CLOCK": f"{ROOT}/seconds-left.json",
             },
             "agent_seconds": self.agent_seconds,
@@ -206,7 +218,8 @@ class Designer:
 
     def look(self, name: str, check: int) -> Look:
         """What the run ``name`` left: its end, or the request of its check number ``check``. ``OutageError`` when the
-        sandbox is gone, and ``NoAnswerError`` when E2B does not answer."""
+        sandbox is gone, ``RunRefusedError`` when the request is no file that a round reads, and ``NoAnswerError`` when
+        E2B does not answer."""
         with self.call(NoAnswerError):
             sandbox = self.sandbox(name)
             if sandbox is None:
@@ -217,11 +230,14 @@ class Designer:
             return Look(None, self.read(sandbox, f"checks/{check}.request.json"))
 
     def read(self, sandbox: Any, path: str) -> str | None:
-        """The text of the file ``path`` of the run, or None when there is none. The agent can write any size."""
+        """The text of the file ``path`` of the run, or None when there is none. The agent can put any file there."""
+        import e2b
+
         if not sandbox.files.exists(f"{ROOT}/{path}"):
             return None
-        if sandbox.files.get_info(f"{ROOT}/{path}").size > FILE_BYTES:
-            raise OutageError(f"the run left a {path} of more than {FILE_BYTES} bytes")
+        info = sandbox.files.get_info(f"{ROOT}/{path}")
+        if info.type != e2b.FileType.FILE or info.size > FILE_BYTES:
+            raise RunRefusedError(f"the run left a {path} that is no file, or larger than {FILE_BYTES} bytes")
         return bytes(sandbox.files.read(f"{ROOT}/{path}", format="bytes")).decode(errors="replace")
 
     def answer(self, name: str, check: int, result: Mapping[str, Any]) -> None:
@@ -231,7 +247,7 @@ class Designer:
             if sandbox is None:
                 raise OutageError("the sandbox of the run is gone")
             # The agent reads the file once it has its name, with all its text.
-            path = f"{ROOT}/checks/{check}.answer.json"
+            path = f"{ROOT}/answers/{check}.json"
             sandbox.files.write(f"{path}.part", self.redacted(json.dumps(result)))
             sandbox.files.rename(f"{path}.part", path)
 
@@ -246,9 +262,11 @@ class Designer:
             print(f"the sandbox of {name} did not stop: {exc}")
 
     def check_end(self, end: Mapping[str, Any]) -> None:
-        """Whether the task that a run left stands: ``ModelRefusedError`` when the model provider refused the content of
+        """Whether the task that a run left stands: ``RunRefusedError`` when the model provider refused the content of
         the run, and ``OutageError`` for another error of Claude Code, such as a spent plan or a lost sign-in. The task
         of a run whose time or turns were up stands."""
+        if "error" in end:
+            raise OutageError(self.redacted(f"the run failed: {end['error']}")[:ERROR_CHARACTERS])
         if end["is_timeout"]:
             return
         result = claude_result(str(end["stdout"]))
@@ -268,7 +286,7 @@ class Designer:
         ):
             cut = self.redacted(f"({subtype}): {text}")[:ERROR_CHARACTERS]
             if result.get("stop_reason") == "refusal" or REFUSAL_TEXT.match(text):
-                raise ModelRefusedError(f"the model provider refused Claude Code's run {cut}")
+                raise RunRefusedError(f"the model provider refused Claude Code's run {cut}")
             raise OutageError(f"Claude Code's run ended with an error {cut}")
 
 

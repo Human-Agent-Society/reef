@@ -175,7 +175,8 @@ The recipe directory makes no variants by default, because they need two keys. T
      secrets: [CLAUDE_CODE_OAUTH_TOKEN, E2B_API_KEY]
    ```
 
-2. Start Reef with both variables set. `claude setup-token` makes the token. A round fails when one has no value.
+2. Start Reef with both variables set. `claude setup-token` makes the token. Use one that you made for this alone, since
+   [the agent can perhaps read it](#the-token-of-claude-code). A round fails when one of the two has no value.
 3. Set `"variant_share": 0.5` in the config, and run the copy.
 
 A batch then gives up to this share of its `count` slots to the newest parents. Claude Code writes one variant of each
@@ -191,9 +192,26 @@ its task with a command, and the rounds run them: the reference solution must sc
 - **After an outage**, such as a spent plan or a lost sandbox, the parent waits for another variant. No variant starts
   for 5 minutes, and longer after each further outage, up to an hour. The seeds go on. After 24 outages in a row, the run
   makes no more variants.
-- **The token of Claude Code** goes only into the environment of its process. The key of E2B and the round's token never
-  enter the sandbox. A task that holds the token is neither checked nor used. When the log says `variant_held_token`,
-  make a new token.
+  A run that breaks down in its sandbox counts as an outage too: at once when it cannot start or says why, and after three
+  and a half hours at the latest.
+
+#### The token of Claude Code
+
+Claude Code takes a `setup-token` token only from its environment. So the token is in the environment of its process, in
+the same sandbox as the commands of the agent, which also have network. The recipe makes it harder to read:
+
+- Claude Code removes the token from the environment of its Bash commands, and runs them in a process namespace of their
+  own ([`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`](https://code.claude.com/docs/en/env-vars#what-the-subprocess-environment-scrub-removes)).
+- Its tools that read files are denied `/proc`.
+
+This is no guarantee: treat the token as one that the agent can read and send away. A parent task is data that a stranger
+can have written, so use a token that you can revoke, and revoke it after the run.
+
+A task that holds the token, in the name or the text of a file, is neither checked nor used, and the log says
+`variant_held_token`. Make a new token then. This finds the token as it is. It finds no token that the agent encoded, split
+or sent over the network.
+
+The key of E2B and the round's token never enter the sandbox, and the log and the state have neither key.
 
 A stopped run leaves its sandboxes: each ends at most an hour after the last round. The transcripts are not kept.
 
