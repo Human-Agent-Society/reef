@@ -126,6 +126,10 @@ def evaluate(
             rounds.write_filed_evaluation(credential.phase, key, filed)
         try:
             stored = evaluations.start(credential.scenario, filed.chosen(request), recipe_call=call)
+        except EvaluationStartConflictError:
+            # Another caller's evaluation has the start ID: this call started nothing.
+            rounds.drop_filed_evaluation(credential.phase, key)
+            raise
         except (ValueError, ReefError):
             # A refusal started nothing. Another error can come after the start: its filing stays, and says so.
             if not was_started(evaluations, credential.scenario, request, filed, call):

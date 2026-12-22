@@ -408,5 +408,7 @@ def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatc
         assert started.status == again.status == 202
         assert (await started.json())["evaluation_id"] == (await again.json())["evaluation_id"]
         assert "another caller" in await opened.evaluate("old", status=409, benchmark=benchmark)
+        await opened.evaluate("old", status=409, benchmark=benchmark, rollouts_per_task=2)
+        assert opened.rounds.filed_evaluation("src", "old") is None
 
     with_round(tmp_path, check)
