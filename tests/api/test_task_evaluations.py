@@ -119,7 +119,7 @@ def test_oracle_and_nop_evaluate_tasks_on_a_scenario_whose_runtime_serves_no_can
             replay = await client.post(ROUTE, headers=AUTH, json={"harness": {"name": "nop"}, "start_id": "nop"})
             assert (await replay.json())["evaluation_id"] == accepted["evaluation_id"]
             assert lab.agents.count({"name": "oracle"}) == 3 and lab.agents.count({"name": "nop"}) == 2
-            assert dispatcher.queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
+            assert dispatcher.coordination.work_queue.items(SERVING_QUEUE, scenario="s", kind="serve_artifact") == ()
 
     asyncio.run(run())
 
@@ -149,7 +149,7 @@ def test_an_evaluation_without_an_artifact_takes_only_what_it_can_use(dispatcher
                     "/reef/scenarios/s/update", headers=AUTH, json={"artifact_evaluation": settings}
                 )
                 assert response.status == 400 and message in await response.text()
-            assert dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
 
     asyncio.run(run())
 
@@ -157,7 +157,7 @@ def test_an_evaluation_without_an_artifact_takes_only_what_it_can_use(dispatcher
 @pytest.mark.integration
 def test_a_cancelled_evaluation_without_a_model_resumes(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe()))
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -195,7 +195,7 @@ def test_a_named_benchmark_runs_tasks_outside_the_eval_split_and_activates_nothi
             # No scenario uses these tasks, and another owner stores the benchmark "private".
             await upload(client, tmp_path / "train", "team", {"benchmarks": ["practice"]}, "train-a", "train-b")
             await upload(client, tmp_path / "other", "other", {"benchmarks": ["private"]}, "secret")
-            with dispatcher.access.locked("s") as scenario:
+            with dispatcher.lifecycle.access.locked("s") as scenario:
                 scenario.set_activation_rule(EvaluatedActivation(0.5))
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
 

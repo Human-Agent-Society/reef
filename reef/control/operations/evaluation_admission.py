@@ -146,11 +146,11 @@ class EvaluationAdmission:
         """The files digest of each task of ``benchmark`` of the owner of ``scenario``, by task name, in the order
         stored. Raise ``ValueError`` when the scenario has no owner, or when the owner stores no task of the
         benchmark."""
-        owner = self.results.data.scenarios.scenario_owner(scenario)
+        owner = self.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no benchmark")
         try:
-            store = self.results.data.require_store()
+            store = self.data.require_store()
         except DataStoreUnavailableError as exc:
             raise ValueError(str(exc)) from exc
         digests = {item.item_id: item.digest for item in benchmark_task_items(store, owner, benchmark)}
