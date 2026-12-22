@@ -8,13 +8,16 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
+from reef.artifact import git_lfs_workspace
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
@@ -28,7 +31,14 @@ from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
-from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
+from reef.artifact.git_lfs_workspace import (
+    HUB_REFS,
+    GitWorkspace,
+    LocalLFSObjects,
+    encoded_scenario,
+    local_directory,
+    same_file,
+)
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.core.plugins import PluginConfigError
 from reef.core.snapshot import SnapshotRef
@@ -547,6 +557,173 @@ def test_archiving_a_scenario_renames_its_ref_and_drops_its_work_clone(
     assert fresh.metadata() is None
     again = fresh.register(root_tree(tmp_path / "again-root"), metadata={})
     assert again.parent_revision is None and again.revision != doomed_ref.revision
+
+
+class WatchedLock:
+    """A workspace lock that sets ``asked`` when the thread named ``delete`` asks for it."""
+
+    def __init__(self, asked: threading.Event) -> None:
+        self.lock = threading.RLock()
+        self.asked = asked
+
+    def __enter__(self) -> None:
+        if threading.current_thread().name == "delete":
+            self.asked.set()
+        self.lock.acquire()
+
+    def __exit__(self, *raised: object) -> None:
+        self.lock.release()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("delete", ["archive_registration", "forget_local_state"])
+def test_a_delete_waits_for_the_fetch_that_runs_in_the_clone(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, delete: str
+) -> None:
+    work = tmp_path / "work" / encoded_scenario("demo")
+    # Set when the delete asks for the lock of the clone, or begins to remove files.
+    reached, fetching, resume = threading.Event(), threading.Event(), threading.Event()
+    removed_early: list[str] = []
+    monkeypatch.setitem(git_lfs_workspace.WORKSPACE_LOCKS, work.resolve(), WatchedLock(reached))
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    backend = factory("demo")
+    head = backend.register(root_tree(tmp_path / "root"), metadata={"kept": "yes"})
+    run, rmtree = GitClient.run, shutil.rmtree
+
+    def held_fetch(client: GitClient, command: Sequence[str], **options: Any) -> str:
+        if threading.current_thread().name == "publisher" and command[1] == "fetch":
+            fetching.set()
+            assert resume.wait(60)
+        return run(client, command, **options)
+
+    def watched_rmtree(path: Any, **options: Any) -> None:
+        if threading.current_thread().name == "delete" and not resume.is_set():
+            removed_early.append(str(path))
+            reached.set()
+        rmtree(path, **options)
+
+    monkeypatch.setattr(GitClient, "run", held_fetch)
+    monkeypatch.setattr(shutil, "rmtree", watched_rmtree)
+    read: list[Mapping[str, object]] = []
+    # Control's publisher reads the active selection of each scenario once a second.
+    publisher = threading.Thread(target=lambda: read.append(backend.snapshot_metadata(head)), name="publisher")
+    deleter = threading.Thread(target=lambda: getattr(factory, delete)("demo"), name="delete")
+    publisher.start()
+    assert fetching.wait(60)
+    deleter.start()
+    try:
+        assert reached.wait(60)
+        assert removed_early == []
+    finally:
+        resume.set()
+        publisher.join(60)
+        deleter.join(60)
+    assert read[0]["kept"] == "yes"
+    # A fetch that comes after the delete fails, and makes no directory again.
+    with pytest.raises(ArtifactPublicationError, match="git fetch"):
+        backend.snapshot_metadata(head)
+    assert not work.exists()
+
+
+@pytest.mark.integration
+def test_a_directory_that_git_does_not_read_as_a_clone_is_cloned_again(tmp_path: Path, fake_git_lfs: None) -> None:
+    """A fetch that ran while a delete removed the clone left only ``FETCH_HEAD``. The work directory is in a
+    repository of a person here, which Git would find in place of the clone."""
+    outer = tmp_path / "checkout"
+    run_git("init", "--quiet", str(outer))
+    config = (outer / ".git" / "config").read_text()
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=outer / "work", cache_dir=outer / "cache"
+    )
+    factory("demo").register(root_tree(tmp_path / "root"), metadata={})
+    factory.archive_registration("demo")
+    clone = outer / "work" / encoded_scenario("demo") / "repository"
+    (clone / ".git").mkdir(parents=True)
+    (clone / ".git" / "FETCH_HEAD").touch()
+
+    factory("demo").contents.discard_all()
+
+    assert run_git("--git-dir", str(clone / ".git"), "remote", "get-url", "origin") == str(tmp_path / "artifacts.git")
+    assert [path.name for path in clone.parent.iterdir()] == ["repository"]
+    assert (outer / ".git" / "config").read_text() == config
+
+
+@pytest.mark.integration
+def test_a_clone_that_was_interrupted_is_made_again(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    run = GitClient.run
+    with monkeypatch.context() as patched:
+
+        def killed_clone(client: GitClient, command: Sequence[str], **options: Any) -> str:
+            if command[1] != "clone":
+                return run(client, command, **options)
+            # What a killed ``git clone`` can leave.
+            (Path(command[-1]) / ".git").mkdir(parents=True)
+            (Path(command[-1]) / ".git" / "config.lock").touch()
+            # The process ends here, so it removes nothing.
+            patched.setattr(shutil, "rmtree", lambda *_, **__: None)
+            raise SystemExit("killed")
+
+        patched.setattr(GitClient, "run", killed_clone)
+        with pytest.raises(SystemExit):
+            factory("demo")
+    backend = factory("demo")
+    head = backend.register(root_tree(tmp_path / "root"), metadata={})
+    assert backend.current() == head
+    # What the killed clone left goes with the scenario.
+    factory.archive_registration("demo")
+    assert not (tmp_path / "work" / encoded_scenario("demo")).exists()
+
+
+@pytest.mark.integration
+def test_a_clone_that_another_process_finished_first_stays(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    run = GitClient.run
+
+    def second_clone(client: GitClient, command: Sequence[str], **options: Any) -> str:
+        if command[1] == "clone":
+            run(client, (*command[:-1], str(clone)))
+            (clone / "first").touch()
+        return run(client, command, **options)
+
+    monkeypatch.setattr(GitClient, "run", second_clone)
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    factory("demo")
+    assert (clone / "first").exists()
+    assert [path.name for path in clone.parent.iterdir()] == ["repository"]
+
+
+@pytest.mark.integration
+def test_a_clone_stays_when_git_cannot_check_it(
+    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    factory("demo").register(root_tree(tmp_path / "root"), metadata={})
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    (clone / "here").touch()
+    start = subprocess.run
+
+    def no_process(command: Sequence[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        if "--git-dir" in command:
+            raise OSError("too many open files")
+        return start(command, **options)
+
+    monkeypatch.setattr(subprocess, "run", no_process)
+    with pytest.raises(ArtifactPublicationError, match="too many open files"):
+        factory.build_backend("demo")
+    assert (clone / "here").exists()
 
 
 @pytest.mark.unit
