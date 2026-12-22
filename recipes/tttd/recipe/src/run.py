@@ -6,10 +6,10 @@ Each round does two things, in this order:
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
    serves the last candidate of a round, so each new version serves.
 2. Read the reports after the cursor, the last report that a job took, with the place of each in its step's grid:
-   its step, its group and its rollout. A rollout is one call of the model. Once one step holds a rollout at each
-   place, and one artifact sampled all of them, train the built-in ``tttd`` objective on the step: each rollout is
-   one sample with its score as its reward, and each group is one comparison set, without the groups whose rollouts
-   all have the same score, as the reference leaves them out. Move the cursor past the last report read. The
+   its step, its group and its rollout. Once one step holds a rollout at each place, and one artifact sampled all of
+   them, train the built-in ``tttd`` objective on the step: each rollout is one sample, the reply of its call with its
+   score as its reward, and each group is one comparison set, without the groups whose rollouts all have the same
+   score, as the reference leaves them out. Move the cursor past the last report read. The
    reports of a step that did not complete before it are left: they are of an older version. The next round opens
    when the job ends; without a job, it opens when a report came after the last one read for each place that the
    most complete step is missing, and reads again from the cursor.
@@ -61,14 +61,13 @@ def kept_record(record_id: str) -> dict | None:
         raise
 
 
-def rollouts_compare(reports: list[dict]) -> bool:
-    """Whether the rollouts of ``reports`` compare: the scenario keeps the call of each, one artifact sampled them, and
-    each call starts its conversation. The scores of several versions do not compare. A report gives its call's whole
-    conversation, so a call that continues an earlier one would train the earlier replies too."""
+def one_artifact(reports: list[dict]) -> bool:
+    """Whether one artifact sampled the calls of ``reports``, and the scenario keeps each: the scores of rollouts of
+    several versions do not compare, and a rollout whose call is gone does not train."""
     artifacts = set()
     for report in reports:
         called = kept_record(report["references"][0])
-        if called is None or len(called["trajectory"]) != 1:
+        if called is None:
             return False
         artifacts.add(called.get("artifact_id"))
     return len(artifacts - {None}) <= 1
@@ -97,8 +96,8 @@ def make_plan() -> dict:
     # The report at each place of each step's grid, by step, then by (group, rollout); the first report of a place
     # counts.
     steps: dict[int, dict[tuple[int, int], dict]] = {}
-    # The complete steps whose rollouts do not compare: they never train.
-    failed: set[int] = set()
+    # The complete steps that several versions sampled, or one of whose calls is gone: they never train.
+    mixed: set[int] = set()
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
@@ -118,23 +117,29 @@ def make_plan() -> dict:
             continue
         if not (0 <= group < groups_per_step and 0 <= rollout < rollouts_per_group):
             continue
-        if step in failed:
+        if step in mixed:
             continue
         places = steps.setdefault(step, {})
         places.setdefault((group, rollout), report)
         if len(places) < groups_per_step * rollouts_per_group:
             continue
-        if not rollouts_compare(list(places.values())):
-            failed.add(step)
+        if not one_artifact(list(places.values())):
+            # A step of several versions, or one of whose calls is gone, never trains.
+            mixed.add(step)
             continue
         plan["train"] = [
-            {"agent_record_id": report["agent_record_id"], "group": f"step-{step}-group-{report_group}"}
+            {
+                "agent_record_id": report["agent_record_id"],
+                # The rollout's call alone: a conversation before it is context.
+                "calls": report["references"],
+                "group": f"step-{step}-group-{report_group}",
+            }
             for report_group, reports in enumerate(training_groups(places))
             for report in reports
         ]
         plan["through"] = plan["read"]
         return plan
-    most = max((len(places) for step, places in steps.items() if step not in failed), default=0)
+    most = max((len(places) for step, places in steps.items() if step not in mixed), default=0)
     plan["missing"] = groups_per_step * rollouts_per_group - most
     return plan
 
@@ -151,8 +156,7 @@ if plan["propose"] is not None:
     reef.propose(plan["propose"])
 made = None
 if plan["train"] is not None:
-    # Each report gives the trajectory of its call, with its score as the reward, and names its comparison set: the
-    # training job compares the rewards within each.
+    # Each record names its comparison set: the training job compares the rewards within each.
     made = reef.register_set(plan["train"], key=f"round-{number}-step")
 if made is None:
     reef.state.update(training=None, through=plan["through"])

@@ -34,10 +34,12 @@ Each round:
 2. Puts the attempts of one parent commit (of no parent: the root) in groups of `group_size`, the first report of a
    commit counting; a parent's later siblings form a new group. A complete group trains when one artifact served all
    its calls.
-3. Once complete groups hold `job_samples` attempts, registers them with Reef's built-in `ScoredRolloutSamples` (each
-   attempt's calls one multi-turn sample, the score its reward), each group one comparison set (the record's `group`
-   in `register_set`), and trains `tttd`. The next round proposes the trained artifact, and the recipe, which has no
+3. Once complete groups hold `job_samples` attempts, registers them (each attempt's calls one sample, the score its
+   reward), each group one comparison set (the record's `calls` and `group` in `register_set`), and trains `tttd`. The next round proposes the trained artifact, and the recipe, which has no
    tests, serves it.
+
+An attempt whose calls have different `tools` does not train, and does not count for its group: one sample has one list
+of tools. The recipe class of the example differs: it trains such an attempt with the tools of its last call.
 
 A group that is not complete when a job trains is left: its later siblings would run on the new version. Without
 enough complete groups, a round waits for more reports.
@@ -97,7 +99,8 @@ Known limitations:
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
 - `group_size`: the scored attempts of one parent that make a group, at least 2 (2).
-- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`.
+- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`. The attempts
+  of one job hold at most 10000 calls together, the limit of one `register_set`.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters.
 
 The example's recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):

@@ -126,7 +126,7 @@ def test_a_step_with_a_rollout_without_a_score_or_a_call_does_not_train(
 
 
 @pytest.mark.integration
-def test_a_step_with_a_rollout_that_continues_an_earlier_call_does_not_train(reef: ServedReef, tmp_path: Path) -> None:
+def test_a_rollout_that_continues_an_earlier_call_trains_its_own_reply_alone(reef: ServedReef, tmp_path: Path) -> None:
     accept_step(reef, 0, leave_out=1)
     first = [{"role": "user", "content": "Improve the packing."}]
     again = [*first, {"role": "assistant", "content": "It is 4."}, {"role": "user", "content": "Again."}]
@@ -135,9 +135,11 @@ def test_a_step_with_a_rollout_that_continues_an_earlier_call_does_not_train(ree
         reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
     metadata = {"step": 0, "group": 1, "rollout": 2, **GRID}
     reef.dispatcher.records.accept_record(report("r-again", "i-again", scenario="s", score=0.9, metadata=metadata))
-    run_id = run_round(tmp_path, reef, "tttd", GRID)
+    run_round(tmp_path, reef, "tttd", GRID)
 
-    # A rollout is one call: the set would train the first reply too, with the score of the second.
-    resume = current_resume(reef, run_id)
-    assert resume is not None and resume.new_records == 6
-    assert not reef.batches
+    job = reef.wait_for_job()
+    (sample,) = [sample for sample in job.samples if sample.trajectory["trajectory_id"] == "i-again"]
+    # The first reply is context: only the second got the score.
+    replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
+    assert [step.get("is_copied_context", False) for step in replies] == [True, False]
+    assert (trajectory_reward(sample), sample.group_id) == (0.9, "step-0-group-1")
