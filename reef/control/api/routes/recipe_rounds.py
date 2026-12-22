@@ -244,6 +244,9 @@ def register_recipe_round_routes(
             task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
         except ValueError:
             raise ValueError("the path names a rollout by its task_index and repeat, two integers") from None
+        messages = request.query.get("messages", "false")
+        if messages not in ("true", "false"):
+            raise ValueError("messages is true or false")
         read = await asyncio.to_thread(
             recipe_evaluations.rollout,
             dispatcher,
@@ -253,6 +256,7 @@ def register_recipe_round_routes(
             request.match_info["key"],
             task_index,
             repeat,
+            messages=messages == "true",
         )
         return web.json_response(read, headers={"Cache-Control": "no-store"})
 

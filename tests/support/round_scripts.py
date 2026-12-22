@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
+from reef.control.operations.recipe_actions import MAX_SET_RECORDS
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
@@ -127,6 +129,19 @@ def run_round(
     if finished.returncode != 0:
         raise RuntimeError(f"src/run.py of {recipe} failed: {finished.stderr}")
     return run_id
+
+
+def recipe_with_small_sets(tmp_path: Path, recipe: str, set_records: int) -> Path:
+    """A copy of the recipe directory of ``recipe`` whose script registers at most ``set_records`` records in one set, in
+    place of Reef's limit, which the script must name. A job of several sets then needs few records."""
+    directory = tmp_path / "recipe"
+    shutil.copytree(REPO_ROOT / "recipes" / recipe / "recipe", directory)
+    script = directory / "src" / "run.py"
+    text, limit = script.read_text(), f"\nSET_RECORDS = {MAX_SET_RECORDS}\n"
+    if text.count(limit) != 1:
+        raise ValueError(f"the script of {recipe} does not name Reef's limit of {MAX_SET_RECORDS} records")
+    script.write_text(text.replace(limit, f"\nSET_RECORDS = {set_records}\n"))
+    return directory
 
 
 def accept_reports(dispatcher, count: int, **payload: object) -> None:

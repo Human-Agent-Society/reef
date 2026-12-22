@@ -11,6 +11,7 @@ from tests.support.round_scripts import (
     ServedReef,
     accept_reports,
     current_resume,
+    recipe_with_small_sets,
     registered_trajectories,
     run_round,
     set_plan_sizes,
@@ -48,12 +49,13 @@ def reef(tmp_path: Path):
 
 @pytest.mark.integration
 def test_a_job_of_more_records_than_one_set_takes_registers_several_sets(reef: ServedReef, tmp_path: Path) -> None:
-    accept_reports(reef.dispatcher, 1001, metadata={"teacher_context": "Answer: 4"})
-    run_id = run_round(tmp_path, reef, "sdft", {"job_samples": 1001})
+    accept_reports(reef.dispatcher, 5, metadata={"teacher_context": "Answer: 4"})
+    recipe = recipe_with_small_sets(tmp_path, "sdft", 4)
+    run_id = run_round(tmp_path, reef, recipe, {"job_samples": 5})
 
-    # register_set takes at most 1000 records: the round registers two sets, and one job trains both.
-    assert set_plan_sizes(reef, run_id, "round-0-reports", 3) == [1000, 1, None]
-    assert len(reef.wait_for_job().samples) == 1001
+    # A set of the copy takes at most 4 records: the round registers two sets, and one job trains both.
+    assert set_plan_sizes(reef, run_id, "round-0-reports", 3) == [4, 1, None]
+    assert len(reef.wait_for_job().samples) == 5
 
 
 @pytest.mark.integration

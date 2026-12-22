@@ -37,7 +37,7 @@ from reef.harness.harbor.releases import (
     scope_of,
     staged_package,
 )
-from reef.harness.harbor.rollouts import DEFAULT_AGENT
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, DEFAULT_AGENT
 from reef.harness.harbor.runner import tree_agent
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -49,15 +49,34 @@ TREE_AGENT_TIMEOUT_S = 24 * 3600.0
 #: The ``kwargs`` of terminus-2 that a harness item, and a request that names the agent alone, can set. Each is a number
 #: or a boolean (``terminus_agent``), so none can name a class that the evaluation service imports, a file, or a
 #: variable of its environment. A kwarg that takes a text or an object does not belong here.
-TERMINUS_OPTIONS = frozenset({"max_turns", "temperature", "enable_summarize"})
+TERMINUS_OPTIONS = frozenset(
+    {
+        "max_turns",
+        "temperature",
+        "enable_summarize",
+        "enable_thinking",
+        "max_reply_tokens",
+        "score_full_context",
+    }
+)
+#: The largest ``max_reply_tokens``.
+MAX_REPLY_TOKENS = 131_072
 
 
 def terminus_agent(options: object) -> Mapping[str, object]:
-    """Reef's terminus-2 configuration (``DEFAULT_AGENT``) with ``options`` among its ``kwargs``.
+    """Reef's terminus-2 configuration (``DEFAULT_AGENT``) with ``options``.
 
-    ``options`` is a JSON object with keys of ``TERMINUS_OPTIONS`` alone: ``max_turns`` is an integer from 1 to 1000,
-    ``temperature`` a number from 0 to 2, and ``enable_summarize`` a boolean. ``ValueError`` for another value. The
-    deployment supplies the model, the credentials and the execution settings.
+    ``options`` is a JSON object with keys of ``TERMINUS_OPTIONS`` alone, each of which can be left out; ``ValueError``
+    for another value. The deployment supplies the model, the credentials and the execution settings.
+
+    - ``max_turns`` (an integer from 1 to 1000), ``temperature`` (a number from 0 to 2) and ``enable_summarize`` (a
+      boolean) are the agent's own ``kwargs``.
+    - ``enable_thinking`` (a boolean) goes into the body of each model call as ``chat_template_kwargs``, as a training
+      job's agent configuration writes it.
+    - ``max_reply_tokens`` (an integer from 1 to ``MAX_REPLY_TOKENS``) is the ``max_tokens`` of each model call.
+    - ``score_full_context`` (a boolean): when true, a run whose context is full ends, and the verifier scores what it
+      left (``CONTEXT_ENDED_TERMINUS``), as in a Slime task job. It needs ``enable_summarize`` false, since a summary
+      answers a full context otherwise. Without it, such a run fails and has no score.
     """
     if not isinstance(options, Mapping) or set(options) - TERMINUS_OPTIONS:
         raise ValueError(f"the kwargs of terminus-2 are an object of {', '.join(sorted(TERMINUS_OPTIONS))} alone")
@@ -67,10 +86,30 @@ def terminus_agent(options: object) -> Mapping[str, object]:
     temperature = options.get("temperature", 0)
     if isinstance(temperature, bool) or not isinstance(temperature, (float, int)) or not 0 <= temperature <= 2:
         raise ValueError("temperature must be a number from 0 to 2")
-    if not isinstance(options.get("enable_summarize", True), bool):
-        raise ValueError("enable_summarize must be a boolean")
+    reply_tokens = options.get("max_reply_tokens", 1)
+    if (
+        isinstance(reply_tokens, bool)
+        or not isinstance(reply_tokens, int)
+        or not 1 <= reply_tokens <= MAX_REPLY_TOKENS
+    ):
+        raise ValueError(f"max_reply_tokens must be an integer from 1 to {MAX_REPLY_TOKENS}")
+    for name in ("enable_summarize", "enable_thinking", "score_full_context"):
+        if not isinstance(options.get(name, True), bool):
+            raise ValueError(f"{name} must be a boolean")
+    is_full_context_scored = options.get("score_full_context", False)
+    if is_full_context_scored and options.get("enable_summarize", True):
+        raise ValueError("score_full_context needs enable_summarize false: a summary answers a full context otherwise")
     defaults = cast(Mapping[str, object], DEFAULT_AGENT["kwargs"])
-    return {**DEFAULT_AGENT, "kwargs": {**defaults, **options}}
+    call_fields = dict(cast(Mapping[str, object], defaults["llm_kwargs"]))
+    if "max_reply_tokens" in options:
+        call_fields["max_tokens"] = reply_tokens
+    if "enable_thinking" in options:
+        call_fields["extra_body"] = {"chat_template_kwargs": {"enable_thinking": options["enable_thinking"]}}
+    own = {name: options[name] for name in ("max_turns", "temperature", "enable_summarize") if name in options}
+    kwargs = {**defaults, **own, "llm_kwargs": call_fields}
+    if is_full_context_scored:
+        return {"import_path": CONTEXT_ENDED_TERMINUS, "model_name": DEFAULT_AGENT["model_name"], "kwargs": kwargs}
+    return {**DEFAULT_AGENT, "kwargs": kwargs}
 
 
 def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
@@ -86,7 +125,7 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
         raise ValueError("a model artifact's evaluation needs a harness")
     # Harbor also accepts a class path as the agent name. Only the worker may bind a release.
     for selector in (harness.get("name"), harness.get("import_path")):
-        if selector in (PACKAGE, RELEASE_AGENT, DEP_TERMINUS):
+        if selector in (PACKAGE, RELEASE_AGENT, DEP_TERMINUS, DEP_CONTEXT_ENDED_TERMINUS):
             raise ValueError("a Harbor release requires a harness item")
         if isinstance(selector, str) and ("{" in selector or "}" in selector):
             raise ValueError("a Harbor agent selector must be a literal")
@@ -102,6 +141,7 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
 
 
 DEP_TERMINUS = "reef.harness.harbor.terminus:Terminus2WithDeps"
+DEP_CONTEXT_ENDED_TERMINUS = "reef.harness.harbor.terminus:ContextEndedTerminus2WithDeps"
 
 
 def artifact_agent(data: bytes, deps: tuple[str, ...] = ()) -> Mapping[str, object]:
@@ -118,7 +158,9 @@ def artifact_agent(data: bytes, deps: tuple[str, ...] = ()) -> Mapping[str, obje
     if deps:
         kwargs = cast(Mapping[str, object], agent["kwargs"])
         return {
-            "import_path": DEP_TERMINUS,
+            "import_path": (
+                DEP_CONTEXT_ENDED_TERMINUS if agent.get("import_path") == CONTEXT_ENDED_TERMINUS else DEP_TERMINUS
+            ),
             "model_name": agent["model_name"],
             "kwargs": {**kwargs, "deps": list(deps)},
         }
@@ -244,8 +286,10 @@ def agent_harness(agent: Mapping[str, object]) -> PolicyHarness:
     if not isinstance(name, str) or not name:
         raise ValueError("a Harbor agent has a name or an import_path")
     params = agent.get("kwargs")
-    if name == DEP_TERMINUS and isinstance(params, dict):
+    if name in (DEP_TERMINUS, DEP_CONTEXT_ENDED_TERMINUS) and isinstance(params, dict):
         return reported_harness("terminus-2", {}, dependency_names(params.get("deps")))
+    if name == CONTEXT_ENDED_TERMINUS:
+        return PolicyHarness("terminus-2")
     if name == PACKAGE and isinstance(params, dict):
         digest, deps = release_pin(params["release"])
         return reported_harness(name, {"release.json": json.dumps({"release": digest})}, deps)

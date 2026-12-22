@@ -1,0 +1,48 @@
+# The AutoEnvScaling recipe, from seed tasks: the policy trains on Harbor tasks such as TMax, with their verifier
+# rewards. Each round is short: it checks the next seeds with Harbor's oracle and nop agents, trains the next job, and
+# keeps each seed that the policy solves too often or too rarely. A recipe without tests serves each trained version.
+# It makes no variants yet. See ../README.md.
+schema: reef.recipe/1
+name: autoenvscaling
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round waits for no check and no job.
+  timeout_sec: 1800
+config:
+  # The benchmark of the seed tasks. The scenario holds it in the split train.
+  seeds: ""
+  # The seeds that one batch checks, in the order of their names, and the most sandboxes of one check.
+  count: 8
+  check_concurrency: 8
+  # The contamination check of each seed: off, measure (only print what it found) or refuse. contamination_tasks is the
+  # directory of the reference tasks below src/, whose instruction.md files the check reads. A seed is contaminated when
+  # it shares contamination_ngram consecutive words with one.
+  contamination: "off"
+  contamination_tasks: ""
+  contamination_ngram: 13
+  # The pass-rate band, for a seed's first job and for the reviews of the pool. Null is no bound.
+  band_low: 0.25
+  band_high: 0.75
+  # A job trains min_job_tasks to job_tasks tasks. On Slime, both are rollout-batch-size.
+  job_tasks: 8
+  min_job_tasks: 1
+  # With pool_capacity 0, each seed trains once, and a new batch starts while fewer than refill_tasks tasks wait.
+  refill_tasks: 1
+  # Above 0, the tasks train again, and a new batch starts while fewer than pool_capacity tasks are in the pool. Every
+  # review_interval jobs (0 for no review), a review reads the last review_window rewards of each task. It retires a
+  # task whose mean is outside the band, or whose standard deviation is below review_min_reward_std.
+  pool_capacity: 0
+  review_interval: 16
+  review_window: 4
+  review_min_reward_std: 0.1
+  # The built-in algorithm of each job: group_mean_baseline on Tinker, slime_dataset on Slime. permissions.objectives
+  # must list it too.
+  objective: group_mean_baseline
+  # The other parameters of each job, which the training backend checks: the agent of the rollouts (rollout on Tinker,
+  # harbor on Slime), and Slime's options. ../examples/tmax_seeds has those of the example.
+  job_parameters: {}
+permissions:
+  actions: [register_tasks, evaluate, train]
+  objectives: [group_mean_baseline]
