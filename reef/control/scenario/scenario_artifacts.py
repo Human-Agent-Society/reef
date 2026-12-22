@@ -46,26 +46,24 @@ class ScenarioArtifactCatalog:
                 self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
             )
 
-    def made_artifact_id(self, record: CommitRecord) -> str | None:
-        """The ID of the artifact that the trainer of the checkpoint ``record`` made, or None when it made none. The
-        snapshot of a checkpoint also carries the artifacts of the other components, which that trainer did not make.
-        A record of a scenario with one trainer names no component."""
-        ids = record.artifact_ids or {}
-        return ids.get(record.component or self.commit_artifacts.trainers[0].component)
+    def making_record(self, artifact_id: str) -> CommitRecord | None:
+        """The commit that made ``artifact_id``: the first one that bound it, as each later commit only carries it on.
+        None for an artifact of the scenario's creation, and for one that no commit bound."""
+        number = self.artifact_commit_number(artifact_id)
+        return next((record for record in self.store.history() if record.commit_number == number), None)
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         """Whether an isolated job published this artifact."""
-        return any(record.isolated and self.made_artifact_id(record) == artifact_id for record in self.store.history())
+        record = self.making_record(artifact_id)
+        return record is not None and record.isolated
 
     def training_request_id(self, artifact_id: str) -> str | None:
         """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
         of no job, such as an import."""
-        records = self.store.history()
-        for record in records:
-            if record.trained_artifact and self.made_artifact_id(record) == artifact_id:
-                job_id = record.training_job_id
-                return None if job_id is None else committed_jobs(records)[job_id].request_id
-        return None
+        record = self.making_record(artifact_id)
+        if record is None or record.training_job_id is None:
+            return None
+        return committed_jobs(self.store.history())[record.training_job_id].request_id
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
         """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``.

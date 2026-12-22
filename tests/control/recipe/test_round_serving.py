@@ -245,20 +245,30 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_a_checkpoint_of_the_weights_did_not_make_the_harness_that_its_snapshot_carries() -> None:
-    # A scenario with one trainer, of the weights: its records name no component.
-    checkpoint = SimpleNamespace(
-        artifact_ids={"weights": "w1", "harness": "h0"},
-        component=None,
-        isolated=True,
-        trained_artifact=True,
-        training_job_id=None,
+def test_the_first_commit_that_bound_an_artifact_made_it() -> None:
+    def checkpoint(number: int, *, isolated: bool = False, **artifact_ids: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            commit_number=number, artifact_ids=artifact_ids, isolated=isolated, training_job_id=None
+        )
+
+    history = (
+        checkpoint(1, weights="w1", harness="h0", isolated=True),
+        checkpoint(2, weights="w1", harness="h1"),
+        checkpoint(3, weights="w3", harness="h1", isolated=True),
     )
     catalog = ScenarioArtifactCatalog(
-        store=SimpleNamespace(history=lambda: (checkpoint,)),
+        store=SimpleNamespace(history=lambda: history),
         components=None,
-        artifacts=SimpleNamespace(trainers=(SimpleNamespace(component="weights"),)),
-        snapshot_queries=None,
+        artifacts=SimpleNamespace(commits=SimpleNamespace(commit_number=3)),
+        snapshot_queries=SimpleNamespace(creation_components=lambda number: {"weights": "w0", "harness": "h0"}),
     )
-    assert catalog.made_artifact_id(checkpoint) == "w1"
-    assert catalog.isolated_artifact("w1") and not catalog.isolated_artifact("h0")
+    # The isolated jobs made w1 and w3. Their snapshots only carry the harness of the creation and of commit 2.
+    made = {artifact_id: catalog.making_record(artifact_id) for artifact_id in ("h0", "w1", "h1", "w3", "unknown")}
+    assert {artifact_id: record and record.commit_number for artifact_id, record in made.items()} == {
+        "h0": None,
+        "w1": 1,
+        "h1": 2,
+        "w3": 3,
+        "unknown": None,
+    }
+    assert [each for each in made if catalog.isolated_artifact(each)] == ["w1", "w3"]
