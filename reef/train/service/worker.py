@@ -340,10 +340,11 @@ class TrainingJobWorker(QueueWorker):
         except WorkLeaseLostError:
             self.check_lost_runs(item)
             raise
-        except (ArtifactError, OSError):
-            # The delete of the scenario can remove the clone under a store, and the store then leaves files. A
-            # scenario that exists keeps everything.
-            self.backends.forget_scenario(job.scenario)
+        except (ArtifactError, OSError) as exc:
+            # The delete of the scenario can remove the clone under a store, which then fails after its push.
+            if self.refuses_deleted_scenario(item):
+                self.check_lost_runs(item)
+                raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted") from exc
             raise
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:
