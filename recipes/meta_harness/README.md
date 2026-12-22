@@ -148,11 +148,11 @@ deployment's coding agent, as a folder of prompts for Reef's `AgentMethod`.
 The recipe directory shows the proposer the same search, refuses the same replies with the same words, and selects by
 the same rule as the built-in method. It differs in these points:
 
-- The proposer reads less of a run: the agent's last reply, and the texts that the task's verifier writes to
-  `/logs/verifier/judge/calls.jsonl`
+- The proposer reads other texts of a run: the last conversation of the agent, with its tool calls, and the texts that
+  the task's verifier writes to `/logs/verifier/judge/calls.jsonl`
   ([Read a rollout](../../docs/reference/http-api-recipe-runs.rst#read-a-rollout-of-an-evaluation)). The built-in
-  method shows an excerpt of all files that the run left. [Show the proposer more of a run](#show-the-proposer-more-of-a-run)
-  says how a task gives more.
+  method shows an excerpt of all files that the run left. Both show `run_chars` characters of a run, its first and its
+  last ones: raise `run_chars` with a proposer that reads long prompts.
 - A run without a score does not run again. The comparison leaves out its pair, as the built-in method's does.
 - An evaluation that failed or was cancelled runs again, up to three times. Then the tree loses; for the harness that
   serves, the run ends.
@@ -168,35 +168,6 @@ the same rule as the built-in method. It differs in these points:
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
 - The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
-
-### Show the proposer more of a run
-
-The proposer learns most from what the agent did. When you can change the verifier of your tasks, and it runs in the
-agent's container, let it add the agent's trajectory to its texts, for example with these lines in its Python code. An
-agent whose sessions Reef cannot read leaves no trajectory:
-
-```python
-import json
-from pathlib import Path
-
-trajectory = Path("/logs/agent/trajectory.json")
-if trajectory.is_file():
-    message = {"role": "assistant", "content": trajectory.read_text()}
-    line = {
-        "label": "trajectory",
-        "request": {},
-        "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
-        "started_at": 0,
-        "duration_s": 0,
-    }
-    calls = Path("/logs/verifier/judge/calls.jsonl")
-    calls.parent.mkdir(parents=True, exist_ok=True)
-    with calls.open("a") as file:
-        file.write(json.dumps(line) + "\n")
-```
-
-A round reads the last 32,768 characters of each text, and a prompt shows `run_chars` characters of a run: its first and
-its last ones. Raise `run_chars` with a proposer that reads long prompts.
 
 ## Files
 

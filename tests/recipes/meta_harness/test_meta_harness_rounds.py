@@ -69,8 +69,6 @@ from reef.train.harness_backend.state import HarnessState
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
 METHOD = Path(__file__).resolve().parents[3] / "reef" / "train" / "harness_backend" / "methods" / "meta_harness"
-#: What the README adds to a task's verifier, to show the proposer what the agent did.
-README_VERIFIER = (RECIPE.parent / "README.md").read_text().split("```python\n")[1].split("```")[0]
 TOKEN = "service-token"
 KEY = "proposer-key"
 TASKS = ("Sort the file.", "Count the lines.")
@@ -181,7 +179,7 @@ class SearchLab(TaskLab):
     """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the rules with
     ``score_of``. ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open``
     holds back every run while it is not set. The verifier of each run
-    is the one of the README. The agent leaves a trajectory of the first task alone, which holds a credential."""
+    writes one text with a credential."""
 
     def __init__(self, trials: Path) -> None:
         self.trials = trials
@@ -206,11 +204,17 @@ class SearchLab(TaskLab):
             method="POST",
         )
         await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=30).read())
-        logs = self.trials / key
-        (logs / "agent").mkdir(parents=True)
-        if task == TASKS[0]:
-            (logs / "agent" / "trajectory.json").write_text(f"the agent ran ls with sk-{'a' * 24}")
-        exec(README_VERIFIER.replace("/logs", str(logs)), {})
+        judge = self.trials / key / "verifier" / "judge"
+        judge.mkdir(parents=True)
+        message = {"role": "assistant", "content": f"no line is left, says sk-{'a' * 24}"}
+        line = {
+            "label": "check",
+            "request": {},
+            "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
+            "started_at": 0,
+            "duration_s": 0,
+        }
+        (judge / "calls.jsonl").write_text(json.dumps(line) + "\n")
         return RolloutRow(rewards={"reward": score_of(rules, task)}, trial_uri=(self.trials / key).as_uri())
 
     async def build_environment(self, task_path, *, overrides) -> str:
@@ -656,7 +660,7 @@ def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
 
 @pytest.mark.integration
 def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: Endpoint) -> None:
-    run = rounds(run_chars=150, max_runs=3)
+    run = rounds(max_runs=3)
     run.lab.broken = {tree(1).files["rules.md"]}
     run.passed(proposal_reply(SEED, tree(1)))
     # A tree whose runs all failed is not compared, so it loses.
@@ -672,10 +676,11 @@ def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: 
     served, failed, other = state["runs"]
     assert [each["candidate_id"] for each in state["runs"]] == [SEED.checksum(), tree(1).checksum(), SEED.checksum()]
     assert (failed["score"], failed["record"]) == ("failed", "") and "does not start" in failed["failure"]
-    record = "--- reply ---\nI did it under these rules: Work.\n\n--- verifier: trajectory ---\nthe agent ran ls with "
-    assert served["record"] == record + "[redacted credential]"
-    # The agent left no trajectory of the second task.
-    assert other["task"] == "t2" and "verifier" not in other["record"]
+    assert served["record"] == (
+        "--- conversation ---\n[system]\nWork.\n\n[user]\nSort the file.\n[assistant]\nI did it under these rules: Work.\n"
+        "\n--- verifier: check ---\nno line is left, says [redacted credential]"
+    )
+    assert other["task"] == "t2" and "[user]\nCount the lines.\n" in other["record"]
 
 
 @pytest.mark.integration
@@ -869,13 +874,31 @@ def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
     assert run.lab.runs == [] and endpoint.followed == 0
 
 
-def models_module() -> ModuleType:
-    """``src/models.py`` of the recipe, which no other import finds."""
-    specification = importlib.util.spec_from_file_location("meta_harness_models", RECIPE / "src" / "models.py")
+def source_module(name: str) -> ModuleType:
+    """``src/<name>.py`` of the recipe, which no other import finds."""
+    specification = importlib.util.spec_from_file_location(f"meta_harness_{name}", RECIPE / "src" / f"{name}.py")
     assert specification is not None and specification.loader is not None
-    models = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(models)
-    return models
+    module = importlib.util.module_from_spec(specification)
+    # A dataclass looks its module up.
+    sys.modules[module.__name__] = module
+    try:
+        specification.loader.exec_module(module)
+    finally:
+        del sys.modules[module.__name__]
+    return module
+
+
+def test_a_conversation_reads_as_text_with_its_tool_calls() -> None:
+    call = {"id": "c1", "function": {"name": "bash", "arguments": {"command": "ls"}}}
+    messages = [
+        {"role": "assistant", "content": None, "reasoning_content": "Look first.", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+        {"role": "assistant", "content": "Done."},
+    ]
+    assert source_module("population").conversation_text(messages, 2) == (
+        "[... 2 older messages left out ...]\n[assistant]\nLook first.\n"
+        '[tool call] bash {"command": "ls"}\n[tool]\na.txt\n[assistant]\nDone.'
+    )
 
 
 def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpoint, monkeypatch) -> None:
@@ -895,7 +918,7 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     monkeypatch.setattr(socket, "socket", FirstAddressHangs)
     endpoint.replies = ["{}"]
     before = signal.getsignal(signal.SIGALRM)
-    models = models_module()
+    models = source_module("models")
     model = models.Model(f"http://model.test:{port}/proposer", "proposer", KEY, "openai", 1.0)
     with pytest.raises(models.ModelUnavailableError, match="no whole reply in 1 seconds"):
         model.chat("Be brief.", "Propose.")
@@ -917,7 +940,7 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     ],
 )
 def test_the_proposer_speaks_each_api(api: str, field: str, answer: dict[str, Any]) -> None:
-    models = models_module()
+    models = source_module("models")
     model = models.Model("http://proposer/", "big", KEY, api, 10.0)
     sent = []
 

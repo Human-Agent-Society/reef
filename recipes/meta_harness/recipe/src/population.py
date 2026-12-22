@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef
+from reef_client.recipe import Reef, evaluation_path
 
 SYSTEM_PROMPT = Path(__file__).with_name("system_prompt.md").read_text(encoding="utf-8").strip()
 PROPOSAL_PROMPT = Path(__file__).with_name("proposal_prompt.md").read_text(encoding="utf-8").strip()
@@ -164,22 +164,40 @@ def run_excerpts(
 
 
 def run_texts(reef: Reef, evaluation: str, task: int, repeat: int, waits_until: float) -> tuple[str | None, str]:
-    """Why a rollout of ``evaluation`` failed, or None, and what it left: the agent's last reply, and each text that the
-    task's verifier wrote down, below a line that names it. A rollout that Reef no longer keeps left nothing. Until
-    ``waits_until``, it waits for the reply of a rollout that has a score."""
+    """Why a rollout of ``evaluation`` failed, or None, and what it left: the conversation of the agent
+    (``conversation_text``), and each text that the task's verifier wrote down, below a line that names it. A rollout
+    that Reef no longer keeps left nothing. Until ``waits_until``, it waits for the texts of a rollout that has a
+    score."""
     while True:
         try:
-            read = reef.evaluation_rollout(evaluation, task, repeat)
+            # Reef.evaluation_rollout asks for no messages.
+            read = reef.request("GET", evaluation_path(evaluation, f"/rollouts/{task}/{repeat}", messages="true"))
         except ReefClientError as exc:
             if exc.status != 404:
                 raise
             return None, ""
-        if read["reply"] is not None or read["state"] != "scored" or time.monotonic() >= waits_until:
+        if read["messages"] is not None or read["state"] != "scored" or time.monotonic() >= waits_until:
             break
         time.sleep(1.0)
-    texts = [] if read["reply"] is None else [("reply", read["reply"])]
+    texts = []
+    if read["messages"] is not None:
+        texts.append(("conversation", conversation_text(read["messages"], read["messages_left_out"])))
     texts += [(f"verifier: {call['label'] or 'text'}", call["reply"] or "") for call in read["verifier_calls"]]
     return read["error"], "\n".join(f"--- {name} ---\n{text}" for name, text in texts)
+
+
+def conversation_text(messages: Sequence[Mapping[str, Any]], left_out: int) -> str:
+    """``messages``, oldest first, as text: the role of each one, its reasoning, its text and its tool calls.
+    ``left_out`` counts the older messages that Reef did not send."""
+    lines = [f"[... {left_out} older messages left out ...]"] if left_out else []
+    for message in messages:
+        lines.append(f"[{message.get('role')}]")
+        lines += [str(message[name]) for name in ("reasoning_content", "content") if message.get(name)]
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            arguments = json.dumps(function.get("arguments"), ensure_ascii=False)
+            lines.append(f"[tool call] {function.get('name')} {arguments}")
+    return "\n".join(lines)
 
 
 def untrusted_text(text: str, label: str) -> str:
