@@ -1283,7 +1283,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
                             json={"score": 1, "references": [receipt]},
                         )
                         assert report.status == 200
-                    records = dispatcher.registry.get_or_create("coding").records.replay("coding")
+                    records = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                     selections = [
                         (routing["snapshot_version"], routing["router_config_hash"], routing["rule_name"])
                         for routing in (

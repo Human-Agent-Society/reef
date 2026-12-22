@@ -96,7 +96,7 @@ class InferenceApp(ServiceApp):
         live = deployment_objects(settings, environ, runs_training=False)
         runtime = live.runtime
         resources = ExitStack()
-        resources.callback(close_runtimes, live.job_components(), runtime)
+        resources.callback(close_runtimes, live.job_components(), live.runtime_lifecycle)
         try:
             coordination = open_service_coordination(settings)
             resources.callback(coordination.close)
@@ -223,12 +223,11 @@ class TrainingApp(ServiceApp):
                     url=settings.served_url or default_served_url(settings.host, settings.port), token=None
                 ),
             )
-        runtime = live.runtime
         try:
             # The harness training component reads the served endpoint, so it is built after ``live`` has it.
             live = harness_components(live, settings, environ, runs_training=True)
         except BaseException:
-            close_runtimes(live.job_components(), runtime)
+            close_runtimes(live.job_components(), live.runtime_lifecycle)
             raise
         components = live.job_components()
         coordination: Coordination | None = None
@@ -253,7 +252,7 @@ class TrainingApp(ServiceApp):
                     # A failed stop can precede component.close, for example when its thread never started.
                     unclosed_components.append(worker.component)
             try:
-                errors.extend(close_runtimes(unclosed_components, runtime))
+                errors.extend(close_runtimes(unclosed_components, live.runtime_lifecycle))
             except BaseException as exc:
                 errors.append(exc)
             # The data store does not own the task file store, so the task files close after it.

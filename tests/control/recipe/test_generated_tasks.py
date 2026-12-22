@@ -858,14 +858,13 @@ def replaying_trainer(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
 
-    def stages(context: PipelineContext) -> TrainingPipeline:
+    def stages(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         generation = GeneratedTaskSamples(
             context,
             sample_settings,
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
         )
-        # The runner below opens the task store, so the pipeline needs its stores before Trainer.build gives them.
         pipeline = TrainingPipeline(
             context, samples=generation, jobs=job_data_stage(batch_settings, context), stores=stores
         )
@@ -1130,7 +1129,7 @@ def test_the_recipe_binds_the_objective_and_its_stages() -> None:
     assert recipe.report_type is ScoredRolloutReport
     check_recipe_objects(recipe, training_live())
     assert recipe.parameters_by_kind("slime")["task"]["rollout"] == ROLLOUT, "every job is a task job"
-    stages = recipe.stages().with_max_artifact_lag(0)
+    stages = dataclasses.replace(recipe.stages(), max_artifact_lag=0)
     built = TrainingPipeline.of(stages, PipelineContext("one"))
     classic = built.classic_recipe
     assert classic.max_artifact_lag is None, "tasks roll out with the weights that train them"

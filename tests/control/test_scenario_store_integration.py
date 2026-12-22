@@ -201,12 +201,12 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         repository_factory, scenario_storage=factory, coordination=memory_coordination()
     ).start()
     try:
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         assert scenario is not None
         assert scenario.store is factory.sessions[0]
         assert scenario.store.durable
         scenario.records.append(trace("first"))
-        scenario.committer.commit(TrainingCommit(state={}))
+        scenario.training_commits.commit(TrainingCommit(state={}))
         assert scenario.commit_number == 1
         assert ("commit", "math") in factory.events
         assert [row["commit_number"] for row in dispatcher.records.read_commits("math")["commits"]] == [1]
@@ -226,7 +226,7 @@ def test_injected_store_commits_reads_history_and_recovers(tmp_path: Path) -> No
         repository_factory, scenario_storage=reopened_factory, coordination=memory_coordination()
     ).start()
     try:
-        recovered = reopened.registry.get_or_create("math")
+        recovered = reopened.lifecycle.registry.get_or_create("math")
         assert recovered is not None
         assert recovered.commit_number == 1
         assert recovered.records.read("math", "first") is not None
@@ -246,8 +246,8 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
         coordination=memory_coordination(),
     ).start()
     try:
-        math = dispatcher.registry.get_or_create("math")
-        code = dispatcher.registry.get_or_create("code")
+        math = dispatcher.lifecycle.registry.get_or_create("math")
+        code = dispatcher.lifecycle.registry.get_or_create("code")
         assert math is not None and code is not None
         dispatcher.serving.set_served("math", {})
         assert ("write_settings", "math") in factory.events
@@ -262,14 +262,14 @@ def test_injected_storage_keeps_records_in_the_data_store_that_retention_prunes(
         math.records.append(trace("archived"))
         dispatcher.lifecycle.delete_scenario("math")
         dispatcher.lifecycle.sweeper.sweep()
-        (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
+        (cleanup,) = dispatcher.coordination.work_queue.items(DELETES_QUEUE, scenario="math")
         assert cleanup.result == {"deleted": True, "archived": ["archive://math"]}
         assert factory.read_settings("math") == ScenarioSettings()
         assert factory.events.index(("close", "math")) < factory.events.index(("archive", "math"))
         assert dispatcher.lifecycle.prune_record_archives(retention) == 1
         code.records.append(trace("survivor", "code"))
         with pytest.raises(ScenarioDeletedError):
-            dispatcher.registry.get_or_create("math")
+            dispatcher.lifecycle.registry.get_or_create("math")
         assert dispatcher.records.read_record("code", "survivor") is not None
     finally:
         dispatcher.close()
@@ -288,8 +288,8 @@ def test_failed_construction_closes_injected_store(tmp_path: Path, failure_point
     ).start()
     try:
         with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
-            dispatcher.registry.get_or_create("math")
-        assert dispatcher.registry.get_optional("math") is None
+            dispatcher.lifecycle.registry.get_or_create("math")
+        assert dispatcher.lifecycle.registry.get_optional("math") is None
         assert len(factory.sessions) == 1
         assert factory.sessions[0].close_count == 1
     finally:
@@ -314,9 +314,9 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
         raise RuntimeError(f"injected {failure_point} failure")
 
     try:
-        current = dispatcher.registry.get_or_create("math")
+        current = dispatcher.lifecycle.registry.get_or_create("math")
         assert current is not None
-        current.committer.commit(TrainingCommit(state={}))
+        current.training_commits.commit(TrainingCommit(state={}))
         with monkeypatch.context() as patch:
             patch.setattr(Trainer, "close", track_close)
             if failure_point == "binding":
@@ -324,8 +324,8 @@ def test_failed_reload_closes_new_trainer_and_session(tmp_path: Path, monkeypatc
             else:
                 patch.setattr(TrainerData, "restore_consumed_records", fail_restore)
             with pytest.raises(RuntimeError, match=f"injected {failure_point} failure"):
-                dispatcher.registry.reload("math")
-        assert dispatcher.registry.get_or_create("math") is current
+                dispatcher.lifecycle.registry.reload("math")
+        assert dispatcher.lifecycle.registry.get_or_create("math") is current
         assert len(closed_trainers) == 1
         assert closed_trainers[0] is not current.trainer
         assert [session.close_count for session in storage.sessions] == [0, 1]
@@ -340,7 +340,7 @@ def test_trainer_teardown_failure_still_closes_store_and_storage(tmp_path: Path,
     dispatcher = assemble_dispatcher(
         backend_factory(tmp_path), scenario_storage=factory, coordination=memory_coordination()
     ).start()
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     assert scenario is not None
     original_close = scenario.trainer.close
 

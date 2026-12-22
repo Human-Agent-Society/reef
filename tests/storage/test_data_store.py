@@ -1507,7 +1507,7 @@ def deployment(tmp_path, **storage) -> ServiceSettings:
 def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store, store_class):
     dispatcher = build_dispatcher(deployment(tmp_path, data_store=data_store))
     try:
-        store = dispatcher.data_store
+        store = dispatcher.data.store
         assert type(store) is store_class
         store.create("acme", [trajectory("t1")])
         assert [item.item_id for item in store.query("acme")] == ["t1"]

@@ -19,8 +19,7 @@ from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads
 from reef.control.api.routes.tasks import register_task_routes
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.web import service_application
@@ -52,12 +51,14 @@ def create_data_app(
     register_data_service_routes(
         app,
         request_handling=request_handling,
-        evaluation_reads=EvaluationReads(EvaluationResults(dispatcher)),
+        evaluation_reads=dispatcher.evaluation_reads,
         max_task_archive_bytes=max_task_archive_bytes,
     )
     if internal_api is not None:
         deployment, roles = internal_api
-        register_internal_routes(app, dispatcher.queue, deployment=deployment, tokens=roles, dispatcher=dispatcher)
+        register_internal_routes(
+            app, dispatcher.coordination.work_queue, deployment=deployment, tokens=roles, dispatcher=dispatcher
+        )
     maintain_data_store(app, dispatcher)
     own_dispatcher(app, dispatcher)
     return app
@@ -78,5 +79,12 @@ def register_data_service_routes(
     register_scenario_file_routes(app, request_handling=request_handling)
     register_scenario_reads(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
-    register_sample_reads(app, request_handling=request_handling)
+    dispatcher = request_handling.dispatcher
+    register_sample_reads(
+        app,
+        records=dispatcher.records,
+        access=dispatcher.lifecycle.access,
+        queue=dispatcher.coordination.work_queue,
+        retention_seconds=dispatcher.work_retention_seconds,
+    )
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)

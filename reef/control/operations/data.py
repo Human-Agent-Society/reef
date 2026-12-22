@@ -26,21 +26,18 @@ from typing import Any
 
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.control.dispatcher import Dispatcher
+from reef.control.data_access import DataAccess
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
-from reef.control.scenario.live_objects import refuses_images
-from reef.core.errors import ServiceUnavailableError
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.protocol.samples import TrajectorySample
-from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
 from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
-from reef.storage.data.sync import ScenarioUses, request_data_sync
+from reef.storage.data.sync import request_data_sync
 
 #: The most items in one create call: the most trajectories of one upload before RFC #1028.
 MAX_ITEMS_PER_CREATE = 1000
@@ -50,38 +47,6 @@ KINDS: dict[str, ItemKind] = {kind: kind for kind in ITEM_KINDS}
 SYNC_WAIT_SECONDS = 30.0
 #: The wait between two looks at the sync items.
 SYNC_POLL_SECONDS = 0.05
-
-
-class DataStoreUnavailableError(ServiceUnavailableError):
-    """The deployment has no data store, so it serves no data route."""
-
-
-@dataclass(frozen=True)
-class DataAccess:
-    """What the data writes and reads use of a process.
-
-    Values: ``store`` is the deployment's data store, or None for a deployment without one; ``queue`` is the work
-    queue that carries the data syncs and transfers; ``scenarios`` checks the scenarios that the items name;
-    ``refuses_images`` is whether the deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``).
-
-    Purpose: the data routes and the data service make one from their dispatcher (``of``); the functions of this
-    module and of ``reef.control.operations.data_transfer`` read it, and no other part of the dispatcher.
-    """
-
-    store: DataStore | None
-    queue: WorkQueue
-    scenarios: ScenarioUses
-    refuses_images: bool = False
-
-    @classmethod
-    def of(cls, dispatcher: Dispatcher) -> DataAccess:
-        return cls(dispatcher.data_store, dispatcher.queue, dispatcher.settings, refuses_images(dispatcher.live))
-
-    def require_store(self) -> DataStore:
-        """The data store; ``DataStoreUnavailableError`` for a deployment without one."""
-        if self.store is None:
-            raise DataStoreUnavailableError("this deployment has no data store")
-        return self.store
 
 
 def item_json(item: StoredItem, *, content: bool) -> dict[str, Any]:
@@ -750,8 +715,6 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
 __all__ = [
     "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
-    "DataAccess",
-    "DataStoreUnavailableError",
     "create_items",
     "create_stored_set",
     "create_task_directories",

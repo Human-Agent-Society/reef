@@ -144,20 +144,20 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         cls,
         stages: PipelineSettings,
         context: PipelineContext,
-        *,
         stores: PipelineStores | None = None,
+        *,
         host: RecipeHost | None = None,
         data_service: DataServiceReads | None = None,
+        recipe_calls: RecipeCalls | None = None,
     ) -> TrainingPipeline:
         """Start the recipe on the given host or in control's process by default.
 
-        Move any older lag setting out of the samples config before the host builds the recipe.
         Task-only jobs ignore the lag bound. A remote host can use ``data_service`` for scenario reads.
         """
-        stages = stages.with_max_artifact_lag(stages.max_artifact_lag)
         recipe_host = InProcessHost() if host is None else host
         return cls(
             context,
+            recipe_calls=recipe_calls,
             recipe=recipe_host.start(stages, context, data_service),
             staleness_rule=staleness_rule(stages),
             stores=stores,
@@ -166,13 +166,14 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
     def __init__(
         self,
         context: PipelineContext,
+        stores: PipelineStores | None = None,
         *,
         samples: Samples | None = None,
         jobs: Jobs | None = None,
         staleness_rule: str | None = None,
         max_artifact_lag: int | None = 0,
-        stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
+        recipe_calls: RecipeCalls | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -225,19 +226,12 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
         #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
-        #: ``RequestTraining``, ``ProcessTrajectories``; ``use_recipe_calls``); None in a process that makes none.
-        self.recipe_calls: RecipeCalls | None = None
+        #: ``RequestTraining``, ``ProcessTrajectories``); None in a process that makes none.
+        self.recipe_calls = recipe_calls
 
-        # The stores.
-        #: The stores that control writes for this pipeline (``use_stores``).
-        self.stores = PipelineStores()
-        #: The scenario's samples as this trainer reads them (``store``); None until ``use_stores`` gives them or the
-        #: first use makes them in memory, for a trainer without a scenario session.
-        self.trainer_samples: TrainerSamples | None = None
-        #: The data store of the memory samples, which the pipeline made and closes; None before their first use.
+        self.stores = PipelineStores() if stores is None else stores
+        #: Only an in-memory store created on first use belongs to the pipeline.
         self.memory_store: DataStore | None = None
-        if stores is not None:
-            self.use_stores(stores)
 
         # The step of the record selection that runs now (``Trainer.produce_samples``).
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
@@ -311,31 +305,6 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         """
         if self.requests.refresh(requests, failures):
             self.received_input = True
-
-    def next_request(self) -> TrainingRequest | None:
-        """The request whose job data ``build_job_data`` builds next, in both training modes: the oldest queued
-        request, when this trainer runs it. None without a queued request, and for a request of another trainer.
-
-        This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
-        requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
-        (``PipelineRequests.failure``) counts: its data is a skip row.
-        """
-        request = next(iter(self.requests.queued.values()), None)
-        if request is None or request.id in self.requests.failures:
-            return request
-        if not request.samples:
-            return request if self.facts.reads_requests else None
-        if request.id not in self.requests.selected:
-            try:
-                self.requests.selected[request.id] = (
-                    self.sample_reads.count_request_entries(request, all_stored=False) > 0
-                )
-            except ValueError:
-                # Another trainer's request.
-                self.requests.selected[request.id] = False
-        return request if self.requests.selected[request.id] else None
-
-    # ---------------------------------------------------- recipe events and decisions
 
     def note_read(self, record_id: str) -> None:
         """Remember that the task whose step runs now read ``record_id``; nothing happens outside a task."""
@@ -475,33 +444,17 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.sample_reads.read_store()
 
     def ready(self, sample_count: int | None) -> bool:
-        """Advance the pipeline and check readiness (``holds_job_data``).
+        """Advance the pipeline and check for a reservation, queued request or automatic job.
 
         A held sample that left the scenario, left its ``train`` split, or that a record selection marked stale since
         the pipeline read it, leaves the next automatic job.
         """
         self.advance()
-        while self.job_data.pending is None and self.next_request() is None and self.holds_job_data(sample_count):
-            ids = self.sample_reads.auto_sample_ids()
-            used = {entry.sample_id for entry in self.store.listed(ids) if entry.split == "train" and not entry.stale}
-            left = [sample_id for sample_id in ids if sample_id not in used]
-            if not left:
-                return True
-            self.untrained.discard(left)
-        return self.holds_job_data(sample_count)
-
-    def holds_job_data(self, sample_count: int | None) -> bool:
-        """Whether the pipeline holds the next job's data now, as ``ready`` decides it, without advancing it.
-
-        Handed out job data holds, and so does a queued request that this trainer runs (``next_request``), in both
-        modes and whatever ``sample_count``. Else ``auto`` needs ``sample_count`` samples for the next automatic job
-        (``auto_sample_ids``); with ``sample_count`` None it starts no automatic job. ``manual`` trains only requests.
-        """
-        if self.job_data.pending is not None or self.next_request() is not None:
+        if self.job_data.pending is not None or self.sample_reads.next_request() is not None:
             return True
         if self.context.training_mode != "auto" or sample_count is None:
             return False
-        return len(self.sample_reads.auto_sample_ids()) >= sample_count
+        return self.sample_reads.ready_automatic_job(sample_count)
 
     def build_job_data(self, sample_count: int | None) -> JobData:
         """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
@@ -512,10 +465,10 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         (``PipelineRequests.failure``) holds no sample. Raise ``RuntimeError`` when no job data is ready.
         """
         if self.job_data.pending is not None:
-            return self.job_data.pending
+            return self.job_data.pending.data
         if not self.ready(sample_count):
             raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
-        request = self.next_request()
+        request = self.sample_reads.next_request()
         failed = request is not None and request.id in self.requests.failures
         return self.job_data.build(sample_count, request, request_failed=failed)
 
@@ -530,32 +483,18 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
     @property
     def store(self) -> TrainerSamples:
-        """The trainer's samples: those of ``use_stores``, or else samples in a data store of this process, made on
-        the first use."""
-        if self.trainer_samples is None:
+        """The trainer's samples. Without a scenario store, open a memory store on first use."""
+        samples = self.stores.samples
+        if samples is None:
             self.memory_store = memory_data_store()
-            self.trainer_samples = memory_samples(self.scenario, self.memory_store).for_trainer("")
-        return self.trainer_samples
-
-    def use_stores(self, stores: PipelineStores) -> None:
-        """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
-        before the pipeline gives a record."""
-        self.stores = stores
-        if stores.samples is not None:
-            self.trainer_samples = stores.samples
-            if self.memory_store is not None:
-                self.memory_store.close()
-                self.memory_store = None
+            samples = memory_samples(self.scenario, self.memory_store).for_trainer("")
+            self.stores = replace(self.stores, samples=samples)
+        return samples
 
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
         such as ``reef.samples.service.generating.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
-
-    def use_recipe_calls(self, recipe_calls: RecipeCalls) -> None:
-        """Make the calls that the recipe asks control for (``StartEvaluation``, ``RequestTraining``,
-        ``ProcessTrajectories``) through ``recipe_calls``."""
-        self.recipe_calls = recipe_calls
 
     def generated_task_samples(self) -> GeneratedTaskSamples:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline

@@ -30,7 +30,8 @@ from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.data.worker import DataWorker, data_jobs
+from reef.data.worker import DataWorker
+from reef.deploy.server.startup import data_jobs
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -174,7 +175,7 @@ def dispatcher_for(
     # The data service runs the data jobs, as assembly runs it.
     dispatcher.workers.add(
         DataWorker(
-            dispatcher.queue,
+            dispatcher.coordination.work_queue,
             data_jobs(dispatcher, ArtifactSources.from_setting(()), ArchiveWriters()),
             worker_id="data-test",
         )

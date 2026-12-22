@@ -69,7 +69,7 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
     """RFC #1263: an artifact that training makes names its training start, then that start's own starts."""
     value, _, _ = dispatcher(tmp_path)
     with value:
-        scenario = value.registry.get_or_create("math")
+        scenario = value.lifecycle.registry.get_or_create("math")
         files = weights(tmp_path / "qwen")
         imported = value.artifacts.import_artifact(
             "math",
@@ -81,10 +81,10 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
         )
         value.artifacts.train_from("math", imported.artifact_id)
         train(value, 1)
-        first = value.list_artifacts("math")[0]["artifact_id"]
+        first = value.artifacts.list_artifacts("math")[0]["artifact_id"]
         value.artifacts.train_from("math", first)
         train(value, 2)
-        second = value.list_artifacts("math")[0]["artifact_id"]
+        second = value.artifacts.list_artifacts("math")[0]["artifact_id"]
 
         def starts(artifact_id: str) -> tuple[str, ...]:
             return training_starts_of(scenario.resolve_artifact(artifact_id)[1])
@@ -98,14 +98,14 @@ def test_a_training_artifact_names_its_training_starts(tmp_path) -> None:
 def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it_names(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
     with value:
-        scenario = value.registry.get_or_create("math")
+        scenario = value.lifecycle.registry.get_or_create("math")
         for name, model in (("same", "stub"), ("other", "qwen")):
             (tmp_path / name).mkdir()
             (tmp_path / name / BASE_FILE).write_text(BaseRoot({"model": model}).to_text())
         imported = value.artifacts.import_artifact(
             "math", opened(tmp_path / "same"), None, source=source(tmp_path / "same"), directory=store(tmp_path)
         )
-        row = value.list_artifacts("math")[0]
+        row = value.artifacts.list_artifacts("math")[0]
         assert (row["operation"], row["artifact_id"]) == ("import", imported.artifact_id)
         _, stored_artifact = scenario.resolve_artifact(imported.artifact_id)
         assert read_base_root(stored_artifact.materialize().local_path) == BaseRoot({"model": "stub"})
@@ -113,7 +113,7 @@ def test_a_base_root_is_imported_only_into_the_deployment_whose_default_start_it
             value.artifacts.import_artifact(
                 "math", opened(tmp_path / "other"), None, source=source(tmp_path / "other"), directory=store(tmp_path)
             )
-        assert len(value.list_artifacts("math")) == 2
+        assert len(value.artifacts.list_artifacts("math")) == 2
 
 
 @pytest.mark.unit
@@ -121,7 +121,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     value, runtime, backend_factory = dispatcher(tmp_path)
     train(value, 1)
     wait_for_serving(value)
-    scenario = value.registry.get_or_create("math")
+    scenario = value.lifecycle.registry.get_or_create("math")
     served = scenario.repository.require_current_artifact()
     checkpoint = scenario.repository.checkpoint_artifact
     trainer_state = dict(scenario.trainer.state)
@@ -147,7 +147,7 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
     )
     assert record.selection.artifact_ids == {"weights": imported.artifact_id}
     assert record.snapshot.parent_revision == checkpoint.revision
-    row = value.list_artifacts("math")[0]
+    row = value.artifacts.list_artifacts("math")[0]
     assert (row["operation"], row["artifact_id"]) == ("import", imported.artifact_id)
     assert "release_id" not in row and "content_id" not in row
     assert imported.artifact_id != record.snapshot.revision
@@ -184,10 +184,10 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
         recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
-        scenario = restarted.registry.get_or_create("math")
+        scenario = restarted.lifecycle.registry.get_or_create("math")
         assert scenario.repository.checkpoint_artifact == checkpoint
         assert scenario.serving_artifact_id() == imported.artifact_id
-        assert [row["operation"] for row in restarted.list_artifacts("math")] == [
+        assert [row["operation"] for row in restarted.artifacts.list_artifacts("math")] == [
             "import",
             "import",
             "training",
@@ -206,9 +206,9 @@ def test_an_import_publishes_beside_the_chain_and_changes_nothing_else(tmp_path)
 def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
     value, _, _ = dispatcher(tmp_path)
     train(value, 1)
-    scenario = value.registry.get_or_create("math")
+    scenario = value.lifecycle.registry.get_or_create("math")
     steps = len(scenario.store.history())
-    rows = value.list_artifacts("math")
+    rows = value.artifacts.list_artifacts("math")
     missing_config = weights(tmp_path / "bad")
     (missing_config / "config.json").unlink()
     try:
@@ -230,7 +230,7 @@ def test_a_refused_import_changes_nothing(tmp_path, monkeypatch) -> None:
                 "math", opened(tmp_path / "good"), None, source=source(tmp_path / "good"), directory=store(tmp_path)
             )
         assert len(scenario.store.history()) == steps
-        assert value.list_artifacts("math") == rows
+        assert value.artifacts.list_artifacts("math") == rows
     finally:
         value.close()
 
@@ -254,7 +254,7 @@ class CountingReader(ArtifactSourceReader):
 @pytest.mark.unit
 def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
     value, _, _ = dispatcher(tmp_path)
-    value.registry.get_or_create("math")
+    value.lifecycle.registry.get_or_create("math")
     reader = CountingReader(tmp_path / "mem")
     imports = ArtifactImports(ArtifactSources((reader,)), tmp_path / "imports")
     try:
@@ -273,7 +273,7 @@ def test_an_import_the_scenario_cannot_take_reads_nothing(tmp_path) -> None:
 def test_the_import_http_api_takes_a_uri(tmp_path) -> None:
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        value.registry.get_or_create("math")
+        value.lifecycle.registry.get_or_create("math")
         imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
         client = TestClient(TestServer(create_app(value, artifact_imports=imports)))
         await client.start_server()
@@ -325,7 +325,7 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
 
     async def run() -> None:
         value, _, _ = dispatcher(tmp_path)
-        value.registry.get_or_create("math")
+        value.lifecycle.registry.get_or_create("math")
         imports = ArtifactImports(ArtifactSources.from_setting(()), tmp_path / "imports")
         client = TestClient(TestServer(create_app(value, artifact_imports=imports)))
         await client.start_server()
@@ -339,13 +339,13 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
             copy.mkdir()
             for path, data in hub.files.items():
                 (copy / path).write_bytes(data)
-            selected, _ = value.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
+            selected, _ = value.lifecycle.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
             assert selected.artifact_id == receipt["artifact_id"]
             assert "model.safetensors" not in hub.downloads
             listed = (await (await client.get("/reef/scenarios/math/artifacts")).json())["artifacts"]
             assert listed[0]["source"] == {"uri": uri, "version": COMMIT}
             # Reef stores the reference only.
-            _, artifact = value.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
+            _, artifact = value.lifecycle.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
             stored = artifact.materialize().local_path
             assert read_reference(stored) is not None and (stored / REFERENCE_FILE).is_file()
             assert not (stored / "model.safetensors").exists()

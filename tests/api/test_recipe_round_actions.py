@@ -46,8 +46,11 @@ def bearer(run_id: str, phase: str) -> dict[str, str]:
 
 def nothing_written(dispatcher, run_id: str, key: str) -> bool:
     """Whether the actions of ``key`` wrote no trajectory set and filed no training request."""
-    sets = dispatcher.data_store.stored_sets.read("s", "trajectory_set", source_key=f"recipe-round:s:{run_id}:{key}")
-    return sets == () and dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, key)) is None
+    sets = dispatcher.data.store.stored_sets.read("s", "trajectory_set", source_key=f"recipe-round:s:{run_id}:{key}")
+    return (
+        sets == ()
+        and dispatcher.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(run_id, key)) is None
+    )
 
 
 def call(record_id: str, question: str):
@@ -70,7 +73,7 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
                 dispatcher.records.accept_record(record)
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start(
                     "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
                 )
@@ -137,7 +140,7 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start(
                     "0" * 64, "weights", {}, actions=("register_set", "train"), objectives=("sft", "opd")
                 )
@@ -178,7 +181,7 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             dispatcher.records.accept_record(call("i1", "2+2"))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -202,7 +205,7 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
                 rounds = scenario_rounds(dispatcher, "s", started.run_id)
                 rounds.open(0, 1, None, None)
@@ -223,7 +226,10 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
             assert same.status == 200
             assert (await same.json())["request_id"] == round_request_id(started.run_id, "t")
             # Nothing is filed again.
-            assert dispatcher.queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(started.run_id, "t")) is None
+            assert (
+                dispatcher.coordination.work_queue.read(TRAINING_REQUESTS_QUEUE, round_request_id(started.run_id, "t"))
+                is None
+            )
 
     try:
         asyncio.run(run())
@@ -246,7 +252,7 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
             dispatcher.records.accept_record(call("i1", "2+2"))
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start(
                     "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
                 )
@@ -260,7 +266,7 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
             def no_wake(current) -> None:
                 raise RuntimeError("cannot start a thread")
 
-            monkeypatch.setattr(dispatcher.local_workers, "wake", no_wake)
+            monkeypatch.setattr(dispatcher.lifecycle.local_workers, "wake", no_wake)
             train = {"key": "t0", "sets": [{"name": made["set"]}], "objective": "sft"}
             filed = await client.post(f"{ROUND}/train", headers=src, json=train)
             assert filed.status == 200, await filed.text()
@@ -292,7 +298,7 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
             dispatcher.records.accept_record(call("i1", "2+2?"))
             demonstration = {"teacher_context": "The answer is 4."}
             dispatcher.records.accept_record(report("r1", "i1", scenario="s", score=0.0, metadata=demonstration))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -308,7 +314,7 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
             assert (result["trajectory_count"], result["skipped"]) == (1, [])
             # The sample is the one that the samples class makes: the student's call, with the teacher's request,
             # which adds the demonstration to the student's question.
-            (item,) = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])
+            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=result["set"])
             teacher = item.content["extra"]["reef"]["teacher"]
             assert "The answer is 4." in teacher["messages"][-1]["content"]
             assert "2+2?" in teacher["messages"][-1]["content"]
@@ -366,12 +372,12 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             for record_id in ("i1", "i2", "i3"):
                 dispatcher.records.accept_record(call(record_id, record_id))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 rounds = scenario_rounds(dispatcher, "s", started.run_id)
                 rounds.open(0, 1, None, None)
             src = bearer(started.run_id, "src")
-            records = dispatcher.registry.require("s").records
+            records = dispatcher.lifecycle.registry.require("s").records
             kept = records.read_for_audit
 
             # A completed set answers again after retention removed its records.
@@ -384,7 +390,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             monkeypatch.setattr(records, "read_for_audit", kept)
 
             # A call stopped after its items, before its set: a later call makes the set without a record.
-            sets = dispatcher.data_store.stored_sets
+            sets = dispatcher.data.store.stored_sets
             create = sets.create
 
             def stopped(*args, **kwargs):
@@ -394,9 +400,9 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
             assert interrupted.status == 500
             monkeypatch.setattr(sets, "create", create)
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 plan = rounds.set_plan("k2")
-            assert plan is not None and dispatcher.data_store.query(
+            assert plan is not None and dispatcher.data.store.query(
                 "s", kind="trajectory", trajectory_set=plan.set_name
             )
             # Another request may not take the key, although its set does not exist yet.
@@ -409,17 +415,17 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 
             # A call stopped after its plan, before its items; retention then removed a record. The retry writes the
             # items of the records that the scenario keeps, and its plan, and its answer, say so.
-            data_create = dispatcher.data_store.create
-            monkeypatch.setattr(dispatcher.data_store, "create", stopped)
+            data_create = dispatcher.data.store.create
+            monkeypatch.setattr(dispatcher.data.store, "create", stopped)
             body = {"key": "k4", "records": ["i1", "i2"]}
             assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
-            monkeypatch.setattr(dispatcher.data_store, "create", data_create)
+            monkeypatch.setattr(dispatcher.data.store, "create", data_create)
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i2" else kept(s, r))
             retried = await client.post(f"{ROUND}/sets", headers=src, json=body)
             assert retried.status == 200, await retried.text()
             result = await retried.json()
             assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
-            assert len(dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])) == 1
+            assert len(dispatcher.data.store.query("s", kind="trajectory", trajectory_set=result["set"])) == 1
             assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
             monkeypatch.setattr(records, "read_for_audit", kept)
 
@@ -428,7 +434,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
                 f"{ROUND}/sets", headers=src, json={"key": "k3", "records": ["i1"], "title": "t" * 17000}
             )
             assert refused.status == 400
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 assert rounds.set_plan("k3") is None
 
     try:
@@ -448,7 +454,7 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
             for number in range(3):
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=number / 2))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -460,7 +466,7 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
                 body = {"key": key, "records": records, **({} if samples is None else {"samples": samples})}
                 made = await client.post(f"{ROUND}/sets", headers=src, json=body)
                 assert made.status == 200, await made.text()
-                items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+                items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
                 groups = {item.item_id.rsplit("/", 1)[-1]: item.metadata.get("group_id") for item in items}
                 assert groups == {"r0.0": "g0", "r1.0": "g0", "r2.0": None}, key
             # Another group is another request.
@@ -485,7 +491,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             for number in range(2):
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=1.0))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -527,7 +533,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             records = [{"record": "r0", "teacher": teacher, "weight": 1}, {"record": "r1", "weight": 0, "reward": -1}]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": records})
             assert made.status == 200, await made.text()
-            items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
             by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
             assert by_name["r0.0"]["teacher"] == {**teacher, "tools": None, "max_prompt_tokens": 0}
             assert (by_name["r0.0"]["training"]["distill_sample_weight"], by_name["r1.0"]["training"]) == (
@@ -563,7 +569,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             for key, entry in (("whole", "r-second"), ("alone", {"record": "r-second", "teacher": teacher})):
                 made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, "records": [entry]})
                 assert made.status == 200, await made.text()
-                (item,) = dispatcher.data_store.query(
+                (item,) = dispatcher.data.store.query(
                     "s", kind="trajectory", trajectory_set=(await made.json())["set"]
                 )
                 # A reply that the trajectory copies from a later request trains nothing; the others are the replies
@@ -581,7 +587,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 json={"key": "candidates", "records": [{"record": "i0", "teachers": candidates, "reward": 1}]},
             )
             assert made.status == 200, await made.text()
-            (item,) = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
             assert dict(item.content)["extra"]["reef"]["teacher_candidates"] == [
                 {**hinted, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
                 {"hint": "", "messages": None, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
@@ -630,7 +636,7 @@ def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> Non
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 metadata = {"teacher_context": context}
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -662,12 +668,12 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 metadata = {"teacher_context": "Answer: 4"}
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             # Retention removed the call of r1 since the script read r1.
-            records = dispatcher.registry.require("s").records
+            records = dispatcher.lifecycle.registry.require("s").records
             trajectory = records.trajectory
             monkeypatch.setattr(records, "trajectory", lambda s, end: () if end == "i1" else trajectory(s, end))
             # A record that the scenario does not keep, and a report whose call is gone, give no trajectory.
@@ -702,7 +708,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
             dispatcher.records.accept_record(call("i1", "2+2?"))
             refused = {"teacher_context": ["not", "text"]}
             dispatcher.records.accept_record(report("r1", "i1", scenario="s", metadata=refused))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
                 scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
@@ -711,7 +717,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
                 "report": "reef.plugins.samples:TeacherContextReport",
             }
             body = {"key": "k", "records": ["r1"], "samples": samples}
-            sets = dispatcher.data_store.stored_sets
+            sets = dispatcher.data.store.stored_sets
             create = sets.create
 
             def stopped(*args, **kwargs):
@@ -721,7 +727,7 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
             monkeypatch.setattr(sets, "create", stopped)
             assert (await client.post(f"{ROUND}/sets", headers=src, json=body)).status == 500
             monkeypatch.setattr(sets, "create", create)
-            records = dispatcher.registry.require("s").records
+            records = dispatcher.lifecycle.registry.require("s").records
             monkeypatch.setattr(records, "read_for_audit", lambda s, r: None)
             finished = await client.post(f"{ROUND}/sets", headers=src, json=body)
             assert finished.status == 200, await finished.text()

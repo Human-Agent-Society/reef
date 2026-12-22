@@ -87,7 +87,7 @@ def test_one_recorded_run_goes_through_every_service_and_publishes_its_memory_it
     )
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.registry.get_or_create("demo")
+        scenario = dispatcher.lifecycle.registry.get_or_create("demo")
         for call in (
             recorded_call("i1", "fix the parser", calls_tool=True, scenario="demo"),
             recorded_call("i2", "fix the parser", scenario="demo"),

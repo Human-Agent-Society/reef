@@ -23,7 +23,6 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -160,7 +159,7 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
     Every call runs on one thread that only the maintenance uses. The C allocator keeps the memory that a thread
     frees for the next allocation of that thread. So calls on the threads that answer the routes would keep the
     memory of a call once for each of those threads."""
-    data_store = dispatcher.data_store
+    data_store = dispatcher.data.store
     if not dispatcher.services.runs_data or data_store is None:
         return
 
@@ -212,7 +211,9 @@ def create_harness_app(
     app = service_application(tokens)
     configure_browser_access(app, console_origins)
     app[REQUEST_HANDLING_KEY] = request_handling
-    register_harness_routes(app, request_handling=request_handling, imports=QueuedImports(dispatcher.queue))
+    register_harness_routes(
+        app, request_handling=request_handling, imports=QueuedImports(dispatcher.coordination.work_queue)
+    )
 
     own_dispatcher(app, dispatcher)
     return app
@@ -431,8 +432,7 @@ def create_app(
     ``evaluations`` runs the artifact evaluations of the evaluation write routes,
     and the automatic ones while the app runs; None runs the routes' evaluations
     with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
-    read routes read through an ``EvaluationReads`` that the app makes with the
-    ``results`` of ``evaluations``.
+    read routes share the reader that settlement uses.
     ``recipe_calls`` makes the calls that the recipes ask control for while the app runs; None makes none.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
@@ -509,7 +509,7 @@ def create_app(
             request_handling=request_handling,
             replica=replica,
             evaluations=artifact_evaluations,
-            evaluation_reads=EvaluationReads(artifact_evaluations.results),
+            evaluation_reads=artifact_evaluations.reads,
             imports=imports,
             max_task_archive_bytes=max_task_archive_bytes,
         )

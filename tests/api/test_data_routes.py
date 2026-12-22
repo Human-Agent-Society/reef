@@ -496,7 +496,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
         refused = await upload_trajectories(client, AUTH, lines=(json.dumps(trajectory) + "\n").encode(), base=data)
         assert refused.status == 400
         assert "item 't' holds an image" in await refused.text()
-        assert dispatcher.data_store.query("acme") == ()
+        assert dispatcher.data.store.query("acme") == ()
         assert (await client.post(data, headers=AUTH, json=record_item_body("r3", "q", {}))).status == 201
 
     served(dispatcher, check)
@@ -643,7 +643,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
 
     async def check(client: TestClient) -> None:
         assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
-        with dispatcher.access.locked("math") as scenario:
+        with dispatcher.lifecycle.access.locked("math") as scenario:
             reads = scenario.trainer.pipeline.context.task_reads
         assert isinstance(reads, ServiceTaskReads)
         opened = reads.open("generated-tasks")

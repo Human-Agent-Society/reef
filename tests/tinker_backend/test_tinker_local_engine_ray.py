@@ -333,7 +333,7 @@ def train_one_step(dispatcher, inference) -> None:
     """Feed one TTTD group through the Dispatcher and wait until the scenario commits the job's end."""
     from reef.protocol.records import AgentRecord, RequestType
 
-    scenario = dispatcher.registry.get_or_create(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     # The staleness check keeps only data of the artifact that the scenario serves.
     version = scenario.serving_artifact_id()
     for index in range(4):
@@ -381,7 +381,7 @@ def wait_for_serving(
     deadline = time.monotonic() + (1500 if REAL else 120)
     while time.monotonic() < deadline:
         item = dispatcher.coordination.serving_requests.current_request(SCENARIO)
-        selected = dispatcher.registry.get_or_create(SCENARIO).artifact_selection().to_dict()
+        selected = dispatcher.lifecycle.registry.get_or_create(SCENARIO).artifact_selection().to_dict()
         if item is not None and item.payload.get("selection") == selected:
             # A restart can read the prior worker's completed request before recovering its adapter.
             recovered = inference.serving_adapter_runtime_load_id(SCENARIO) is not None
@@ -442,7 +442,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             monkeypatch.delenv(key)
     with inference_component(tmp_path) as (url, control):
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.registry.get_or_create(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             base_route = wait_for_serving(dispatcher, inference, adapter=False)
             assert inference.serving_adapter_runtime_load_id(SCENARIO) is None
             initial = model_group(inference).base_version
@@ -483,7 +483,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
             answer = generate(inference, adapter_route)
             assert (answer["text"], answer["meta_info"]["weight_version"]) == (weights, published)
             assert inference.inference_admission_status["open"]
-            start = Path(loop_state(dispatcher.registry.get_or_create(SCENARIO)).start)
+            start = Path(loop_state(dispatcher.lifecycle.registry.get_or_create(SCENARIO)).start)
             assert start.parent.parent == tmp_path / "tinker" / "jobs"
             if not REAL:
                 events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
@@ -502,7 +502,7 @@ def test_tinker_trains_in_the_control_plane_and_serves_on_an_inference_component
         # A restarted control plane is a new serving owner. It takes over no engine: it starts a new stack on the
         # component and loads the committed adapter into it once, under the first load ID of its own incarnation.
         with control_plane(tmp_path, monkeypatch, url, repository) as (dispatcher, _, inference):
-            scenario = dispatcher.registry.get_or_create(SCENARIO)
+            scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
             restored_route = wait_for_serving(dispatcher, inference)
             # The receiver now refuses the control calls of the first owner.
             with pytest.raises(InferenceOwnerLostError):

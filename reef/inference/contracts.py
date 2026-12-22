@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event, Lock, RLock
+from threading import Lock
 from typing import Any, Literal
 
 from reef.artifact.artifact import Artifact
@@ -411,48 +411,6 @@ class FixedEngineClients(EngineClients):
 # -- Runtime contracts --------------------------------------------------------
 
 
-class RuntimeLifecycle:
-    """Serialize ownership transfers for the engines of one inference runtime.
-
-    Service owns an untouched runtime. A lease takes ownership with its queue sequence before open.
-    Partial includes an in-progress or failed open. Open means that startup returned successfully.
-    Only the same sequence can retry an open or close those engines. Closed is terminal, including
-    when the receiver refuses a superseded owner. A failed shutdown leaves the prior state intact.
-    The opening event lets draining workers interrupt renewal without waiting for the lock.
-    """
-
-    def __init__(self, runtime: InferenceRuntime) -> None:
-        self.runtime = runtime
-        self.state: Literal["service", "partial", "open", "closed"] = "service"
-        self.sequence: int | None = None
-        self.lock = RLock()
-        self.opening = Event()
-
-    def open(self, sequence: int) -> None:
-        """Start the engines once for this sequence. The caller holds the lifecycle lock."""
-        if self.state == "closed" or self.sequence not in (None, sequence):
-            raise InferenceOwnerLostError("this lease cannot open the runtime")
-        if self.state == "open":
-            return
-        self.runtime.set_owner_sequence(sequence)
-        self.sequence = sequence
-        self.state = "partial"
-        self.runtime.open()
-        self.state = "open"
-
-    def shutdown(self, sequence: int | None = None) -> None:
-        """Close engines owned by this sequence, or by the service when sequence is None."""
-        with self.lock:
-            if self.state == "closed" or self.sequence != sequence:
-                return
-            try:
-                self.runtime.shutdown()
-            except InferenceOwnerLostError:
-                self.state = "closed"
-                raise
-            self.state = "closed"
-
-
 class InferenceRuntime(ABC):
     """Own inference requests, serving weights and admission.
 
@@ -479,7 +437,7 @@ class InferenceRuntime(ABC):
       ``release_unreferenced_artifacts``, ``shutdown``.
     - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
 
-    One RuntimeLifecycle coordinates the transfer of shutdown responsibility to the serving lease.
+    The host coordinates engine startup and shutdown across serving leases.
 
     The base class owns request admission: ``acquire_inference`` admits one request, ``close_admission`` admits no
     more, and ``inference_admission_status`` reports both. A runtime that never answers requests, or that also closes
@@ -494,7 +452,6 @@ class InferenceRuntime(ABC):
         self._base_url = base_url.rstrip("/")
         self.inference_timeout_s = inference_timeout_s
         self._inference_admission = InferenceAdmissionController()
-        self.lifecycle = RuntimeLifecycle(self)
 
     # -- Requests
 

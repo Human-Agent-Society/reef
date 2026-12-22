@@ -76,8 +76,8 @@ def test_a_client_lists_the_samples_and_a_request_trains_the_ones_that_it_names(
             assert (next_job["training_mode"], ids(next_job)) == ("auto", ["t1"])
 
             # The pipeline's own switch, as a mount of the recipe in manual gives the new instance.
-            with dispatcher.registry.lock_for("s"):
-                dispatcher.registry.get("s").trainer.set_training_mode("manual")
+            with dispatcher.lifecycle.registry.lock_for("s"):
+                dispatcher.lifecycle.registry.get("s").trainer.set_training_mode("manual")
             await upload_trajectories(client, HEADERS, "t2", "t3")
             for body in (
                 train_body("r0", "t1"),
@@ -219,7 +219,7 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
             # The tasks remain in the queue, without a worker racing these reads.
-            queue = dispatcher.queue
+            queue = dispatcher.coordination.work_queue
             first = add_idle_selection(queue, "first", "weights")
             add_idle_selection(queue, "last", "weights")
             add_idle_selection(queue, "foreign", "weights", scenario="other")
@@ -246,7 +246,7 @@ def test_sample_processing_reads_retained_tasks_and_rejects_cross_scenario_detai
 
 def test_sample_processing_folds_tasks_that_changed_nothing_and_shows_triggers_and_progress(tmp_path):
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     def task(name: str, changed: bool | None) -> None:
         add_idle_selection(queue, name, "probe")
@@ -303,7 +303,7 @@ def test_sample_processing_reads_the_log_of_each_attempt_of_a_task(tmp_path):
     from reef.core.work.queue import WorkLogLine
 
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -337,20 +337,30 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
     from reef.control.operations.sample_processing import list_processing
 
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     try:
-        dispatcher.registry.get_or_create("s")
-        with dispatcher.access.locked("s") as current:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        with dispatcher.lifecycle.access.locked("s") as current:
             components = [component.component for component in current.trainers if component.trainer.trains]
             records = current.store.records
-        assert list_processing(dispatcher, "s")["records_waiting"] is None, "no task says what a trainer read"
+        assert (
+            list_processing(
+                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
+            )["records_waiting"]
+            is None
+        ), "no task says what a trainer read"
         for number, component in enumerate(components):
             add_idle_selection(queue, f"read-{number}", component)
             assert take_idle(queue).id == f"read-{number}"
             result = {"changed": True, "background": False, "record_sequences": [1, 1]}
             queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", result)
         expected = records.count("s", after_sequence=1) if components else None
-        assert list_processing(dispatcher, "s")["records_waiting"] == expected
+        assert (
+            list_processing(
+                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
+            )["records_waiting"]
+            == expected
+        )
     finally:
         dispatcher.close()
 
@@ -368,7 +378,7 @@ def test_a_scenario_whose_recipe_process_dies_starts_it_again_and_trains_on(tmp_
     dispatcher = dispatcher_for(tmp_path, recipe, live=live)
 
     def recipe_process() -> RecipeChannel:
-        channel = dispatcher.registry.get_or_create("s").trainer.pipeline.recipe
+        channel = dispatcher.lifecycle.registry.get_or_create("s").trainer.pipeline.recipe
         assert isinstance(channel, RecipeChannel)
         return channel
 

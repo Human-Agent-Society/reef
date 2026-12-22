@@ -21,7 +21,6 @@ from typing import Any
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.data import DataAccess
 from reef.control.scenario.registration import ItemStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioNotFoundError
@@ -57,7 +56,7 @@ class ArtifactImports:
 
         Return ``{scenario, component, artifact_id}``. The import's ``source`` is ``{uri,
         version}``, and also ``item`` when the URI came from the artifact item ``item``, whose artifact ID and serving
-        profile the new artifact takes (``ScenarioCommitter.import_artifact``). Before any file is
+        profile the new artifact takes (``ArtifactChanges.import_artifact``). Before any file is
         read, raise ``ScenarioNotFoundError`` for an unknown scenario and ``ValueError`` for a component that cannot
         take the import (``Dispatcher.import_target``). The layout check then runs on the source, before anything is
         copied; otherwise raise as ``ArtifactSources.open`` and ``Dispatcher.import_artifact`` do.
@@ -105,16 +104,16 @@ class ArtifactImports:
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it: a new scenario's root snapshot holds
         the artifact item ``item_id`` of ``owner`` in ``component``, with the item's identity (``item_identity``,
-        ``Dispatcher.create_scenario``), and the scenario serves it exactly when ``serves`` is true.
+        ``DispatcherLifecycle.create_scenario``), and the scenario serves it exactly when ``serves`` is true.
 
         The item is read and its files opened first, so an item that cannot be read registers nothing. Raise as
-        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``Dispatcher.create_scenario`` does for an item that
+        ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``DispatcherLifecycle.create_scenario`` does for an item that
         the component's layout or admission check refuses.
         """
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
         start = ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
-        return dispatcher.create_scenario(scenario, start, serves=serves)
+        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves)
 
 
 def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> StoredItem:
@@ -123,7 +122,7 @@ def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> Stored
     Raise ``DataStoreUnavailableError`` without a data store, ``ItemNotFoundError`` for an item that the owner does not
     store, and ``ValueError`` for an item that is not an artifact.
     """
-    item = DataAccess.of(dispatcher).require_store().read(owner, item_id)
+    item = dispatcher.data.require_store().read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
     if item.kind != "artifact" or item.content is None:
@@ -155,7 +154,7 @@ def item_artifact_id(dispatcher: Dispatcher, item: StoredItem) -> str:
     found = origin["artifact_id"] if origin else item.metadata.get("artifact_id")
     if found:
         return str(found)
-    store = DataAccess.of(dispatcher).require_store()
+    store = dispatcher.data.require_store()
     try:
         (updated,) = store.update(item.owner, [item.item_id], {"artifact_id": f"artifact:{uuid.uuid4().hex}"})
     except ValueError:

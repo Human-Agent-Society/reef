@@ -135,7 +135,7 @@ def harness_import(
     validation raises ``ValueError`` naming every problem. A sync that
     changes nothing publishes nothing. Otherwise the merged tree becomes
     the active selection and the harness trainer's training start in one
-    ``"sync"`` commit (``ScenarioCommitter.sync_artifact``). The answer
+    ``"sync"`` commit (``ArtifactChanges.sync_artifact``). The answer
     names the active selection after the sync, the snapshot it was merged
     onto, whether it changed, whether it merged onto a newer snapshot than
     the base, the tree's paths, and the client's paths no part takes.
@@ -289,9 +289,9 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
 def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
     """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ArtifactNotFoundError`` for an
     unknown one or one without files. It never creates a scenario."""
-    if not dispatcher.registry.has(scenario_name):
+    if not dispatcher.scenarios.has(scenario_name):
         raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
-    scenario = dispatcher.registry.get_or_create(scenario_name)
+    scenario = dispatcher.lifecycle.registry.get_or_create(scenario_name)
     if scenario is None:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
     if scenario.components.files_component is None:

@@ -15,7 +15,7 @@ evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the sc
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
 ``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
-their rollouts and the calls of their rollouts; the app gives it the ``results`` of ``ArtifactEvaluations``.
+their rollouts and the calls of their rollouts; settlement uses the same reader as the routes.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
@@ -36,9 +36,9 @@ from typing import Literal, cast
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.dispatcher import Dispatcher
+from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
 from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
 from reef.control.operations.evaluation_scheduling import apply_admission
@@ -78,9 +78,8 @@ class ArtifactEvaluations:
     running, else None.
 
     Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel`` and ``run_again``.
-    The scenario update route calls ``configure``. The app gives ``results`` to the
-    ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
-    ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
+    The scenario update route calls ``configure``. The read routes and settlement share ``reads``. ``open`` starts ``results`` and the reader of
+    ``new_artifacts``; ``close`` stops them.
     """
 
     def __init__(
@@ -97,15 +96,17 @@ class ArtifactEvaluations:
             raise TypeError("requires_prepared_templates is a bool")
         if not isinstance(pin_task_files, bool):
             raise TypeError("pin_task_files is a bool")
-        self.access = dispatcher.access
+        self.reads = dispatcher.evaluation_reads
+        self.access = self.reads.access
         self.settings = dispatcher.settings
         self.new_artifacts = new_artifacts
-        self.queue = dispatcher.queue
-        self.results = EvaluationResults(dispatcher)
+        self.queue = self.reads.queue
+        self.results = EvaluationResults(self.reads, dispatcher.serving, dispatcher.work_retention_seconds)
         self.reader: threading.Thread | None = None
         self.admission = EvaluationAdmission(
-            dispatcher.candidates,
+            dispatcher.lifecycle.candidates,
             self.results,
+            dispatcher.data,
             task_sandbox_provider=task_sandbox_provider,
             sources=ArtifactSources.from_setting(()) if sources is None else sources,
             requires_prepared_templates=requires_prepared_templates,
@@ -277,13 +278,13 @@ class ArtifactEvaluations:
                 request = replace(request, max_concurrent_rollouts=limit)
             # Each rollout's payload repeats the harness: the reads of all the items leave the payloads out, as
             # ``cancel`` and ``settle`` do. Only a rollout that runs again gives its payload, read by its ID.
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            items = self.reads.rollouts(evaluation_id, scenario, payload=False)
             # An evaluation on e2b can end before it added a rollout: its template items are then all it has.
             templates = (
-                self.results.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
+                self.reads.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
             )
             ended = stored.state in ("finished", "failed")
-            preparation = self.results.preparation(evaluation_id)
+            preparation = self.reads.preparation(evaluation_id)
             evaluations = current.store.evaluations
             start_store = evaluations if isinstance(evaluations, KeyedEvaluationStore) else None
             # A resume of an evaluation that a cancel stopped before its first work item publishes that work item.

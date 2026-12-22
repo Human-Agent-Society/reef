@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Event, RLock
+from typing import Literal
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
@@ -30,7 +32,7 @@ from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.contracts import InferenceRuntime
+from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
@@ -68,6 +70,48 @@ class ServedEndpoint:
         object.__setattr__(self, "url", self.url.strip().rstrip("/"))
 
 
+class RuntimeLifecycle:
+    """Serialize ownership transfers for the engines of one inference runtime.
+
+    Service owns an untouched runtime. A lease takes ownership with its queue sequence before open.
+    Partial includes an in-progress or failed open. Open means that startup returned successfully.
+    Only the same sequence can retry an open or close those engines. Closed is terminal, including
+    when the receiver refuses a superseded owner. A failed shutdown leaves the prior state intact.
+    The opening event lets draining workers interrupt renewal without waiting for the lock.
+    """
+
+    def __init__(self, runtime: InferenceRuntime) -> None:
+        self.runtime = runtime
+        self.state: Literal["service", "partial", "open", "closed"] = "service"
+        self.sequence: int | None = None
+        self.lock = RLock()
+        self.opening = Event()
+
+    def open(self, sequence: int) -> None:
+        """Start the engines once for this sequence. The caller holds the lifecycle lock."""
+        if self.state == "closed" or self.sequence not in (None, sequence):
+            raise InferenceOwnerLostError("this lease cannot open the runtime")
+        if self.state == "open":
+            return
+        self.runtime.set_owner_sequence(sequence)
+        self.sequence = sequence
+        self.state = "partial"
+        self.runtime.open()
+        self.state = "open"
+
+    def shutdown(self, sequence: int | None = None) -> None:
+        """Close engines owned by this sequence, or by the service when sequence is None."""
+        with self.lock:
+            if self.state == "closed" or self.sequence != sequence:
+                return
+            try:
+                self.runtime.shutdown()
+            except InferenceOwnerLostError:
+                self.state = "closed"
+                raise
+            self.state = "closed"
+
+
 @dataclass(frozen=True, kw_only=True)
 class LiveObjects:
     """The objects of one process of a deployment, which the scenarios' recipes use.
@@ -75,6 +119,9 @@ class LiveObjects:
     Values:
 
     - ``runtime`` is the serving runtime, or ``None`` for a process with none.
+    - ``runtime_lifecycle`` coordinates service and lease shutdown for that runtime. Copies with
+      the same runtime share its lifecycle. A different runtime starts with a new lifecycle.
+      A deployment without a runtime has no lifecycle.
     - ``training`` is the deployment's training backend as this process holds it, or ``None`` when the deployment
       trains no weights. It is the ``TrainingComponent`` that runs the backend's jobs, or the backend's
       ``TrainingBackendFacts`` alone, as its configuration states them
@@ -116,6 +163,7 @@ class LiveObjects:
     """
 
     runtime: InferenceRuntime | None = None
+    runtime_lifecycle: RuntimeLifecycle | None = field(default=None, repr=False, compare=False)
     training: TrainingComponent | TrainingBackendFacts | None = None
     harness: TrainingComponent | TrainingBackendFacts | None = None
     data_store: DataStore | None = None
@@ -131,6 +179,10 @@ class LiveObjects:
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
             raise TypeError(f"runtime must be an InferenceRuntime, got {type(self.runtime).__name__}")
+        if self.runtime is None:
+            object.__setattr__(self, "runtime_lifecycle", None)
+        elif self.runtime_lifecycle is None or self.runtime_lifecycle.runtime is not self.runtime:
+            object.__setattr__(self, "runtime_lifecycle", RuntimeLifecycle(self.runtime))
         for name, backend in (("training", self.training), ("harness", self.harness)):
             if isinstance(backend, TrainingBackendFacts):
                 backend.check_data()
@@ -183,7 +235,7 @@ class LiveObjects:
 
 
 def close_runtimes(
-    training_components: Sequence[TrainingComponent], runtime: InferenceRuntime | None
+    training_components: Sequence[TrainingComponent], lifecycle: RuntimeLifecycle | None
 ) -> list[BaseException]:
     """Close training components and an inference runtime, and return their close errors in that order: the
     runtime's admission close, the components, then the runtime's shutdown.
@@ -194,9 +246,9 @@ def close_runtimes(
     stop the next one. ``None`` stands for an absent runtime.
     """
     errors: list[BaseException] = []
-    if runtime is not None:
+    if lifecycle is not None:
         try:
-            runtime.close_admission()
+            lifecycle.runtime.close_admission()
         except BaseException as exc:
             errors.append(exc)
     for training_component in training_components:
@@ -204,9 +256,9 @@ def close_runtimes(
             training_component.close()
         except BaseException as exc:
             errors.append(exc)
-    if runtime is not None:
+    if lifecycle is not None:
         try:
-            runtime.lifecycle.shutdown()
+            lifecycle.shutdown()
         except BaseException as exc:
             errors.append(exc)
     return errors

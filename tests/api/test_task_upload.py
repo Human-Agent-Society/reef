@@ -80,7 +80,7 @@ def stored_task(dispatcher, root: Path, name: str, port: int = 9000) -> str:
     """Write one Harbor task directory into the partition of owner ``s`` in the task file store, as a client that
     writes the store itself does; return its files digest."""
     directory = write_harbor_task(task_for(name, "record-1", port), root / f"stored-{port}")
-    return dispatcher.data_store.task_files.write(task_partition("s"), directory)
+    return dispatcher.data.store.task_files.write(task_partition("s"), directory)
 
 
 def raw_archive(*entries: tarfile.TarInfo) -> bytes:
@@ -144,16 +144,16 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
             assert (await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "task-a"))).status == 201
-            created = dispatcher.data_store.read("s", "task-a")
+            created = dispatcher.data.store.read("s", "task-a")
             url = "/reef/namespaces/s/data/tasks/task-a"
 
             response = await client.put(url, headers=GZIP, data=archive(tmp_path, "task-a", port=9200))
             assert response.status == 200, await response.text()
             receipt = await response.json()
-            replaced = dispatcher.data_store.read("s", "task-a")
+            replaced = dispatcher.data.store.read("s", "task-a")
             assert receipt["item"]["id"] == "task-a" and receipt["item"]["digest"] == replaced.digest
             assert replaced.digest != created.digest and replaced.metadata == created.metadata
-            assert dispatcher.data_store.task_path(replaced) != dispatcher.data_store.task_path(created)
+            assert dispatcher.data.store.task_path(replaced) != dispatcher.data.store.task_path(created)
 
             # Another name, several tasks, an unknown item or another content type change nothing.
             for target, body, status in (
@@ -163,7 +163,7 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
             ):
                 assert (await client.put(target, headers=GZIP, data=body)).status == status
             assert (await client.put(url, headers=AUTH, data=b"{}")).status == 415
-            assert dispatcher.data_store.read("s", "task-a").digest == replaced.digest
+            assert dispatcher.data.store.read("s", "task-a").digest == replaced.digest
 
     try:
         asyncio.run(run())
@@ -180,11 +180,11 @@ def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_do
             response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
             assert response.status == 400
             assert "does not train on imported tasks" in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
             # Artifact evaluations run the eval split, so it takes tasks whatever the recipe trains on.
             evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "t"))
             assert evaluated.status == 201
-            samples = dispatcher.storage.sample_store("s", dispatcher.registry.get_or_create("s").store)
+            samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
             assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["t"]
 
     try:
@@ -219,7 +219,7 @@ def test_a_harness_scenario_takes_a_train_upload_when_its_stage_trains_imported_
             assert response.status == (201 if published else 400), await response.text()
             held_out = archive(tmp_path, "held-out", port=9100)
             assert (await client.post(tasks_url("eval"), headers=GZIP, data=held_out)).status == 201
-            samples = dispatcher.storage.sample_store("s", dispatcher.registry.get_or_create("s").store)
+            samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
             assert [task.sample_id for task in samples.imported_tasks(split="train")] == published
             assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["held-out"]
 
@@ -261,7 +261,7 @@ def test_an_invalid_task_create_is_refused_and_stores_nothing(tmp_path: Path) ->
                 response = await client.post(tasks_url(), headers=GZIP, data=body)
                 assert response.status == 400, reason
                 assert reason in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
 
     try:
         asyncio.run(run())
@@ -288,13 +288,13 @@ def test_a_body_over_the_archive_setting_is_refused_and_a_task_over_a_file_limit
             assert "task 'task' breaks a limit: The task directory has 3 entries. The limit is 2." in (
                 await response.text()
             )
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
             # A small gzip body can unpack to far more bytes than the data service takes on its disk.
             monkeypatch.setattr("reef.control.operations.tasks.MAX_ARCHIVE_UNPACKED_BYTES", 8)
             response = await client.post(tasks_url(), headers=GZIP, data=archive(tmp_path, "task-a"))
             assert response.status == 400
             assert "the archive unpacks to more than 8 bytes" in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
 
     try:
         asyncio.run(run())
@@ -352,7 +352,7 @@ def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store
             ):
                 refused = await client.post(url, headers=AUTH, json=refused_body)
                 assert refused.status == 400 and reason in await refused.text(), reason
-            assert dispatcher.data_store.read("s", "task-c") is None
+            assert dispatcher.data.store.read("s", "task-c") is None
             assert (await client.post(url, headers=AUTH, data=b"tasks")).status == 415
 
     try:
@@ -390,7 +390,7 @@ def test_a_task_items_files_are_replaced_by_reference_to_the_files_in_the_task_f
             ):
                 refused = await client.put(target, headers=AUTH, json=refused_body)
                 assert refused.status == status, await refused.text()
-            assert dispatcher.data_store.read("s", "task-a").digest == replaced
+            assert dispatcher.data.store.read("s", "task-a").digest == replaced
 
     try:
         asyncio.run(run())

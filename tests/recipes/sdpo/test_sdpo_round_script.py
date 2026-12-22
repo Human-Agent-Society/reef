@@ -60,7 +60,7 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
     rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.registry.lock_for("s"):
         plan = rounds.set_plan("round-0-step")
     assert plan is not None and plan.records == 4
     job = reef.wait_for_job()
@@ -82,7 +82,7 @@ def test_a_grid_of_more_records_than_one_set_takes_fails_before_it_reads_a_repor
 @pytest.mark.integration
 def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: ServedReef, tmp_path: Path) -> None:
     accept_grid(reef, 0, 2, 2, leave_out=3)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
     resume = current_resume(reef, run_id)
@@ -95,7 +95,7 @@ def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: Serv
 def test_a_step_of_two_versions_never_trains(reef: ServedReef, tmp_path: Path) -> None:
     accept_grid(reef, 0, 2, 2, last_version="v2")
     accept_grid(reef, 1, 2, 2, leave_out=1)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
     # Step 0 is complete, but two versions sampled it: the round waits for step 1's last report.

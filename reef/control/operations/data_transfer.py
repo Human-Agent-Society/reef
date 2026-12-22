@@ -39,9 +39,9 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
+from reef.control.data_access import DataAccess
 from reef.control.operations.data import (
     MAX_ITEMS_PER_CREATE,
-    DataAccess,
     create_task_directories,
     create_trajectory_items,
     jsonl_trajectories,

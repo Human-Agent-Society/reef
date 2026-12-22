@@ -423,7 +423,8 @@ def test_driver_reports_each_problem_against_its_recorded_request(load, monkeypa
         # The driver plans from the history where the scenario's backend writes it; before any step the archive
         # holds the seed alone, charged GEPA's seed validation.
         backend = job_backend(
-            service.dispatcher.registry.get_or_create(service.scenario).trainer, dispatcher=service.dispatcher
+            service.dispatcher.lifecycle.registry.get_or_create(service.scenario).trainer,
+            dispatcher=service.dispatcher,
         )
         assert service.history().root == backend.history.root
         archive = driver.committed_archive(service, problems, recipe.seed, 0)

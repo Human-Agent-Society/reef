@@ -26,6 +26,7 @@ from reef.config.training import training_recipe_config
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.rendering import rendered_job_data
@@ -51,7 +52,7 @@ TOOLS = [
 ]
 
 
-def processor(**config: Any) -> TrainingPipeline:
+def processor(stores: PipelineStores | None = None, **config: Any) -> TrainingPipeline:
     """The pipeline of a sampling grid; a test asks it for job data of one grid, so one job is one optimizer step."""
     config = {"groups_per_step": 1, "rollouts_per_group": 2, "max_teacher_tokens": 18432, **config}
     context = PipelineContext("science", GridRolloutReport)
@@ -64,6 +65,7 @@ def processor(**config: Any) -> TrainingPipeline:
     samples = GridSamples(context, _settings(GridSettings))
     return TrainingPipeline(
         context,
+        stores=stores,
         samples=samples,
         jobs=SiblingDemonstrationJobData(context, _settings(SiblingDemonstrationSettings), samples),
     )
@@ -125,7 +127,9 @@ def test_the_trainer_refuses_job_samples_above_one_grid() -> None:
         return Trainer.build(
             "science",
             memory_records("science"),
-            pipeline_factory=lambda context: processor(groups_per_step=2, job_samples=job_samples),
+            pipeline_factory=lambda context, stores: processor(
+                groups_per_step=2, job_samples=job_samples, stores=stores
+            ),
             root=STUB_ROOT,
         )
 

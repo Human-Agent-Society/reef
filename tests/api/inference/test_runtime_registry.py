@@ -112,7 +112,7 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
+        scenario = dispatcher.lifecycle.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
 
         assert scenario.runtime is not None
         # The deployment names no model: each scenario names its own.
@@ -175,7 +175,7 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(dispat
         try:
             for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
                 dispatcher = dispatchers[recipe]
-                dispatcher.registry.get_or_create(scenario)
+                dispatcher.lifecycle.registry.get_or_create(scenario)
                 client = TestClient(TestServer(create_app(dispatcher)))
                 await client.start_server()
                 try:
@@ -212,7 +212,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
                 recipes=FixedRecipe(Recipe(name="sft")),
             ).start()
         ) as dispatcher:
-            dispatcher.registry.get_or_create("roleplay")
+            dispatcher.lifecycle.registry.get_or_create("roleplay")
             client = TestClient(TestServer(create_app(dispatcher)))
             await client.start_server()
             try:

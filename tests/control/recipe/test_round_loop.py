@@ -64,26 +64,26 @@ def open_loop(tmp_path: Path, manifest: bytes):
     dispatcher = dispatcher_for(tmp_path, Recipe())
     # The dispatcher's own loop keeps no recipe sources: stop it, so only the test's loop steps the run.
     dispatcher.lifecycle.round_loop.stop()
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     sources, digest = recipe_source(tmp_path, manifest)
     activation = RecordedActivation()
-    loop = RoundLoop(dispatcher.registry, dispatcher.queue, sources, activation)
-    with dispatcher.registry.lock_for("s"):
-        run = scenario_recipe_runs(dispatcher.registry.require("s")).start(digest, "weights", {"lr": 1e-5})
+    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, activation)
+    with dispatcher.lifecycle.registry.lock_for("s"):
+        run = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).start(digest, "weights", {"lr": 1e-5})
     return dispatcher, loop, activation, run
 
 
 def finish_trial(dispatcher, result: RoundTrialResult):
     """Take the queued round item as the evaluation service would, and finish it with ``result``; return its
     payload."""
-    item = dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
     assert item is not None
-    dispatcher.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
+    dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
     return RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
 
 
 def rounds_of(dispatcher, run):
-    return scenario_recipe_rounds(dispatcher.registry.require("s"), run.run_id)
+    return scenario_recipe_rounds(dispatcher.lifecycle.registry.require("s"), run.run_id)
 
 
 @pytest.mark.integration
@@ -94,8 +94,8 @@ def test_a_round_with_tests_serves_their_choice_and_the_next_round_reads_its_sum
         rounds = rounds_of(dispatcher, run)
         record = rounds.current()
         assert record is not None and (record.round, record.attempt, record.stage) == (0, 1, "src")
-        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
-        with dispatcher.registry.lock_for("s"):
+        candidate = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds.propose(record, candidate)
         # The trial still runs: the loop waits.
         loop.step_scenario("s")
@@ -134,13 +134,13 @@ def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_
             assert rounds_of(dispatcher, run).current().attempt == attempt
             assert finish_trial(dispatcher, RoundTrialResult(f"src failed: try {attempt}")).attempt == attempt
         loop.step_scenario("s")
-        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        ended = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
         assert ended.state == "failed" and f"try {MAX_ATTEMPTS}" in ended.reason
         (summary,) = rounds_of(dispatcher, run).summaries()
         assert summary.outcome == "failed" and activation.served == []
         # An ended run takes no more steps.
         loop.step_scenario("s")
-        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+        assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:
         dispatcher.close()
 
@@ -152,8 +152,8 @@ def test_a_recipe_without_tests_serves_its_last_candidate(tmp_path: Path) -> Non
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
         record = rounds.current()
-        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
-        with dispatcher.registry.lock_for("s"):
+        candidate = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds.propose(record, candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
         loop.step_scenario("s")
@@ -198,13 +198,13 @@ def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_
         # stopped right after the stop.
         stop_recipe_run(dispatcher, "s", run.run_id)
         loop.step_scenario("s")
-        item = dispatcher.queue.read(RECIPE_ROUNDS_QUEUE, f"{run.run_id}:0:1")
+        item = dispatcher.coordination.work_queue.read(RECIPE_ROUNDS_QUEUE, f"{run.run_id}:0:1")
         assert item is not None and item.final and item.error is not None
         (summary,) = rounds_of(dispatcher, run).summaries()
         assert summary.outcome == "failed" and summary.reason == "a person stopped the run"
         assert rounds_of(dispatcher, run).current().stage == "decided"
         loop.step_scenario("s")
-        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+        assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:
         dispatcher.close()
 
@@ -216,12 +216,14 @@ def test_a_run_that_failed_before_its_round_closed_opens_no_other_round(tmp_path
         loop.step_scenario("s")
         finish_trial(dispatcher, RoundTrialResult("src failed"))
         # Control stopped after the run's end and before its round was decided.
-        with dispatcher.registry.lock_for("s"):
-            scenario_recipe_runs(dispatcher.registry.require("s")).end(run, "failed", "round 0 failed 3 times")
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).end(
+                run, "failed", "round 0 failed 3 times"
+            )
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
         assert (rounds.current().round, rounds.current().stage) == (0, "decided")
-        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+        assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:
         dispatcher.close()
 
@@ -237,8 +239,8 @@ def test_a_choice_that_cannot_serve_fails_the_attempt(tmp_path: Path) -> None:
     try:
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
-        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
-        with dispatcher.registry.lock_for("s"):
+        candidate = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds.propose(rounds.current(), candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
         loop.step_scenario("s")
@@ -262,8 +264,8 @@ def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_
     try:
         loop.step_scenario("s")
         rounds = rounds_of(dispatcher, run)
-        candidate = dispatcher.registry.get_or_create("s").serving_artifact_id()
-        with dispatcher.registry.lock_for("s"):
+        candidate = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds.propose(rounds.current(), candidate)
         finish_trial(dispatcher, RoundTrialResult(None))
         with pytest.raises(ReefError, match="control lease"):
@@ -282,10 +284,10 @@ def test_an_activation_that_fails_after_its_choice_leaves_the_round_to_the_next_
 def test_the_dispatcher_refuses_a_choice_that_the_scenario_does_not_list(tmp_path: Path) -> None:
     dispatcher, _, _, _ = open_loop(tmp_path, SRC_ONLY)
     try:
-        before = dispatcher.registry.get_or_create("s").serving_artifact_id()
+        before = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
         with pytest.raises(RoundChoiceError):
             dispatcher.serving.activate_round_artifact("s", "artifact:" + "0" * 32, None)
-        assert dispatcher.registry.get_or_create("s").serving_artifact_id() == before
+        assert dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id() == before
         dispatcher.serving.activate_round_artifact("s", before, None)
     finally:
         dispatcher.close()
@@ -309,7 +311,7 @@ def test_a_run_whose_recipe_source_is_gone_fails(tmp_path: Path) -> None:
     try:
         loop.sources = DirectorySources(tmp_path / "empty")
         loop.step_scenario("s")
-        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        ended = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
         assert ended.state == "failed" and "no recipe source" in ended.reason
     finally:
         dispatcher.close()
@@ -340,9 +342,9 @@ def test_a_round_that_finished_the_run_ends_it_once_decided(tmp_path: Path) -> N
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().stage == "decided"
         loop.step_scenario("s")
-        ended = scenario_recipe_runs(dispatcher.registry.require("s")).read(run.run_id)
+        ended = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
         assert (ended.state, ended.reason) == ("finished", "no gain in 3 rounds")
-        assert dispatcher.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+        assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
     finally:
         dispatcher.close()
 
@@ -380,7 +382,7 @@ def test_the_next_round_waits_for_its_time_or_the_training_it_names(tmp_path: Pa
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 0
         # A training of which Reef keeps nothing ended: the round that waits on it opens.
-        with dispatcher.registry.lock_for("s"):
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds = rounds_of(dispatcher, run)
             rounds.resume_when(rounds.current(), RoundResume(done="t"))
         loop.step_scenario("s")
@@ -399,7 +401,7 @@ def test_records_that_retention_removed_after_the_call_count_as_new(tmp_path: Pa
         finish_trial(dispatcher, RoundTrialResult(None))
         loop.step_scenario("s")
         dispatcher.records.accept_record(inference("after", scenario="s", messages=[]))
-        records = dispatcher.registry.require("s").records
+        records = dispatcher.lifecycle.registry.require("s").records
         # Retention removed two records: the one from before the call, and one that came after it.
         monkeypatch.setattr(records, "loss", lambda scenario: RecordLoss(record_count=2))
         loop.step_scenario("s")
@@ -416,7 +418,7 @@ def test_the_next_round_waits_for_reports_after_the_cursor_of_the_script(tmp_pat
     dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
     try:
         dispatcher.records.accept_record(inference("i0", scenario="s", messages=[]))
-        cursor = dispatcher.registry.require("s").records.last_sequence("s")
+        cursor = dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
         # A report came after the cursor and before the round asks: it counts.
         dispatcher.records.accept_record(report("r1", "i0", scenario="s"))
         loop.step_scenario("s")

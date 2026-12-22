@@ -17,7 +17,8 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, cast
 
-from reef.control.operations.evaluation_progress import (
+from reef.control.evaluation_progress import (
+    evaluation_progress,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -25,21 +26,28 @@ from reef.control.operations.evaluation_progress import (
     rollout_result,
     rollout_waits,
 )
-from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluation_reads_calls import EvaluationCallReads
+from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
+    TASK_TEMPLATE_KIND,
     agent_calls_kept,
     item_position,
+    preparation_id,
     rollout_item_id,
+    template_item_id,
 )
+from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScore, mean_benchmark_score, mean_score
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
+from reef.storage.data.store import DataStore
+from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import evaluation_call_items
 
@@ -140,25 +148,46 @@ class EvaluationReads(EvaluationCallReads):
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
     Values: ``access`` locks the scenarios. ``queue`` is the dispatcher's work queue, which holds the rollouts.
-    ``results`` lists the rollouts of an evaluation (``EvaluationResults.rollouts``): in control's app, the
-    ``results`` of its ``ArtifactEvaluations``. The reader extends ``EvaluationCallReads`` with rollout pages
+    The reader extends ``EvaluationCallReads`` with rollout pages
     and evaluation status. ``ended_progress`` keeps the
     progress of ended evaluations for ``status_json``, and ``ended_summaries`` keeps their summaries for
     ``summaries_json``, at most ``ENDED_PROGRESS_ENTRIES``, in the order of their last use; ``ended_summaries_lock``
     guards ``ended_summaries``.
 
-    Purpose: the app makes one beside its ``ArtifactEvaluations`` (``reef.control.api.app``). The evaluation read routes
+    Purpose: service assembly shares one reader across evaluation queries and result processing. The read routes
     call ``get``, ``newest``, ``newest_for_list``, ``status_json``, ``summaries_json``, ``rollout_page_json``,
     ``rollouts_json``, ``calls_json``, ``call_json``, ``trajectories_json``, ``exported_rollouts`` and
     ``rollout_trajectories``. No method changes an evaluation or a rollout. ``status_json`` keeps the progress of an
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 
-    def __init__(self, results: EvaluationResults) -> None:
-        super().__init__(results)
+    def __init__(
+        self, access: ScenarioAccess, queue: WorkQueue, scenarios: ScenarioUses, store: DataStore | None
+    ) -> None:
+        super().__init__(access, queue, scenarios, store)
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
+
+    def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
+        """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
+        them. Each item ID contains its task index, including when the caller omits payloads."""
+        prefix = template_item_id(evaluation_id, 0).rsplit(":", 1)[0] + ":"
+        found = self.queue.items(
+            EVALUATIONS_QUEUE, scenario=scenario, kind=TASK_TEMPLATE_KIND, id_prefix=prefix, payload=payload
+        )
+        return {item_position(item.id)[1]: item for item in found}
+
+    def preparation(self, evaluation_id: str) -> WorkItem | None:
+        """Read the status and result of a dedicated start without loading the harness tree."""
+        items = self.queue.read_items(SERVING_QUEUE, [preparation_id(evaluation_id)], payload=False)
+        return items[0] if items else None
+
+    def progress(self, stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue] | None:
+        """A dedicated evaluation has a known plan and zero running rollouts while its server starts."""
+        if not items and self.preparation(stored.evaluation_id) is None:
+            return None
+        return evaluation_progress(stored, items, now)
 
     def rollout_page_json(
         self,
@@ -194,7 +223,7 @@ class EvaluationReads(EvaluationCallReads):
                     filtered_states = ("assigned", "running")
                 elif state == "failed":
                     filtered_states = FINAL_STATES
-            items = self.results.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
+            items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
         elif include_task_means:
             page_tasks = task_indexes[offset // per_task : (offset + limit - 1) // per_task + 1]
             item_ids = [
@@ -290,12 +319,12 @@ class EvaluationReads(EvaluationCallReads):
         stored = self.get(scenario, evaluation_id)
         if stored is None:
             return None
-        items = self.results.rollouts(evaluation_id, scenario, payload=False)
+        items = self.rollouts(evaluation_id, scenario, payload=False)
         return self.rollout_views(scenario, stored, items, calls=calls)
 
     def rollout_items_by_id(self, item_ids: Sequence[str]) -> tuple[WorkItem, ...]:
         """The rollout items ``item_ids`` that the queue holds, in that order, without their payload
-        (``EvaluationResults.rollouts``)."""
+        (``EvaluationReads.rollouts``)."""
         if not item_ids:
             return ()
         return self.queue.read_items(EVALUATIONS_QUEUE, item_ids, payload=False)
@@ -530,8 +559,8 @@ class EvaluationReads(EvaluationCallReads):
                     }
                 self.ended_progress.add(scenario, stored, (), progress)
             elif not kept:
-                items = self.results.rollouts(stored.evaluation_id, scenario, payload=False)
-                progress = self.results.progress(stored, items, now)
+                items = self.rollouts(stored.evaluation_id, scenario, payload=False)
+                progress = self.progress(stored, items, now)
                 self.ended_progress.add(scenario, stored, items, progress)
                 if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
                     store.keep_ended_progress(stored.evaluation_id, stored.finished_at, progress)

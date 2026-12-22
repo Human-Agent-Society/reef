@@ -225,14 +225,14 @@ def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any],
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
             assert created.status == 201, await created.text()
-            loaded = dispatcher.registry.require("math")
+            loaded = dispatcher.lifecycle.registry.require("math")
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
             assert response.status == 400 and message in await response.text()
             assert dispatcher.storage.read_settings("math").recipe == loaded.recipe_setting
             assert (
                 loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == WEIGHT_TRAINING_RECIPE
             )
-            assert dispatcher.registry.require("math") is loaded
+            assert dispatcher.lifecycle.registry.require("math") is loaded
 
     asyncio.run(run())
 
@@ -248,7 +248,7 @@ def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
         async with TestClient(TestServer(app)) as client:
             refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
             assert refused.status == 400 and message in await refused.text()
-            assert not get_dispatcher(app).registry.has("math")
+            assert not get_dispatcher(app).scenarios.has("math")
 
     asyncio.run(run())
 
@@ -347,16 +347,16 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         "config": composite_section(max_steps=5),
     }
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
-        assert dispatcher.registry.get_or_create("agents") is not None
-        dispatcher.set_recipe("agents", mounted)
-        harness = dispatcher.registry.require("agents").trainer_for("harness")
+        assert dispatcher.lifecycle.registry.get_or_create("agents") is not None
+        dispatcher.settings.set_recipe("agents", mounted)
+        harness = dispatcher.lifecycle.registry.require("agents").trainer_for("harness")
         job_parameters = harness.pipeline.classic_recipe.jobs.context.job_parameters
         assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
         # A composite of a component that the deployment does not declare does not mount.
         other = {"implementation": "reef.control.recipe.composite:CompositeRecipe", "config": composite_section()}
         other["config"]["components"]["tools"] = {"implementation": "recipe"}
         with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
-            dispatcher.check_recipe("agents", other)
+            dispatcher.settings.check_recipe("agents", other)
 
 
 @pytest.mark.unit
@@ -400,23 +400,23 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
     control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
     data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
     try:
-        control.create_scenario("math")
+        control.lifecycle.create_scenario("math")
         before = data.settings.scenario_settings("math")
         assert before["recipe"] is None and before["job_parameters"] == {"trajectory": {}, "task": {}}
 
-        control.set_recipe("math", MOUNTED)
+        control.settings.set_recipe("math", MOUNTED)
         # The data service loads the scenario again when it reads it: control mounted the recipe without a commit.
         after = data.settings.scenario_settings("math")
         assert after["recipe"] == control.storage.read_settings("math").recipe
         assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
         assert after["effective_activation"] == {"module": "never", "config": {}}
         assert after["training_mode"] == "manual"
-        with data.access.locked("math") as current:
+        with data.lifecycle.access.locked("math") as current:
             assert current.recipe_setting == after["recipe"]
             assert current.trainer.pipeline.context.training_mode == "manual"
 
         # A mount in another mode reaches the other process at its next read.
-        control.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
+        control.settings.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
         assert data.settings.scenario_settings("math")["training_mode"] == "auto"
     finally:
         data.close()
@@ -430,15 +430,15 @@ def test_a_restart_runs_the_recipes_mode(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
     dispatcher = assembly.build_dispatcher(settings, environ={})
     try:
-        dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
-        assert dispatcher.registry.reload("math").trainer.pipeline.context.training_mode == "manual"
+        dispatcher.lifecycle.create_scenario("math", recipe=MANUAL_ONLY)
+        assert dispatcher.lifecycle.registry.reload("math").trainer.pipeline.context.training_mode == "manual"
         assert dispatcher.settings.scenario_settings("math")["training_mode"] == "manual"
     finally:
         dispatcher.close()
     restarted = assembly.build_dispatcher(settings, environ={})
     try:
         assert restarted.settings.scenario_settings("math")["training_mode"] == "manual"
-        with restarted.access.locked("math") as current:
+        with restarted.lifecycle.access.locked("math") as current:
             assert current.trainer.pipeline.context.training_mode == "manual"
     finally:
         restarted.close()
@@ -537,7 +537,7 @@ def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monk
     recipe = dict(MOUNTED)
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
-        current, _ = control.create_scenario("math", recipe=recipe)
+        current, _ = control.lifecycle.create_scenario("math", recipe=recipe)
         pipeline = current.trainer.pipeline
 
         # A step counts the samples stored during read_job_end and read_commits.

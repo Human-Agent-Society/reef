@@ -3,24 +3,33 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from typing import Any
 
-from reef.control.operations.evaluation_results import EvaluationResults
-from reef.control.operations.evaluation_trajectories import (
+from reef.control.evaluation_trajectories import (
     StoredCalls,
     attempt_trajectories,
     iter_attempt_trajectories,
     verifier_trajectory,
 )
+from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
-from reef.core.work.evaluation import EVALUATIONS_QUEUE, agent_calls_kept, item_position, rollout_item_id, rollout_of
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    agent_calls_kept,
+    item_position,
+    rollout_item_id,
+    rollout_of,
+)
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import check_evaluation_trajectory, record_source
 from reef.storage.data.store import DataStore
+from reef.storage.data.sync import ScenarioUses
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.scenario.record_items import (
     evaluation_call_items,
@@ -87,8 +96,8 @@ def rollout_call_metadata(
 class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    The EvaluationResults in results supplies its ScenarioAccess (access) and WorkQueue (queue).
-    It lists rollouts in that queue and provides the DataAccess used to read stored calls.
+    Access locks scenarios. The queue holds their rollout work. The scenario settings resolve
+    the owner of each scenario in the optional data store. All four belong to one deployment.
     The scored rollout processor uses these reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
     Lookup and export return None for a missing evaluation. An evaluation with no matching
@@ -98,10 +107,39 @@ class EvaluationCallReads:
     all counted calls arrive or the settlement interval expires.
     """
 
-    def __init__(self, results: EvaluationResults) -> None:
-        self.access = results.access
-        self.queue = results.queue
-        self.results = results
+    def __init__(
+        self, access: ScenarioAccess, queue: WorkQueue, scenarios: ScenarioUses, store: DataStore | None
+    ) -> None:
+        self.access = access
+        self.queue = queue
+        self.scenarios = scenarios
+        self.store = store
+
+    def rollouts(
+        self,
+        evaluation_id: str,
+        scenario: str,
+        *,
+        payload: bool = True,
+        states: Collection[str] | None = None,
+    ) -> tuple[WorkItem, ...]:
+        """The rollout items of one evaluation, in task and repeat order. The queue reads only the items of this
+        evaluation: their IDs start with one prefix.
+
+        Without ``payload``, each item has an empty payload. Each rollout's payload repeats the evaluation's harness,
+        and a harness tree holds its files: a read for the states or the scores of the rollouts leaves the payloads
+        out, so it does not grow with the size of the harness. The ID of such an item gives its task and repeat
+        (``item_position``); the item gives no ``EvaluationRollout``."""
+        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        found = self.queue.items(
+            EVALUATIONS_QUEUE,
+            scenario=scenario,
+            kind=EVALUATION_ROLLOUT_KIND,
+            id_prefix=prefix,
+            states=states,
+            payload=payload,
+        )
+        return tuple(sorted(found, key=lambda item: item_position(item.id)[1:]))
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
@@ -111,8 +149,8 @@ class EvaluationCallReads:
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
         deployment without a data store, or for an unknown scenario."""
-        owner = self.results.data.scenarios.scenario_owner(scenario)
-        data = self.results.data.store
+        owner = self.scenarios.scenario_owner(scenario)
+        data = self.store
         return None if data is None or owner is None else (data, owner)
 
     def rollout_calls_kept(self, scenario: str, evaluation_id: str, item: WorkItem, now: float) -> bool:
@@ -211,7 +249,7 @@ class EvaluationCallReads:
         ``scenario`` has no evaluation ``evaluation_id``."""
         if self.get(scenario, evaluation_id) is None:
             return None
-        return self.results.rollouts(evaluation_id, scenario)
+        return self.rollouts(evaluation_id, scenario)
 
     def rollout_trajectories(
         self,

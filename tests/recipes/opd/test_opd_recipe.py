@@ -61,7 +61,7 @@ def registered(tmp_path: Path, records, config) -> dict:
             assert (await client.post("/reef/scenarios", headers=auth, json={"name": "s"})).status in (200, 201)
             for record in records:
                 dispatcher.records.accept_record(replace(record, scenario="s"))
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 started = scenario_runs(dispatcher, "s").start(
                     "0" * 64,
                     "weights",
@@ -86,7 +86,7 @@ def registered(tmp_path: Path, records, config) -> dict:
             made = await client.post(f"{ROUND}/sets", headers=src, json=body)
             assert made.status == 200, await made.text()
             result = await made.json()
-            items = dispatcher.data_store.query("s", kind="trajectory", trajectory_set=result["set"])
+            items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=result["set"])
             return {**result, "trajectories": [dict(item.content) for item in items]}
 
     try:

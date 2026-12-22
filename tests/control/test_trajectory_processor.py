@@ -40,7 +40,7 @@ class MemoryProcessor(TrajectoryProcessor):
 @pytest.fixture
 def runner(tmp_path: Path):
     dispatcher = dispatcher_for(tmp_path, Recipe())
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     try:
         yield RecipeCallRunner(dispatcher, RecipeCalls(), ArtifactEvaluations(dispatcher))
     finally:

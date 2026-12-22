@@ -38,7 +38,7 @@ def training_dispatcher(
 
 def train(dispatcher: Dispatcher, scenario: str) -> None:
     """Feed one scored exchange of ``scenario``, answered by the artifact it serves, and wait until its job ends."""
-    served = dispatcher.registry.get_or_create(scenario).serving_artifact_id()
+    served = dispatcher.lifecycle.registry.get_or_create(scenario).serving_artifact_id()
     inference = f"{scenario}-i1"
     dispatcher.records.accept_record(
         AgentRecord.create(
@@ -73,10 +73,10 @@ def train(dispatcher: Dispatcher, scenario: str) -> None:
 def test_a_runtime_that_serves_one_model_binds_training_to_one_scenario(tmp_path) -> None:
     dispatcher, _ = training_dispatcher(tmp_path, StubInferenceRuntime())
     try:
-        dispatcher.registry.get_or_create("math")
+        dispatcher.lifecycle.registry.get_or_create("math")
         with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
-            dispatcher.registry.get_or_create("code")
-        assert dispatcher.registry.get_or_create("math").training_component is not None
+            dispatcher.lifecycle.registry.get_or_create("code")
+        assert dispatcher.lifecycle.registry.get_or_create("math").training_component is not None
     finally:
         dispatcher.close()
 
@@ -87,9 +87,9 @@ def test_a_shared_runtime_binds_one_scenario_when_the_training_component_does_no
         tmp_path, StubInferenceRuntime(shared_by_training_scenarios=True), shares_scenarios=False
     )
     try:
-        dispatcher.registry.get_or_create("math")
+        dispatcher.lifecycle.registry.get_or_create("math")
         with pytest.raises(ReefError, match="training is already bound to scenario 'math'"):
-            dispatcher.registry.get_or_create("code")
+            dispatcher.lifecycle.registry.get_or_create("code")
     finally:
         dispatcher.close()
 

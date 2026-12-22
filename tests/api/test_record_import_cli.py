@@ -63,13 +63,13 @@ def test_file_import_resumes_after_a_lost_reply_and_partial_upload(tmp_path):
             with pytest.raises(ValueError, match="503"):
                 await asyncio.to_thread(import_records_file, source, **options)
             assert json.loads(progress.read_text())["offset"] == 0
-            assert dispatcher.registry.get_or_create("s").records.count("s") == 2
+            assert dispatcher.lifecycle.registry.get_or_create("s").records.count("s") == 2
             with pytest.raises(ValueError, match="503"):
                 await asyncio.to_thread(import_records_file, source, **options)
             assert json.loads(progress.read_text())["count"] == 2
             assert await asyncio.to_thread(import_records_file, source, **options) == 7
             assert received == [["0", "1"], ["0", "1"], ["2", "3"], ["2", "3"], ["4", "5"], ["6"]]
-            assert dispatcher.registry.get_or_create("s").records.count("s") == 7
+            assert dispatcher.lifecycle.registry.get_or_create("s").records.count("s") == 7
             before = len(received)
             assert await asyncio.to_thread(import_records_file, source, **options) == 7
             assert len(received) == before

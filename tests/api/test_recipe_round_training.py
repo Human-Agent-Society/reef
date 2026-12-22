@@ -17,8 +17,8 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_training import TrainingProgress
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.tasks.harbor import write_harbor_task
@@ -112,9 +112,9 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
                 assert held.status == 200, await held.text()
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, target, {}, actions=("train",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as scenario:
+                started = scenario_recipe_runs(scenario).start("0" * 64, target, {}, actions=("train",))
+                scenario_recipe_rounds(scenario, started.run_id).open(0, 1, None, None)
             src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
 
             train = {"key": "tasks-0", "sets": [{"benchmark": "coding"}], "parameters": {"rollout": ROLLOUT}}

@@ -21,13 +21,13 @@ def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(tmp_p
     release = threading.Event()
 
     def hold() -> None:
-        with dispatcher.registry.lock_for("agent"):
+        with dispatcher.lifecycle.registry.lock_for("agent"):
             held.set()
             release.wait(10)
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
-        assert dispatcher.registry.get_or_create("agent") is not None
+        assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
         holder.start()
         assert held.wait(5)
 

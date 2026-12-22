@@ -97,7 +97,7 @@ def local_scenario(tmp_path):
     ).start()
     # The test makes the samples and commits each step itself: no samples worker makes them.
     without_samples_worker(dispatcher)
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     assert scenario is not None
     try:
         yield scenario, backend
@@ -148,7 +148,7 @@ def _next_commit(scenario: Scenario) -> TrainingCommit:
 def _finish(scenario: Scenario) -> None:
     """Commit what is left of the running job, when one runs, up to its end."""
     while scenario.trainer.job_running:
-        scenario.committer.commit(_next_commit(scenario))
+        scenario.training_commits.commit(_next_commit(scenario))
 
 
 def _prepare(scenario: Scenario) -> TrainingCommit:
@@ -156,7 +156,7 @@ def _prepare(scenario: Scenario) -> TrainingCommit:
     its artifact, not committed yet."""
     _finish(scenario)
     _queue_batch(scenario, scenario.commit_number + 1)
-    scenario.committer.commit(_next_commit(scenario))
+    scenario.training_commits.commit(_next_commit(scenario))
     result = _next_commit(scenario)
     assert result.artifact is not None
     return result
@@ -189,7 +189,7 @@ def _model_text(artifact: Artifact) -> str:
 def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> None:
     scenario, _ = local_scenario
     initial_ref = scenario.repository.require_current_artifact()
-    scenario.committer.commit(_prepare(scenario))
+    scenario.training_commits.commit(_prepare(scenario))
     _finish(scenario)
     current_ref = scenario.repository.require_current_artifact()
     expected_rows = scenario.artifact_catalog.artifact_rows()
@@ -202,7 +202,7 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
 
     def write():
         writer_started.set()
-        return scenario.committer.activate(scenario.repository.materialize(initial_ref).artifact_id)
+        return scenario.artifact_changes.activate(scenario.repository.materialize(initial_ref).artifact_id)
 
     with ThreadPoolExecutor(max_workers=7) as executor:
         training = executor.submit(scenario.next_commit)
@@ -244,8 +244,8 @@ def test_snapshot_reads_remain_live_during_local_training(local_scenario) -> Non
 def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatch, operation) -> None:
     scenario, _ = local_scenario
     initial_ref = scenario.repository.require_current_artifact()
-    scenario.committer.commit(_prepare(scenario))
-    scenario.committer.commit(_prepare(scenario))
+    scenario.training_commits.commit(_prepare(scenario))
+    scenario.training_commits.commit(_prepare(scenario))
     previous_ref = scenario.repository.require_current_artifact()
     result = _prepare(scenario) if operation == "commit" else None
     publication_started = Event()
@@ -279,9 +279,11 @@ def test_snapshot_reads_wait_for_complete_publication(local_scenario, monkeypatc
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         writer = (
-            executor.submit(scenario.committer.commit, result)
+            executor.submit(scenario.training_commits.commit, result)
             if operation == "commit"
-            else executor.submit(scenario.committer.activate, scenario.repository.materialize(initial_ref).artifact_id)
+            else executor.submit(
+                scenario.artifact_changes.activate, scenario.repository.materialize(initial_ref).artifact_id
+            )
         )
         try:
             assert publication_started.wait(2), "publication did not start"
@@ -326,12 +328,12 @@ def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scena
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "commit_snapshot", unavailable)
-        scenario.committer.commit(first)
+        scenario.training_commits.commit(first)
         committed = scenario.repository.require_current_artifact()
         # The job's submission, then its checkpoint.
         assert scenario.commit_number == 2
         assert scenario.repository.checkpoint_artifact == committed
-        assert scenario.committer.commit_status["artifact_head_sync"] == {
+        assert scenario.commits.commit_status["artifact_head_sync"] == {
             "state": "pending",
             "error": "storage unavailable",
         }
@@ -344,18 +346,18 @@ def test_pointer_failure_is_reported_and_repaired_before_next_commit(local_scena
 
         patch.setattr(backend, "publish", unexpected_publish)
         with pytest.raises(ArtifactPublicationError, match="storage unavailable"):
-            scenario.committer.commit(ended)
+            scenario.training_commits.commit(ended)
         assert scenario.commit_number == 2
         assert len(scenario.store.history()) == 2
         assert scenario.repository.require_current_artifact() == committed
 
     # Retry the same prepared commit after storage recovers; the committed
     # parent is repaired first, and the commit advances exactly once.
-    scenario.committer.commit(ended)
+    scenario.training_commits.commit(ended)
     assert scenario.commit_number == 3
     assert len(scenario.store.history()) == 3
     assert scenario.repository.checkpoint_artifact == backend.current()
-    assert scenario.committer.commit_status["artifact_head_sync"] == {
+    assert scenario.commits.commit_status["artifact_head_sync"] == {
         "state": "synchronized",
         "error": None,
     }
@@ -381,25 +383,25 @@ def test_pointer_conflict_preserves_the_commit_and_activation_leaves_the_backend
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "commit_snapshot", competing_writer)
-        scenario.committer.commit(first)
+        scenario.training_commits.commit(first)
     assert scenario.commit_number == 2
-    assert scenario.committer.commit_status["artifact_head_sync"]["state"] == "conflict"
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "conflict"
     assert backend.current() == unrelated
     # An activation writes to the commit history only: the conflicted backend head stays as it is.
     assert (
-        scenario.committer.activate(scenario.repository.materialize(initial).artifact_id).artifact_id
+        scenario.artifact_changes.activate(scenario.repository.materialize(initial).artifact_id).artifact_id
         == scenario.repository.materialize(initial).artifact_id
     )
     assert scenario.repository.require_current_artifact() == initial
     assert scenario.commit_number == 3
     assert backend.current() == unrelated
-    assert scenario.committer.commit_status["artifact_head_sync"]["state"] == "conflict"
+    assert scenario.commits.commit_status["artifact_head_sync"]["state"] == "conflict"
 
 
 def test_activation_does_no_storage_io(local_scenario, monkeypatch):
     scenario, _ = local_scenario
     initial = scenario.repository.require_current_artifact()
-    scenario.committer.commit(_prepare(scenario))
+    scenario.training_commits.commit(_prepare(scenario))
     backend = scenario.repository.backend
     tip = backend.current()
 
@@ -409,7 +411,7 @@ def test_activation_does_no_storage_io(local_scenario, monkeypatch):
     with monkeypatch.context() as patch:
         for method in ("commit_snapshot", "publish", "register"):
             patch.setattr(backend, method, unavailable)
-        activated = scenario.committer.activate(scenario.repository.materialize(initial).artifact_id)
+        activated = scenario.artifact_changes.activate(scenario.repository.materialize(initial).artifact_id)
     assert activated.artifact_id == scenario.repository.materialize(initial).artifact_id
     assert scenario.commit_number == 3
     assert scenario.store.history()[-1].operation == "activate"
@@ -417,11 +419,11 @@ def test_activation_does_no_storage_io(local_scenario, monkeypatch):
     # The chain tip stays the parent of the next publication, and the backend head never moves backward.
     assert scenario.repository.checkpoint_artifact == tip
     assert backend.current() == tip
-    assert scenario.committer.commit_status["artifact_head_sync"] == {
+    assert scenario.commits.commit_status["artifact_head_sync"] == {
         "state": "synchronized",
         "error": None,
     }
-    scenario.committer.commit(_prepare(scenario))
+    scenario.training_commits.commit(_prepare(scenario))
     assert scenario.repository.require_current_artifact().parent_revision == tip.revision
 
 
@@ -437,20 +439,20 @@ def test_committed_record_retry_reports_pointer_failure_without_repeating_step(l
     with monkeypatch.context() as patch:
         patch.setattr(scenario.store, "append_commit", lose_ack)
         with pytest.raises(OSError, match="acknowledgment lost"):
-            scenario.committer.commit(result)
+            scenario.training_commits.commit(result)
     committed = scenario.store.history()[-1]
 
     def unavailable(*args, **kwargs):
         raise ArtifactPublicationError("storage unavailable")
 
     monkeypatch.setattr(scenario.repository.backend, "commit_snapshot", unavailable)
-    scenario.committer.commit(result)
+    scenario.training_commits.commit(result)
     assert scenario.commit_number == 2
     assert len(scenario.store.history()) == 2
     assert scenario.trainer.state == result.state
     assert scenario.repository.require_current_artifact() == committed.snapshot
     assert scenario.repository.checkpoint_artifact == committed.snapshot
-    assert scenario.committer.commit_status["artifact_head_sync"] == {
+    assert scenario.commits.commit_status["artifact_head_sync"] == {
         "state": "pending",
         "error": "storage unavailable",
     }

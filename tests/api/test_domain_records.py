@@ -59,8 +59,10 @@ def record_dispatchers(tmp_path):
 
 def record_app(dispatcher):
     app = service_application("public-secret")
-    assert isinstance(dispatcher.queue, SQLWorkQueue)
-    register_internal_routes(app, dispatcher.queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher)
+    assert isinstance(dispatcher.coordination.work_queue, SQLWorkQueue)
+    register_internal_routes(
+        app, dispatcher.coordination.work_queue, deployment=DEPLOYMENT, tokens=TOKENS, dispatcher=dispatcher
+    )
     return app
 
 
@@ -105,7 +107,7 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
     try:
         if component == "control" and use_http:
             assert isinstance(dispatcher.records.record_access, RemoteRecords)
-            assert dispatcher.records.record_access.http is dispatcher.queue.http
+            assert dispatcher.records.record_access.http is dispatcher.coordination.work_queue.http
         else:
             assert dispatcher.records.record_access is None
     finally:
@@ -114,7 +116,7 @@ def test_assembly_selects_record_access_for_remote_control_only(tmp_path, monkey
 
 def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.registry.get_or_create("s")
+    control.lifecycle.registry.get_or_create("s")
     assert data.lifecycle.publisher is None
 
     def unexpected_control_work(current):
@@ -163,7 +165,7 @@ def test_record_resources_validate_roles_and_retry_atomically(record_dispatchers
                 json={"record": record("unknown", scenario="other").to_json()},
             )
             assert unknown.status == 404
-            assert not data.registry.has("other")
+            assert not data.scenarios.has("other")
 
     asyncio.run(run())
 
@@ -174,8 +176,8 @@ def control_client(server: TestServer) -> DataClient:
 
 def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
     control, data = record_dispatchers
-    control.registry.get_or_create("s")
-    control.registry.get_or_create("other")
+    control.lifecycle.registry.get_or_create("s")
+    control.lifecycle.registry.get_or_create("other")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -227,7 +229,7 @@ def test_record_pages_resume_filter_and_isolate_scenarios(record_dispatchers):
 @pytest.mark.parametrize("record_id", ("../opaque/记录", " first "))
 def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id):
     control, data = record_dispatchers
-    control.registry.get_or_create("s")
+    control.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -242,7 +244,7 @@ def test_record_ids_keep_their_exact_opaque_value(record_dispatchers, record_id)
 
 def test_record_retry_after_lost_response_keeps_one_stored_record(record_dispatchers, monkeypatch):
     control, data = record_dispatchers
-    control.registry.get_or_create("s")
+    control.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestServer(record_app(data)) as server:
@@ -293,7 +295,7 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     first = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )
-                    assert data.registry.has("s")
+                    assert data.scenarios.has("s")
                     retried = await asyncio.to_thread(
                         handling.import_record, {"x-reef-scenario": "s"}, imported("first")
                     )

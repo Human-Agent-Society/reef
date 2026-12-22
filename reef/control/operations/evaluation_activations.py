@@ -428,8 +428,7 @@ class EvaluationActivations:
         Re-checks each pending marker and its ``finished_at`` under the scenario lock before invoking activation so
         a retried evaluation cannot be activated from a stale snapshot.
         """
-        for row in self.access.registry.list():
-            scenario = row["scenario"]
+        for scenario in self.access.registry.directory.names():
             to_activate: list[tuple[int | None, float | None, str, ArtifactEvaluationRequest]] = []
             try:
                 with self.access.locked(scenario) as current:

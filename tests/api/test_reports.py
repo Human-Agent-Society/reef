@@ -397,7 +397,7 @@ def test_declared_schema_is_enforced_at_ingress(dispatcher_stack) -> None:
     # A compliant report on the same scenario still lands.
     stored = dispatcher.records.accept_record(_report_record("good", {"score": 1.0}))
     assert stored.agent_record_id == "good"
-    scenario = dispatcher.registry.get_or_create("workload")
+    scenario = dispatcher.lifecycle.registry.get_or_create("workload")
     assert scenario is not None
     assert scenario.trainer.pipeline.context.report_type is ScoredRolloutReport
 
@@ -463,7 +463,7 @@ def test_tttd_raises_for_grid_mismatch_and_schema_violations() -> None:
 def test_report_references_are_checked_against_storage_not_processor_cache() -> None:
     dispatcher = _dispatcher(Recipe(), "recipe")
     try:
-        scenario = dispatcher.registry.get_or_create("workload")
+        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
         source = AgentRecord.create(
             scenario="workload",
             request_type=RequestType.INFERENCE,
@@ -494,7 +494,7 @@ def test_invalid_report_references_are_not_persisted(references: list[str]) -> N
                     payload={},
                 )
             )
-        scenario = dispatcher.registry.get_or_create("workload")
+        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
         with pytest.raises(ReportValidationError, match="reference"):
             dispatcher.records.accept_record(_report_record("invalid", {"references": references, "score": 1.0}))
         assert scenario.records.read_for_audit("workload", "invalid") is None
@@ -516,7 +516,7 @@ def test_missing_reference_rejection_does_not_queue_or_reserve_the_report_id() -
                 payload={},
             )
         )
-        scenario = dispatcher.registry.get_or_create("workload")
+        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
         assert scenario.records.read("workload", "feedback") is None
         assert dispatcher.records.accept_record(record).agent_record_id == "feedback"
     finally:
@@ -531,7 +531,7 @@ def test_report_eligibility_flag_is_rejected_at_ingress(eligible: bool) -> None:
             dispatcher.records.accept_record(
                 _report_record("invalid", {"metadata": {"training": {"eligible": eligible}}})
             )
-        scenario = dispatcher.registry.get_or_create("workload")
+        scenario = dispatcher.lifecycle.registry.get_or_create("workload")
         assert scenario.records.read_for_audit("workload", "invalid") is None
     finally:
         dispatcher.close()

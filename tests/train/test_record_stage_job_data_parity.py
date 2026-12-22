@@ -134,6 +134,7 @@ class StreamRun:
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
+    max_artifact_lag: int = 0
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
     records: ItemRecordStore = field(default_factory=lambda: memory_records("s"))
     consumed: set[str] = field(default_factory=set)
@@ -147,7 +148,11 @@ class StreamRun:
             "s",
             self.records,
             pipeline_factory=partial(
-                TrainingPipeline.of, job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples)
+                TrainingPipeline.of,
+                replace(
+                    job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples),
+                    max_artifact_lag=self.max_artifact_lag,
+                ),
             ),
             job_loop=counting_jobs(),
             report_type=self.report_type,
@@ -174,7 +179,7 @@ class StreamRun:
             batch = trainer.pending_job_data
             # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
             # directory: the goldens describe the rows that the job trains, however the pipeline built them.
-            directory = trainer.pending_job_directory
+            directory = None if batch is None else trainer.pipeline.job_data.reservation(batch.data_id).directory
             batch_samples = () if batch is None else batch.samples
             if batch is not None and directory is not None:
                 batch_samples = directory.read().samples
@@ -623,7 +628,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
         "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
-            StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),
+            StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),
             computed_steps(),
         ),
         "trace_manual_cap": (

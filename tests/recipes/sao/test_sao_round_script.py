@@ -88,7 +88,7 @@ def test_a_stale_rollout_or_one_without_a_score_does_not_train(reef: ServedReef,
 @pytest.mark.integration
 def test_a_round_without_enough_rollouts_waits_for_the_missing_ones(reef: ServedReef, tmp_path: Path) -> None:
     accept_rollout(reef, "a", 1.0, "v1")
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "sao", {"job_samples": 3}, serving_artifact="v1")
 
     resume = current_resume(reef, run_id)

@@ -170,7 +170,7 @@ def test_serve_settings_enable_browser_access_on_real_scenario_routes(dispatcher
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
     )
-    dispatcher.registry.get_or_create("existing-local")
+    dispatcher.lifecycle.registry.get_or_create("existing-local")
     monkeypatch.setattr(assembly, "build_dispatcher", lambda *args, **kwargs: dispatcher)
     settings = service_config_from_mapping({"reef": {"tokens": ["local-secret"], "console_origins": [ORIGIN]}})
 

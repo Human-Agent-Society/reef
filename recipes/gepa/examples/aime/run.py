@@ -278,7 +278,7 @@ class RunService:
     def start(self) -> None:
         # Scenario creation (or durable recovery from the commit history) happens
         # before any request lands.
-        self.dispatcher.registry.get_or_create(self.scenario)
+        self.dispatcher.lifecycle.create_scenario(self.scenario)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="reef-embedded", daemon=True)
         self.thread.start()
@@ -310,10 +310,9 @@ class RunService:
     def committed_state(self) -> HarnessState:
         """The harness state after the latest step that ended, which the harness training component keeps; the
         initial state before any."""
-        scenario = self.dispatcher.registry.get_or_create(self.scenario)
-        assert scenario is not None
         component = harness_component(self.live)
-        last = JobLoopState.from_dict(scenario.trainer.state).last_job
+        with self.dispatcher.lifecycle.access.locked(self.scenario) as scenario:
+            last = JobLoopState.from_dict(scenario.trainer.state).last_job
         return component.state_after(None if last is None else last.job_id)[1]
 
     def history(self) -> History:
@@ -322,15 +321,12 @@ class RunService:
         return History(state_dir / HISTORY_DIR)
 
     def records(self) -> RecordStore:
-        scenario = self.dispatcher.registry.get_or_create(self.scenario)
-        assert scenario is not None
-        return scenario.records
+        return self.dispatcher.lifecycle.registry.require(self.scenario).records
 
     def training_step(self) -> int:
         """The steps that ended: each step is one training job of the scenario's trainer."""
-        current = self.dispatcher.registry.get_or_create(self.scenario)
-        assert current is not None
-        return JobLoopState.from_dict(current.trainer.state).finished_jobs
+        with self.dispatcher.lifecycle.access.locked(self.scenario) as current:
+            return JobLoopState.from_dict(current.trainer.state).finished_jobs
 
     def wait_for_training_step(self, after: int) -> None:
         deadline = time.monotonic() + STEP_TIMEOUT_S

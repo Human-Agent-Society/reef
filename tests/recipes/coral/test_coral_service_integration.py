@@ -104,7 +104,7 @@ def test_full_loop_against_real_reef_service(tmp_path):
         coordination=memory_coordination(),
     ).start()
     # An inference call never creates a scenario.
-    dispatcher.registry.get_or_create("coral-demo")
+    dispatcher.lifecycle.registry.get_or_create("coral-demo")
 
     async def run():
         reef_client = TestClient(TestServer(reef_service.create_app(dispatcher, inference_handler=_EchoBackend())))

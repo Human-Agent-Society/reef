@@ -30,7 +30,6 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
@@ -44,7 +43,7 @@ from reef.core.http.auth import evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
-from reef.data.worker import DataWorker, data_jobs
+from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
 from reef.deploy.server.startup_recipes import (
     DeploymentRecipes,
     composes_components,
@@ -270,6 +269,15 @@ def with_service_connections(
     return live
 
 
+def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
+    """Bind the deployment's store, scenario access and archive handlers before workers start."""
+    return (
+        ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, harness_adapter(dispatcher.live)),
+        DataImport(dispatcher.data, sources),
+        DataExport(dispatcher.data, writers),
+    )
+
+
 def build_dispatcher(
     settings: ServiceSettings,
     *,
@@ -416,7 +424,7 @@ def build_dispatcher(
             if scenario_storage is not None:
                 with suppress(Exception):
                     scenario_storage.close()
-            close_runtimes(live.job_components(), live.runtime)
+            close_runtimes(live.job_components(), live.runtime_lifecycle)
             if experiment_tracker is not None:
                 with suppress(Exception):
                     experiment_tracker.close()
@@ -446,9 +454,9 @@ def add_server_workers(
     if dispatcher.services.runs_evaluation:
         dispatcher.workers.add(
             EvaluationRolloutWorker(
-                dispatcher.queue,
+                dispatcher.coordination.work_queue,
                 LocalCandidateEndpoints(
-                    dispatcher.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
+                    dispatcher.lifecycle.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
                 ),
                 worker_id=instance_id("evaluation"),
                 trial_observer=(
@@ -467,8 +475,8 @@ def add_server_workers(
         # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
         dispatcher.workers.add(
             TaskTemplateWorker(
-                dispatcher.queue,
-                LocalCandidateEndpoints(dispatcher.candidates),
+                dispatcher.coordination.work_queue,
+                LocalCandidateEndpoints(dispatcher.lifecycle.candidates),
                 (
                     DockerfileTemplateBuilder()
                     if settings.evaluation_task_template_builder is None
@@ -482,7 +490,7 @@ def add_server_workers(
         )
         dispatcher.workers.add(
             RoundTrialWorker(
-                dispatcher.queue,
+                dispatcher.coordination.work_queue,
                 sources=live.recipe_sources,
                 tokens=settings.tokens,
                 recipe_api_url=settings.recipe_api_url,
@@ -495,11 +503,13 @@ def add_server_workers(
         )
     if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:
         # The harness service runs in another process: it sends each import here to commit.
-        dispatcher.workers.add(HarnessSyncWorker(dispatcher.queue, dispatcher, worker_id=instance_id("harness-sync")))
-    if dispatcher.services.runs_data and dispatcher.data_store is not None:
+        dispatcher.workers.add(
+            HarnessSyncWorker(dispatcher.coordination.work_queue, dispatcher, worker_id=instance_id("harness-sync"))
+        )
+    if dispatcher.services.runs_data and dispatcher.data.store is not None:
         dispatcher.workers.add(
             DataWorker(
-                dispatcher.queue,
+                dispatcher.coordination.work_queue,
                 data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
                 worker_id=instance_id("data"),
             )
@@ -586,9 +596,7 @@ def build_app(
         )
         # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
         recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
-        recipe_call_runner.use_processor(
-            ScoredRolloutProcessor(dispatcher.data_store, EvaluationCallReads(evaluations.results))
-        )
+        recipe_call_runner.use_processor(ScoredRolloutProcessor(dispatcher.data.store, evaluations.reads))
         # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
         # not auth with the empty string.
         app = create_app(

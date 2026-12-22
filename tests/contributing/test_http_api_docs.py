@@ -106,7 +106,9 @@ def test_each_section_names_the_split_services_that_answer_its_route(dispatcher_
     with closing(dispatcher("control")) as control, closing(dispatcher("data")) as data:
         # The harness app (``create_harness_app``) needs a harness recipe; it registers these routes alone.
         harness = web.Application()
-        register_harness_routes(harness, request_handling=RequestHandling(data), imports=QueuedImports(data.queue))
+        register_harness_routes(
+            harness, request_handling=RequestHandling(data), imports=QueuedImports(data.coordination.work_queue)
+        )
         apps = {
             "control": create_app(control),
             "data": create_data_app(data),

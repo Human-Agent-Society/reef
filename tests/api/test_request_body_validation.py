@@ -156,7 +156,7 @@ def test_create_and_update_refuse_the_retired_release_id_and_model_keys(dispatch
             assert endpoint.status == 400 and "model must be a non-empty string" in await endpoint.text()
             component_alone = await client.post("/reef/scenarios", json={"name": "s", "component": "policy"})
             assert component_alone.status == 400 and "artifact_id" in await component_alone.text()
-            assert not dispatcher.registry.has("s")
+            assert not dispatcher.scenarios.has("s")
             assert (await client.post("/reef/scenarios", json={"name": "s"})).status == 201
             update = await client.post("/reef/scenarios/s/update", json={"model": None})
             assert (
@@ -212,7 +212,7 @@ def test_report_route_rejects_missing_references_and_eligibility_flags(dispatche
                 response = await client.post("/reef/report", json=body, headers=HEADERS)
                 assert response.status == 400
                 assert message in await response.text()
-            scenario = dispatcher.registry.get_or_create(HEADERS["x-reef-scenario"])
+            scenario = dispatcher.lifecycle.registry.get_or_create(HEADERS["x-reef-scenario"])
             assert scenario.records.count(scenario.name) == 0
         finally:
             await client.close()

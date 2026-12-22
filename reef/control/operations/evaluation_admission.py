@@ -12,10 +12,10 @@ from typing import Any, Literal, cast
 
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
+from reef.control.data_access import DataAccess, DataStoreUnavailableError
+from reef.control.evaluation_progress import rollout_work, template_work
 from reef.control.operations import evaluation_scheduling
 from reef.control.operations.collections import collection_tasks
-from reef.control.operations.data import DataStoreUnavailableError
-from reef.control.operations.evaluation_progress import rollout_work, template_work
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.collection import EvaluationCollection
@@ -62,8 +62,7 @@ class EvaluationAdmission:
     ``AutomaticEvaluations.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
 
     The ScenarioCandidates in candidates reads task owners. The EvaluationResults in results settles
-    each accepted evaluation. Its ScenarioAccess (access) and WorkQueue (queue) are also this
-    admission service's access and queue.
+    each accepted evaluation. The reader and DataAccess share the same deployment and work queue.
     ``sources`` reads the harness tree of an artifact item. ``task_sandbox_provider`` is the deployment's
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
@@ -75,6 +74,7 @@ class EvaluationAdmission:
         self,
         candidates: ScenarioCandidates,
         results: EvaluationResults,
+        data: DataAccess,
         *,
         task_sandbox_provider: str,
         sources: ArtifactSources,
@@ -82,8 +82,9 @@ class EvaluationAdmission:
         pin_task_files: bool,
     ) -> None:
         self.candidates = candidates
-        self.access = results.access
-        self.queue = results.queue
+        self.access = results.reads.access
+        self.data = data
+        self.queue = results.reads.queue
         self.results = results
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
@@ -139,11 +140,11 @@ class EvaluationAdmission:
 
         Raise ``ValueError`` when the owner stores no such collection, or when no task of it is in ``held``.
         """
-        owner = self.results.data.scenarios.scenario_owner(scenario)
+        owner = self.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
         try:
-            stored, tasks = collection_tasks(self.results.data.require_store(), owner, name)
+            stored, tasks = collection_tasks(self.data.require_store(), owner, name)
         except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
             raise ValueError(str(exc)) from exc
         benchmarks = tuple(
@@ -170,11 +171,11 @@ class EvaluationAdmission:
         with optional environment variables and config overlays. Reject unsupported settings before
         starting the model. Each worker still checks its own task against the selected harness.
         """
-        owner = self.results.data.scenarios.scenario_owner(scenario)
+        owner = self.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
         try:
-            item = self.results.data.require_store().read(owner, item_id)
+            item = self.data.require_store().read(owner, item_id)
         except DataStoreUnavailableError as exc:
             raise ValueError(str(exc)) from exc
         if item is None:

@@ -92,7 +92,7 @@ def test_a_group_of_two_versions_never_trains_and_the_round_waits(reef: ServedRe
     accept_attempt(reef, "a", None, 0.1)
     accept_attempt(reef, "b", None, 0.9, version="v2")
     accept_attempt(reef, "c", "a", 0.3)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "beta/coral", {"group_size": 2, "job_samples": 2})
 
     # The root group spans v1 and v2; the group of a has one attempt, and one more completes it: no job, and the round

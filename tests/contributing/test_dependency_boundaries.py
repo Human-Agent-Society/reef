@@ -70,15 +70,19 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     paths = [
         *(control / name for name in ("artifacts.py", "candidates.py", "serving.py")),
         *control.glob("dispatcher_*.py"),
+        *control.glob("evaluation_*.py"),
+        control / "data_access.py",
+        REPO_ROOT / "reef/data/worker.py",
+        control / "operations/samples.py",
+        control / "operations/sample_processing.py",
+        control / "operations/data.py",
+        control / "api/routes/samples.py",
         *(control / "operations").glob("evaluation_*.py"),
         control / "operations/automatic_evaluations.py",
     ]
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
     for path in paths:
-        if path == control / "operations/evaluation_results.py":
-            # EvaluationResults(dispatcher) is a public plugin constructor.
-            continue
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         assert not _imports_of(imports, "reef.control.dispatcher"), path
@@ -93,6 +97,9 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.sample_selection", "control.trainers.pipeline"),
         ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
+        ("control.scenario.artifact_changes", "control.scenario.training_commits"),
+        ("control.evaluation_reads", "control.operations.evaluation_results"),
+        ("control.evaluation_reads_calls", "control.operations.evaluation_results"),
         ("control.operations.evaluation_settlement", "control.operations.evaluation_results"),
         ("control.operations.evaluation_retries", "control.operations.artifact_evaluations"),
         ("storage.data.item_writes", "storage.data.store"),
@@ -298,6 +305,8 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
             target == contract or target.startswith(contract + ".")
             for contract in (
                 "reef.storage.data.artifact_items",
+                "reef.storage.data.item_kinds",
+                "reef.storage.scenario.evaluations",
                 "reef.storage.coordination.control_lease",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",

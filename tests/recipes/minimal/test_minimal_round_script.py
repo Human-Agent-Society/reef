@@ -32,7 +32,7 @@ def test_a_round_with_too_few_reports_waits_for_the_missing_ones_after_the_last_
     reef: ServedReef, tmp_path: Path
 ) -> None:
     accept_reports(reef.dispatcher, 3, score=1.0)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "minimal", {"job_samples": 4})
 
     resume = current_resume(reef, run_id)

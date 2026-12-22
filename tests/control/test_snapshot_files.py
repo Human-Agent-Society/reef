@@ -42,7 +42,7 @@ def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) 
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
     ).start()
-    scenario = dispatcher.registry.get_or_create("demo")
+    scenario = dispatcher.lifecycle.registry.get_or_create("demo")
     assert scenario is not None
     return dispatcher, scenario
 

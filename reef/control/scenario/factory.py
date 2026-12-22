@@ -530,7 +530,7 @@ class ScenarioFactory:
                 recovered = recovered_states[component_trainer.component]
                 component_trainer.trainer.data.restore_committed_records(recovered.committed_ids)
                 component_trainer.trainer.data.restore_consumed_records(recovered.consumed_ids)
-            scenario.resume_training_starts()
+            scenario.commit_artifacts.resume_training_starts()
             return scenario
         except BaseException:
             if scenario is not None:

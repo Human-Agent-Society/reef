@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from reef.control.operations.evaluation_reads_calls import EvaluationCallReads
+from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND_CONTRACT, rollout_of
 from reef.protocol.base import JsonValue, ReefError

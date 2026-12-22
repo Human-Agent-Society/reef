@@ -11,9 +11,9 @@ from typing import Any, cast
 
 import pytest
 
+from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.evaluation_progress import (
+from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
@@ -21,7 +21,8 @@ from reef.control.operations.evaluation_progress import (
     rollout_cancelled,
     rollout_work,
 )
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluation_reads import EvaluationReads
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -165,19 +166,19 @@ class FakeEvalStore:
         self.progress.append({"evaluation_id": evaluation_id, "finished_at": finished_at, "progress": progress})
 
 
-def evaluation_control(queue: Any, scenario: SimpleNamespace) -> SimpleNamespace:
+def evaluation_control(queue: Any, scenario: SimpleNamespace) -> ArtifactEvaluations:
     """Use one stored evaluation and a real work queue for settlement and retries."""
     registry = {scenario.name: scenario}
-    return SimpleNamespace(
-        queue=queue,
+    access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name]))
+    dispatcher = SimpleNamespace(
         work_retention_seconds=3600,
-        access=SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name])),
-        live=SimpleNamespace(training_facts=None),
+        lifecycle=SimpleNamespace(candidates=None),
         settings=None,
-        candidates=None,
         serving=SimpleNamespace(registry=registry),
-        data_store=None,
+        data=DataAccess(None, queue, None),
+        evaluation_reads=EvaluationReads(access, queue, None, None),
     )
+    return ArtifactEvaluations(cast(Dispatcher, dispatcher))
 
 
 def make_harness_eval(
@@ -186,7 +187,7 @@ def make_harness_eval(
     min_mean_score: float = 0.7,
     min_scored_share: float = 0.0,
     collection: EvaluationCollection | None = None,
-) -> tuple[EvaluationResults, Any, FakeEvalStore, str]:
+) -> tuple[ArtifactEvaluations, Any, FakeEvalStore, str]:
     evaluation_id = "eval-decided-1"
     request = ArtifactEvaluationRequest(
         artifact_id="art-1",
@@ -212,8 +213,7 @@ def make_harness_eval(
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = evaluation_control(coordination.work_queue, scenario)
-    results = EvaluationResults(cast(Dispatcher, dispatcher))
+    evaluations = evaluation_control(coordination.work_queue, scenario)
     for index, task in enumerate(request.task_names):
         rollout = EvaluationRollout(
             scenario="s1",
@@ -229,19 +229,12 @@ def make_harness_eval(
             selection={"weights": "art-1"},
         )
         coordination.work_queue.append(rollout_work(rollout))
-    return results, coordination.work_queue, eval_store, evaluation_id
-
-
-def evaluations_over(dispatcher: SimpleNamespace, results: EvaluationResults) -> ArtifactEvaluations:
-    """The evaluation operations of ``dispatcher`` that end their evaluations through ``results``."""
-    evaluations = ArtifactEvaluations(cast(Dispatcher, dispatcher))
-    evaluations.results = evaluations.admission.results = results
-    return evaluations
+    return evaluations, coordination.work_queue, eval_store, evaluation_id
 
 
 @pytest.mark.unit
 def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
-    results, queue, eval_store, evaluation_id = make_harness_eval(
+    evaluations, queue, eval_store, evaluation_id = make_harness_eval(
         stop_when_decided=True, min_mean_score=0.7, min_scored_share=0.75
     )
     # Fail first 2 of 4 rollouts => max scored share is 2/4 = 0.5 < 0.75 regardless of score bounds.
@@ -255,8 +248,8 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
             "worker-1",
             RolloutResult(RolloutScore.failed()).to_json(),
         )
-    assert results.settle_rollout_prefix("s1", eval_store.stored) is None
-    results.settle("s1", evaluation_id)
+    assert evaluations.results.settle_rollout_prefix("s1", eval_store.stored) is None
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "failed"
     assert eval_store.stored.stop_reason == "decided_stop"
     assert (eval_store.stored.error or "").startswith(DECIDED_STOP_PREFIX)
@@ -269,7 +262,7 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
         assert rollout_cancelled(remaining) is True
 
     # With stop_when_decided=False, the same failed rollouts do NOT stop early.
-    results_off, queue_off, store_off, eval_off = make_harness_eval(
+    evaluations_off, queue_off, store_off, eval_off = make_harness_eval(
         stop_when_decided=False, min_mean_score=0.7, min_scored_share=0.75
     )
     for _index in (0, 1):
@@ -281,7 +274,7 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
             "worker-1",
             RolloutResult(RolloutScore.failed()).to_json(),
         )
-    results_off.settle("s1", eval_off)
+    evaluations_off.results.settle("s1", eval_off)
     assert store_off.stored.state == "running"
     assert store_off.failed_calls == []
 
@@ -289,14 +282,14 @@ def test_settle_stops_early_only_when_opt_in_decided_fail() -> None:
 @pytest.mark.unit
 def test_settle_skips_mean_bound_early_stop_without_enforced_bounds() -> None:
     # Flat evaluation: RolloutScore permits values > 1, so two 0.0 scores must not stop early.
-    results, queue, eval_store, evaluation_id = make_harness_eval(
+    evaluations, queue, eval_store, evaluation_id = make_harness_eval(
         stop_when_decided=True, min_mean_score=0.7, min_scored_share=0.0
     )
     for index in (0, 1):
         claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
         assert claimed is not None and claimed.id == rollout_item_id(evaluation_id, index, 0)
         queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.scored(0.0)).to_json())
-    results.settle("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "running"
     assert eval_store.failed_calls == []
 
@@ -306,39 +299,30 @@ def test_settle_skips_mean_bound_early_stop_without_enforced_bounds() -> None:
         average="benchmark",
         benchmarks=(("bench_a", ("t1", "t2", "t3")), ("bench_b", ("t4",))),
     )
-    results_b, queue_b, store_b, eval_b = make_harness_eval(
+    evaluations_b, queue_b, store_b, eval_b = make_harness_eval(
         stop_when_decided=True, min_mean_score=0.4, min_scored_share=0.0, collection=collection
     )
     for index in (0, 1, 2):
         claimed = queue_b.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
         assert claimed is not None and claimed.id == rollout_item_id(eval_b, index, 0)
         queue_b.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.scored(0.0)).to_json())
-    results_b.settle("s1", eval_b)
+    evaluations_b.results.settle("s1", eval_b)
     assert store_b.stored.state == "running"
     assert store_b.failed_calls == []
 
 
 @pytest.mark.unit
 def test_resume_bypasses_decided_stop() -> None:
-    results, queue, eval_store, evaluation_id = make_harness_eval(
+    evaluations, queue, eval_store, evaluation_id = make_harness_eval(
         stop_when_decided=True, min_mean_score=0.7, min_scored_share=0.75
     )
     for index in (0, 1):
         claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
         assert claimed is not None and claimed.id == rollout_item_id(evaluation_id, index, 0)
         queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.failed()).to_json())
-    results.settle("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "failed"
     assert eval_store.stored.stop_reason == "decided_stop"
-
-    scenario = SimpleNamespace(
-        name="s1",
-        activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=0.75),
-        store=SimpleNamespace(evaluations=eval_store),
-    )
-    dispatcher = evaluation_control(queue, scenario)
-    evaluations = evaluations_over(dispatcher, results)
-    evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None
@@ -381,8 +365,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
         activation_rule=EvaluatedActivation(min_mean_score=0.5, min_scored_share=1.0),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = evaluation_control(queue, scenario)
-    results = EvaluationResults(cast(Dispatcher, dispatcher))
+    evaluations = evaluation_control(queue, scenario)
     first_rollout = EvaluationRollout(
         scenario="s1",
         evaluation_id=evaluation_id,
@@ -401,13 +384,10 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     claimed = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
     assert claimed is not None and claimed.id == rollout_item_id(evaluation_id, 0, 0)
     queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.failed()).to_json())
-    results.settle("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "failed"
     assert eval_store.stored.stop_reason == "decided_stop"
     assert queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 1, 0)) is None
-
-    evaluations = evaluations_over(dispatcher, results)
-    evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     retried = evaluations.run_again("s1", evaluation_id, "retry")
     assert retried is not None and retried.state == "running"
@@ -421,7 +401,7 @@ def test_retry_after_decided_stop_preserves_unstarted_rollouts_for_resume() -> N
     claimed_retry = queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
     assert claimed_retry is not None and claimed_retry.id == rollout_item_id(evaluation_id, 0, 0)
     queue.finish(EVALUATIONS_QUEUE, claimed_retry.id, "worker-1", RolloutResult(RolloutScore.scored(1.0)).to_json())
-    results.settle("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "failed"
     assert eval_store.stored.stop_reason == "decided_stop"
     assert (eval_store.stored.error or "").startswith(DECIDED_STOP_PREFIX)
@@ -453,7 +433,7 @@ def test_worker_metadata_rejects_control_decided_stop_keys() -> None:
 
 @pytest.mark.unit
 def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
-    results, queue, eval_store, evaluation_id = make_harness_eval(
+    evaluations, queue, eval_store, evaluation_id = make_harness_eval(
         stop_when_decided=True, min_mean_score=0.7, min_scored_share=1.0
     )
     queue.cancel_items(
@@ -462,15 +442,6 @@ def test_resume_after_cancel_sets_bypass_and_fails_on_missing_row() -> None:
         CANCELLED_ERROR,
     )
     eval_store.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=1.0, stop_reason="cancelled")
-
-    scenario = SimpleNamespace(
-        name="s1",
-        activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
-        store=SimpleNamespace(evaluations=eval_store),
-    )
-    dispatcher = evaluation_control(queue, scenario)
-    evaluations = evaluations_over(dispatcher, results)
-    evaluations.results.settle_changed = lambda s, eid: results.settle(s, eid)  # type: ignore[method-assign]
 
     resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None and resumed.state == "running"
@@ -626,10 +597,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
         activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
         store=SimpleNamespace(evaluations=eval_store),
     )
-    dispatcher = evaluation_control(queue, scenario)
-    results = EvaluationResults(cast(Dispatcher, dispatcher))
-    evaluations = evaluations_over(dispatcher, results)
-    evaluations.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
+    evaluations = evaluation_control(queue, scenario)
 
     resumed = evaluations.run_again("s1", evaluation_id, "resume")
     assert resumed is not None and resumed.state == "running"
@@ -647,10 +615,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
             activation_rule=EvaluatedActivation(min_mean_score=0.7, min_scored_share=1.0),
             store=SimpleNamespace(evaluations=fail_store),
         )
-        fail_dispatcher = evaluation_control(fail_queue, fail_scenario)
-        fail_results = EvaluationResults(cast(Dispatcher, fail_dispatcher))
-        fail_evals = evaluations_over(fail_dispatcher, fail_results)
-        fail_evals.results.settle_changed = lambda s, eid: None  # type: ignore[method-assign]
+        fail_evals = evaluation_control(fail_queue, fail_scenario)
 
         if failure is None:
             fail_queue.write_metadata = lambda *args, **kwargs: None
@@ -674,7 +639,7 @@ def test_resume_pending_start_appends_valid_newwork_and_sets_bypass() -> None:
 
 @pytest.mark.unit
 def test_settle_does_not_cancel_rollouts_on_decided_pass() -> None:
-    results, queue, eval_store, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7)
+    evaluations, queue, eval_store, evaluation_id = make_harness_eval(stop_when_decided=True, min_mean_score=0.7)
     # Finish first 3 of 4 rollouts with score 1.0 => worst possible mean is 3/4 = 0.75 >= 0.7.
     # Decided pass keeps running so remaining rollouts still contribute to the final reported score.
     for index in (0, 1, 2):
@@ -687,8 +652,8 @@ def test_settle_does_not_cancel_rollouts_on_decided_pass() -> None:
             "worker-1",
             RolloutResult(RolloutScore.scored(1.0)).to_json(),
         )
-    assert results.settle_rollout_prefix("s1", eval_store.stored) is None
-    results.settle("s1", evaluation_id)
+    assert evaluations.results.settle_rollout_prefix("s1", eval_store.stored) is None
+    evaluations.results.settle("s1", evaluation_id)
     assert eval_store.stored.state == "running"
     assert eval_store.failed_calls == []
     remaining = queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, 3, 0))

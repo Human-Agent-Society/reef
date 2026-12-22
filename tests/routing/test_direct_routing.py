@@ -161,7 +161,7 @@ class RoutedService:
     dispatcher: Dispatcher
 
     def records(self, scenario: str = "coding") -> list[Mapping[str, object]]:
-        loaded = self.dispatcher.registry.get_loaded(scenario)
+        loaded = self.dispatcher.lifecycle.registry.get_loaded(scenario)
         return [] if loaded is None else [record.payload for record in loaded.records.replay(scenario)]
 
     async def chat(self, body: object, **headers: str) -> tuple[int, str, Mapping[str, str]]:
@@ -400,7 +400,7 @@ def test_routed_rollout_calls_are_refused_before_selection(tmp_path: Path, manag
             assert status == 400 and "unsupported_rollout" in text
             assert service.router.selections == [] and service.provider.received == []
             assert "x-reef-agent-record-id" not in headers
-            assert service.dispatcher.registry.list() == ()
+            assert service.dispatcher.scenarios.list() == ()
 
     asyncio.run(run())
 
@@ -443,7 +443,7 @@ def test_forged_conflicting_or_cross_scenario_requests_never_reach_a_model(
             assert code in await response.text()
             assert service.provider.received == [] and service.router.selections == []
             assert "x-reef-agent-record-id" not in response.headers
-            assert service.dispatcher.registry.list() == ()
+            assert service.dispatcher.scenarios.list() == ()
 
     asyncio.run(run())
 
@@ -478,7 +478,7 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path,
             control = await service.client.request(method, path, headers=CONTROL_HEADERS, json={})
             assert control.status == 401
             assert service.provider.received == [] and service.router.selections == []
-            assert service.dispatcher.registry.list() == ()
+            assert service.dispatcher.scenarios.list() == ()
             assert (await service.client.get("/healthz")).status == 200
 
     asyncio.run(run())
@@ -754,7 +754,7 @@ def test_a_new_student_receipt_precedes_the_old_teacher_streams_last_token(tmp_p
                 frame = await old.content.readuntil(b"\n\n")
                 teacher_receipt = json.loads(frame.removeprefix(b"data: "))["reef"]["agent_record_id"]
                 assert await old.read() == b"data: [DONE]\n\n"
-            records = service.dispatcher.registry.get_or_create("coding").records.replay("coding")
+            records = service.dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
             expected = [
                 (student_receipt, "student", version, NEW_ROUTER_HASH),
                 (teacher_receipt, "teacher", service.adapter.snapshot.version, ROUTER_HASH),
@@ -808,7 +808,9 @@ def test_an_old_json_request_retries_the_old_endpoint_after_policy_activation(tm
             assert old_bodies == [{**old_body, "model": PROVIDER_MODELS["teacher"]}] * 2
             assert endpoint_b.received == [{**new_body, "model": PROVIDER_MODELS["teacher"]}]
             assert len(service.router.selections) == 2
-            fresh, aborted, retried = service.dispatcher.registry.get_or_create("coding").records.replay("coding")
+            fresh, aborted, retried = service.dispatcher.lifecycle.registry.get_or_create("coding").records.replay(
+                "coding"
+            )
             assert fresh.agent_record_id == new_headers["x-reef-agent-record-id"]
             assert retried.agent_record_id == old_headers["x-reef-agent-record-id"]
             for record, snapshot, runtime_hash in (

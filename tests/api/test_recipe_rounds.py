@@ -37,7 +37,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             active = next(row for row in artifacts["artifacts"] if row["active"])
             artifact_id = active["artifact_id"]
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 # The run trains the component of the scenario's active artifact.
                 run = scenario_runs(dispatcher, "s").start("0" * 64, active["component"], {})
                 rounds = scenario_rounds(dispatcher, "s", run.run_id)
@@ -64,12 +64,12 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             unknown = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": "no-such-artifact"})
             assert unknown.status == 404
 
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 current = rounds.current()
                 assert current is not None and current.candidates == (artifact_id,)
             # The tests run after src ended: their first call moves the round to tests.
             assert (await (await client.get(f"{ROUND}/round", headers=tests)).json())["stage"] == "tests"
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 record = rounds.current()
             # src's token closes when the round moves on: round_closed comes before what src may not do.
             for path in ("state/src/lr", "state/tests"):
@@ -85,7 +85,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
                 await client.post(f"{ROUND}/propose", headers=tests, json={"artifact_id": artifact_id})
             ).status == 403
 
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 rounds.advance(record, "decided")
                 rounds.open(1, 1, artifact_id, artifact_id)
             # A token of an earlier round opens nothing, and the state carries over to the next round.
@@ -95,7 +95,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             # The service token is no round token.
             assert (await client.get(f"{ROUND}/round", headers=AUTH)).status == 403
             # A stopped run's tokens open nothing, and the next run starts with empty states.
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 runs = scenario_runs(dispatcher, "s")
                 runs.end(run, "stopped", "test")
                 second = runs.start("0" * 64, "weights", {})
@@ -114,7 +114,7 @@ def test_rounds_open_in_order(dispatcher_stack, tmp_path: Path) -> None:
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
-        with dispatcher.registry.lock_for("s"):
+        with dispatcher.lifecycle.registry.lock_for("s"):
             rounds = scenario_rounds(
                 dispatcher, "s", scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}).run_id
             )
