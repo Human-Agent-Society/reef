@@ -2,10 +2,12 @@
 
 import json
 import os
+import signal
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 
 from reef_client.provider_protocol import provider_headers
 from reef_client.recipe import Reef
@@ -33,6 +35,22 @@ class ModelRefusedError(Exception):
 
 class ModelUnavailableError(Exception):
     """No model answered: the address does not answer, or it gave one of ``UNAVAILABLE``."""
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Raises ``TimeoutError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
+
+    def _out_of_time(*_: object) -> None:
+        raise TimeoutError(f"no whole reply in {seconds:g} seconds")
+
+    signal.signal(signal.SIGALRM, _out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 class Model:
@@ -96,7 +114,7 @@ class Model:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            with deadline(TIMEOUT_SECONDS), urllib.request.urlopen(request) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
             if exc.code in REFUSED:

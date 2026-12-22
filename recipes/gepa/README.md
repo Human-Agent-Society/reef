@@ -141,7 +141,9 @@ and accepts, archives and serves by the same rules. It differs in these points:
   archive that a person serves again keeps its scores, and is no new seed.
 - An evaluation that failed or was cancelled runs again, up to three times. Then a child loses; for the harness that
   serves or a parent, the run ends.
-- A model that does not answer loses no iteration: the next round asks again after five minutes, for up to an hour.
+- A model that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a row
+  without an answer, the iteration ends without a child. It ends so at once when the model refuses the
+  request, or when its reply holds no text.
 
 ## Files
 

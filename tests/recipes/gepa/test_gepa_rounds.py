@@ -83,9 +83,13 @@ def loaded(name: str, path: Path) -> ModuleType:
     return module
 
 
+#: The replies of a ``SearchModel`` that never end (``SearchHandler.trickle``).
+TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+
+
 class SearchModel(ThreadingHTTPServer):
     """The one model of the scenario. It answers an agent, whose call has a system prompt, with ``output_for``. It
-    answers a reflection with the next of ``replies``, a text or a status; without one, a new prompt with the next of
+    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``; without one, a new prompt with the next of
     ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
     each reflection."""
 
@@ -103,6 +107,24 @@ class SearchHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
+    def trickle(self, part: str) -> None:
+        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+        self.send_response(200)
+        piece = b"X-Piece: 1\r\n"
+        if part == "body":
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            piece = b" "
+        self.close_connection = True
+        try:
+            self.flush_headers()
+            for _ in range(80):
+                self.wfile.write(piece)
+                time.sleep(0.25)
+        except OSError:
+            # The client left.
+            pass
+
     def do_POST(self) -> None:
         messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
         reply: str | int
@@ -116,6 +138,9 @@ class SearchHandler(BaseHTTPRequestHandler):
             reply = (
                 self.server.replies.pop(0) if self.server.replies else self.server.known.get(prompt, reflect(prompt))
             )
+        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
+            self.trickle(str(reply).split()[-1])
+            return
         content = {"choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
         answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
         self.send_response(reply if isinstance(reply, int) else 200)
@@ -713,6 +738,30 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
     assert row["child_scores"] is None and run.state()["archive"]["metric_calls"] == 7
     run.passed()
     assert run.state()["waited"] == 0 and run.state()["step"]["phase"] == "compare"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
+def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
+    rounds, model: SearchModel, trickling: str
+) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    module = run.recipe / "src" / "model.py"
+    text = module.read_text()
+    assert "TIMEOUT_SECONDS = 600.0" in text
+    module.write_text(text.replace("TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0"))
+    waits = run.passed(trickling)
+    # The script asks once: a call that took its whole time is not repeated in the same round.
+    assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
+    assert waits.resume is not None and waits.resume.at is not None
+    assert (run.state()["waited"], run.state()["step"]["phase"]) == (1, "reflect")
+    with run.dispatcher.lifecycle.access.locked("s"):
+        scenario_recipe_rounds(run.current, run.run.run_id).write(replace(waits, resume=None))
+    run.passed()
+    assert run.state()["step"]["phase"] != "reflect" and len(model.prompts) == 2
 
 
 @pytest.mark.integration
