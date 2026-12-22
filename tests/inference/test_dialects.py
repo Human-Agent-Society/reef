@@ -11,8 +11,9 @@ from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.chat_backend import BODIES, PATCH, RESPONSES_BODY, USAGE, ChatBackend, answer_chunks, chunk
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
+from reef.inference import dialects
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, converted_apis
-from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, NativeCall, model_call
+from reef.inference.dialects import BATCH_SECONDS, MESSAGES_PATH, RESPONSES_PATH, DeltaBatch, NativeCall, model_call
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.local_engine import LocalEngineRuntime
 
@@ -347,7 +348,8 @@ def test_a_client_that_leaves_closes_the_backends_stream(path):
 
 
 @BOTH
-def test_a_model_may_repeat_a_token(path):
+def test_a_model_may_repeat_a_token(path, monkeypatch):
+    monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
     frames = [*[chunk({"content": "ha"}) for _ in range(300)], chunk({}, "stop"), b"data: [DONE]\n\n"]
     events = stream(ChatBackend(frames=frames), path)
     assert events[-1]["type"] in ("message_stop", "response.completed")
@@ -403,6 +405,44 @@ def test_the_requested_log_probabilities_come_back_at_the_end_of_a_stream():
     include = ["message.output_text.logprobs"]
     response = stream(ChatBackend(frames=frames), RESPONSES_PATH, include=include)[-1]["response"]
     assert response["output"][0]["content"][0]["logprobs"] == entries
+
+
+@BOTH
+def test_text_that_arrives_together_is_converted_together(path):
+    """Each event costs the event loop the same, so a stream of single tokens must not become as many events."""
+    texts = [f"t{index} " for index in range(200)]
+    thoughts = [chunk({"reasoning_content": text}) for text in texts]
+    words = [chunk({"content": text}) for text in texts]
+    frames = [chunk({"role": "assistant"}), *thoughts, *words, chunk({}, "stop"), chunk(usage=USAGE)]
+    events = stream(ChatBackend(frames=[*frames, b"data: [DONE]\n\n"]), path)
+    assert len(events) < 100
+    deltas = [event["delta"] for event in events if "delta" in event and event["type"] != "message_delta"]
+    if path == MESSAGES_PATH:
+        thinking = "".join(delta.get("thinking", "") for delta in deltas)
+        text = "".join(delta.get("text", "") for delta in deltas)
+    else:
+        kinds = {"response.reasoning_summary_text.delta": "", "response.output_text.delta": ""}
+        for event in events:
+            if event["type"] in kinds:
+                kinds[event["type"]] += event["delta"]
+        thinking, text = kinds.values()
+    assert (thinking, text) == ("".join(texts), "".join(texts))
+
+
+def test_a_batch_sends_the_first_text_at_once_and_later_text_after_the_wait():
+    def text(frame: bytes | None) -> str | None:
+        return None if frame is None else json.loads(frame_data(frame))["choices"][0]["delta"]["content"]
+
+    batch, key = DeltaBatch(), ("content", 0)
+    assert text(batch.add({}, key, "a", 10.0)) == "a"
+    assert batch.add({}, key, "b", 10.01) is None
+    assert batch.add({}, key, "c", 10.05) is None
+    assert text(batch.add({}, key, "d", 10.01 + BATCH_SECONDS)) == "bcd"
+    assert batch.add({}, key, "e", 10.02 + BATCH_SECONDS) is None
+    # Another text goes on in its own event, after the one that waits.
+    assert text(batch.add({}, ("reasoning_content", 0), "f", 10.03 + BATCH_SECONDS)) == "e"
+    assert json.loads(frame_data(batch.take()))["choices"][0]["delta"] == {"reasoning_content": "f"}
+    assert batch.take() is None
 
 
 @BOTH

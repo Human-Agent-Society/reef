@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
@@ -115,6 +116,8 @@ RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 UNLIMITED_REPEATED_CHUNKS = 2**62
 
 
+#: How long later text of a converted stream waits for more, in seconds (``DeltaBatch``).
+BATCH_SECONDS = 0.2
 #: In place of a LiteLLM router, which only ``context_management`` uses, a field that Reef does not pass on. Without a
 #: value, LiteLLM tries to import its proxy server for one in each Messages call, which holds the event loop for 80 ms.
 NO_ROUTER = object()
@@ -401,18 +404,27 @@ class ChatExchange(httpx.AsyncBaseTransport):
         a frame that reports an error or an abort, for an error of the transport, and for a stream that ends without
         ``[DONE]``, which LiteLLM would take for a complete answer."""
         decoder = SSEFrameDecoder()
+        batch = DeltaBatch()
         try:
             async for chunk in chunks:
                 for frame in decoder.feed(chunk):
-                    if frame_data(frame) == SSE_DONE:
+                    data = frame_data(frame)
+                    event = json.loads(data) if data.startswith("{") else None
+                    if event is not None:
+                        self.keep_tokens(event)
+                        if (delta := text_delta(event)) is not None:
+                            if (ready := batch.add(event, *delta, time.monotonic())) is not None:
+                                yield ready
+                            continue
+                    if (held := batch.take()) is not None:
+                        yield held
+                    if data == SSE_DONE:
                         yield frame
                         return
                     problem = sse_failure(frame)
                     if problem is not None:
                         status = 409 if problem == INFERENCE_ABORT_ERROR else 502
                         raise UpstreamStatusError(problem, status=status)
-                    if any(name in frame for name in (b'"logprobs"', b'"token_ids"', b'"prompt_token_ids"')):
-                        self.keep_tokens(json.loads(frame_data(frame)))
                     yield frame
             raise UpstreamStatusError("the backend ended its stream before [DONE]", status=502)
         except Exception as exc:
@@ -421,12 +433,17 @@ class ChatExchange(httpx.AsyncBaseTransport):
 
     def keep_tokens(self, chunk: Mapping[str, Any]) -> None:
         """Add the sampled tokens of ``chunk``, one event of the stream, to ``completion``."""
+        choices = chunk.get("choices") or ()
+        if chunk.get("prompt_token_ids") is None and not any(
+            choice.get("logprobs") or choice.get("token_ids") for choice in choices
+        ):
+            return
         if not self.completion:
             self.completion = {"choices": [{}]}
         if chunk.get("prompt_token_ids") is not None:
             self.completion["prompt_token_ids"] = chunk["prompt_token_ids"]
         kept = self.completion["choices"][0]
-        for choice in chunk.get("choices") or ():
+        for choice in choices:
             entries = (choice.get("logprobs") or {}).get("content")
             if entries is not None:
                 kept.setdefault("logprobs", {"content": []})["content"].extend(entries)
@@ -436,6 +453,71 @@ class ChatExchange(httpx.AsyncBaseTransport):
     async def close(self) -> None:
         if self.stream is not None:
             await self.stream.close()
+
+
+def text_delta(chunk: Mapping[str, Any]) -> tuple[tuple[str, int], str] | None:
+    """What the event ``chunk`` of a Chat Completions stream adds to one text of the reply, when it does nothing else:
+    the text's name with the index of its tool call (0 for another text), and the added part. None for any other event,
+    such as one that starts a tool call, ends the reply or reports an error."""
+    choices = chunk.get("choices")
+    if chunk.get("error") is not None or chunk.get("usage") is not None or not choices or len(choices) != 1:
+        return None
+    choice = choices[0]
+    if choice.get("finish_reason") is not None or choice.get("index", 0) != 0 or choice.get("meta_info") is not None:
+        return None
+    added = {name: value for name, value in (choice.get("delta") or {}).items() if value}
+    if len(added) != 1:
+        return None
+    ((name, value),) = added.items()
+    if name in ("content", "reasoning_content"):
+        return (name, 0), value
+    if name != "tool_calls" or len(value) != 1 or value[0].get("id") is not None:
+        return None
+    function = value[0].get("function") or {}
+    if function.get("name") is not None or not function.get("arguments"):
+        return None
+    return (name, value[0].get("index", 0)), function["arguments"]
+
+
+class DeltaBatch:
+    """The text of a stream that waits to go on as one event.
+
+    LiteLLM spends about the same time on each event, whatever its length, and an engine sends one for each token. So
+    the first part of a stream goes on at once, and later parts of the same text wait until ``BATCH_SECONDS`` passed
+    since the last event went on. No timer sends them: the next event of the engine does, and any event that is not
+    more of the same text.
+
+    Values: ``key`` names the text (``text_delta``), ``event`` is the event that began the batch and ``parts`` the
+    texts since. ``key`` is None and ``parts`` empty while nothing waits. ``sent_at`` is the ``time.monotonic()`` time
+    at which the last event went on. Purpose: ``ChatExchange.frames`` holds one for each stream.
+    """
+
+    def __init__(self) -> None:
+        self.key: tuple[str, int] | None = None
+        self.event: Mapping[str, Any] = {}
+        self.parts: list[str] = []
+        self.sent_at = float("-inf")
+
+    def add(self, event: Mapping[str, Any], key: tuple[str, int], part: str, now: float) -> bytes | None:
+        """Take ``part`` of the text ``key``. Return the frame that is ready to go on, or None."""
+        ready = self.take() if key != self.key else None
+        if self.key is None:
+            self.key, self.event = key, event
+        self.parts.append(part)
+        if ready is not None or now - self.sent_at < BATCH_SECONDS:
+            return ready
+        self.sent_at = now
+        return self.take()
+
+    def take(self) -> bytes | None:
+        """The frame of what waits, which then waits no more; None when nothing does."""
+        if self.key is None:
+            return None
+        (name, index), text = self.key, "".join(self.parts)
+        delta = {name: text if name != "tool_calls" else [{"index": index, "function": {"arguments": text}}]}
+        event = {**self.event, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        self.key, self.parts = None, []
+        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
 
 class ChatFrames(httpx.AsyncByteStream):
