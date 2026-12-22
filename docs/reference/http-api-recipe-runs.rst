@@ -682,7 +682,8 @@ Set when the next round opens
 A later call replaces the condition. An attempt that fails keeps no condition: the next attempt sets its own.
 
 **Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. A
-``done`` that names an evaluation reads back as ``{"evaluation": "<key>", "script": "src" | "tests"}``. Without a condition,
+``done`` that names an evaluation reads back as ``{"evaluation": "<key>", "script": "src" | "tests", "at": T}``, where ``T`` is a time that never comes, for
+older releases. Without a condition,
 the next round opens once this round is decided.
 
 Finish the run

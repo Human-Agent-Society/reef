@@ -198,8 +198,6 @@ class ArtifactEvaluations:
                 if previous is None or previous[0].recipe_call != recipe_call:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
-            if previous is not None and previous[0].recipe_call != recipe_call:
-                raise EvaluationStartConflictError(f"the start ID {start_id!r} names an evaluation of another caller")
             if previous is None:
                 if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
                     # A client that took the start ID of a recipe's call would block the call. An evaluation that a
@@ -224,6 +222,10 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                if stored.recipe_call != recipe_call:
+                    raise EvaluationStartConflictError(
+                        f"the start ID {start_id!r} names an evaluation of another caller"
+                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)

@@ -28,6 +28,8 @@ from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 RUNS_STORE_NAME = "recipe-runs"
+#: A Unix time that never comes: the start of the year 10000 (``RoundResume.document``).
+NEVER = 253402300800
 RunState = Literal["running", "finished", "stopped", "failed"]
 RoundStage = Literal["src", "tests", "decided"]
 StateNamespace = Literal["state", "tests_state"]
@@ -119,9 +121,9 @@ class RoundResume:
         if self.at is not None:
             return {"at": self.at}
         if self.script is not None:
-            # Not under "done": a release without evaluations would wait for a training alone, and open the round early.
-            # It cannot read this condition, so the run waits there.
-            return {"evaluation": self.done, "script": self.script}
+            # A release without evaluations reads "at" alone. Its run waits until the newer release is back, and does
+            # not open the round while the evaluation runs, as it would with "done".
+            return {"evaluation": self.done, "script": self.script, "at": NEVER}
         return {"done": self.done}
 
     @classmethod
@@ -129,7 +131,9 @@ class RoundResume:
         """The condition of ``document``, an object that ``document`` made."""
         if not isinstance(document, dict):
             raise RoundStoreError("a stored resume condition is an object")
-        at, done = document.get("at"), document.get("evaluation", document.get("done"))
+        at, done = document.get("at"), document.get("done")
+        if "evaluation" in document:
+            at, done = None, document["evaluation"]
         new_records, after_sequence, retained_before, lost_before = (
             None if document.get(name) is None else require_int(document[name])
             for name in ("new_records", "after_sequence", "retained_before", "lost_before")

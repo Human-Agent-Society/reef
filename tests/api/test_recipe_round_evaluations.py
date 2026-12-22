@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.api.test_recipe_round_tasks import packed
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, JudgingLab, created, evaluating_server
 from tests.support.runtime_stubs import served_weights_live
+from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
@@ -23,7 +23,7 @@ from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RoundResume, ScenarioRounds
+from reef.control.recipe.round_store import NEVER, RoundResume, ScenarioRounds
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
@@ -340,7 +340,7 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
         await opened.evaluate("e", benchmark=benchmark)
         assert "no train or evaluate action" in await opened.call("POST", "/resume", status=400, json={"done": "x"})
         record = await opened.call("POST", "/resume", json={"done": "e"})
-        assert record["resume"] == {"evaluation": "e", "script": "src"}
+        assert record["resume"] == {"evaluation": "e", "script": "src", "at": NEVER}
         assert not resumes()
         opened.finish_rollout(1.0)
         await opened.ended("e")
