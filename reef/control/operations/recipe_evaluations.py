@@ -369,7 +369,8 @@ def rollout(
         call = kept_call(place, item)
         view = None if call is None else answered_view(scenario, stored.evaluation_id, call)
         text = None if view is None else shown_end(str(view["reply"]), MAX_REPLY_CHARACTERS)
-        judged.append({"label": summary.label, "reply": text})
+        label = None if summary.label is None else redact_secret_shaped(summary.label)
+        judged.append({"label": label, "reply": text})
     left: dict[str, JsonValue] = {
         "task": request.task_names[task_index],
         "task_index": task_index,
@@ -422,12 +423,12 @@ def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
 
 
 def short_texts(value: Any) -> Any:
-    """The JSON value ``value`` with the ``shown_end`` of each text in it, at any depth: at most
+    """The JSON value ``value`` with the ``shown_end`` of each text in it, also of its names, at any depth: at most
     ``MAX_MESSAGE_TEXT_CHARACTERS``."""
     if isinstance(value, str):
         return shown_end(value, MAX_MESSAGE_TEXT_CHARACTERS)
     if isinstance(value, Mapping):
-        return {name: short_texts(item) for name, item in value.items()}
+        return {short_texts(name): short_texts(item) for name, item in value.items()}
     if isinstance(value, list):
         return [short_texts(item) for item in value]
     return value

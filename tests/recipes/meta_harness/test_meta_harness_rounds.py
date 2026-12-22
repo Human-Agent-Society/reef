@@ -210,7 +210,7 @@ class SearchLab(TaskLab):
         judge.mkdir(parents=True)
         message = {"role": "assistant", "content": f"no line is left, says sk-{'a' * 24} and {PRIVATE_KEY}"}
         line = {
-            "label": "check",
+            "label": f"check sk-{'a' * 24}",
             "request": {},
             "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
             "started_at": 0,
@@ -681,7 +681,7 @@ def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: 
     assert (failed["score"], failed["record"]) == ("failed", "") and "does not start" in failed["failure"]
     assert served["record"] == (
         "--- conversation ---\n[system]\nWork.\n\n[user]\nSort the file.\n[assistant]\nI did it under these rules: Work.\n"
-        "\n--- verifier: check ---\nno line is left, says [redacted credential] and [redacted credential]"
+        "\n--- verifier: check [redacted credential] ---\nno line is left, says [redacted credential] and [redacted credential]"
     )
     assert other["task"] == "t2" and "[user]\nCount the lines.\n" in other["record"]
 

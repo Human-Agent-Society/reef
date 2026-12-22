@@ -63,11 +63,11 @@ SECRET_TEXT = re.compile(
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
     # The whole key block. The search for its end stops at the next key, so that a text of many first lines takes
-    # no quadratic time. When the end is cut off: the headers and the lines of the key, and then its short last line.
+    # no quadratic time. When the end is cut off: the headers and the lines of the key, each a line of its own.
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----"
-    r"|(?:(?:\\[nr]|\s)+(?:(?:Proc-Type|DEK-Info):[^\\\r\n]*|[A-Za-z0-9+/=]{40,}))*"
-    r"(?:(?:\\[nr]|[\r\n])+[A-Za-z0-9+/=]{1,39}(?=[ \t]*(?:\\[nr]|[\r\n\"']|\Z)))?))"
+    r"|(?:(?:\\[nr]|\s)+(?:(?:Proc-Type|DEK-Info):[^\\\r\n]*|[A-Za-z0-9+/=]{40,})"
+    r"|(?:\\[nr]|[\r\n])+[ \t]*[A-Za-z0-9+/=]+(?=[ \t]*(?:\\[nr]|[\r\n\"']|\Z)))*))"
 )
 #: Instruction-override shapes in recorded traffic: the phrasings that tell a
 #: reader to drop its instructions, a forged system message, and chat-template

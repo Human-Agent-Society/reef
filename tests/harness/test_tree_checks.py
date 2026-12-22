@@ -153,6 +153,8 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
             "\n" + "A1b/" * 16 + "\n-----BEGIN PRIVATE " + "KEY-----\n-----END PRIVATE KEY-----",
             "\n[redacted credential]",
         ),
+        ("\n" + "A1b/" * 8 + "\n" + "A1b/" * 8 + "\nThe next line.", "\nThe next line."),
+        ("\\n" + "A1b/" * 8 + "\\n" + "A1b/" * 8, ""),
         ("\n" + "A1b/" * 16 + "\nThe next line.", "\nThe next line."),
         ("\nis the first line of /usr/share/keys/example.", "\nis the first line of /usr/share/keys/example."),
         (" is the first line of the file.", " is the first line of the file."),
