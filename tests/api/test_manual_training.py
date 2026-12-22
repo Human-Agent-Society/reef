@@ -1765,9 +1765,9 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     # The queue moves on to the next request, and the cancelled one never got a job.
     assert became_true(lambda: ("three", "submitted") in job_events(dispatcher)), job_events(dispatcher)
     assert became_true(lambda: dispatcher.lifecycle.registry.get_or_create("s").pending_requests() == 0)
-    assert became_true(lambda: [job.request_id for job in component.submitted] == ["one", "three"]), (
-        component.submitted
-    )
+    assert became_true(
+        lambda: [job.request_id for job in component.submitted] == ["one", "three"]
+    ), component.submitted
     # A second cancel changes nothing.
     assert asyncio.run(cancel("two")) == (200, {"scenario": "s", "request_id": "two", "queued": False, "job": None})
 
