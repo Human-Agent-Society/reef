@@ -99,9 +99,8 @@ Known limitations:
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
 - `group_size`: the scored attempts of one parent that make a group, at least 2 (2).
-- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`. The
-  attempts of one job hold at most 10000 calls together, the limit of one `register_set`: a job ends before the group
-  that would pass it, and a group with more calls does not train.
+- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`. A
+  group whose attempts have more than 10000 calls together, the limit of one `register_set`, does not train.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters.
 
 The example's recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):

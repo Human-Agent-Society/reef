@@ -26,6 +26,8 @@ answers each repeat with what the first call did.
 import json
 import math
 import time
+from itertools import groupby
+from operator import itemgetter
 
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
@@ -146,8 +148,6 @@ def make_plan() -> dict:
     open_groups: dict[str, list[dict]] = {}
     numbers: dict[str, int] = {}
     ready: list[dict] = []
-    # The sequence of the report that completed the last of these groups.
-    ready_through = plan["through"]
     # The commits that have an attempt: the first report of a commit counts.
     seen: set[str] = set()
     # The last report read: a round without a job waits for reports after it.
@@ -167,11 +167,6 @@ def make_plan() -> dict:
         index = numbers[attempt["parent"]] = numbers.get(attempt["parent"], -1) + 1
         if not group_trains(group):
             continue
-        if sum(len(member["calls"]) for member in [*ready, *group]) > SET_CALLS:
-            # One set cannot hold this group too: the job trains the groups before it. The next round reads on after
-            # them, as it does for each group that is still open when a job starts.
-            plan["train"], plan["through"] = ready, ready_through
-            return plan
         name = f"{attempt['parent']}#{index}"
         ready.extend(
             {"agent_record_id": member["report"], "calls": member["calls"], "group": name} for member in group
@@ -179,14 +174,35 @@ def make_plan() -> dict:
         if len(ready) >= job_samples:
             plan["train"], plan["through"] = ready, plan["read"]
             return plan
-        ready_through = plan["read"]
     plan["missing"] = fewest_reports(len(ready), open_groups)
     return plan
+
+
+def sets_of(records: list[dict]) -> list[list[dict]]:
+    """``records``, whose groups each stand together, as the records of the fewest sets in order that hold at most
+    ``SET_CALLS`` calls each. A group is never split, and one group alone fits (``group_trains``)."""
+    sets: list[list[dict]] = [[]]
+    calls = 0
+    for _, members in groupby(records, key=itemgetter("group")):
+        group = list(members)
+        size = sum(len(member["calls"]) for member in group)
+        if calls + size > SET_CALLS:
+            sets.append([])
+            calls = 0
+        sets[-1].extend(group)
+        calls += size
+    return sets
 
 
 plan = reef.state.get(f"round-{number}")
 if plan is None:
     plan = make_plan()
+    if plan["train"] is not None:
+        # One state value holds the calls of one set, and not those of every job. The plan comes last, with their number.
+        planned = sets_of(plan["train"])
+        for index, records in enumerate(planned):
+            reef.state.set(f"round-{number}-set-{index}", records)
+        plan["train"] = len(planned)
     reef.state.set(f"round-{number}", plan)
 
 if plan.get("wait") is not None:
@@ -194,22 +210,24 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
-made = None
-if plan["train"] is not None:
-    # Each record names its group: the training job compares the rewards within each.
-    made = reef.register_set(plan["train"], key=f"round-{number}-groups")
-if made is None:
+if plan["train"] is None:
     reef.state.update(training=None, through=plan["through"])
     # The next round opens once a report came after the last one read for each attempt that the job is missing, and
     # reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
-elif made.trajectory_count != made.records:
+    raise SystemExit(0)
+# Each record names its group: the training job compares the rewards within each.
+made = [
+    reef.register_set(reef.state.get(f"round-{number}-set-{index}"), key=f"round-{number}-groups-{index}")
+    for index in range(plan["train"])
+]
+if any(one.trajectory_count != one.records for one in made):
     # Some of the attempts gave no sample, such as reports that retention removed (made.skipped): a part of a group
     # does not train. The cursor stays, and the next round opens at once: it reads the groups again without
     # them, and trains the complete ones.
     reef.state.update(training=None, through=plan["from"])
     reef.resume_when(at=time.time())
 else:
-    reef.train(key=f"round-{number}-job", sets=[made], objective="tttd", parameters=job_parameters)
+    reef.train(key=f"round-{number}-job", sets=made, objective="tttd", parameters=job_parameters)
     reef.state.update(training=f"round-{number}-job", through=plan["through"])
     reef.resume_when(done=f"round-{number}-job")

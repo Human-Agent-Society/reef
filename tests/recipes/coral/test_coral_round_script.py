@@ -15,9 +15,8 @@ import pytest
 import yaml
 from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
 
-from reef.control.operations.recipe_rounds import scenario_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 
@@ -146,27 +145,25 @@ def test_sizes_that_one_set_cannot_hold_fail_before_a_report_is_read(reef: Serve
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("most_calls", "trained"), [(4, [0.1, 0.9]), (7, [0.1, 0.9]), (8, [0.1, 0.2, 0.8, 0.9])])
-def test_a_job_ends_before_the_group_whose_calls_one_set_cannot_hold(
-    reef: ServedReef, tmp_path: Path, most_calls: int, trained: list[float]
+@pytest.mark.parametrize(("most_calls", "set_sizes"), [(4, [2, 2]), (7, [2, 2]), (8, [4])])
+def test_a_job_whose_calls_one_set_cannot_hold_registers_several(
+    reef: ServedReef, tmp_path: Path, most_calls: int, set_sizes: list[int]
 ) -> None:
     # Each group has four calls. The recipe with a smaller limit stands for groups of thousands of calls.
     recipe = tmp_path / "recipe"
     shutil.copytree(RECIPE, recipe)
     script = recipe / "src" / "run.py"
     script.write_text(script.read_text().replace("SET_CALLS = 10_000", f"SET_CALLS = {most_calls}"))
-    for commit, parent, score in (("a", "p", 0.1), ("b", "p", 0.9), ("c", "q", 0.2), ("d", "q", 0.8)):
+    for commit, parent, score in (("a", "p", 0.1), ("c", "q", 0.2), ("b", "p", 0.9), ("d", "q", 0.8)):
         accept_attempt(reef, commit, parent, score)
     run_id = run_round(tmp_path, reef, recipe, {"group_size": 2, "job_samples": 4})
 
-    assert sorted(trajectory_reward(sample) for sample in reef.wait_for_job().samples) == trained
-    # The next round reads the group that is left.
-    last = reef.dispatcher.lifecycle.registry.require("s").records.read_for_audit(
-        "s", "r-b" if len(trained) == 2 else "r-d"
-    )
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
-        through = scenario_rounds(reef.dispatcher, "s", run_id).read_state("state", "through")
-    assert last is not None and through == last.sequence
+    samples = reef.wait_for_job().samples
+    groups: dict[str | None, list[float | None]] = {}
+    for sample in samples:
+        groups.setdefault(sample.group_id, []).append(trajectory_reward(sample))
+    assert sorted(sorted(rewards) for rewards in groups.values()) == [[0.1, 0.9], [0.2, 0.8]]
+    assert set_plan_sizes(reef, run_id, "round-0-groups", 3) == [*set_sizes, *[None] * (3 - len(set_sizes))]
 
 
 @pytest.mark.integration
