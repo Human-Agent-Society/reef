@@ -72,7 +72,7 @@ class TinkerSettings(TinkerServiceSettings):
     """The ``training.options`` of the Tinker training component, which trains a LoRA.
 
     Values: those of ``TinkerServiceSettings``; ``lora_rank`` is positive and ``seed`` an int or None. Purpose:
-    ``tinker_settings`` parses it from a deployment; the component, its SDK client and its sampler read it, and
+    ``TinkerDeployment.service_settings`` parses it from a deployment; the component, its SDK client and its sampler read it, and
     ``TinkerDeployment.trainer_serving_config`` derives Tinker serving from it.
     """
 

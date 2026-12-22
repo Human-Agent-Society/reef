@@ -21,6 +21,17 @@ from reef.protocol.samples import FILES_DIGEST_PATTERN
 LEGACY_SANDBOX_KEY = "environment"
 
 
+def rename_legacy_sandbox_key(value: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``value``, a stored mapping, with its ``LEGACY_SANDBOX_KEY`` renamed to ``sandbox``.
+
+    A mapping that names ``sandbox`` already, or that does not name ``LEGACY_SANDBOX_KEY``, is copied unchanged. So a
+    mapping that holds both keys keeps both, and its reader refuses it.
+    """
+    if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
+        return {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+    return dict(value)
+
+
 def refuse_legacy_sandbox_key(value: object) -> None:
     """Raise ``ValueError`` when ``value``, a client's evaluation request or settings, names ``LEGACY_SANDBOX_KEY``.
     Return None for any other value, which ``ArtifactEvaluationSettings.from_json`` then checks."""
@@ -262,8 +273,8 @@ class ArtifactEvaluationRequest:
         ``benchmark``. A
         request stored before the rename to ``sandbox`` holds it as ``environment`` (``LEGACY_SANDBOX_KEY``)."""
         keys = {"artifact_id", "component", "harness", "model", "task_names", "rollouts_per_task", "sandbox"}
-        if isinstance(value, Mapping) and LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+        if isinstance(value, Mapping):
+            value = rename_legacy_sandbox_key(value)
         if (
             not isinstance(value, Mapping)
             or set(value)
@@ -447,8 +458,7 @@ class ArtifactEvaluationSettings:
         """
         if not isinstance(value, Mapping):
             raise ValueError("artifact evaluation settings are a JSON object")
-        if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+        value = rename_legacy_sandbox_key(value)
         known = {
             "component",
             "harness",
@@ -527,5 +537,6 @@ __all__ = [
     "harness_item_config",
     "harness_item_env",
     "refuse_legacy_sandbox_key",
+    "rename_legacy_sandbox_key",
     "request_settings",
 ]
