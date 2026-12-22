@@ -209,7 +209,7 @@ Starts an evaluation.
 
    ``start_id`` : string
        An idempotency key of at most 256 characters: the same body returns the same evaluation, also after a
-       restart.
+       restart. IDs that start with ``recipe:`` belong to recipes and are refused.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
 benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state. Without an artifact,

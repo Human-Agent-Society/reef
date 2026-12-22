@@ -50,6 +50,7 @@ from reef.core.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -184,6 +185,9 @@ class ArtifactEvaluations:
                 )
 
         start_id = check_evaluation_start_id(body["start_id"])
+        if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
+            # Else a recipe's call would find the evaluation of a client that chose its start ID.
+            raise ValueError(f"a client's start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs")
         payload = {key: value for key, value in body.items() if key != "start_id"}
         identity = payload if override is None else {**payload, "serving_config": override}
         canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
@@ -215,12 +219,6 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
-                if stored.recipe_call != recipe_call:
-                    # A client's evaluation is not that of a recipe's call, nor the reverse, whatever start ID a client
-                    # chose.
-                    raise EvaluationStartConflictError(
-                        f"the start ID {start_id!r} belongs to another caller's evaluation"
-                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)

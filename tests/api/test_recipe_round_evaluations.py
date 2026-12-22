@@ -376,7 +376,7 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
     with_round(tmp_path, check)
 
 
-def test_a_client_s_evaluation_with_the_start_id_of_a_round_is_not_the_round_s(tmp_path: Path) -> None:
+def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a")
         call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "e")
@@ -386,10 +386,7 @@ def test_a_client_s_evaluation_with_the_start_id_of_a_round_is_not_the_round_s(t
             headers=AUTH,
             json={**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id},
         )
-        assert client.status == 202, await client.text()
-        assert "another caller" in await opened.evaluate("e", status=409, benchmark=benchmark)
-        await opened.call("GET", "/evaluations/e", status=404)
-        # Another key starts the round's own evaluation.
-        assert await opened.evaluate("e2", benchmark=benchmark) != (await client.json())["evaluation_id"]
+        assert client.status == 400 and "recipes use these IDs" in await client.text()
+        await opened.evaluate("e", benchmark=benchmark)
 
     with_round(tmp_path, check)
