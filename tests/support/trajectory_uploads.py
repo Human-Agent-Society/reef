@@ -147,13 +147,16 @@ def dispatcher_for(
     recipe: Recipe,
     factory: ArtifactBackend | None = None,
     live: LiveObjects | None = None,
+    *,
+    keeps_history: bool = True,
 ) -> Dispatcher:
     """A dispatcher with a data store, as deployment assembly builds it; the scenario storage owns the task files.
     ``live`` holds the runtime and the job components of ``recipe``; the dispatcher gets it with the data store.
     The default for an ``UploadRecipe`` is an ``UploadComponent``, whose jobs the dispatcher's training worker runs,
     and a stub runtime that several training scenarios share. The default for any other recipe is no object.
 
-    ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own.
+    ``factory`` defaults to an in-memory repository under ``tmp_path``; a test that restarts passes its own. Without
+    ``keeps_history``, the scenario storage is in memory, and keeps no commit history.
     """
     if live is None and isinstance(recipe, UploadRecipe):
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
@@ -163,7 +166,7 @@ def dispatcher_for(
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     coordination = memory_coordination()
-    storage = SQLiteScenarioStorage(tmp_path / "records", task_files=task_files, data=data)
+    storage = SQLiteScenarioStorage(tmp_path / "records" if keeps_history else None, task_files=task_files, data=data)
     dispatcher = assemble_dispatcher(
         factory or InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=LiveObjects(data_store=data) if live is None else replace(live, data_store=data),

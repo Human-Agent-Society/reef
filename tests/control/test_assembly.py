@@ -117,7 +117,9 @@ class RecordingControlTarget(
     def records_added(self, current: Scenario) -> None:
         return
 
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
         return
 
     def wake_training(self, scenario: str) -> None:

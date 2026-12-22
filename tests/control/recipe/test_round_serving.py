@@ -20,18 +20,26 @@ from reef.control.operations import recipe_actions
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_store import (
+    RecipeRun,
+    RoundRecord,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
 from reef.control.recipe.round_training import round_request_id
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.auth import RoundCredential
 from reef.core.plugins import PluginReference
-from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
+from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.data.training_job import TrainingJob
 
@@ -65,11 +73,21 @@ class RoundRun:
     """The scenario ``s`` of a dispatcher with a stub trainer, and a started run of a recipe that the round loop
     ``loop`` runs; round 0 is open. ``root`` is the artifact that the scenario started with."""
 
-    def __init__(self, tmp_path: Path, manifest: bytes, activation: PluginReference | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        manifest: bytes,
+        activation: PluginReference | None = None,
+        *,
+        keeps_history: bool = True,
+    ) -> None:
         self.component = HeldComponent(tmp_path)
         runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
         self.dispatcher = dispatcher_for(
-            tmp_path, Recipe(activation=activation), live=live_objects(self.component, runtime)
+            tmp_path,
+            Recipe(activation=activation),
+            live=live_objects(self.component, runtime),
+            keeps_history=keeps_history,
         )
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
@@ -144,13 +162,29 @@ class RoundRun:
             rounds = scenario_recipe_rounds(self.current, self.run.run_id)
             rounds.propose(rounds.current(), artifact_id)
 
-    def end_trial(self, check: RoundCheckResult | None) -> None:
-        """End the trial of round 0 with the result ``check`` of the tests, and decide the round."""
-        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    def finish_trial(self, result: RoundTrialResult) -> None:
+        """End the trial of the current round with ``result``, and take the next step of the loop."""
+        queue = self.dispatcher.coordination.work_queue
+        item = queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None
-        result = RoundTrialResult(None, check).to_json()
-        self.dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result, claim=item)
+        queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
         self.step()
+
+    def end_trial(self, check: RoundCheckResult | None) -> None:
+        """End the trial of the current round with the result ``check`` of the tests, and decide the round."""
+        self.finish_trial(RoundTrialResult(None, check))
+
+    def record(self) -> RoundRecord:
+        """The current round."""
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
+            record = scenario_recipe_rounds(self.current, self.run.run_id).current()
+        assert record is not None
+        return record
+
+    def summary(self) -> RoundSummary:
+        """The summary of the last decided round."""
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
+            return scenario_recipe_rounds(self.current, self.run.run_id).summaries()[-1]
 
 
 @pytest.mark.integration
@@ -184,6 +218,131 @@ def test_the_last_candidate_of_a_round_without_tests_serves(tmp_path: Path) -> N
         assert run.active() == run.root
         run.end_trial(None)
         assert run.active() == last
+    finally:
+        run.close()
+
+
+#: A place where control stops in ``decide``: the method that never returns, and whether it did its work before.
+STOPS = {
+    "before-the-activation": (ArtifactChanges, "activate", False),
+    "after-the-activation": (ArtifactChanges, "activate", True),
+    "after-the-summary": (ScenarioRounds, "write_summary", True),
+    "after-the-carry": (ScenarioRounds, "write_carry", True),
+}
+
+
+def stop_control(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
+    """Make the next call of the method of ``STOPS[stop]`` end with an error, as if control stopped there."""
+    owner, name, works = STOPS[stop]
+    method = getattr(owner, name)
+
+    def stopped(*arguments: object) -> None:
+        monkeypatch.setattr(owner, name, method)
+        if works:
+            method(*arguments)
+        raise ReefError("control stopped")
+
+    monkeypatch.setattr(owner, name, stopped)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("person", ["nothing", "goes-back", "activates-another"])
+@pytest.mark.parametrize("stop", list(STOPS))
+def test_a_decision_that_runs_again_undoes_no_activation_and_says_whether_its_choice_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, person: str
+) -> None:
+    run = RoundRun(tmp_path, WITH_TESTS)
+    try:
+        other, choice = run.trained("other"), run.trained("choice")
+        run.propose(choice)
+        stop_control(monkeypatch, stop)
+        with pytest.raises(ReefError, match="control stopped"):
+            run.end_trial(RoundCheckResult(choice, "better"))
+        went_live = stop != "before-the-activation"
+        assert run.active() == (choice if went_live else run.root)
+        if person == "activates-another":
+            run.dispatcher.serving.activate("s", other)
+        elif person == "goes-back":
+            # Before the choice was active, the person tries another artifact first.
+            run.dispatcher.serving.activate("s", run.root if went_live else other)
+            run.dispatcher.serving.activate("s", run.root)
+        run.step()
+        # An activation that a person made after the choice went live stays.
+        undone = went_live and person == "goes-back"
+        active = other if person == "activates-another" else run.root if undone else choice
+        assert run.active() == active
+        summary = run.summary()
+        served = went_live or active == choice
+        assert (summary.outcome, summary.served_artifact) == (("served", choice) if served else ("kept", None))
+        assert (f"another artifact, {active}, was activated" in summary.reason) == (active != choice)
+        run.step()
+        assert (run.record().round, run.record().serving_artifact) == (1, active)
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_a_choice_that_a_person_activated_first_stays_served_after_the_person_goes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY)
+    try:
+        choice = run.trained("choice")
+        run.propose(choice)
+        run.dispatcher.serving.activate("s", choice)
+        # The activation of the round finds its choice active, and writes no commit.
+        stop_control(monkeypatch, "after-the-activation")
+        with pytest.raises(ReefError, match="control stopped"):
+            run.end_trial(None)
+        run.dispatcher.serving.activate("s", run.root)
+        run.step()
+        assert run.active() == run.root
+        assert (run.summary().outcome, run.summary().served_artifact) == ("served", choice)
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_a_scenario_without_a_history_serves_its_first_artifact_again(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY, keeps_history=False)
+    try:
+        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
+        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
+        trained = run.ended_job("ordinary")
+        assert run.active() == trained != run.root
+        run.end_trial(None)
+        run.step()
+        assert run.record().serving_artifact == trained
+        run.propose(run.root)
+        run.end_trial(None)
+        # Nothing was activated meanwhile, so the choice replaces the trained artifact.
+        assert run.active() == run.root
+        assert (run.summary().outcome, run.summary().served_artifact) == ("served", run.root)
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_a_trained_choice_does_not_replace_an_artifact_activated_since_its_attempt_opened(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY)
+    try:
+        other, choice = run.trained("other"), run.trained("choice")
+        run.dispatcher.serving.activate("s", other)
+        # The first attempt fails. The next one opens while the other artifact is active, so its choice replaces it.
+        run.finish_trial(RoundTrialResult("src failed"))
+        assert (run.record().attempt, run.record().serving_artifact) == (2, other)
+        run.propose(choice)
+        run.end_trial(None)
+        assert run.active() == choice
+        run.step()
+        run.propose(other)
+        run.dispatcher.serving.activate("s", run.root)
+        run.end_trial(None)
+        assert run.active() == run.root
+        assert (run.summary().outcome, run.summary().candidates) == ("kept", (other,))
+        assert f"another artifact, {run.root}, was activated" in run.summary().reason
+        run.step()
+        assert (run.record().round, run.record().attempt, run.record().serving_artifact) == (2, 1, run.root)
     finally:
         run.close()
 
