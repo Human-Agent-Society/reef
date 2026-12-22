@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import gzip
 import io
 import tarfile
 import time
@@ -16,15 +15,15 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher, mode_mount
-from tests.support.task_service_stubs import task_for
+from tests.support.task_service_stubs import packed, task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.plugins import PluginReference
@@ -55,40 +54,18 @@ class TaskJobs(Jobs):
         return JobData(data_id, samples)
 
 
-def packed(root: Path, *names: str, port: int = 9000, mtime: int = 0, **files: str) -> str:
-    """The base64 tar.gz of one Harbor task for each name, packed at ``mtime``; ``files`` maps a path of the archive to
-    more text."""
-    buffer = io.BytesIO()
-    with (
-        gzip.GzipFile(fileobj=buffer, mode="wb", mtime=mtime) as unpacked,
-        tarfile.open(fileobj=unpacked, mode="w") as tar,
-    ):
-
-        def stamped(info: tarfile.TarInfo) -> tarfile.TarInfo:
-            info.mtime = mtime
-            return info
-
-        for name in names:
-            tar.add(write_harbor_task(task_for(name, "record-1", port), root / str(port)), name, filter=stamped)
-        for path, text in files.items():
-            info = tarfile.TarInfo(path)
-            info.size = len(text)
-            tar.addfile(info, io.BytesIO(text.encode()))
-    return base64.b64encode(buffer.getvalue()).decode()
-
-
 class Round:
     """The open round 0 of a new recipe run of the scenario ``s``, whose scripts call the task routes."""
 
     def __init__(self, client: TestClient, dispatcher: Dispatcher, actions: tuple[str, ...]) -> None:
         self.client, self.dispatcher = client, dispatcher
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            runs = scenario_runs(dispatcher, "s")
+        with dispatcher.lifecycle.access.locked("s") as current:
+            runs = scenario_recipe_runs(current)
             running = runs.running()
             if running is not None:
                 runs.end(running, "stopped", "the test starts another run")
             self.run_id = runs.start("0" * 64, "weights", {}, actions=actions).run_id
-            scenario_rounds(dispatcher, "s", self.run_id).open(0, 1, None, None)
+            scenario_recipe_rounds(current, self.run_id).open(0, 1, None, None)
 
     def headers(self, phase: str) -> dict[str, str]:
         credential = RoundCredential("s", self.run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
@@ -116,8 +93,8 @@ class Round:
         return directory
 
     def plan(self, key: str):
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            return scenario_rounds(self.dispatcher, "s", self.run_id).task_set_plan(key)
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run_id).task_set_plan(key)
 
 
 def with_round(
@@ -140,9 +117,10 @@ def with_round(
 
 def selected(dispatcher: Dispatcher, benchmark: str) -> tuple[str, ...]:
     """The tasks that ``train(sets=[{"benchmark": benchmark}])`` of the scenario selects."""
-    samples = dispatcher.lifecycle.registry.storage.sample_store("s", dispatcher.lifecycle.registry.require("s").store)
-    request = TrainingRequest("fit", "", "", id="fit")
-    return resolve_selection(request, request_sets([{"benchmark": benchmark}]), samples).samples
+    with dispatcher.lifecycle.access.locked("s") as current:
+        samples = dispatcher.lifecycle.registry.storage.sample_store("s", current.store)
+        request = TrainingRequest("fit", "", "", id="fit")
+        return resolve_selection(request, request_sets([{"benchmark": benchmark}]), samples).samples
 
 
 def tasks_of(dispatcher: Dispatcher) -> dict[str, Mapping[str, object]]:

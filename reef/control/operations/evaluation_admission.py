@@ -159,7 +159,7 @@ class EvaluationAdmission:
         pin_task_files: bool,
     ) -> None:
         self.candidates = candidates
-        self.access = results.reads.access
+        self.access = results.access
         self.data = data
         self.queue = results.reads.queue
         self.results = results

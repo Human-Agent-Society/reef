@@ -17,9 +17,8 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_actions import BUILT_IN_REPORTS, BUILT_IN_SAMPLES
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import fingerprint_of
+from reef.control.recipe.round_store import fingerprint_of, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_training import round_request_id
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
@@ -74,11 +73,11 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
                 dispatcher.records.accept_record(record)
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start(
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start(
                     "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
                 )
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src, tests = bearer(started.run_id, "src"), bearer(started.run_id, "tests")
 
             page = await (await client.get(f"{ROUND}/records", headers=src)).json()
@@ -141,11 +140,11 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start(
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start(
                     "0" * 64, "weights", {}, actions=("register_set", "train"), objectives=("sft", "opd")
                 )
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             for path, body in (
                 ("sets", {"key": "k", "records": []}),
@@ -182,9 +181,9 @@ def test_an_action_or_objective_that_the_recipe_does_not_permit_is_refused(tmp_p
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             dispatcher.records.accept_record(call("i1", "2+2"))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("train",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             unlisted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": ["i1"]})
             assert unlisted.status == 403 and "permissions.actions" in await unlisted.text()
@@ -206,9 +205,9 @@ def test_the_run_keeps_the_identity_of_a_train_request_after_its_queue_item_is_g
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("train",))
-                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("train",))
+                rounds = scenario_recipe_rounds(current, started.run_id)
                 rounds.open(0, 1, None, None)
                 # The key filed a request whose queue item the work retention deleted since.
                 train = {"key": "t", "sets": [{"name": "picked"}]}
@@ -253,11 +252,11 @@ def test_a_queued_request_keeps_its_key_when_the_trainer_does_not_wake(tmp_path:
             dispatcher.records.accept_record(call("i1", "2+2"))
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             target = next(row["component"] for row in artifacts["artifacts"] if row["active"])
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start(
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start(
                     "0" * 64, target, {}, actions=("register_set", "train"), objectives=("sft",)
                 )
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
 
             made = await (
@@ -299,9 +298,9 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_chosen_reports(tmp_pa
             dispatcher.records.accept_record(call("i1", "2+2?"))
             demonstration = {"teacher_context": "The answer is 4."}
             dispatcher.records.accept_record(report("r1", "i1", scenario="s", score=0.0, metadata=demonstration))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             sdft = {
                 "class": "reef.plugins.samples:DemonstrationSamples",
@@ -373,9 +372,9 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
             for record_id in ("i1", "i2", "i3"):
                 dispatcher.records.accept_record(call(record_id, record_id))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                rounds = scenario_rounds(dispatcher, "s", started.run_id)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                rounds = scenario_recipe_rounds(current, started.run_id)
                 rounds.open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             records = dispatcher.lifecycle.registry.require("s").records
@@ -401,7 +400,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
             assert interrupted.status == 500
             monkeypatch.setattr(sets, "create", create)
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 plan = rounds.set_plan("k2")
             assert plan is not None and dispatcher.data.store.query(
                 "s", kind="trajectory", trajectory_set=plan.set_name
@@ -435,7 +434,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
                 f"{ROUND}/sets", headers=src, json={"key": "k3", "records": ["i1"], "title": "t" * 17000}
             )
             assert refused.status == 400
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 assert rounds.set_plan("k3") is None
 
     try:
@@ -455,9 +454,9 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
             for number in range(3):
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=number / 2))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             records = [{"record": "r0", "group": "g0"}, {"record": "r1", "group": "g0"}, "r2"]
             for key, samples in (
@@ -492,9 +491,9 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             for number in range(2):
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", score=1.0))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
 
             # A call record reads as a chat template reads it: what a script writes a teacher request from.
@@ -656,9 +655,9 @@ def test_a_report_that_its_report_type_refuses_is_skipped(tmp_path: Path) -> Non
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 metadata = {"teacher_context": context}
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             samples = {
                 "class": "reef.plugins.samples:DemonstrationSamples",
@@ -688,9 +687,9 @@ def test_a_record_or_a_call_that_the_scenario_no_longer_keeps_is_skipped(tmp_pat
                 dispatcher.records.accept_record(call(f"i{number}", "2+2?"))
                 metadata = {"teacher_context": "Answer: 4"}
                 dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", metadata=metadata))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             # Retention removed the call of r1 since the script read r1.
             records = dispatcher.lifecycle.registry.require("s").records
@@ -728,9 +727,9 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
             dispatcher.records.accept_record(call("i1", "2+2?"))
             refused = {"teacher_context": ["not", "text"]}
             dispatcher.records.accept_record(report("r1", "i1", scenario="s", metadata=refused))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
             samples = {
                 "class": "reef.plugins.samples:DemonstrationSamples",
@@ -797,9 +796,9 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 report("unscored", "a2", scenario="s", score=None),
             ):
                 dispatcher.records.accept_record(record)
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}, actions=("register_set",))
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             src = bearer(started.run_id, "src")
 
             async def register(key: str, **body) -> tuple[dict, list]:

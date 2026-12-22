@@ -36,12 +36,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
-from reef.artifact.sources import ArtifactSources
-from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
 from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
 from reef.control.operations.evaluation_scheduling import apply_admission
 from reef.core.evaluation.requests import (
@@ -50,6 +48,7 @@ from reef.core.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -69,8 +68,8 @@ logger = logging.getLogger(__name__)
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    The dispatcher supplies ScenarioAccess (access) to lock scenarios and DispatcherSettings
-    (settings) to apply evaluation settings. Its WorkQueue (queue) carries rollouts to evaluation workers.
+    Admission supplies scenario access, result processing and the work queue for one deployment.
+    Settings applies evaluation changes to the same deployment.
     ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
@@ -85,37 +84,17 @@ class ArtifactEvaluations:
     """
 
     def __init__(
-        self,
-        dispatcher: Dispatcher,
-        *,
-        task_sandbox_provider: str = "docker",
-        new_artifacts: NewArtifacts | None = None,
-        sources: ArtifactSources | None = None,
-        requires_prepared_templates: bool = False,
-        pin_task_files: bool = False,
+        self, admission: EvaluationAdmission, settings: DispatcherSettings, new_artifacts: NewArtifacts | None
     ) -> None:
-        if not isinstance(requires_prepared_templates, bool):
-            raise TypeError("requires_prepared_templates is a bool")
-        if not isinstance(pin_task_files, bool):
-            raise TypeError("pin_task_files is a bool")
-        self.reads = dispatcher.evaluation_reads
-        self.access = self.reads.access
-        self.settings = dispatcher.settings
+        self.admission = admission
+        self.settings = settings
         self.new_artifacts = new_artifacts
-        self.queue = self.reads.queue
-        self.results = EvaluationResults(self.reads, dispatcher.serving, dispatcher.work_retention_seconds)
+        self.results = admission.results
+        self.reads = self.results.reads
+        self.access = admission.access
+        self.queue = admission.queue
         self.reader: threading.Thread | None = None
-        self.admission = EvaluationAdmission(
-            dispatcher.lifecycle.candidates,
-            self.results,
-            dispatcher.data,
-            task_sandbox_provider=task_sandbox_provider,
-            sources=ArtifactSources.from_setting(()) if sources is None else sources,
-            served_models=dispatcher.coordination.served_models,
-            requires_prepared_templates=requires_prepared_templates,
-            pin_task_files=pin_task_files,
-        )
-        self.automatic = AutomaticEvaluations(self.admission)
+        self.automatic = AutomaticEvaluations(admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -198,6 +177,12 @@ class ArtifactEvaluations:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
             if previous is None:
+                if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
+                    # A client that took the start ID of a recipe's call would block the call. An evaluation that a
+                    # client started so before this check still answers its repeat.
+                    raise ValueError(
+                        f"a new start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs"
+                    )
                 artifact_id, settings = request_settings(payload)
                 try:
                     stored = self.admission.accept(
@@ -215,6 +200,10 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                if stored.recipe_call != recipe_call:
+                    raise EvaluationStartConflictError(
+                        f"the start ID {start_id!r} names an evaluation of another caller"
+                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)

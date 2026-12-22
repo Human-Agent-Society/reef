@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -310,19 +311,26 @@ class EvaluationStore(ABC):
         store may read them without the requests and the results, which can be large."""
         return tuple((stored.evaluation_id, stored.finished_at) for stored in self.newest_for_list(limit=limit))
 
-    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, dict[str, JsonValue] | None]:
-        """The progress that ``keep_ended_progress`` kept for the evaluations of ``evaluation_ids``, by evaluation
-        ID: only for an evaluation that still has the ``finished_at`` of the kept progress. A store that keeps no
-        progress gives none."""
+    def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
+        """Map each requested ID with saved progress to its current finish time and progress.
+
+        Omit missing or reopened evaluations and entries for an earlier finish. A saved None means
+        there were no rollouts. Readers must match the returned time to their evaluation snapshot.
+        """
         return {}
 
     def keep_ended_progress(
-        self, evaluation_id: str, finished_at: float, progress: Mapping[str, JsonValue] | None
+        self,
+        evaluation_id: str,
+        finished_at: float,
+        progress: Mapping[str, JsonValue] | None,
+        *,
+        only_if_missing: bool = False,
     ) -> bool:
         """Keep ``progress`` as the progress of the evaluation ``evaluation_id`` that ended at ``finished_at``: None
-        for an evaluation without rollouts. It replaces the progress of an earlier end. Return whether the store
-        kept it: a store may keep nothing, and keeps nothing for an evaluation that it does not hold with this
-        ``finished_at``."""
+        for an evaluation without rollouts. Return True if this call saved the value. A store may decline to
+        save progress. Reject a missing evaluation or a different finish time. With ``only_if_missing``, preserve
+        any value already saved for this end, including None, and return False."""
         return False
 
     def read_for_list(self, evaluation_ids: Sequence[str]) -> tuple[StoredEvaluation, ...]:
@@ -400,9 +408,27 @@ class KeyedEvaluationStore(EvaluationStore):
         """Clear the pending first work item after the work queue stores it."""
 
 
+class EvaluationSource(ABC):
+    """Read evaluation records and resolve the owner of their stored calls in one deployment.
+
+    Query services use this contract for registered scenarios. Control borrows a loaded session.
+    A standalone reader opens and closes a session for each operation. Neither transfers ownership
+    of the evaluation store to the caller.
+    """
+
+    @abstractmethod
+    def evaluation_store(self, scenario: str) -> AbstractContextManager[EvaluationStore]:
+        """Expose the scenario's store for the duration of a read. Release the session on every exit."""
+
+    @abstractmethod
+    def scenario_owner(self, scenario: str) -> str | None:
+        """Return the stored owner or the scenario name by default. Return None for a known missing scenario."""
+
+
 __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
+    "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
     "EvaluationStore",

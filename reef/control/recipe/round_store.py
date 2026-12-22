@@ -28,6 +28,8 @@ from reef.storage.data.tasks import TaskStore
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 RUNS_STORE_NAME = "recipe-runs"
+#: A Unix time that never comes: the start of the year 10000 (``RoundResume.document``).
+NEVER = 253402300800
 RunState = Literal["running", "finished", "stopped", "failed"]
 RoundStage = Literal["src", "tests", "decided"]
 StateNamespace = Literal["state", "tests_state"]
@@ -63,8 +65,8 @@ class RoundResume:
       records that the scenario keeps count.
     - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
     - ``done`` is the key of a ``train`` action of the run, of an evaluation that ``script`` started, or of both: the
-      next round opens once each of them ended, in success or failure. ``script`` is the script that set the
-      condition, or None in a record of a release before the evaluations: then ``done`` names a training alone.
+      next round opens once each of them ended, in success or failure. ``script`` is None when ``done`` names a
+      training alone.
 
     ``after_sequence`` and ``request_type`` are None when ``new_records`` is, and ``script`` when ``done`` is.
     Purpose: the resume route makes it; the round loop reads it before it opens the next round.
@@ -118,7 +120,11 @@ class RoundResume:
             return document
         if self.at is not None:
             return {"at": self.at}
-        return {"done": self.done, "script": self.script}
+        if self.script is not None:
+            # A release without evaluations reads "at" alone. Its run waits until the newer release is back, and does
+            # not open the round while the evaluation runs, as it would with "done".
+            return {"evaluation": self.done, "script": self.script, "at": NEVER}
+        return {"done": self.done}
 
     @classmethod
     def from_document(cls, document: JsonValue) -> RoundResume:
@@ -126,6 +132,8 @@ class RoundResume:
         if not isinstance(document, dict):
             raise RoundStoreError("a stored resume condition is an object")
         at, done = document.get("at"), document.get("done")
+        if "evaluation" in document:
+            at, done = None, document["evaluation"]
         new_records, after_sequence, retained_before, lost_before = (
             None if document.get(name) is None else require_int(document[name])
             for name in ("new_records", "after_sequence", "retained_before", "lost_before")
@@ -587,6 +595,10 @@ class ScenarioRounds:
         """Keep ``filed`` as the evaluation that ``script`` starts with ``key``."""
         document = json.dumps(filed.document())
         self.store.write_state_document(key=f"{self.prefix}evaluation/{script}/{key}", document=document)
+
+    def drop_filed_evaluation(self, script: RoundPhase, key: str) -> None:
+        """Forget what ``script`` filed under ``key``: its start was refused."""
+        self.store.delete_state_document(key=f"{self.prefix}evaluation/{script}/{key}")
 
     def set_plan(self, key: str) -> SetPlan | None:
         """The plan of the ``register_set`` action ``key`` of the run, or None before its first call stored one."""

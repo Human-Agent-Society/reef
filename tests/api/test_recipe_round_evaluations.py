@@ -11,22 +11,30 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.api.test_recipe_round_tasks import packed
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, JudgingLab, created, evaluating_server
 from tests.support.runtime_stubs import served_weights_live
+from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import artifact_evaluations
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RoundResume, ScenarioRounds
+from reef.control.recipe.round_store import (
+    NEVER,
+    RoundResume,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
 from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.scenario.evaluations import EvaluationRecipeCall
 
 pytestmark = pytest.mark.integration
 
@@ -50,8 +58,8 @@ class Round:
         self.start(("register_tasks", "evaluate"))
 
     def start(self, actions: tuple[str, ...]) -> None:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            runs = scenario_runs(self.dispatcher, "s")
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            runs = scenario_recipe_runs(current)
             running = runs.running()
             if running is not None:
                 runs.end(running, "stopped", "the test starts another run")
@@ -61,10 +69,11 @@ class Round:
 
     @property
     def rounds(self) -> ScenarioRounds:
-        return scenario_rounds(self.dispatcher, "s", self.run_id)
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run_id)
 
     def next_round(self) -> None:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
+        with self.dispatcher.lifecycle.access.locked("s"):
             self.rounds.advance(self.rounds.current(), "decided")
             self.number += 1
             self.rounds.open(self.number, 1, None, None)
@@ -116,7 +125,7 @@ def with_round(tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, lab
 
     async def run() -> None:
         if lab is None:
-            evaluations = ArtifactEvaluations(dispatcher)
+            evaluations = assemble_evaluations(dispatcher)
             server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         else:
             server, evaluations = evaluating_server(dispatcher, lab)
@@ -273,6 +282,7 @@ def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: P
         with monkeypatch.context() as patch:
             patch.setattr(ScenarioRounds, "write_filed_evaluation", write_before_the_start)
             await opened.evaluate("e", status=500, **fields)
+        assert "repeat it first" in await opened.call("POST", "/resume", status=400, json={"done": "e"})
         with opened.dispatcher.lifecycle.access.locked("s") as scenario:
             (interrupted,) = scenario.store.evaluations.newest()
         await opened.mark("held", benchmark)
@@ -328,16 +338,16 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
         loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, None, dispatcher.serving)
 
         def resumes() -> bool:
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 resume = opened.rounds.current().resume
                 assert RoundResume.from_document(resume.document()) == resume
-                return loop.resumes(dispatcher.lifecycle.registry.require("s"), opened.rounds, resume)
+                return loop.resumes(current, opened.rounds, resume)
 
         benchmark, _ = await opened.tasks("made", "a")
         await opened.evaluate("e", benchmark=benchmark)
         assert "no train or evaluate action" in await opened.call("POST", "/resume", status=400, json={"done": "x"})
         record = await opened.call("POST", "/resume", json={"done": "e"})
-        assert record["resume"] == {"done": "e", "script": "src"}
+        assert record["resume"] == {"evaluation": "e", "script": "src", "at": NEVER}
         assert not resumes()
         opened.finish_rollout(1.0)
         await opened.ended("e")
@@ -364,11 +374,41 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
         second = max(tasks.values())
         # Reef refuses the start after it chose the tasks: the key takes another request, and checks the tasks again.
         await opened.evaluate("e", status=404, benchmark=benchmark, artifact_id="missing")
+        assert opened.rounds.filed_evaluation("src", "e") is None
         await opened.mark("held", benchmark)
         await opened.evaluate("e", status=404, benchmark=benchmark)
         await opened.mark("held")
         await opened.evaluate("e", benchmark=benchmark, task_names=[second])
         waiting = await opened.call("GET", "/evaluations/e")
         assert [task["task"] for task in waiting["tasks"]] == [second]
+
+    with_round(tmp_path, check)
+
+
+def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatch) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a")
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "e")
+        fields = {"artifact_id": opened.artifact_id, **AGENT, "benchmark": benchmark, "task_names": [*tasks.values()]}
+        client = await opened.client.post(
+            "/reef/scenarios/s/evaluations",
+            headers=AUTH,
+            json={**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id},
+        )
+        assert client.status == 400 and "recipes use these IDs" in await client.text()
+        await opened.evaluate("e", benchmark=benchmark)
+
+        # A release before the check took such an ID: its client still finds its evaluation, and the round does not.
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "old")
+        body = {**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id}
+        with monkeypatch.context() as patch:
+            patch.setattr(artifact_evaluations, "RECIPE_CALL_PREFIX", "none:")
+            started = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        again = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        assert started.status == again.status == 202
+        assert (await started.json())["evaluation_id"] == (await again.json())["evaluation_id"]
+        assert "another caller" in await opened.evaluate("old", status=409, benchmark=benchmark)
+        await opened.evaluate("old", status=409, benchmark=benchmark, rollouts_per_task=2)
+        assert opened.rounds.filed_evaluation("src", "old") is None
 
     with_round(tmp_path, check)

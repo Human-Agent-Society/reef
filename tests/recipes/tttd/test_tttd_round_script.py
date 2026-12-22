@@ -10,7 +10,7 @@ import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
-from reef.control.operations.recipe_rounds import scenario_rounds
+from reef.control.recipe.round_store import scenario_recipe_rounds
 from reef.core.trajectory.atif import trajectory_reward
 
 GRID = {"groups_per_step": 2, "rollouts_per_group": 3}
@@ -62,8 +62,8 @@ def test_a_round_trains_the_first_complete_step_without_its_constant_groups(reef
     accept_step(reef, 1)
     run_id = run_round(tmp_path, reef, "tttd", GRID)
 
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plan = rounds.set_plan("round-0-step")
     # Group 1's rollouts all score 0.5: the round registers group 0 alone, as one comparison set.
     assert plan is not None and (plan.records, plan.trajectory_count) == (3, 3)

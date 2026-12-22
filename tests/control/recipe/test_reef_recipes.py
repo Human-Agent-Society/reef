@@ -119,6 +119,11 @@ def test_an_sao_recipe_file_takes_its_lag_bound_from_its_algorithm_section() -> 
     assert bound({"max-artifact-lag": 18}, {}) == 18
     # The older key in the samples config still gives the bound, and the samples class never sees it.
     assert bound({}, {"max-artifact-lag": 18}) == 18
+    saved = load_recipe(WeightTrainingRecipe, config({}, {"max-artifact-lag": "18"}), {})
+    updated = saved.with_samples_config({"threshold": 2})
+    assert updated.stages().max_artifact_lag == 18
+    assert updated.stages().samples.config == {"threshold": 2}
+    assert updated.with_samples_config({"max_artifact_lag": 3}).stages().max_artifact_lag == 3
     for algorithm, samples in (({"max-artifact-lag": -1}, {}), ({}, {"max_artifact_lag": -1})):
         with pytest.raises(RecipeConfigError, match="max-artifact-lag must be a non-negative int"):
             load_recipe(WeightTrainingRecipe, config(algorithm, samples), {})
