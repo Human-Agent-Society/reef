@@ -625,7 +625,10 @@ def test_the_first_job_after_a_load_without_the_optimizer_state_reports_that_ada
 
 
 @pytest.mark.unit
-def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the_algorithm(tmp_path, stacks) -> None:
+@pytest.mark.parametrize("error", [RuntimeError("a worker died"), TimeoutError("a worker did not answer")])
+def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the_algorithm(
+    tmp_path, stacks, error
+) -> None:
     stack = stacks(tmp_path, critic=True, loss_family="sao")
     stack.group.check_health = stack.critic.check_health = lambda: None
     bound = stack.component.algorithm
@@ -635,11 +638,11 @@ def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the
     assert type(stack.component.algorithm) is type(bound) and stack.component.algorithm is not bound
 
     def lost_worker() -> None:
-        raise RuntimeError("a worker died")
+        raise error
 
     for group in (stack.group, stack.critic):
         group.check_health = lost_worker
-        with pytest.raises(RuntimeError, match="a worker died"):
+        with pytest.raises(type(error), match=str(error)):
             stack.component.prepare_next_job()
         group.check_health = lambda: None
 

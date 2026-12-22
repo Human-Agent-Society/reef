@@ -157,8 +157,9 @@ class SlimeTrainingComponent(SlimeJobs):
     restart.
 
     A compatible continuation (``continues_job``) keeps the live fp32 master weights and Adam state even with
-    weights-only checkpoints. The idle driver releases its GPUs if the next job is incompatible or fails during
-    setup, its last job's checkpoint fails validation, the scenario is archived or the component closes.
+    weights-only checkpoints. The idle driver keeps its GPUs until the next job is incompatible or fails during
+    setup, its last job's checkpoint is rejected, no attempt continues its last job after a failure or lost lease,
+    the scenario is archived or the component closes.
     If the driver dies, a new driver can take the job only before training starts.
     Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
 
@@ -415,16 +416,17 @@ class SlimeTrainingComponent(SlimeJobs):
         They can when such a job trains as the next rollout of ``job`` would. A dataset job and a task job use the
         serving session, as every job does while a session runs. Some workers also keep a copy of weights that
         belongs to the job they started with: Slime's old actor, and what the algorithm's ``at_worker_start`` and
-        ``before_train`` functions keep, such as a teacher.
+        ``before_train`` functions keep, such as a teacher. The deployment or the algorithm
+        (``configure_backend_args``) turns on the old actor, so the check reads the arguments of the job's workers.
         """
         family = objective_loss_family(job.parameters["objective"])
         return (
             job.data.kind == "trajectory"
             and job.parameters.get("load_optimizer_state") is not False
             and not (self.root / SERVING_FILE).exists()
-            and not self.args.keep_old_actor
             and family.at_worker_start is None
             and family.before_train is None
+            and not self.loss_family_args(family, SlimeJobParameters.from_parameters(job.parameters)).keep_old_actor
         )
 
     def continues_job(self, previous: TrainingJob, job: TrainingJob) -> bool:

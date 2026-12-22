@@ -549,8 +549,9 @@ class TrainingComponent(ABC):
     def release_job_resources(self, job_id: str) -> None:
         """Release resources retained for a continuation of ``job_id``. The default does nothing.
 
-        After a checkpoint fails validation, the worker calls this after ``cancel``, even if the job already finished.
-        Preserve the job's status and files and any resources another job has taken over.
+        The worker calls this after ``cancel`` when a checkpoint is rejected or no attempt continues a failed or lost
+        one, even if the job already finished. Preserve the job's status and files and any resources another job has
+        taken over. Repeated calls must be safe.
         """
         return
 

@@ -147,7 +147,8 @@ class SlimeTrainGroup:
             self._executor.register_failure_listener(listener)
 
     def check_health(self) -> None:
-        self.executor.check_health()
+        """Raise unless every worker answers within ``train_timeout_s``."""
+        self.executor.check_health(timeout=self.train_timeout_s)
 
     def async_train(self, rollout_id, rollout_data_ref, external_data=None):
         # Validate before dispatch: one wrong-length critic result must not

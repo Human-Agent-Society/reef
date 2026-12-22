@@ -189,31 +189,41 @@ class TrainingJobWorker(QueueWorker):
         return super().run_once()
 
     def check_lost_runs(self, lost: WorkItem | None = None) -> None:
-        """Stop the local runs of lost attempts that no attempt continues.
+        """Stop the local runs of lost or failed attempts that no attempt continues, and release their resources.
 
-        ``lost_runs`` holds ``(job ID, created_sequence, attempt_count)`` of each lost attempt to check. The worker
+        ``lost_runs`` holds ``(job ID, created_sequence, attempt_count)`` of each such attempt to check. The worker
         cancels the local run when the item is gone, when the item of the same creation is final, or when a
         replacement attempt has a different known run scope. It checks the entry again while the item of the same
         creation is not final and is queued, held by the lost attempt, or held by an attempt of this run scope. It
         forgets the entry in every other case. The queue row stays locked through cancellation, so another attempt
         cannot adopt this run in between. The worker's idle rounds and the polls of its active jobs both check.
+
+        After a cancellation, the worker also releases the run's resources (``release_job_resources``). It keeps them
+        when the item finished and no other known run scope finished it: the next job can continue on them. The
+        release can take long, so the worker holds neither ``lost_runs_lock`` nor the queue row then.
         """
         with self.lost_runs_lock:
             if lost is not None:
                 self.lost_runs.add((lost.id, lost.created_sequence, lost.attempt_count))
-            for job_id, creation, attempt in tuple(self.lost_runs):
+            entries = tuple(self.lost_runs)
+        for entry in entries:
+            job_id, creation, attempt = entry
+            is_abandoned = False
+            with self.lost_runs_lock:
+                if entry not in self.lost_runs:
+                    # Another slot of this worker has checked the entry.
+                    continue
                 with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
                     same_creation = current is not None and current.created_sequence == creation
-                    if (
-                        current is None
-                        or (same_creation and current.final)
-                        or (
-                            self.run_scope is not None
-                            and current.run_scope is not None
-                            and self.run_scope != current.run_scope
-                        )
-                    ):
+                    other_scope = (
+                        self.run_scope is not None
+                        and current is not None
+                        and current.run_scope is not None
+                        and self.run_scope != current.run_scope
+                    )
+                    if current is None or (same_creation and current.final) or other_scope:
                         self.component.cancel(job_id)
+                        is_abandoned = current is None or current.state == "failed" or other_scope
                     elif (
                         self.run_scope is not None
                         and same_creation
@@ -224,7 +234,9 @@ class TrainingJobWorker(QueueWorker):
                         )
                     ):
                         continue
-                self.lost_runs.remove((job_id, creation, attempt))
+                self.lost_runs.remove(entry)
+            if is_abandoned:
+                self.component.release_job_resources(job_id)
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
         """Run the job of ``item`` on the component, and store and record its checkpoints, by step.
@@ -340,6 +352,23 @@ class TrainingJobWorker(QueueWorker):
         except WorkLeaseLostError:
             self.check_lost_runs(item)
             raise
+
+    def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
+        """Record the job's success. If the attempt is lost first, check its local run (``check_lost_runs``)."""
+        try:
+            super().finish_item(item, result)
+        except WorkLeaseLostError:
+            self.check_lost_runs(item)
+            raise
+
+    def fail_attempt(self, item: WorkItem, error: Exception, metadata: Mapping[str, JsonValue]) -> None:
+        """Fail the attempt, then check its local run (``check_lost_runs``), which can outlive the worker's error.
+
+        ``ItemFailedError`` needs no check: the local job failed, or the refusal of its checkpoint released it.
+        """
+        super().fail_attempt(item, error, metadata)
+        if not isinstance(error, ItemFailedError):
+            self.check_lost_runs(item)
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:
         """Raise WorkLeaseLostError unless the queue still assigns this attempt to this worker."""

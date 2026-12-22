@@ -639,7 +639,9 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             taken.append(queue.take(JOBS_QUEUE, worker_id, [job_kind("steps")], run_scope=scope))
         return {"step": 1}
 
+    released: list[str] = []
     monkeypatch.setattr(component, "job_progress", progress_after_takeover)
+    monkeypatch.setattr(component, "release_job_resources", released.append)
     try:
         worker.run_taken(original)
         if takeover == "cancel-after-loss":
@@ -647,7 +649,7 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             queue.cancel(JOBS_QUEUE, "j1", "cancelled")
             assert not worker.run_once()
         if takeover.startswith("cancel"):
-            assert component.status("j1").error == "cancelled"
+            assert component.status("j1").error == "cancelled" and released == ["j1"]
             return
         assert component.status("j1").state == "running"
         component.release.set()
@@ -661,6 +663,9 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             worker.run_taken(taken[0])
         assert queue.read(JOBS_QUEUE, "j1").state == "finished"
         assert (backends("s").contents.materialize(job_records_content("j1")) / "weights.txt").is_file()
+        # The next check of the lost attempt keeps the resources of the run that the later attempt finished.
+        assert not worker.run_once()
+        assert not worker.lost_runs and not released
     finally:
         component.release.set()
         worker.stop()
@@ -687,20 +692,120 @@ def test_a_remote_takeover_stops_only_the_run_in_the_first_jobs_directory(tmp_pa
             assert new_worker.run_once()
         return {"step": 1}
 
+    released: list[tuple[str, str]] = []
     monkeypatch.setattr(first, "job_progress", take_remotely)
+    monkeypatch.setattr(first, "release_job_resources", lambda job_id: released.append(("first", job_id)))
+    monkeypatch.setattr(replacement, "release_job_resources", lambda job_id: released.append(("replacement", job_id)))
     try:
         assert old_worker.run_once()
         if claim_later:
-            assert first.status("j1").state == "running"
+            # The queued job can still come back to this run.
+            assert first.status("j1").state == "running" and not released
             assert new_worker.run_once()
             assert not old_worker.run_once()
         assert first.status("j1").error == "cancelled"
+        assert released == [("first", "j1")]
         assert replacement.status("j1").state == "finished"
         assert queue.read(JOBS_QUEUE, "j1").state == "finished"
     finally:
         first.release.set()
         old_worker.stop()
         new_worker.stop()
+
+
+def noted_row_locks(monkeypatch: pytest.MonkeyPatch, queue: Any) -> list[str]:
+    """The IDs of the items that ``queue.locked_item`` holds locked at each moment."""
+    locked_item = queue.locked_item
+    locked: list[str] = []
+
+    @contextmanager
+    def noted_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
+        with locked_item(queue_name, item_id) as current:
+            locked.append(item_id)
+            yield current
+        locked.remove(item_id)
+
+    monkeypatch.setattr(queue, "locked_item", noted_lock)
+    return locked
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("outcome", "is_released"),
+    [
+        ("cancelled", True),
+        ("deleted", True),
+        ("finished in another scope", True),
+        ("finished in this scope", False),
+        # The new item of the same ID can still adopt the run.
+        ("created again", False),
+        ("store failed for good", True),
+        # The next attempt continues the run.
+        ("store failed once", False),
+    ],
+)
+def test_an_ended_attempt_releases_its_finished_run_only_when_no_job_can_use_it(
+    tmp_path, monkeypatch, outcome, is_released
+):
+    queue = memory_coordination(lease_seconds=30).work_queue
+    work = NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json())
+    queue.append(work)
+    component = StepComponent(tmp_path / "jobs")
+    worker = TrainingJobWorker(
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+        registered_backends(tmp_path / "artifacts"),
+        checks=ACCEPT_ALL,
+        worker_id="training",
+        poll_seconds=0.02,
+    )
+    locked = noted_row_locks(monkeypatch, queue)
+    released: list[tuple[str, bool, bool]] = []
+    finish, store_records = queue.finish, worker.store_records
+
+    def release_job_resources(job_id: str) -> None:
+        released.append((job_id, bool(locked), worker.lost_runs_lock.locked()))
+
+    def fail_first_store(item: WorkItem, ended: TrainingJob) -> None:
+        if item.attempt_count == 1:
+            raise OSError("no space left")
+        store_records(item, ended)
+
+    def lose_then_finish(*arguments, **options):
+        # The component finished the job, and the worker checked its claim for the last time before this call.
+        if outcome.startswith("finished"):
+            queue.maintenance.requeue_expired(now=time.time() + 60)
+            scope = component.run_scope if outcome == "finished in this scope" else "other"
+            queue.take(JOBS_QUEUE, "other", [job_kind("steps")], run_scope=scope)
+            finish(JOBS_QUEUE, "j1", "other", {})
+        else:
+            queue.cancel(JOBS_QUEUE, "j1", "cancelled")
+        if outcome in ("deleted", "created again"):
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
+        if outcome == "created again":
+            queue.append(work)
+        return finish(*arguments, **options)
+
+    monkeypatch.setattr(component, "release_job_resources", release_job_resources)
+    if outcome.startswith("store failed"):
+        monkeypatch.setattr(worker, "store_records", fail_first_store)
+        queue.max_attempts[JOBS_QUEUE] = 1 if outcome == "store failed for good" else 2
+    else:
+        monkeypatch.setattr(queue, "finish", lose_then_finish)
+    try:
+        assert worker.run_once()
+        if outcome == "store failed once":
+            assert queue.read(JOBS_QUEUE, "j1").state == "queued" and worker.run_once()
+            assert queue.read(JOBS_QUEUE, "j1").state == "finished"
+        # The worker releases the run after it left the queue row and its own lock.
+        expected = [("j1", False, False)] if is_released else []
+        assert released == expected and component.status("j1").state == "finished"
+        # A later check releases nothing again, and the worker has forgotten the attempt.
+        worker.check_lost_runs()
+        assert released == expected and not worker.lost_runs
+    finally:
+        worker.stop()
 
 
 @pytest.mark.unit
@@ -765,21 +870,12 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
         worker_id="training-1",
         poll_seconds=0.02,
     )
-    locked_item = queue.locked_item
-    locked: list[str] = []
+    locked = noted_row_locks(monkeypatch, queue)
     released: list[tuple[str, str | None, bool]] = []
-
-    @contextmanager
-    def noted_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
-        with locked_item(queue_name, item_id) as current:
-            locked.append(item_id)
-            yield current
-        locked.remove(item_id)
 
     def release_job_resources(job_id: str) -> None:
         released.append((job_id, component.status(job_id).error, bool(locked)))
 
-    monkeypatch.setattr(queue, "locked_item", noted_lock)
     monkeypatch.setattr(component, "release_job_resources", release_job_resources)
     assert worker.run_once()
     assert released == [("j1", "cancelled", False)]

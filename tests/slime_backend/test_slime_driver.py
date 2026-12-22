@@ -7,8 +7,9 @@ import json
 import sys
 import time
 import types
+from argparse import Namespace
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
+from tests.support.grouped_pg import PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_component import finished
@@ -113,7 +115,9 @@ def parsed(tmp_path, monkeypatch):
         # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
         models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
         model = models[-1] if models else None
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots), None
+        old_actor = "--keep-old-actor" in arguments
+        args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, keep_old_actor=old_actor, **roots)
+        return args, None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     monkeypatch.setattr(argument_module, "prepare_slime_arguments", prepare)
@@ -918,11 +922,45 @@ def test_a_driver_with_slimes_old_actor_or_rollout_engines_trains_one_job(tmp_pa
     for data in (JobData("tasks", (TaskSample(tmp_path / "add"),)), JobData("dataset")):
         rollout_job = replace(job, data=job_data_ref(data), parameters=parameters("slime_dataset"))
         assert not component.can_keep_workers(rollout_job)
-    component.args.keep_old_actor = True
-    assert not component.can_keep_workers(job)
-    component.args.keep_old_actor = False
+    old_actor = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, "--keep-old-actor")))
+    assert not old_actor.can_keep_workers(job)
     write_json(component.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
     assert not component.can_keep_workers(job)
+
+
+@dataclass(frozen=True)
+class OldActorOptions:
+    """The options of ``OldActorAlgorithm``."""
+
+    old_actor: bool = False
+
+
+class OldActorAlgorithm(PgAlgorithm):
+    """The test family ``pg`` with an option that turns on Slime's old actor."""
+
+    settings_type = OldActorOptions
+
+    def configure_backend_args(self, args: Namespace) -> None:
+        args.keep_old_actor = args.pg_old_actor
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("old_actor", [False, True])
+def test_a_driver_whose_algorithm_turns_on_slimes_old_actor_trains_one_job(parsed, monkeypatch, old_actor):
+    def configure(args, family, arguments):
+        options, _ = family.parse_driver_options(arguments)
+        family.apply_driver_options(args, options)
+        family.configure_backend_args(args)
+        return args, None
+
+    # What loss_family_arguments does with the algorithm's options, without its import of Megatron's LoRA stack.
+    monkeypatch.setattr(argument_module, "loss_family_arguments", configure)
+    component = Component(SETTINGS)
+    chosen = {"objective": f"{__name__}:OldActorAlgorithm", "algorithm_options": {"old-actor": old_actor}}
+    job = replace(sft_job(component), parameters=chosen)
+    # The deployment's own arguments leave the old actor off.
+    assert not component.args.keep_old_actor
+    assert component.can_keep_workers(job) is not old_actor
 
 
 @pytest.mark.unit
