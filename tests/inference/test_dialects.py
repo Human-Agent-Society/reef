@@ -231,6 +231,14 @@ def test_only_the_client_sets_a_reasoning_effort():
     assert [body.get("reasoning_effort") for body in backend.bodies] == [None, "low", None, "low", None, None]
 
 
+@pytest.mark.parametrize("kind", ["disabled", "between_tools"])
+def test_a_message_call_can_turn_thinking_off(kind):
+    """Claude Code checks each command with 64 tokens and no thinking. With thinking, the check got no answer."""
+    backend = ChatBackend()
+    send(backend, MESSAGES_PATH, thinking={"type": kind}, output_config={"effort": "low"})
+    assert backend.bodies[0]["reasoning_effort"] == "none"
+
+
 @BOTH
 def test_a_body_that_the_handler_refuses_is_a_400(path):
     backend = ChatBackend()
