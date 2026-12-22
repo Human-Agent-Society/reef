@@ -18,7 +18,7 @@ from typing import Any, Literal
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer_types import committed_jobs
-from reef.core.http.records import RECIPE_CALL_PREFIX
+from reef.core.http.records import ROUND_REQUEST_PREFIX
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE, request_failure
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
@@ -34,7 +34,7 @@ def round_request_id(run_id: str, key: str) -> str:
     """The ID of the training request of the ``train`` action ``key`` of the run ``run_id``. The run ID is unique, so
     the request ID is unique in the queue, and the prefix is one that a client may not use (``reserved_request_id``).
     """
-    return f"{RECIPE_CALL_PREFIX}round:{run_id}:{key}"
+    return f"{ROUND_REQUEST_PREFIX}{run_id}:{key}"
 
 
 def round_metrics(metrics: Mapping[str, Any]) -> dict[str, JsonValue]:

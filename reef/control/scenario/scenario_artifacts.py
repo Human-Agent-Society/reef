@@ -8,6 +8,7 @@ from typing import Any
 from reef.artifact.components import ScenarioComponents
 from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.snapshots import ScenarioSnapshots
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import active_record
 from reef.storage.scenario.store import ScenarioStore
@@ -57,6 +58,22 @@ class ScenarioArtifactCatalog:
             elif ids.get(record.component) == artifact_id:
                 return True
         return False
+
+    def training_request_id(self, artifact_id: str) -> str | None:
+        """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
+        of no job, such as an import. A checkpoint of another component also carries the artifact, and did not make it.
+        """
+        records = self.snapshot_queries.records()
+        for record in records:
+            ids = record.artifact_ids if record.trained_artifact else None
+            if not ids or artifact_id not in (
+                ids.values() if record.component is None else (ids.get(record.component),)
+            ):
+                continue
+            return (
+                None if record.training_job_id is None else committed_jobs(records)[record.training_job_id].request_id
+            )
+        return None
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
         """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``.
