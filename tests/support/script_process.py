@@ -214,6 +214,8 @@ def serve() -> None:
             atexit._clear()
             try:
                 code = run_child(json.loads(line))
+                # As an interpreter ends: first the threads, then the exit functions.
+                threading._shutdown()
                 atexit._run_exitfuncs()
             finally:
                 sys.stdout.flush()
