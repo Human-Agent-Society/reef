@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -21,12 +23,14 @@ from typing import Any
 
 import pytest
 import yaml
+from reef_client.client import ReefClientError
 from tests.recipes.autoenvscaling.rounds import CLAUDE_TOKEN, E2B_KEY, RECIPE, SCENARIO, Designers, Rounds, ScoringLab
 from tests.recipes.autoenvscaling.support import (
     REQUEST,
     ClaudeExecutor,
     NoChecks,
     ScriptedClaudeSession,
+    ScriptedRollouts,
     SeedDesigner,
     SnapshotClaudeSession,
     result_json,
@@ -38,6 +42,7 @@ from tests.recipes.autoenvscaling.support import (
 from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
 
 from recipes.beta.autoenvscaling import AutoEnvScalingGenerator, ClaudeCodeDesigner, admitted_task, workspace_reply
+from recipes.beta.autoenvscaling.checks import CalibrationCheck, PassRateBand
 from recipes.beta.autoenvscaling.designer import DesignerOutageError, ModelRefusedError, TaskVariant
 from recipes.beta.autoenvscaling.generator import seed_tasks
 from recipes.beta.autoenvscaling.recipe.src import admission, claude
@@ -46,6 +51,7 @@ from reef.control.recipe.round_store import scenario_recipe_rounds
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
+from reef.samples.generator.client import WrittenTask
 
 SRC = RECIPE / "src"
 #: The agent that writes one task, sees its check pass, and ends.
@@ -55,9 +61,38 @@ VARIANTS = {"variant_share": 0.5, "count": 2, "job_tasks": 2, "min_job_tasks": 1
 
 class VariantLab(ScoringLab):
     """Scores a variant by its files: a solution that holds ``broken`` scores 0, one that holds ``no-sandbox`` never
-    runs, and a task whose instruction holds ``free`` gives doing nothing 1. A seed scores as a converted one."""
+    runs, and a task whose instruction holds ``free`` gives doing nothing 1. A seed scores as a converted one.
+
+    ``policy`` holds the rewards of the rollouts of the policy, in the order in which they come, or None for one whose
+    sandbox never starts. ``agents`` holds the agent of each of these rollouts."""
+
+    def __init__(self, policy: Sequence[float | None] = ()) -> None:
+        super().__init__()
+        self.policy = list(policy)
+        self.rewards: dict[str, float | None] = {}
+        self.agents: list[Mapping[str, Any]] = []
+
+    async def run_policy(self, agent: Mapping[str, Any], rollout: str) -> RolloutRow:
+        if rollout not in self.rewards:
+            # An evaluation runs a rollout without a score three times.
+            self.rewards[rollout] = self.policy.pop(0)
+            self.agents.append(agent)
+        reward = self.rewards[rollout]
+        if reward is None:
+            return RolloutRow(rewards={}, error="the sandbox did not start")
+        request = urllib.request.Request(
+            f"{agent['kwargs']['api_base']}/chat/completions",
+            data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "solve it"}]}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=10).read())
+        return RolloutRow(rewards={"reward": reward})
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        while not self.is_open.is_set():
+            await asyncio.sleep(0.01)
+        if agent.get("name") not in ("oracle", "nop"):
+            return await self.run_policy(agent, key)
         row = await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
         # A stored variant has its run's digest before its name.
         name = task_path.name.partition("-variant-")[2]
@@ -85,6 +120,7 @@ def start(tmp_path: Path) -> Iterator[Callable[..., Rounds]]:
         seeds: Sequence[str] = "",
         parents: Mapping[str, float] | None = None,
         origin: str = "",
+        policy: Sequence[float | None] = (),
         **config: Any,
     ) -> Rounds:
         parents = {"a": 1.0} if parents is None else parents
@@ -92,7 +128,7 @@ def start(tmp_path: Path) -> Iterator[Callable[..., Rounds]]:
         if origin:
             tasks = [replace(task, metadata={"seed_task": origin}) for task in tasks]
         designers = Designers(tmp_path / "e2b", agent)
-        rounds = Rounds(tmp_path, tasks, VariantLab(), designers=designers, **{**VARIANTS, **config})
+        rounds = Rounds(tmp_path, tasks, VariantLab(policy), designers=designers, **{**VARIANTS, **config})
         opened.append(rounds)
         if parents:
             kept = [
@@ -247,8 +283,10 @@ def test_the_variants_of_a_batch_are_written_one_after_the_other(start: Callable
 
 
 @pytest.mark.integration
-def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., Rounds]) -> None:
-    rounds = start(GOOD_AGENT)
+@pytest.mark.parametrize("policy", [[], [1.0, 0.0, 1.0, 0.0]], ids=("checks", "calibration"))
+def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., Rounds], policy: list[float]) -> None:
+    config = {**CALIBRATED, "calibration_margin": 0.0} if policy else {}
+    rounds = start(GOOD_AGENT, policy=policy, **config)
     designers = designers_of(rounds)
     # Each round stops after its first and after its second write of the state, as far as it makes two. A third stop
     # would end the run.
@@ -264,7 +302,7 @@ def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., R
             rounds.step()
         stops += 1
         assert stops < 12, rounds.output
-    assert rounds.stops >= 6
+    assert rounds.stops >= 6 and len(rounds.lab.agents) == len(policy)  # type: ignore[attr-defined]
     check_one_variant(rounds, designers)
 
 
@@ -486,6 +524,10 @@ def test_a_run_without_variants_needs_no_key(tmp_path: Path, monkeypatch: pytest
         ({"designer_concurrency": 9}, "designer_concurrency 1 to 8"),
         ({"max_checks": 0}, "max_checks, max_turns and agent_timeout_seconds are at least 1"),
         ({"jobs_per_batch": -1}, "jobs_per_batch is at least 0"),
+        ({"calibration": "on"}, "calibration is off, measure or refuse"),
+        ({"calibration_rollouts": 1}, "calibration_rollouts and calibration_max_rollouts are 2 to 64"),
+        ({"calibration_margin": 2}, "calibration_margin is 0 to 1"),
+        ({"calibration_agent": {"enable_thinkng": False}}, "calibration_agent is an object of enable_summarize,"),
     ],
 )
 def test_a_config_of_variants_that_cannot_run_is_refused(
@@ -498,6 +540,326 @@ def test_a_config_of_variants_that_cannot_run_is_refused(
         assert message in rounds.step(is_failing=True).stderr and rounds.progress() == {}
     finally:
         rounds.close()
+
+
+# ------------------------------------------------------------------------------------------------------ calibration
+
+CALIBRATED = {"calibration": "refuse", "calibration_agent": {"enable_thinking": False, "max_reply_tokens": 9}}
+
+
+@pytest.mark.integration
+def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callable[..., Rounds]) -> None:
+    # The mean of the first four rewards is on the edge of the band, so four more rollouts run.
+    policy = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+    rounds = start(GOOD_AGENT, "bcdefg", {}, refill_tasks=9, policy=policy, **CALIBRATED)
+    drain(rounds, lambda: has_job(rounds))
+    first = rounds.serving()
+    parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
+    write_progress(rounds, {**rounds.progress(), "parents": [parent]})
+    drain(rounds, lambda: bool(slots(rounds)) and slots(rounds)[0]["calibration"] is not None)
+    rounds.end_job({"b": (1.0, 0.0), "c": (1.0, 0.0)})
+    rounds.step()
+    [slot] = slots(rounds)
+    assert slot["calibration"]["rewards"] == policy[:4] and slot["calibration"]["count"] == 4
+    # The policy runs the registered task, so the sandbox of the Designer is gone.
+    assert not slot["is_open"]
+    assert rounds.serving() == first and rounds.progress()["proposal"]["round"] is None
+    # The next job trains meanwhile.
+    assert has_job(rounds)
+    rounds.step()
+    assert rounds.serving() != first and rounds.progress()["results"]["variant"] == 1
+    # Each rollout is Reef's terminus-2 with the options, on the version that served when the calibration started.
+    assert rounds.runtime.handler.artifact_ids == [first] * 8
+    for agent in rounds.lab.agents:  # type: ignore[attr-defined]
+        fields = agent["kwargs"]["llm_kwargs"]
+        assert agent["name"] == "terminus-2" and fields["max_tokens"] == 9
+        assert fields["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("policy", "reason"),
+    [
+        ([1.0] * 4, "the policy's mean reward over 4 calibration rollouts, 1.00, is above the band"),
+        ([0.5] * 4, "the policy's rewards over 4 calibration rollouts do not vary: 0.000"),
+        # The rollouts without a score run once more, and are no pass rate of 0.
+        ([1.0, None, None, None, None, None, None], "1 of 7 calibration rollouts gave a score, too few to measure it"),
+    ],
+)
+def test_a_variant_outside_the_reach_of_the_policy_does_not_train(
+    start: Callable[..., Rounds], policy: list[float | None], reason: str
+) -> None:
+    rounds = start("write_task(9500)\n", policy=policy, **CALIBRATED)
+    drain(rounds, lambda: rounds.run_state()[0] == "finished")
+    assert reason in rounds.output and rounds.progress()["results"] == {"variant_refused": 1}
+    assert rounds.lab.policy == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.integration
+def test_an_artifact_that_waited_is_not_proposed_after_a_person_went_back(start: Callable[..., Rounds]) -> None:
+    # Each mean of four rewards is on the edge of the band, so each calibration takes two rounds or more.
+    rounds = start(GOOD_AGENT, "bcdefg", {}, refill_tasks=9, policy=[0.0, 1.0, 0.0, 0.0] * 12, **CALIBRATED)
+    drain(rounds, lambda: has_job(rounds))
+    first = rounds.serving()
+    parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
+    write_progress(rounds, {**rounds.progress(), "parents": [parent]})
+    drain(rounds, lambda: bool(slots(rounds)) and slots(rounds)[0]["calibration"] is not None)
+    rounds.end_job({"b": (1.0, 0.0), "c": (1.0, 0.0)})
+    rounds.step()
+    waiting = rounds.progress()["proposal"]["artifact"]
+    # A person tries the artifact that waits, and goes back to the version before it.
+    rounds.dispatcher.serving.activate(SCENARIO, waiting, "weights")
+    rounds.step()
+    assert rounds.progress()["proposal"] is None and slots(rounds)[0]["calibration"]["artifact"] == waiting
+    rounds.dispatcher.serving.activate(SCENARIO, first, "weights")
+    drain(rounds, lambda: "variant" in rounds.progress()["results"])
+    assert rounds.serving() == first
+
+
+@pytest.mark.integration
+def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rounds = start(GOOD_AGENT, "abcd", {}, refill_tasks=9)
+    drain(rounds, lambda: has_job(rounds))
+    first = rounds.serving()
+    rounds.end_job({"a": (1.0, 0.0), "b": (1.0, 0.0)})
+    rounds.step()
+    second = rounds.serving()
+    rounds.settle()
+    rounds.end_job({"c": (1.0, 0.0), "d": (1.0, 0.0)})
+    assert second != first
+    rounds.stop_after("POST", "/propose")
+    step_loop = rounds.step_loop
+
+    def activate_then_step() -> None:
+        # The attempt stopped, and the next one is not open yet.
+        if rounds.stops:
+            monkeypatch.setattr(rounds, "step_loop", step_loop)
+            rounds.dispatcher.serving.activate(SCENARIO, first, "weights")
+        step_loop()
+
+    monkeypatch.setattr(rounds, "step_loop", activate_then_step)
+    rounds.step()
+    rounds.stop_call = []
+    rounds.step()
+    assert "is not proposed: a person activated another one since" in rounds.output
+    assert rounds.serving() == first
+
+
+@pytest.mark.integration
+def test_a_calibration_that_measures_keeps_the_variant(start: Callable[..., Rounds]) -> None:
+    rounds = start("write_task(9500)\n", policy=[1.0] * 4, **{**CALIBRATED, "calibration": "measure"})
+    drain(rounds, lambda: has_job(rounds))
+    assert "trains, and its calibration found: the policy's mean reward" in rounds.output
+
+
+class AnsweringReef:
+    """A Reef whose answer to each ``evaluate`` is the next one of ``answers``: a refusal, None while the evaluation
+    runs, the scores of its rollouts, or the error of one that ran none. ``keys`` holds the key of each call."""
+
+    def __init__(self, *answers: ReefClientError | list[float] | str | None) -> None:
+        self.answers = list(answers)
+        self.keys: list[str] = []
+        self.round = SimpleNamespace(serving_artifact="v1")
+
+    def evaluate(self, *, key: str, model: str, harness: str, rollouts_per_task: int, **_: Any) -> SimpleNamespace:
+        assert (model, harness) == ("active", "terminus-2")
+        self.keys.append(key)
+        answer = self.answers.pop(0)
+        if isinstance(answer, ReefClientError):
+            raise answer
+        if answer is None:
+            return SimpleNamespace(ended=False)
+        if isinstance(answer, str):
+            return SimpleNamespace(ended=True, tasks=[], error=answer)
+        assert len(answer) == rollouts_per_task
+        return SimpleNamespace(ended=True, tasks=[{"rollouts": [{"score": score, "error": None} for score in answer]}])
+
+
+@pytest.fixture
+def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dict[str, Any], Callable[[], str]]]:
+    """A slot that starts its calibration on an ``AnsweringReef`` with ``answers``: the Reef, the slot, and a call that
+    takes the slot one step on and returns its stage."""
+    monkeypatch.syspath_prepend(str(SRC))
+    import variants
+    from calibration import CalibrationRule
+    from pool import Band
+
+    def start(*answers: Any, is_refusing: bool = True) -> tuple[Any, dict[str, Any], Callable[[], str]]:
+        reef = AnsweringReef(*answers)
+        rule = CalibrationRule(4, 8, 0.0, 0.1, Band(0.25, 0.75), is_refusing, {})
+        designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
+        made = variants.Variants(
+            reef, designer, "run", max_checks=1, references=None, is_refusing=False, calibration=rule
+        )
+        slot = variants.new_slot(0, {"task": "a", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"})
+        slot.update(stage="calibrates", passed={"digest": "d", "task": "t", "benchmark": "b"})
+
+        def step() -> str:
+            slot["after"] = 0.0
+            made.step(slot, may_calibrate=True)
+            return str(slot["stage"])
+
+        return reef, slot, step
+
+    return start
+
+
+NOT_READY = ReefClientError(409, "model_not_ready: scenario 's' does not serve its active artifact v1 yet")
+
+
+@pytest.mark.unit
+def test_a_calibration_waits_for_a_model_that_does_not_serve_yet(calibrating: Callable[..., Any]) -> None:
+    reef, slot, step = calibrating(NOT_READY, NOT_READY, [1.0, 0.0, 1.0, 0.0])
+    assert (step(), step()) == ("calibrates", "calibrates")
+    # A wait uses no rollout, no reward and no key.
+    assert (slot["calibration"]["rewards"], slot["calibration"]["asked"], slot["calibration"]["waits"]) == ([], 0, 2)
+    assert step() == "ended" and slot["result"] == "variant" and len(set(reef.keys)) == 1
+
+    # A version that never loads ends the wait.
+    reef, slot, step = calibrating(*[NOT_READY] * 30)
+    while step() != "ended":
+        pass
+    assert len(reef.keys) == 25 and slot["result"] == "variant_refused" and "model_not_ready" in slot["reason"]
+
+    # Any other conflict is an error of the script.
+    _, _, step = calibrating(ReefClientError(409, "action_conflict: the run used the key for another request"))
+    with pytest.raises(ReefClientError, match="action_conflict"):
+        step()
+
+
+@pytest.mark.unit
+def test_a_calibration_starts_again_when_another_version_serves(calibrating: Callable[..., Any]) -> None:
+    reef, slot, step = calibrating([1.0, None, None, 1.0], None, None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
+    assert step() == "calibrates" and slot["calibration"]["rewards"] == [1.0, 1.0]
+    reef.round.serving_artifact = "v2"
+    assert step() == "calibrates" and slot["calibration"]["rewards"] == []
+    # The mean of the first four, 0.25, is on the edge: four more run, all with the new version.
+    assert step() == "ended" and slot["result"] == "variant"
+    first, retry, started, again, extra = reef.keys
+    assert started == again and len({first, retry, started, extra}) == 4
+    assert first.endswith("-0") and retry == f"{first[:-1]}1" and extra == f"{started[:-1]}1"
+
+
+@pytest.mark.unit
+def test_an_attempt_after_a_stop_takes_no_rewards_of_another_version(calibrating: Callable[..., Any]) -> None:
+    reef, slot, step = calibrating(None, None, None)
+    saved = json.dumps(slot)
+    step()
+    # The attempt stopped before it saved the slot. The same one again finds the evaluation, and after a person activated
+    # another version, the attempt starts one of its own.
+    slot.clear()
+    slot.update(json.loads(saved))
+    step()
+    assert reef.keys[0] == reef.keys[1]
+    slot.clear()
+    slot.update(json.loads(saved))
+    reef.round.serving_artifact = "v2"
+    step()
+    assert reef.keys[2] != reef.keys[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("answer", [None, NOT_READY], ids=("rollouts", "model"))
+def test_a_calibration_without_an_end_ends_at_its_time(calibrating: Callable[..., Any], answer: Any) -> None:
+    # The artifact of a job would wait for it.
+    _, slot, step = calibrating(answer, answer)
+    assert step() == "calibrates"
+    slot["calibration"]["until"] = time.time()
+    assert step() == "ended" and slot["result"] == "variant_refused" and "did not end in time" in slot["reason"]
+
+
+@pytest.mark.unit
+def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..., Any]) -> None:
+    _, slot, step = calibrating(None, [1.0, 1.0, 0.0, 0.0])
+    assert step() == "calibrates"
+    slot["calibration"]["until"] = time.time()
+    assert step() == "ended" and slot["result"] == "variant"
+    # A mean on the edge of the band asks for more.
+    reef, slot, step = calibrating(None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
+    assert step() == "calibrates"
+    slot["calibration"]["until"] = time.time()
+    assert step() == "ended" and "did not end in time" in slot["reason"] and len(set(reef.keys)) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("answers", "found"),
+    [
+        ([ReefClientError(400, "the scenario serves no model")], "the policy cannot run it"),
+        ([[1.0, 1.0, 1.0, 1.0]], "is above the band"),
+        ([None], "did not end in time"),
+    ],
+    ids=("model", "band", "time"),
+)
+def test_a_calibration_that_only_measures_refuses_no_variant(
+    calibrating: Callable[..., Any], capsys: pytest.CaptureFixture[str], answers: list[Any], found: str
+) -> None:
+    _, slot, step = calibrating(*answers, *answers, is_refusing=False)
+    if step() == "calibrates":
+        slot["calibration"]["until"] = time.time()
+        step()
+    assert (slot["stage"], slot["result"], slot["task"]) == ("ended", "variant", "t")
+    assert found in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_an_evaluation_that_ran_nothing_says_why(calibrating: Callable[..., Any]) -> None:
+    _, slot, step = calibrating("the service has no sandboxes", "the same again")
+    assert step() == "ended" and slot["result"] == "variant_refused"
+    assert "0 of 8 calibration rollouts gave a score" in slot["reason"]
+    assert "the service has no sandboxes" in slot["reason"]
+
+
+@pytest.mark.unit
+def test_a_calibration_asks_and_decides_as_the_recipe_classes_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(SRC))
+    from calibration import CalibrationRule
+    from pool import Band
+
+    numbers = random.Random(0)
+    task = seed_task(0)
+    written = WrittenTask(tmp_path / task.name, task.name, task.digest)
+    seen = set()
+    for _ in range(400):
+        low, high = numbers.choice([(0.25, 0.75), (0.25, None), (None, 0.5), (None, None), (0.4, 0.6)])
+        rollouts = numbers.randint(2, 5)
+        most = rollouts + numbers.randint(0, 5)
+        margin, spread = numbers.choice([0.0, 0.15, 0.3]), numbers.choice([0.0, 0.1, 0.4])
+        # Some runs have few scores, and some none.
+        choices = numbers.choice([[0.0, 1.0], [None, 0.0, 1.0], [0.4, 0.6], [0.5], [1.0], [None, None, None, 0.5]])
+        policy = [numbers.choice(choices) for _ in range(2 * rollouts + 2 * most)]
+        service = ScriptedRollouts(tmp_path, policy)
+        old = CalibrationCheck(
+            service,
+            scenario="s",
+            rollouts=rollouts,
+            max_rollouts=most,
+            margin=margin,
+            min_std=spread,
+            band=PassRateBand(low, high),
+        )
+        found = asyncio.run(old.run(task, written))
+        details = found.details
+
+        rule = CalibrationRule(rollouts, most, margin, spread, Band(low, high), True, {})
+        calibration, counts, left = rule.new("v1"), [], list(policy)
+        while True:
+            counts.append(calibration["count"])
+            scores = [left.pop(0) for _ in range(calibration["count"])]
+            errors = [{"score": score, "error": "sandbox failed"} for score in scores]
+            if not rule.take(calibration, errors):
+                break
+        assert counts == service.requested_counts and calibration["rewards"] == details["rewards"]
+        defect = rule.defect(calibration)
+        assert (defect is None) == (not found.errors and not found.could_not_run), (defect, found)
+        place = {"below": "below the band", "above": "above the band", "no_variance": "do not vary"}
+        assert place.get(str(details["result"]), "too few" if found.could_not_run else "") in (defect or "")
+        seen.add(details["result"])
+    assert seen == {"kept", "below", "above", "no_variance", "outage"}
 
 
 # ------------------------------------------------------------------------------------------- the batches and the jobs

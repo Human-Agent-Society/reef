@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tests.support.artifact_evaluations import ArtifactHandler, ArtifactRuntime
+from tests.support.artifact_evaluations import ArtifactHandler, LoadingRuntime
 from tests.support.held_jobs import HeldComponent, task_name
 from tests.support.runtime_stubs import live_objects
 from tests.support.served_app import Served
@@ -155,7 +155,7 @@ class Rounds:
         self.stops = 0
         self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
         # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
-        runtime = ArtifactRuntime(any_artifact=False)
+        self.runtime = runtime = LoadingRuntime()
         self.designer = runtime.handler = DesignerHandler(replies)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, runtime))
         self.dispatcher.lifecycle.round_loop.stop()
@@ -193,6 +193,7 @@ class Rounds:
         )
 
     def close(self) -> None:
+        self.runtime.loads.set()
         self.served.close()
         self.dispatcher.close()
 
@@ -254,9 +255,10 @@ class Rounds:
                 time.sleep(0.05)
 
     def settle(self) -> None:
-        """Wait until the version that a round chose serves, every evaluation ended, and the job that the script filed
-        runs in the component."""
-        wait_for_serving(self.dispatcher, SCENARIO)
+        """Wait until the version that a round chose serves, unless the test holds its load (``runtime.loads``), every
+        evaluation ended, and the job that the script filed runs in the component."""
+        if self.runtime.loads.is_set():
+            wait_for_serving(self.dispatcher, SCENARIO)
         deadline = time.monotonic() + 30
         waits_for = str((self.resume() or {}).get("done", ""))
         jobs = int(waits_for.removeprefix("job-")) + 1 if waits_for.startswith("job-") else 0

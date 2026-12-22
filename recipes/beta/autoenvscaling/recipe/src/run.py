@@ -13,7 +13,9 @@ what the next round waits for:
 3. The batch: evaluate its seeds with Harbor's oracle agent. A seed whose solution scores below 1, as the solution of a
    converted TMax task does, which does nothing, passes. Another seed also runs with the nop agent, which must score
    below 1. For each variant, a coding agent, the Designer, writes the task in a sandbox of its own, over many rounds
-   (``variants.py``). Once the last slot ends, the seeds and the variants that passed join the pool.
+   (``variants.py``). With a calibration, the policy that serves then runs the variant a few times (``calibration.py``),
+   and meanwhile no other version is proposed. Once the last slot ends, the seeds and the variants that passed join the
+   pool.
 4. The next job: take the tasks that wait first, register them in the ``train`` split, and train the built-in
    ``objective`` on them.
 
@@ -33,6 +35,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from calibration import CalibrationRule
 from claude import TOKEN_VARIABLE, Designer
 from contamination import ReferenceTasks, reference_instructions
 from limits import ID_BYTES, MAX_PARENTS, STATE_BYTES, most_state_bytes
@@ -73,6 +76,7 @@ band = Band(config["band_low"], config["band_high"])
 rule = ReviewRule(
     int(config["review_interval"]), int(config["review_window"]), band, float(config["review_min_reward_std"])
 )
+calibration = CalibrationRule.of(config, band)
 if not seeds_name:
     raise SystemExit("config needs seeds: the benchmark of the seed tasks, which the scenario holds in train")
 if not 1 <= count <= 1000 or not 1 <= min_job_tasks <= job_tasks <= 1000 or refill_tasks < 1:
@@ -119,7 +123,8 @@ progress: dict[str, Any] = {
     "jobs": 0,
     "failed_jobs": 0,
     "job_error": "",
-    # The artifact of the last job, and the round that proposes it.
+    # The artifact of the last job: {artifact, serving, round}. round is the one that proposes it, or None while it waits
+    # for the calibrations that run with serving, the version that serves.
     "proposal": None,
     # The tasks outside the band that no variant was made of yet, oldest first: {task, pass_rate, rollouts, direction}.
     "parents": [],
@@ -167,7 +172,8 @@ def end_job() -> None:
     if training.state == "finished":
         progress["failed_jobs"] = 0
         if training.artifact_id is not None:
-            progress["proposal"] = {"round": number, "artifact": training.artifact_id}
+            serving = reef.round.serving_artifact
+            progress["proposal"] = {"artifact": training.artifact_id, "serving": serving, "round": None}
     else:
         progress["failed_jobs"] += 1
         progress["job_error"] = str(training.error)[:ERROR_CHARACTERS]
@@ -175,6 +181,28 @@ def end_job() -> None:
     progress["job"] = None
     progress["batch_jobs"] += 1
     save()
+
+
+def propose_artifact() -> None:
+    """Propose the artifact of the last job, once no calibration runs with the version that it replaces."""
+    proposal = progress["proposal"]
+    if proposal is None:
+        return
+    if proposal["round"] not in (None, number):
+        return
+    if proposal["serving"] != reef.round.serving_artifact:
+        # Also before an attempt after a stop, and while a calibration runs: a person can go back to the version before.
+        print(f"the artifact {proposal['artifact']} is not proposed: a person activated another one since")
+        progress["proposal"] = None
+        save()
+        return
+    if proposal["round"] is None:
+        if any(slot["calibration"] is not None for slot in open_variants()):
+            return
+        proposal["round"] = number
+        save()
+    # Also in an attempt after a stop, whose round lost the proposal.
+    reef.propose(proposal["artifact"])
 
 
 def place_task(task: str, rewards: Sequence[float]) -> None:
@@ -355,13 +383,15 @@ def write_variants() -> None:
                 continue
             if sum(other["stage"] == "runs" for other in open_variants()) >= designer_concurrency:
                 continue
-        variants.step(slot)
+        # A calibration that starts now would lose its model to the artifact that waits or that this round proposes.
+        proposal = progress["proposal"]
+        variants.step(slot, may_calibrate=proposal is None or proposal["round"] not in (None, number))
         if slot["stage"] == "ended":
             end_variant(slot)
         save()
     for slot in (progress["batch"] or {"variants": []})["variants"]:
         # The state has what the sandbox left.
-        if slot["is_open"] and slot["stage"] in ("last", "ended"):
+        if slot["is_open"] and slot["stage"] in ("last", "calibrates", "ended"):
             variants.designer.stop(variants.name(slot))
             slot["is_open"] = False
             save()
@@ -488,15 +518,16 @@ if variant_slots:
         max_checks=int(config["max_checks"]),
         references=references,
         is_refusing=contamination == "refuse",
+        calibration=calibration,
     )
 end_job()
-if progress["proposal"] is not None and progress["proposal"]["round"] == number:
-    # Also in an attempt after a stop, whose round lost the proposal.
-    reef.propose(progress["proposal"]["artifact"])
+propose_artifact()
 if progress["failed_jobs"] >= FAILED_JOBS:
     for slot in open_variants():
         if slot["is_open"]:
             variants.designer.stop(variants.name(slot))
+        slot["calibration"] = None
+    propose_artifact()
     reef.finish(f"{FAILED_JOBS} jobs in a row failed: {progress['job_error']}")
     raise SystemExit(0)
 while True:
@@ -506,6 +537,8 @@ while True:
     # A batch whose seeds were all refused, or whose tasks the job took, leaves room for the next one.
     if progress["batch"] is not None or not has_seeds or not has_room():
         break
+# The last calibration may have ended in this round.
+propose_artifact()
 
 job, batch = progress["job"], progress["batch"]
 waits = [slot["after"] for slot in open_variants() if slot["stage"] != "waits"]

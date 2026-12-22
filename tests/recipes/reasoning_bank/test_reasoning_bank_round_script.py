@@ -918,3 +918,11 @@ def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedMod
     rounds.extra["BIG_MODEL_KEY"] = ""
     rounds.accept(recorded_call("i2", "two"))
     assert "BIG_MODEL_KEY" in rounds.step().stderr
+
+
+@pytest.mark.integration
+def test_the_token_of_the_round_goes_to_no_model_outside(start: Any, model: ScriptedModel) -> None:
+    outside = {"url": model.url, "model": "big-model", "api_key_env": "REEF_RECIPE_TOKEN"}
+    rounds = start({"judge_model": "big", "extract_model": "big", "models": {"big": outside}})
+    rounds.accept(recorded_call("i1", "one"))
+    assert "a name that starts with REEF_ is Reef's" in rounds.step().stderr
