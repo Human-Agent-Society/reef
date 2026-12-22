@@ -600,7 +600,8 @@ class ServiceSettings:
         help=(
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
-            "in the control process. The reads send the first token of reef.tokens."
+            "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
+            "unless its host is loopback."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.

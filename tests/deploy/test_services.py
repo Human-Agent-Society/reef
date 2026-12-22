@@ -186,7 +186,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 

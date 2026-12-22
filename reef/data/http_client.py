@@ -7,27 +7,16 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from ipaddress import ip_address
-from urllib.parse import urlsplit
 
 import httpx
 
+from reef.core.http.origins import service_url
 from reef.core.http.resources import ROOT
 from reef.core.values import strict_json_object
 from reef.data.wire import RevisionConflictError
 from reef.protocol.base import ReefError, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
-
-
-def loopback_host(host: str) -> bool:
-    """Allow plaintext credentials only for localhost and literal loopback addresses."""
-    if host == "localhost":
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 class RemoteQueueUnavailableError(ReefError, OSError):
@@ -58,30 +47,14 @@ class DataClient:
         retries: int = 2,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        require_text(url, "Data Service URL")
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or any(character in url for character in ("?", "#", "\\", "%"))
-            or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in url)
-            or parsed.netloc.endswith(":")
-            or parsed.port == 0
-            or "//" in parsed.path
-            or any(segment in (".", "..") for segment in parsed.path.split("/"))
-        ):
-            raise ValueError("the Data Service URL must be an unambiguous HTTP(S) origin and literal base path")
-        if parsed.scheme == "http" and not loopback_host(parsed.hostname):
-            raise ValueError("the Data Service URL requires HTTPS outside loopback")
+        base_url = service_url(url, "the Data Service URL")
         require_text(token, "token")
         require_text(deployment, "deployment")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive and finite")
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError("retries must be a nonnegative integer")
-        self.base_url = url.rstrip("/") + ROOT
+        self.base_url = base_url + ROOT
         self.retries = retries
         self.close_lock = threading.Lock()
         self.client = httpx.Client(

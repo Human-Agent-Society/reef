@@ -8,7 +8,8 @@ service, not control, and no recipe opens a store.
 
 Each read sends the credential that the deployment's ``DataServiceCredentials`` gives for the read's scenario: the
 deployment's service token by default (``StaticDataServiceCredentials``), or a plugin's (``data.credentials``), such
-as a short credential for that scenario alone.
+as a short credential for that scenario alone. The service URL uses HTTPS unless its host is loopback, so the
+credential never crosses the network in plain text, and the reads ignore proxy settings of the environment.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from urllib.parse import quote
 
 import httpx
 
+from reef.core.http.origins import service_url
 from reef.core.plugins import Plugin
 from reef.protocol.samples import SampleKind
 from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
@@ -76,7 +78,9 @@ def read_json(
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     params = httpx.QueryParams(dict(query) if isinstance(query, Mapping) else list(query))
     try:
-        response = httpx.get(f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS)
+        response = httpx.get(
+            f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS, trust_env=False
+        )
     except httpx.HTTPError as exc:
         raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
     if response.status_code != 200:
@@ -130,8 +134,8 @@ class ServiceTaskStoreReads(TaskStoreReads):
 class DataServiceReads:
     """Where recipe code in control reads a scenario's stores: the data service.
 
-    Values: ``url`` is the service's base URL, a non-empty string kept without surrounding spaces and without a
-    trailing slash. ``credentials`` gives the bearer token of each read (``DataServiceCredentials``).
+    Values: ``url`` is the service's base URL, kept without surrounding spaces and without a trailing slash: an
+    HTTP(S) origin and literal base path (``service_url``), with HTTPS unless its host is loopback. ``credentials`` gives the bearer token of each read (``DataServiceCredentials``).
 
     Operations: ``task_reads(scenario)`` opens the data service's reads of the task stores of ``scenario``.
     Purpose: the service assembly makes one for a deployment that sets ``data.url`` and puts it in the process's
@@ -142,9 +146,9 @@ class DataServiceReads:
     credentials: DataServiceCredentials
 
     def __post_init__(self) -> None:
-        if not isinstance(self.url, str) or not self.url.strip():
-            raise ValueError("the data service requires a url")
-        object.__setattr__(self, "url", self.url.strip().rstrip("/"))
+        if not isinstance(self.url, str):
+            raise ValueError("data.url must be a non-empty URL")
+        object.__setattr__(self, "url", service_url(self.url.strip(), "data.url"))
 
     def task_reads(self, scenario: str) -> ServiceTaskReads:
         """The data service's reads of the task stores of ``scenario``."""
