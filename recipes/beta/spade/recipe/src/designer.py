@@ -248,10 +248,11 @@ def dockerfile_errors(text: str) -> list[str]:
 def copy_sources(line: str) -> list[str]:
     """The sources that a COPY or ADD instruction reads from the build context, as Docker splits them; empty for a COPY
     from another stage."""
-    keyword, *rests = line.split(None, 1)
-    if keyword.upper() not in ("COPY", "ADD") or not rests:
+    words = line.split(None, 1)
+    # A line that holds a backslash alone leaves an empty instruction.
+    if len(words) < 2 or words[0].upper() not in ("COPY", "ADD"):
         return []
-    rest = rests[0]
+    keyword, rest = words
     # The flags, such as --chown, come before both forms of the sources.
     flags = COPY_FLAGS.match(rest).group()
     if keyword.upper() == "COPY" and any(flag.startswith("--from=") for flag in flags.split()):

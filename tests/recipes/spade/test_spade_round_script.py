@@ -394,6 +394,7 @@ def test_a_copy_source_names_its_file_in_each_spelling_that_docker_takes(designe
         ("ADD https://x.test/a b /app/", ["b"]),
         ("ADD --from=other a /app/", ["a"]),
         ("COPY", []),
+        ("", []),
     ],
 )
 def test_no_form_of_a_copy_skips_the_check_of_its_sources(
@@ -420,6 +421,7 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
         return str(refused.value)
 
     assert "does not install tmux" in errors("FROM ubuntu:24.04\n# tmux\nRUN true\n")
+    assert "Dockerfile" in errors("FROM ubuntu:24.04\nRUN apt-get install tmux\n\\")
     assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
 
 

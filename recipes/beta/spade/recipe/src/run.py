@@ -139,7 +139,7 @@ def new_generation(generation: int) -> dict[str, Any]:
         # The job that runs or is about to: {number, tasks, start}. start is the artifact that it trains from.
         "job": None,
         # The plays with the hint that run: {attempt, tasks, artifact}. tasks has the item IDs of the tasks with their
-        # hint, and artifact is the one that served when they started.
+        # hint, and artifact is the one that was active when the round that started them opened.
         "play": None,
     }
 
