@@ -12,8 +12,9 @@ REWARD_BYTES = 27
 POOL_ENTRY_BYTES = 110
 BATCH_ENTRY_BYTES = 20
 PARENT_ENTRY_BYTES = 110
-#: The most bytes of the slot of a variant: the IDs of tasks and benchmarks, and the numbers.
-VARIANT_BYTES = 5_000
+#: The most bytes of the slot of a variant: the IDs of tasks and benchmarks, the numbers, and the rewards and the error
+#: of a calibration.
+VARIANT_BYTES = 6_500
 #: The rest of the state: the cursor, the numbers, the counts of the results and the last error of a job.
 OTHER_BYTES = 10_000
 
