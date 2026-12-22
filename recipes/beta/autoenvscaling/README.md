@@ -5,8 +5,9 @@ recorded coding-agent sessions as tasks, or varies seed tasks such as TMax, and 
 their verifier rewards. The method's preprint is forthcoming. The recipe is beta
 ([issue #422](https://github.com/Human-Agent-Society/reef/issues/422)).
 
-The recipe has two forms. The recipe directory, `recipe/`, trains on [seed tasks alone](#train-on-seed-tasks-alone), and
-needs no Designer. The recipe classes also run the Designer, from recorded sessions or with variants of the seeds.
+The recipe has two forms. The recipe directory, `recipe/`, trains on [seed tasks](#train-with-the-recipe-directory), and
+can [write variants of them with Claude Code](#turn-on-the-variants). The recipe classes also run pi, rebuild recorded
+sessions, and calibrate each variant.
 
 - **You will:** generate tasks from recorded sessions or TMax seeds, and train Qwen on them on Tinker or Slime.
 - **You need:** an E2B or Modal sandbox for the Designer, `git` and the `harbor` command line, and Tinker or one
@@ -65,7 +66,7 @@ On Slime, run [`tmax_seeds/serve.yaml`](examples/tmax_seeds/serve.yaml) and its 
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The first round trains seeds only. Later rounds give up to half
 their slots to Claude Code's variants.
 
-### Train on seed tasks alone
+### Train with the recipe directory
 
 The recipe directory `recipe/` checks the seeds and trains on them, in rounds that its script `src/run.py` decides. The
 deployment is that of the example ([`serve-tinker.yaml`](examples/tmax_seeds/serve-tinker.yaml) or
@@ -134,10 +135,9 @@ On Slime, create the scenario with the model of `REEF_AUTOENVSCALING_MODEL_PATH`
 A round is short: it looks at everything that is under way, does what it can, and names what the next round waits for.
 In order:
 
-1. When the running job ended, it places each seed that trained for the first time against the pass-rate band, by the
-   mean reward of the seed's rollouts. A seed above or below the band is a parent, which a variant could make harder or
-   simpler. The recipe directory only keeps the list of parents. Then the round proposes the trained artifact, which
-   serves.
+1. When the running job ended, it places each task that trained for the first time against the pass-rate band, by the
+   mean reward of its rollouts. A task above or below the band is a parent, of which [a variant](#turn-on-the-variants)
+   can be made. Then the round proposes the trained artifact, which serves.
 2. While the pool has room, it takes the next `count` seeds, in the order of their names.
 3. It evaluates them with Harbor's `oracle` agent. A converted TMax task has a solution that does nothing, so it passes
    with a score below 1. A seed whose solution scores 1 also runs with `nop`, which must score below 1. A seed without a
@@ -148,7 +148,7 @@ In order:
 The checks of the next seeds run while a job trains. The run ends when no seed is left for a job, or after three failed
 jobs in a row. A new run starts from the first seed again.
 
-`reef recipe status autoenvscaling` shows the runs. The log of each round names each seed with its result. The value
+`reef recipe status autoenvscaling` shows the runs. The log of each round names each task with its result. The value
 `progress` of the script's state holds the counts of the results and the last 256 parents.
 
 `reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the last
@@ -163,6 +163,39 @@ reef_api -X POST "$REEF_URL/reef/scenarios/autoenvscaling/requests/REQUEST_ID/ca
 Reef removes old requests from the list. When the list no longer holds the one of a job that runs, find the job by its
 `request.id` in `$REEF_URL/reef/scenarios/autoenvscaling/jobs`, and cancel it with a `POST` to `.../jobs/JOB_ID/cancel`.
 An artifact that serves already stays.
+
+### Turn on the variants
+
+The recipe directory makes no variants by default, because they need two keys. To turn them on:
+
+1. Copy `recipe/`, and set these two lines in the `src` section of its `recipe.yml`:
+
+   ```yaml
+     egress: [api.e2b.app, "*.e2b.app"]
+     secrets: [CLAUDE_CODE_OAUTH_TOKEN, E2B_API_KEY]
+   ```
+
+2. Start Reef with both variables set. `claude setup-token` makes the token. A round fails when one has no value.
+3. Set `"variant_share": 0.5` in the config, and run the copy.
+
+A batch then gives up to this share of its `count` slots to the newest parents. Claude Code writes one variant of each
+parent, harder or simpler than it, in an E2B sandbox of its own that outlives the round. The first run builds the
+sandbox's template. The agent gets the parent, the pass rate and the rules of the recipe classes. It asks for checks of
+its task with a command, and the rounds run them: the reference solution must score 1, and doing nothing below 1.
+
+- **A batch waits for its last variant.** Its seeds that passed train after that. The agent has 45 minutes
+  (`agent_timeout_seconds`) without the time that it waits for a check, and a variant ends after 3 hours in any case.
+  Then its last check can still run.
+- **The end of a job is noticed up to 5 minutes late** while a variant is written. A round waits for one thing only,
+  which is then its next look at the sandboxes, 1 to 5 minutes later. An answer to a check also takes that long.
+- **After an outage**, such as a spent plan or a lost sandbox, the parent waits for another variant. No variant starts
+  for 5 minutes, and longer after each further outage, up to an hour. The seeds go on. After 24 outages in a row, the run
+  makes no more variants.
+- **The token of Claude Code** goes only into the environment of its process. The key of E2B and the round's token never
+  enter the sandbox. A task that holds the token is neither checked nor used. When the log says `variant_held_token`,
+  make a new token.
+
+A stopped run leaves its sandboxes: each ends at most an hour after the last round. The transcripts are not kept.
 
 ### Train from saved tasks
 
@@ -203,7 +236,12 @@ live traffic, use [continual environments](../continual_envs/README.md).
 The keys of `config` in [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` replaces:
 
 - `seeds` (required): the benchmark of the seed tasks. Keep it fixed during a run.
-- `count` (8), `check_concurrency` (8): the seeds of one batch, and the most sandboxes of one check.
+- `count` (8), `check_concurrency` (8): the tasks of one batch, and the most sandboxes of one check.
+- `variant_share` (0): the most of a batch's slots that go to variants; 0 makes none, and needs no key.
+  `claude_model` (`opus`), and `designer_concurrency` (1, at most 8), the variants that are written at once.
+- `max_checks` (6), `max_turns` (250), `agent_timeout_seconds` (2700): the limits of one variant's agent.
+- `jobs_per_batch` (0): the jobs that end after a batch starts before the next one does. With 1, as in the Tinker
+  config, the next batch varies the parents of the last job. With 0, batches run ahead of the jobs.
 - `band_low`, `band_high` (0.25, 0.75): the pass-rate band of the parents and of the pool reviews; null is no bound.
 - `job_tasks` (8), `min_job_tasks` (1): the most and the fewest tasks of one job. On Slime, set both to
   `rollout-batch-size`.
@@ -300,8 +338,10 @@ difference clears zero, nor does any difference between the run with variants an
 
 - In the recipe directory, hold a seed out for evaluation before the run, not during it. The script leaves out a seed
   that is held out before it registers the seed's job. After that, the job trains on the seed, and its artifact serves.
-- The recipe directory runs no Designer: it makes no variants, reads no sessions, and has no test review and no
-  calibration. The one-reply `prompt` Designer exists only in the recipe classes.
+- The recipe directory writes variants with Claude Code only, reads no sessions, and has no test review and no
+  calibration: a variant trains once its solution passes, whatever its pass rate. pi and the one-reply `prompt`
+  Designer exist only in the recipe classes.
+- The variants of the recipe directory have run only against stand-ins of E2B and Claude Code.
 - Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
 - By default each train task trains once, before its pass rate is known. The training pool review or
   `calibration: refuse` keeps tasks outside the band from training.
@@ -333,10 +373,15 @@ autoenvscaling/
   recipe/
     recipe.yml             the manifest of the recipe directory: its config, permissions and limits
     environment/Dockerfile the image of its rounds
-    src/run.py             one round: the ended job, the next seeds, their checks, the next job
+    src/run.py             one round: the ended job, the next batch, its checks and variants, the next job
     src/pool.py            the band, the tasks that train, and their reviews
     src/contamination.py   the contamination check
     src/limits.py          the bound of the script's state
+    src/variants.py        one variant, from its parent to the task that passed
+    src/claude.py          Claude Code in an E2B sandbox: the start, the looks, the answers, the end
+    src/admission.py       the rules that the agent's files must meet to be a task
+    src/prompts/           the agent's rules, and the text that names its parent
+    src/sandbox/           what runs in the sandbox: the check command, and the limits of the agent's time
   examples/
     recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker; its recipe is recipe-tinker.yaml
     tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker; recipe-tinker.yaml

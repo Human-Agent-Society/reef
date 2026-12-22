@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""One round of the AutoEnvScaling recipe, from seed tasks.
+"""One round of the AutoEnvScaling recipe, from seed tasks and variants of them.
 
 A round waits for nothing. It looks at everything that is under way, does what can be done now, in this order, and says
 what the next round waits for:
 
-1. The job that runs: once it ended, place each seed that trained for the first time against the pass-rate band, and
-   keep a seed outside it as a parent. Review the pool when a review is due, and propose the trained artifact. A recipe
+1. The job that runs: once it ended, place each task that trained for the first time against the pass-rate band, and
+   keep a task outside it as a parent. Review the pool when a review is due, and propose the trained artifact. A recipe
    without tests serves it.
-2. The next batch: while the pool has room, take the next ``count`` seeds, in the order of their names. The
-   contamination check may refuse one.
+2. The next batch: while the pool has room, take ``count`` slots. The newest parents take up to ``variant_share`` of
+   them, for one variant each, and the next seeds the others, in the order of their names. The contamination check may
+   refuse a seed.
 3. The batch: evaluate its seeds with Harbor's oracle agent. A seed whose solution scores below 1, as the solution of a
    converted TMax task does, which does nothing, passes. Another seed also runs with the nop agent, which must score
-   below 1. The seeds that pass join the pool.
+   below 1. For each variant, a coding agent, the Designer, writes the task in a sandbox of its own, over many rounds
+   (``variants.py``). Once the last slot ends, the seeds and the variants that passed join the pool.
 4. The next job: take the tasks that wait first, register them in the ``train`` split, and train the built-in
    ``objective`` on them.
 
@@ -22,24 +24,32 @@ each with what the first call did. The state names tasks and jobs by their IDs. 
 """
 
 import json
+import os
 import statistics
 import tempfile
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from claude import TOKEN_VARIABLE, Designer
 from contamination import ReferenceTasks, reference_instructions
 from limits import ID_BYTES, MAX_PARENTS, STATE_BYTES, most_state_bytes
 from pool import Band, Pool, ReviewRule, finite_rewards
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
+from variants import Variants, new_slot
 
 #: The checks of one agent on a seed that may give no score before the seed is refused.
 CHECK_ATTEMPTS = 3
 #: The same while no check of the batch gave a score, as when the sandboxes are down, and the seconds between two.
 OUTAGE_ATTEMPTS = 9
 OUTAGE_SECONDS = 300
+#: The outages of the Designer in a row before the run makes no more variants, such as a spent plan. After each one, no
+#: variant starts for a time: OUTAGE_SECONDS, twice as long after each further one, up to LONGEST_OUTAGE_SECONDS.
+DESIGNER_OUTAGES = 24
+LONGEST_OUTAGE_SECONDS = 3600
 #: The jobs that fail in a row before the run ends: each one takes its seeds.
 FAILED_JOBS = 3
 #: The most characters of an error that the state and the end of the run name.
@@ -54,6 +64,9 @@ job_tasks = int(config["job_tasks"])
 min_job_tasks = int(config["min_job_tasks"])
 refill_tasks = int(config["refill_tasks"])
 capacity = int(config["pool_capacity"])
+jobs_per_batch = int(config["jobs_per_batch"])
+variant_share = float(config["variant_share"])
+designer_concurrency = int(config["designer_concurrency"])
 # A bare off in YAML is false.
 contamination = str(config["contamination"] or "off")
 band = Band(config["band_low"], config["band_high"])
@@ -68,6 +81,10 @@ if not 1 <= count <= 1000 or not 1 <= min_job_tasks <= job_tasks <= 1000 or refi
     )
 if capacity and capacity < min_job_tasks:
     raise SystemExit("pool_capacity is 0 or at least min_job_tasks: a smaller pool never fills a job")
+if jobs_per_batch < 0 or not 0 <= variant_share <= 1 or not 1 <= designer_concurrency <= 8:
+    raise SystemExit("jobs_per_batch is at least 0, variant_share 0 to 1, and designer_concurrency 1 to 8")
+if min(int(config[name]) for name in ("max_checks", "max_turns", "agent_timeout_seconds")) < 1:
+    raise SystemExit("max_checks, max_turns and agent_timeout_seconds are at least 1")
 if contamination not in ("off", "measure", "refuse"):
     raise SystemExit("contamination is off, measure or refuse")
 if contamination != "off" and (not config["contamination_tasks"] or int(config["contamination_ngram"]) < 1):
@@ -76,19 +93,25 @@ if contamination != "off" and (not config["contamination_tasks"] or int(config["
     )
 #: Without a pool, a batch starts while fewer tasks than this wait: a job needs min_job_tasks of them.
 room = max(refill_tasks, min_job_tasks)
+#: The slots of a batch for variants: a share above 0 gives at least one.
+variant_slots = max(1, int(count * variant_share + 1e-9)) if variant_share else 0
 # A batch joins a pool that had room for one more task.
 active_tasks = (capacity or room + job_tasks) - 1 + count
-if most_state_bytes(active_tasks=active_tasks, count=count, rewards=rule.window if capacity else 0) > STATE_BYTES:
+kept_rewards = rule.window if capacity else 0
+most_bytes = most_state_bytes(active_tasks=active_tasks, count=count, rewards=kept_rewards, variants=variant_slots)
+if most_bytes > STATE_BYTES:
     raise SystemExit("the state cannot hold a pool of this size: lower pool_capacity, review_window or count")
 
 progress: dict[str, Any] = {
     # The name and the ID of the last seed taken.
     "cursor": None,
-    # The batch in check: {number, benchmark, seeds, agent, attempt, after, checking, solved, has_scores}. seeds maps
+    # The batch: {number, benchmark, seeds, agent, attempt, after, checking, solved, has_scores, variants}. seeds maps
     # each seed to whether it passed. The agent checks those of checking, not before the time after. solved lists those
-    # that the oracle agent solved, for the nop agent.
+    # that the oracle agent solved, for the nop agent. variants holds a slot for each variant (new_slot).
     "batch": None,
     "batches": 0,
+    # The jobs that ended since the last batch was taken.
+    "batch_jobs": 0,
     "pool": Pool.empty(),
     # The job that runs or is about to: {number, tasks, filed}; the number of the next job; and the jobs that failed
     # since the last one that finished, with the error of the last.
@@ -98,9 +121,15 @@ progress: dict[str, Any] = {
     "job_error": "",
     # The artifact of the last job, and the round that proposes it.
     "proposal": None,
-    # The seeds outside the band, oldest first: {task, pass_rate, rollouts, direction}.
+    # The tasks outside the band that no variant was made of yet, oldest first: {task, pass_rate, rollouts, direction}.
     "parents": [],
-    # How many seeds had each result.
+    # A name of this run of the recipe, the number of the next variant, and the outages of the Designer in a row, with
+    # the time before which no variant starts.
+    "run": "",
+    "variants": 0,
+    "outages": 0,
+    "outage_until": 0.0,
+    # How many tasks had each result.
     "results": {},
     **reef.state.get("progress", {}),
 }
@@ -111,9 +140,9 @@ def save() -> None:
     reef.state.set("progress", progress)
 
 
-def add_result(result: str, seed: str, reason: str = "") -> None:
+def add_result(result: str, task: str, reason: str = "") -> None:
     progress["results"][result] = progress["results"].get(result, 0) + 1
-    print(f"the seed {seed}: {result}{reason and f': {reason}'}")
+    print(f"the task {task}: {result}{reason and f': {reason}'}")
 
 
 # ------------------------------------------------------------------------------------------------ 1. the running job
@@ -129,9 +158,10 @@ def end_job() -> None:
         return
     metrics = (training.metrics or {}).get("rollout_rewards") or {}
     rewards = {task: finite_rewards(metrics.get(task)) for task in job["tasks"]}
-    for task in job["tasks"]:
+    # Reversed, so that the variants take the parents of one job in the order of the job.
+    for task in reversed(job["tasks"]):
         if not pool.value["tasks"][task]["jobs"]:
-            place_seed(task, rewards[task])
+            place_task(task, rewards[task])
     for task, reason in pool.job_ended(job["tasks"], rewards).items():
         print(f"the review retired the task {task}: {reason}")
     if training.state == "finished":
@@ -143,11 +173,12 @@ def end_job() -> None:
         progress["job_error"] = str(training.error)[:ERROR_CHARACTERS]
         print(f"job {job['number']} failed: {training.error}")
     progress["job"] = None
+    progress["batch_jobs"] += 1
     save()
 
 
-def place_seed(task: str, rewards: Sequence[float]) -> None:
-    """Place ``task`` against the band by the ``rewards`` of its first job. A seed outside the band is a parent, to vary
+def place_task(task: str, rewards: Sequence[float]) -> None:
+    """Place ``task`` against the band by the ``rewards`` of its first job. A task outside the band is a parent, to vary
     as a harder or a simpler task."""
     if not rewards:
         add_result("no_reward", task, "no rollout gave a reward")
@@ -158,8 +189,11 @@ def place_seed(task: str, rewards: Sequence[float]) -> None:
     # A mean outside [0, 1] is no pass rate.
     if place != "inside" and 0 <= pass_rate <= 1:
         direction = "harder" if place == "above" else "simpler"
-        parent = {"task": task, "pass_rate": pass_rate, "rollouts": len(rewards), "direction": direction}
-        progress["parents"] = [*progress["parents"], parent][-MAX_PARENTS:]
+        keep_parent({"task": task, "pass_rate": pass_rate, "rollouts": len(rewards), "direction": direction})
+
+
+def keep_parent(parent: dict[str, Any]) -> None:
+    progress["parents"] = [*progress["parents"], parent][-MAX_PARENTS:]
 
 
 # ------------------------------------------------------------------------------------------------- 2. the next batch
@@ -176,25 +210,38 @@ def usable_seeds() -> list[tuple[str, str]]:
 
 
 def has_room() -> bool:
+    """Whether the next batch may start: the pool has room, and ``jobs_per_batch`` jobs ended since the last batch, or
+    no job can start without one."""
+    is_due = progress["batch_jobs"] >= jobs_per_batch
+    if not is_due and (progress["job"] is not None or pool.waiting_count >= min_job_tasks):
+        return False
     return pool.active_count < capacity if capacity else pool.waiting_count < room
 
 
+def can_vary() -> bool:
+    return variant_slots > 0 and progress["outages"] < DESIGNER_OUTAGES
+
+
 def take_batch() -> bool:
-    """Take the next seeds as a batch, when none is in check and the pool has room. Return False when no seed is left."""
+    """Take the next variants and seeds as a batch, when there is none and the pool has room. Return False when no parent
+    and no seed is left for one now."""
     if progress["batch"] is not None or not has_room():
         return True
     cursor = progress["cursor"]
     left = [seed for seed in usable_seeds() if cursor is None or seed > tuple(cursor)]
-    if not left:
-        if cursor is None:
-            raise SystemExit(f"the scenario uses no task of the benchmark {seeds_name!r} in train alone")
+    if not left and cursor is None:
+        raise SystemExit(f"the scenario uses no task of the benchmark {seeds_name!r} in train alone")
+    # The newest parents first.
+    is_varying = can_vary() and progress["outage_until"] <= time.time()
+    parents = progress["parents"][::-1][:variant_slots] if is_varying else []
+    taken = left[: count - len(parents)]
+    if not taken and not parents:
         return False
-    passed = []
-    for _, seed in left[:count]:
-        if is_clean(seed):
-            passed.append(seed)
-    progress["cursor"] = list(left[:count][-1])
-    if passed:
+    passed = [seed for _, seed in taken if is_clean(seed)]
+    if taken:
+        progress["cursor"] = list(taken[-1])
+    if passed or parents:
+        progress["parents"] = progress["parents"][: len(progress["parents"]) - len(parents)]
         progress["batch"] = {
             "number": progress["batches"],
             "benchmark": None,
@@ -205,8 +252,11 @@ def take_batch() -> bool:
             "checking": passed,
             "solved": [],
             "has_scores": False,
+            "variants": [new_slot(progress["variants"] + index, parent) for index, parent in enumerate(parents)],
         }
         progress["batches"] += 1
+        progress["variants"] += len(parents)
+        progress["batch_jobs"] = 0
     save()
     return True
 
@@ -238,12 +288,18 @@ def is_clean(seed: str) -> bool:
 
 
 def check_batch() -> str | None:
-    """Take the checks that ended, start the next one, and add the seeds that passed to the pool. Return the key of the
-    evaluation that runs, or None."""
+    """Take the checks that ended, start the next one, and once every slot of the batch ended, add the tasks that passed
+    to the pool. Return the key of the evaluation of the seeds that runs, or None."""
+    write_variants()
     while (batch := progress["batch"]) is not None and batch["after"] <= time.time():
         if not batch["checking"] and batch["solved"]:
             batch.update(agent="nop", attempt=1, checking=batch["solved"], solved=[])
         if not batch["checking"]:
+            if open_variants():
+                return None
+            for slot in batch["variants"]:
+                if slot["task"] is not None:
+                    pool.add(slot["task"], slot["benchmark"])
             for seed, has_passed in batch["seeds"].items():
                 if has_passed:
                     pool.add(seed)
@@ -266,7 +322,7 @@ def check_batch() -> str | None:
         except ReefClientError as exc:
             # Reef refuses the check for any seed of the benchmark that the script does not reach. The other seeds go on
             # in a benchmark of their own, under the number of a new batch.
-            lost = lost_seeds(exc, list(batch["seeds"]))
+            lost = lost_tasks(exc, list(batch["seeds"]))
             for name in ("checking", "solved"):
                 batch[name] = [seed for seed in batch[name] if seed not in lost]
             seeds = {seed: has_passed for seed, has_passed in batch["seeds"].items() if seed not in lost}
@@ -281,16 +337,73 @@ def check_batch() -> str | None:
     return None
 
 
-def lost_seeds(refusal: ReefClientError, tasks: Sequence[str]) -> set[str]:
-    """The ``tasks`` that the scenario uses in ``train`` no more: a person deleted them, or holds them out, since the
-    script read them. Raise ``refusal``, Reef's answer to an action on ``tasks``, when they do not explain it."""
-    usable = {seed for _, seed in usable_seeds()} if refusal.status in (400, 404) else set(tasks)
-    lost = set(tasks) - usable
+def open_variants() -> list[dict[str, Any]]:
+    """The slots of the batch whose variant is not decided yet."""
+    batch = progress["batch"]
+    return [] if batch is None else [slot for slot in batch["variants"] if slot["stage"] != "ended"]
+
+
+def write_variants() -> None:
+    """Take each variant of the batch as far as it goes now. At most ``designer_concurrency`` are written at once."""
+    for slot in open_variants():
+        if slot["stage"] == "waits":
+            if progress["outage_until"] > time.time():
+                # Another variant met an outage, which this one would meet too.
+                slot["stage"] = "ended"
+                keep_parent(slot["parent"])
+                save()
+                continue
+            if sum(other["stage"] == "runs" for other in open_variants()) >= designer_concurrency:
+                continue
+        variants.step(slot)
+        if slot["stage"] == "ended":
+            end_variant(slot)
+        save()
+    for slot in (progress["batch"] or {"variants": []})["variants"]:
+        # The state has what the sandbox left.
+        if slot["is_open"] and slot["stage"] in ("last", "ended"):
+            variants.designer.stop(variants.name(slot))
+            slot["is_open"] = False
+            save()
+
+
+def end_variant(slot: dict[str, Any]) -> None:
+    """Take the end of the variant in ``slot``. An outage says nothing about the variant, so the parent gives another
+    one later."""
+    add_result(slot["result"], slot["task"] or f"variant {slot['number']} of {slot['parent']['task']}", slot["reason"])
+    if slot["result"] != "variant_outage":
+        progress["outages"] = 0
+        return
+    progress["outages"] += 1
+    pause = min(LONGEST_OUTAGE_SECONDS, OUTAGE_SECONDS * 2 ** (progress["outages"] - 1))
+    progress["outage_until"] = time.time() + pause
+    keep_parent(slot["parent"])
+
+
+def lost_tasks(refusal: ReefClientError, tasks: Sequence[str]) -> set[str]:
+    """The ``tasks`` that the script may use no more: a person deleted them, or holds them out, since the script read
+    them. Raise ``refusal``, Reef's answer to an action on ``tasks``, when they do not explain it."""
+    if refusal.status not in (400, 404):
+        raise refusal
+    usable = {seed for _, seed in usable_seeds()}
+    # The benchmark of the seeds has no variant.
+    benchmarks = {task: pool.value["tasks"].get(task, {}).get("benchmark") for task in tasks if task not in usable}
+    lost = {task for task, benchmark in benchmarks.items() if benchmark is None or not is_there(task, benchmark)}
     if not lost:
         raise refusal
     for seed in sorted(lost):
         add_result("lost", seed, "the scenario uses it in train no more")
     return lost
+
+
+def is_there(variant: str, benchmark: str) -> bool:
+    """Whether the script may still train on ``variant``, which it registered as ``benchmark``."""
+    try:
+        return any(row["id"] == variant and "eval" not in row["splits"] for row in reef.tasks(benchmark))
+    except ReefClientError as exc:
+        if exc.status != 404:
+            raise
+        return False
 
 
 def take_check(batch: dict[str, Any], rollouts: dict[str, dict[str, Any]]) -> None:
@@ -342,7 +455,7 @@ def start_job() -> None:
                 key=key, sets=[benchmark], objective=str(config["objective"]), parameters=config["job_parameters"]
             )
         except ReefClientError as exc:
-            pool.give_back(job["tasks"], lost_seeds(exc, job["tasks"]))
+            pool.give_back(job["tasks"], lost_tasks(exc, job["tasks"]))
             progress["job"] = None
             save()
             continue
@@ -353,17 +466,37 @@ def start_job() -> None:
 # ------------------------------------------------------------------------------------------------- the round's order
 
 
+references = None
+if contamination != "off":
+    directory = Path(__file__).resolve().parent / str(config["contamination_tasks"])
+    references = ReferenceTasks(reference_instructions(directory), int(config["contamination_ngram"]))
+if variant_slots:
+    # The name of the run, once the state holds a batch, is the one that the state has.
+    progress["run"] = progress["run"] or uuid.uuid4().hex
+    variants = Variants(
+        reef,
+        Designer(
+            token=os.environ.get(TOKEN_VARIABLE, ""),
+            api_key=os.environ.get("E2B_API_KEY", ""),
+            model=str(config["claude_model"]),
+            max_turns=int(config["max_turns"]),
+            agent_seconds=int(config["agent_timeout_seconds"]),
+        ),
+        progress["run"],
+        max_checks=int(config["max_checks"]),
+        references=references,
+        is_refusing=contamination == "refuse",
+    )
 end_job()
 if progress["proposal"] is not None and progress["proposal"]["round"] == number:
     # Also in an attempt after a stop, whose round lost the proposal.
     reef.propose(progress["proposal"]["artifact"])
 if progress["failed_jobs"] >= FAILED_JOBS:
+    for slot in open_variants():
+        if slot["is_open"]:
+            variants.designer.stop(variants.name(slot))
     reef.finish(f"{FAILED_JOBS} jobs in a row failed: {progress['job_error']}")
     raise SystemExit(0)
-references = None
-if contamination != "off":
-    directory = Path(__file__).resolve().parent / str(config["contamination_tasks"])
-    references = ReferenceTasks(reference_instructions(directory), int(config["contamination_ngram"]))
 while True:
     has_seeds = take_batch()
     checking = check_batch()
@@ -373,7 +506,11 @@ while True:
         break
 
 job, batch = progress["job"], progress["batch"]
-if job is not None and (
+waits = [slot["after"] for slot in open_variants() if slot["stage"] != "waits"]
+if waits:
+    # The end of a job or of a check waits for this look, at most a few minutes.
+    reef.resume_when(at=min(waits))
+elif job is not None and (
     # No batch is in check, or the next job has enough tasks once this one ends: the trainer waits for no check then.
     batch is None
     or pool.waiting_count + (len(job["tasks"]) if capacity else 0) >= min_job_tasks
@@ -383,6 +520,9 @@ elif checking is not None:
     reef.resume_when(done=checking)
 elif batch is not None:
     reef.resume_when(at=batch["after"])
+elif can_vary() and progress["parents"]:
+    # Only the Designer can give the next tasks.
+    reef.resume_when(at=progress["outage_until"])
 else:
     # No seed is left, and too few tasks for a job.
     reef.finish(f"no seed of {seeds_name} is left for a job: {json.dumps(progress['results'], sort_keys=True)}")

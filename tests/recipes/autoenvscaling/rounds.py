@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from typing import Any
 from tests.support.artifact_evaluations import ArtifactRuntime
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
 from tests.support.served_app import Served
+from tests.support.task_service_stubs import DOCUMENT
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import assemble_evaluations, create_app
@@ -99,6 +101,78 @@ class ScoringLab(TaskLab):
         return ""
 
 
+#: The keys that a round with variants gets.
+CLAUDE_TOKEN = "sk-ant-oat01-reef-test-token-7f3a91"
+E2B_KEY = "e2b_reef-test-key-55c1"
+STAND_IN = Path(__file__).parent / "stand_in"
+
+
+class Designers:
+    """The stand-in of E2B and of Claude Code (``stand_in/``) in the directory ``home``. ``agent`` is the script that
+    each Claude Code runs."""
+
+    def __init__(self, home: Path, agent: str) -> None:
+        self.home = home
+        self.programs = home / "bin"
+        self.programs.mkdir(parents=True)
+        python = shlex.quote(sys.executable)
+        for name, text in {
+            "python3": f'exec {python} -E "$@"',
+            "setsid": 'exec "$@"',
+            "bwrap": 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"',
+            "claude": f'exec {python} -E {shlex.quote(str(self.programs / "claude.py"))} "$@"',
+        }.items():
+            (self.programs / name).write_text(f"#!/bin/sh\n{text}\n")
+            (self.programs / name).chmod(0o755)
+        (self.programs / "claude.py").write_text((STAND_IN / "claude.py").read_text())
+        (self.programs / "agent.py").write_text(agent)
+        (self.programs / "document.json").write_text(json.dumps(DOCUMENT))
+        (home / "template").touch()
+        self.set(failures={}, stops=[])
+
+    def set(self, **files: object) -> None:
+        for name, value in files.items():
+            (self.home / f"{name}.json").write_text(json.dumps(value))
+
+    @property
+    def environ(self) -> dict[str, str]:
+        """The variables of a round that has the two secrets and finds the stand-in as ``e2b``."""
+        path = os.pathsep.join([str(STAND_IN), os.environ.get("PYTHONPATH", "")])
+        return {
+            "REEF_TEST_E2B": str(self.home),
+            "CLAUDE_CODE_OAUTH_TOKEN": CLAUDE_TOKEN,
+            "E2B_API_KEY": E2B_KEY,
+            "PYTHONPATH": path,
+        }
+
+    def events(self) -> list[str]:
+        """The calls to E2B that changed something, in order."""
+        path = self.home / "events.txt"
+        return path.read_text().split() if path.exists() else []
+
+    def roots(self) -> list[Path]:
+        """The directory of each run, in the order of their numbers."""
+        found = [(path.parent, json.loads(path.read_text())) for path in self.home.glob("sandboxes/*/create.json")]
+        return [path / "root" for path, made in sorted(found, key=lambda pair: str(pair[1]["metadata"]["reef_run"]))]
+
+    def printed(self) -> str:
+        """What the agents' check commands printed."""
+        path = self.programs / "checks.txt"
+        return path.read_text() if path.exists() else ""
+
+    def settle(self) -> None:
+        """Wait until each run that goes on asked for a check, ended, or waits for the test (``hold``)."""
+        deadline = time.monotonic() + 30
+        for root in self.roots():
+            while (root / "started").exists() and not (root.parent / "killed").exists():
+                requests = {path.name.split(".")[0] for path in root.glob("checks/*.request.json")}
+                answers = {path.name.split(".")[0] for path in root.glob("checks/*.answer.json")}
+                if (root / "end.json").exists() or requests - answers or (root / "workspace" / "hold").exists():
+                    break
+                assert time.monotonic() < deadline, (root / "stderr.txt").read_text()
+                time.sleep(0.02)
+
+
 class HeldComponent(StubTrainingComponent):
     """A training component whose task jobs run until a test ends them. ``tasks`` holds the seeds of each job."""
 
@@ -132,12 +206,21 @@ class Rounds:
     steps.
 
     ``lab`` checks the seeds, and ``component`` trains them. ``step`` runs one attempt of the round that is due.
+    ``designers`` writes the variants, and is None for a run without them. ``output`` is what every attempt printed.
     """
 
     def __init__(
-        self, tmp_path: Path, seed_tasks: Sequence[HarborTask], lab: ScoringLab, recipe: Path = RECIPE, **config: Any
+        self,
+        tmp_path: Path,
+        seed_tasks: Sequence[HarborTask],
+        lab: ScoringLab,
+        recipe: Path = RECIPE,
+        designers: Designers | None = None,
+        **config: Any,
     ) -> None:
         self.lab = lab
+        self.designers = designers
+        self.output = ""
         self.work = tmp_path
         self.recipe = recipe
         #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
@@ -211,6 +294,8 @@ class Rounds:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The attempt
         fails only when ``is_failing``, or when it stops (``stop_after``)."""
         self.settle()
+        if self.designers is not None:
+            self.designers.settle()
         self.pass_time()
         self.step_loop()
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
@@ -225,6 +310,7 @@ class Rounds:
             "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", SCENARIO),
             "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
             "REEF_ROUND_FILE": str(round_file),
+            **({} if self.designers is None else self.designers.environ),
         }
         script = str(self.recipe / "src" / "run.py")
         command = [sys.executable, *(["-c", STOPPED_SCRIPT] if self.stop_call else []), script, *self.stop_call]
@@ -233,7 +319,12 @@ class Rounds:
             finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
         finally:
             self.lab.is_open.set()
-        error = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
+        self.output += finished.stdout + finished.stderr
+        error = (
+            None
+            if finished.returncode == 0
+            else f"src exited {finished.returncode}: {finished.stderr[-2000:].strip()}"
+        )
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
         )
@@ -302,7 +393,10 @@ class Rounds:
             rounds.write(replace(record, resume=replace(record.resume, at=1.0)))
             progress = dict(rounds.read_state("state", "progress") or {})
             if progress.get("batch"):
-                rounds.write_state("state", "progress", {**progress, "batch": {**progress["batch"], "after": 0.0}})
+                batch = {**progress["batch"], "after": 0.0}
+                batch["variants"] = [{**slot, "after": 0.0} for slot in batch["variants"]]
+                progress.update(batch=batch)
+            rounds.write_state("state", "progress", {**progress, "outage_until": 0.0})
 
     def resume(self) -> dict[str, Any] | None:
         """The condition of the next round."""
@@ -332,4 +426,4 @@ class Rounds:
         return self.dispatcher.lifecycle.registry.require(SCENARIO).serving_artifact_id()
 
 
-__all__ = ["RECIPE", "SEEDS", "Rounds", "ScoringLab"]
+__all__ = ["RECIPE", "SEEDS", "Designers", "Rounds", "ScoringLab"]

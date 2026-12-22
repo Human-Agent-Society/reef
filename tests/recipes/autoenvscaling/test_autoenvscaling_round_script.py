@@ -29,7 +29,12 @@ from recipes.beta.autoenvscaling import (
     SessionSource,
 )
 from recipes.beta.autoenvscaling.checks import PassRateBand
-from recipes.beta.autoenvscaling.generator import seed_tasks
+from recipes.beta.autoenvscaling.generator import (
+    DEFAULT_AGENT_TIMEOUT_SECONDS,
+    DEFAULT_MAX_CHECKS,
+    DEFAULT_MAX_MODEL_CALLS,
+    seed_tasks,
+)
 from recipes.beta.autoenvscaling.recipe.src import limits
 from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -495,7 +500,7 @@ def test_the_attempt_after_a_stop_takes_the_end_of_a_job_once(
     rounds.step()
     progress = rounds.progress()
     assert rounds.serving() != first and progress["results"] == {"above": 1, "inside": 1}
-    assert progress["pool"]["jobs"] == 1 and progress["pool"]["tasks"]["a"] == {"jobs": 1, "rewards": [1.0, 1.0]}
+    assert progress["pool"]["jobs"] == 1 and progress["pool"]["tasks"]["a"]["rewards"] == [1.0, 1.0]
     assert progress["parents"] == [{"task": "a", "pass_rate": 1.0, "rollouts": 2, "direction": "harder"}]
 
 
@@ -521,12 +526,18 @@ def test_a_config_that_cannot_run_is_refused(start: Callable[..., Rounds], confi
 
 
 @pytest.mark.integration
-def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(start: Callable[..., Rounds]) -> None:
-    config = {"pool_capacity": 700, "review_window": 14, "count": 100}
+def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The modules of src/ import each other by their own names, as the script does.
+    monkeypatch.syspath_prepend(str(RECIPE / "src"))
+    from variants import REASON_CHARACTERS, new_slot
+
+    config = {"pool_capacity": 440, "review_window": 14, "count": 100}
     rounds = start([seed("a"), seed("b")], **config)
     rounds.step()
     # The longest IDs, and a number whose text is as long as one gets.
-    names = [f"{index:06d}{'i' * limits.ID_BYTES}"[: limits.ID_BYTES - 2] for index in range(700 - 1 + 100)]
+    names = [f"{index:06d}{'i' * limits.ID_BYTES}"[: limits.ID_BYTES - 2] for index in range(440 - 1 + 100)]
     number = -1.2345678901234567e-100
     parent = {"task": names[0], "pass_rate": -number, "rollouts": 1024, "direction": "simpler"}
     progress = rounds.progress()
@@ -534,7 +545,7 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(start: 
         cursor=[names[0], names[0]],
         batch={**progress["batch"], "seeds": dict.fromkeys(names[:100], False), "checking": names[:100]},
         pool={
-            "tasks": {name: {"jobs": 10**6, "rewards": [number] * 14} for name in names},
+            "tasks": {name: {"jobs": 10**6, "rewards": [number] * 14, "benchmark": "f" * 32} for name in names},
             "queue": names,
             "jobs": 10**6,
             "reviews": 10**6,
@@ -543,8 +554,25 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(start: 
         job_error="\u4e00" * 500,
         parents=[parent] * limits.MAX_PARENTS,
     )
-    progress["batch"]["solved"] = names[:100]
-    bound = limits.most_state_bytes(active_tasks=len(names), count=100, rewards=14)
+    slot = new_slot(10**6, parent)
+    slot.update(
+        after=1e9 / 3,
+        until=1e9 / 3,
+        pause=300,
+        answered=10**6,
+        used=10**6,
+        evaluations=10**6,
+        task=names[0],
+        benchmark="f" * 32,
+    )
+    # The state cuts a reason to this many characters, each up to six bytes as JSON.
+    slot.update(stage="runs", result="variant_held_token", reason="\u4e00" * REASON_CHARACTERS)
+    checked = {"digest": "f" * 16, "benchmark": "f" * 32, "task": names[0]}
+    slot.update(passed=checked, candidate={**checked, "attempt": 3, "evaluation": 10**6, "agent": "oracle"})
+    slot["candidate"]["oracle"] = -number
+    progress["batch"].update(solved=names[:100], variants=[slot] * 50)
+    assert len(json.dumps(slot)) <= limits.VARIANT_BYTES
+    bound = limits.most_state_bytes(active_tasks=len(names), count=100, rewards=14, variants=50)
     assert len(json.dumps(progress)) <= bound <= limits.STATE_BYTES < MAX_STATE_VALUE_BYTES
 
 
@@ -569,8 +597,12 @@ def test_the_configs_of_the_example_hold_what_its_recipe_files_set(name: str, re
         # The recipe file names AutoEnvScaling's own class, which is this built-in under another name.
         assert used["objective"] == "group_mean_baseline" and used["objective"] in TINKER_ALGORITHMS
         assert manifest.permissions.objectives == (used["objective"],)
-    for key in ("count", "band_low", "band_high"):
+    for key in ("count", "band_low", "band_high", "claude_model", "designer_concurrency"):
         assert used[key] == generator[key]
+    # Variants need two secrets, so a config leaves them off.
+    assert used["variant_share"] == 0 and used["jobs_per_batch"] == samples["jobs-per-round"]
+    assert used["max_checks"] == DEFAULT_MAX_CHECKS and used["max_turns"] == DEFAULT_MAX_MODEL_CALLS
+    assert used["agent_timeout_seconds"] == DEFAULT_AGENT_TIMEOUT_SECONDS
     assert used["contamination"] == generator.get("contamination", "off")
     assert used["job_tasks"] == file["jobs"]["buffer-size"]
     assert used["min_job_tasks"] == file["jobs"].get("job-samples", 1)
