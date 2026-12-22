@@ -537,8 +537,7 @@ def test_a_fixed_runtime_accepts_its_explicit_model_without_providing_a_training
 
     live = LiveObjects(runtime=StubInferenceRuntime(model_path="fixed"), training=NoDefault(StubTrainingComponent()))
     recipe = TestPolicyRecipe()
-    with pytest.raises(ReefError, match="each scenario names"):
-        default_start(recipe, live)
+    assert MODEL_INPUT not in default_start(recipe, live).inputs
     with pytest.raises(ReefError, match="only"):
         default_start(recipe, live, "another")
     assert default_start(recipe, live, "fixed").inputs == {MODEL_INPUT: "fixed"}
