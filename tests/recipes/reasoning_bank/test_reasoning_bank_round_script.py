@@ -606,8 +606,10 @@ def test_a_repeated_attempt_serves_the_bank_that_a_run_shrank(start: Any) -> Non
     replies = [reply for title, count in items for reply in (judged("success"), long_item(title, count))]
     count = rounds.artifact_count()
     assert rounds.step(*replies, stop_after="POST /artifacts").returncode != 0
-    assert rounds.notes()["added"] == ["second"]
+    notes = rounds.notes()
+    assert (notes["added"], notes["dropped"]) == (["second"], ["first"])
     assert rounds.artifact_count() == count + 1
+    assert "x" * 1000 not in rounds.files()["skills/rb-second/SKILL.md"]
     assert [row["slug"] for row in rounds.bank()] == ["second"]
 
 

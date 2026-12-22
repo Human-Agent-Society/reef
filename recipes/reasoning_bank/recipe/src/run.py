@@ -52,6 +52,8 @@ MAX_JOB_SAMPLES = 1000
 MAX_RECORD_CHARACTERS = 128
 MAX_REASON_CHARACTERS = 160
 MAX_BANK_BYTES = 500_000
+#: The most slugs of dropped items that a job remembers for its notes: the last ones.
+MAX_DROPPED_SLUGS = 200
 #: Why a screened item stays out of the bank.
 SCREEN_REFUSAL = "an item carries a credential or an instruction override"
 #: Why the items of a whole run stay out of the bank.
@@ -207,6 +209,7 @@ if job is None:
         "learned": [],
         "parent": None,
         "bank": None,
+        "dropped": [],
         "step": number + 1,
         "round": None,
     }
@@ -224,8 +227,9 @@ start = items_of_skills(files) if stored is None else [MemoryItem(**row) for row
 known = {slug for item in start for slug in (item.slug, slug_of(item.title))}
 grown = [MemoryItem(**row) for row in job["bank"] or []]
 # Another harness serves since the job began, or no run taught yet: the job goes on from the bank that serves.
-bank = grown if job["parent"] == serving else newest(consolidate(start, taught_by_job(grown)))
-dropped: list[MemoryItem] = []
+whole = grown if job["parent"] == serving else consolidate(start, taught_by_job(grown))
+bank = newest(whole)
+dropped = [*job["dropped"], *(item.slug for item in whole[: len(whole) - len(bank)])]
 for record in job["runs"][len(job["learned"]) :]:
     try:
         # The extractor reads the titles that the runs before added.
@@ -236,14 +240,14 @@ for record in job["runs"][len(job["learned"]) :]:
         raise SystemExit(0) from None
     longer = consolidate(bank, items)
     bank = newest(longer)
-    dropped += longer[: len(longer) - len(bank)]
+    dropped += [item.slug for item in longer[: len(longer) - len(bank)]]
     job["learned"].append(entry)
-    job.update(parent=serving, bank=bank_rows(bank))
+    job.update(parent=serving, bank=bank_rows(bank), dropped=dropped[-MAX_DROPPED_SLUGS:])
     save_progress()
 
 new = [item.slug for item in taught_by_job(bank)]
 if max_items:
-    dropped += bank[:-max_items]
+    dropped += [item.slug for item in bank[:-max_items]]
     bank = bank[-max_items:]
 candidate = with_skills(files, bank)
 kept_banks = {bank_key(serving)}
@@ -265,7 +269,7 @@ notes = {
     "outcomes": {outcome: sum(entry["outcome"] == outcome for entry in learned) for outcome in OUTCOMES},
     "added": [slug for slug in new if slug not in known],
     "replaced": [slug for slug in new if slug in known],
-    "dropped": [item.slug for item in dropped],
+    "dropped": dropped,
     "skipped": reasons,
     "items": len(bank),
     "refused": refusal,
