@@ -20,9 +20,10 @@ refuses its rollouts.
 Both evaluations run on the version that is active, or not at all. After an activation, or a change of the serving
 config, inference can take some time to load the model, and the earlier version serves meanwhile. Reef then refuses the
 evaluation with 409 ``model_not_ready``. The same request passes once the active version serves. When its start failed,
-the message says why; Reef starts it again by itself, or a person activates another version. An artifact that loads
-beside the active one in a traffic split refuses nothing, and neither does another harness on the same model. An
-automatic evaluation waits by itself.
+the message has the ``error`` of the startup status; Reef starts it again by itself, or a person activates another
+version. An artifact that loads beside the active one in a traffic split refuses nothing, and neither does another
+harness on the same model. An automatic evaluation waits by itself. When control stops during that wait, the evaluation
+does not start, and control logs the artifact: start its evaluation by hand.
 
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on

@@ -727,6 +727,7 @@ def test_an_evaluation_that_was_cancelled_or_is_gone_starts_again(rounds, monkey
 @pytest.mark.integration
 def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endpoint: Endpoint) -> None:
     run = rounds()
+    wait_for_serving(run.dispatcher, "s")
     # As when inference starts again: the scenario serves its model, and has no route to it yet.
     routes, publisher = run.dispatcher.coordination.served_models, run.dispatcher.lifecycle.publisher
     for name in list(routes.read_scenario("s")):
@@ -746,6 +747,33 @@ def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endp
     run.passed()
     run.passed()
     assert run.members()[1]["selected"] is True and len(endpoint.prompts) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("late", ["head", "candidate"])
+def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(
+    rounds, monkeypatch, late: str
+) -> None:
+    run = rounds()
+    evaluate, refused = recipe_evaluations.evaluate, []
+
+    def refusing(dispatcher, evaluations, credential, body):
+        # The model of the scenario loads between the two calls, or its next version begins to load.
+        if body["key"].startswith(f"i1-{late}-") and not refused:
+            refused.append(body["key"])
+            raise ModelNotReadyError("the model loads")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    waits = run.passed(proposal_reply(SEED, tree(1)))
+    entries = run.state()["step"]["evaluations"]
+    assert {name: entry["started"] for name, entry in entries.items()} == {
+        name: name != late for name in ("head", "candidate")
+    }
+    # The next round opens at a time, while the other evaluation still runs.
+    run.reopen(waits)
+    run.passed()
+    assert run.state()["step"] is None or run.state()["step"]["evaluations"][late]["started"]
 
 
 @pytest.mark.integration

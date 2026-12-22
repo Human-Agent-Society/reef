@@ -377,7 +377,9 @@ def compare_trees(search: Search, settings: Settings) -> bool:
             member.runs = [[None] * settings.rollouts_per_task for _ in search.tasks]
         else:
             if isinstance(found, dict):
-                waiting = found
+                if waiting is None or "at" not in waiting:
+                    # A time stays when the other evaluation runs: the one that waits for the model must not wait for it.
+                    waiting = found
                 continue
             scores = {task["task"]: [rollout["score"] for rollout in task["rollouts"]] for task in found.tasks}
             member.runs = [
@@ -387,7 +389,8 @@ def compare_trees(search: Search, settings: Settings) -> bool:
             search.new.add(found.key)
         search.changed.add(step[name])
     if waiting is not None:
-        # Both evaluations run at once; the next round opens for the last one that is not done.
+        # Both evaluations run at once; the next round opens for the last one that is not done, or at the time of one that
+        # waits for the model.
         search.save()
         reef.resume_when(**waiting)
         return False

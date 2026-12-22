@@ -119,13 +119,13 @@ class ArtifactRuntime(InferenceRuntime):
 class LoadingRuntime(ArtifactRuntime):
     """An ``ArtifactRuntime`` that answers for the artifacts that it loaded, whose loads a test holds and fails.
 
-    A load waits while ``loads`` is not set, and then fails with ``load_error``, when that is a text."""
+    A load waits while ``loads`` is not set, and then raises ``load_error``, unless that is None."""
 
     def __init__(self) -> None:
         super().__init__(any_artifact=False)
         self.loads = threading.Event()
         self.loads.set()
-        self.load_error: str | None = None
+        self.load_error: Exception | None = None
 
     @property
     def served_artifact_capacity(self) -> int | None:
@@ -134,7 +134,7 @@ class LoadingRuntime(ArtifactRuntime):
     def activate_checkpoint(self, artifact, *, scenario=None):
         assert self.loads.wait(30)
         if self.load_error is not None:
-            raise ValueError(self.load_error)
+            raise self.load_error
         return super().activate_checkpoint(artifact, scenario=scenario)
 
     def serve_artifact(self, artifact: Artifact, *, scenario: str, serving_config) -> ServedArtifact:

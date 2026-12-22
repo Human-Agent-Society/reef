@@ -49,6 +49,7 @@ from reef.harness.adapters import get_adapter
 from reef.harness.harbor.rollouts import TaskLab
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
+from reef.inference.startup import StartupFailedError
 from reef.protocol.base import ReefError
 from reef.train.harness_backend.facts import HarnessFacts
 
@@ -402,10 +403,11 @@ def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, t
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             body: dict[str, Any] = {"model": "active", "harness": {"name": "terminus-2"}}
 
-            async def start(status: int, *reasons: str) -> None:
+            async def start(status: int, *reasons: str) -> str:
                 response = await client.post(ROUTE, headers=AUTH, json=body)
                 text = await response.text()
                 assert response.status == status and all(reason in text for reason in reasons), text
+                return text
 
             async def serve(weights: dict[str, int]) -> None:
                 fields = {"served": weights, **({"component": "weights"} if weights else {})}
@@ -444,13 +446,18 @@ def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, t
             runtime.loads.set()
             await asyncio.to_thread(wait_until, lambda: served() == first)
 
-            # A version that does not load: the answer says why, and the version that serves can be active again.
-            third = imported_weights(dispatcher, tmp_path / "third", "w3")
-            runtime.load_error = "the weights are broken"
-            await asyncio.to_thread(dispatcher.serving.activate, "s", third, "weights")
-            failed = dispatcher.coordination.serving_requests.current_request
-            await asyncio.to_thread(wait_until, lambda: failed("s").state == "failed")
-            await start(409, "model_not_ready", third, "the weights are broken")
+            # A version that does not load: the answer says why as the startup status does, so not what an error says
+            # that is not made for a person. Then the version that serves can be active again.
+            request = dispatcher.coordination.serving_requests.current_request
+            for name, error, reason in (
+                ("third", ValueError("/srv/weights holds token-1"), "Check the service logs."),
+                ("fourth", StartupFailedError("the engine takes no such option"), "the engine takes no such option"),
+            ):
+                broken = imported_weights(dispatcher, tmp_path / name, name)
+                runtime.load_error = error
+                await asyncio.to_thread(dispatcher.serving.activate, "s", broken, "weights")
+                await asyncio.to_thread(wait_until, lambda: request("s").state == "failed")
+                assert "token-1" not in await start(409, "model_not_ready", broken, reason)
             await asyncio.to_thread(dispatcher.serving.activate, "s", first, "weights")
             await start(202)
 
@@ -488,7 +495,9 @@ def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_
 
 
 @pytest.mark.unit
-def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.setattr(automatic_evaluations, "MODEL_RETRY_SECONDS", 0.01)
     new_artifacts = NewArtifacts()
     tried: list[str] = []
@@ -496,16 +505,26 @@ def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(monkeypatch
     class Evaluations(AutomaticEvaluations):
         def evaluate_new(self, new: NewArtifact) -> None:
             tried.append(new.artifact_id)
-            if new.artifact_id == "early" and tried.count("early") < 3:
+            if new.artifact_id == "never" or (new.artifact_id == "early" and tried.count("early") < 4):
                 raise ModelNotReadyError("the model loads")
             if new.artifact_id == "broken":
                 raise ReefError("no such task")
-            new_artifacts.close()
+            if new.artifact_id == "late":
+                new_artifacts.close()
 
-    for artifact_id in ("broken", "early"):
-        new_artifacts.queue.put(NewArtifact("s", artifact_id, None, "1"))
+    # late is the newer version of early: it would lose its evaluation to one of early that starts after it.
+    for scenario, artifact_id in (
+        ("s", "broken"),
+        ("s", "early"),
+        ("s", "late"),
+        ("other", "never"),
+        ("third", "good"),
+    ):
+        new_artifacts.queue.put(NewArtifact(scenario, artifact_id, None, "1"))
     Evaluations(Mock()).read_new_artifacts(new_artifacts)
-    assert tried == ["broken", "early", "early", "early"]
+    assert tried == ["broken", "early", "early", "early", "never", "early", "late", "never", "good"]
+    # The end of control names each artifact that still waits.
+    assert [record.args for record in caplog.records if record.levelname == "WARNING"] == [("never", "other")]
 
 
 @pytest.mark.integration

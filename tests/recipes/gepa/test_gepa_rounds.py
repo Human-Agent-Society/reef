@@ -856,6 +856,33 @@ def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds) -> N
 
 
 @pytest.mark.integration
+def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    evaluate, refused = recipe_evaluations.evaluate, []
+
+    def refusing(dispatcher, evaluations, credential, body):
+        # The model of the scenario loads between this call and the one of the seed's validation.
+        if body["key"].endswith("-validation-1") and not refused:
+            refused.append(body["key"])
+            raise ModelNotReadyError("the model loads")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    while not refused:
+        waits = run.passed()
+    entries = run.state()["step"]["evaluations"]
+    assert not refused[0].endswith("seed-validation-1")
+    assert (entries["validation"]["started"], entries["seed-validation"]["started"]) == (False, True)
+    # The next round opens at a time, while the validation of the seed still runs.
+    assert waits.resume is not None and waits.resume.at is not None
+    open_next_round(run, waits)
+    run.passed()
+    step = run.state()["step"]
+    assert step is None or step["evaluations"]["validation"]["started"]
+
+
+@pytest.mark.integration
 def test_a_model_that_does_not_load_ends_the_run_with_its_reason(rounds, monkeypatch) -> None:
     refusal: RequestStatusError = ModelNotReadyError("the model loads")
 

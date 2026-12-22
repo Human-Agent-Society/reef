@@ -33,6 +33,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
+from reef.inference.startup import StartupFailedError
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks import generation as generation_module
 from reef.samples.generated_tasks.generation import (
@@ -682,7 +683,7 @@ def test_a_version_that_does_not_load_ends_the_plays_with_the_hint_with_its_reas
         rounds.step()
     rounds.end_job({FIRST: (0.0, 1.0), SECOND: (0.0, 1.0)})
     rounds.settle()
-    rounds.runtime.load_error = "the weights are broken"
+    rounds.runtime.load_error = StartupFailedError("the weights are broken")
     rounds.step()
     failed = rounds.dispatcher.coordination.serving_requests.current_request
     wait_until(lambda: failed(SCENARIO).state == "failed")

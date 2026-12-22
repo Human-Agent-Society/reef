@@ -95,7 +95,9 @@ class AutomaticEvaluations:
     def read_new_artifacts(self, new_artifacts: NewArtifacts) -> None:
         """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None. An artifact
         whose scenario has not loaded its model yet (``ModelNotReadyError``) waits, and is tried again every
-        ``MODEL_RETRY_SECONDS`` and with each new artifact."""
+        ``MODEL_RETRY_SECONDS`` and with each new artifact. The later artifacts of the same component wait behind it, so
+        that their evaluations start in commit order: ``supersede_older_automatic`` cancels the ones that started first.
+        Those that still wait at the end are not evaluated, and the log names each."""
         waiting: list[NewArtifact] = []
         while True:
             try:
@@ -104,10 +106,19 @@ class AutomaticEvaluations:
                 due = waiting
             else:
                 if new is None:
+                    for artifact in waiting:
+                        logger.warning(
+                            "artifact %s of %s gets no automatic evaluation: control stopped before its model loaded",
+                            artifact.artifact_id,
+                            artifact.scenario,
+                        )
                     return
                 due = [*waiting, new]
             waiting = []
             for artifact in due:
+                if any((each.scenario, each.component) == (artifact.scenario, artifact.component) for each in waiting):
+                    waiting.append(artifact)
+                    continue
                 try:
                     self.evaluate_new(artifact)
                 except ModelNotReadyError:

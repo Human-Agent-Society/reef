@@ -86,11 +86,13 @@ class Search:
     that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact, head}``
     that a round proposed, where ``head`` is the harness that the artifact was compared with. ``waited`` holds the
     numbers of the rounds in which the iteration got no answer of the model. ``adds_base_rules`` says whether the harness
-    may still get ``base_rules``.
+    may still get ``base_rules``. ``wait`` is the condition that this round set for the next one in ``ended``, or None; the
+    state does not hold it.
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.wait: dict | None = None
         index = reef.state.get(INDEX)
         if index is None:
             self.archive = Archive(seed=settings.seed)
@@ -141,7 +143,10 @@ class Search:
         if isinstance(found, Evaluation):
             return found
         self.save()
-        reef.resume_when(**found)
+        if self.wait is None or "at" not in self.wait:
+            # A time stays when another evaluation runs: the one that waits for the model must not wait for that one.
+            self.wait = found
+            reef.resume_when(**found)
         return None
 
     def minibatch_places(self) -> tuple[list[str], int, list[tuple[str, int]]]:

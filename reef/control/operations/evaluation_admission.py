@@ -48,6 +48,7 @@ from reef.harness.sync import HarnessFiles
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 from reef.inference.contracts import InferenceRuntime
+from reef.inference.startup import startup_error
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels, ServingStatus
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -320,12 +321,12 @@ class EvaluationAdmission:
             raise self.model_not_ready(current)
 
     def model_not_ready(self, current: Scenario) -> ModelNotReadyError:
-        """The refusal of an evaluation while inference has not loaded what ``current`` will serve. It says why the
-        last load failed, when it did."""
+        """The refusal of an evaluation while inference has not loaded what ``current`` will serve. When the
+        last load failed, it says what the startup status says about it."""
         message = f"scenario {current.name!r} does not serve its active artifact {current.serving_artifact_id()} yet"
         request = self.serving_status.current_request(current.name)
         if request is not None and request.state == "failed":
-            message += f": its last start failed, and Reef tries it again: {request.error}"
+            message += f": its last start failed, and Reef tries it again: {startup_error(request.error)}"
         return ModelNotReadyError(message)
 
     def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
