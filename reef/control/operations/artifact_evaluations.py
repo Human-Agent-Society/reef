@@ -21,7 +21,8 @@ This version evaluates a model artifact (a ``model`` or ``model_adapter`` compon
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
 the scenario's owner names, also from another scenario. It refuses a harness artifact, and a model artifact on any
-other runtime.
+other runtime. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
+artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import json
 import logging
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
@@ -152,9 +154,12 @@ class ArtifactEvaluations:
             body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.admission.accept(
-                scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
-            )
+            # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
+            # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
+            with self.access.locked(scenario) if settings.benchmark is not None else nullcontext():
+                return self.admission.accept(
+                    scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+                )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
@@ -345,7 +350,8 @@ class ArtifactEvaluations:
                 self.queue.retry(SERVING_QUEUE, preparation.id)
             apply_admission(self.queue, admission, template_work_items)
             # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
-            self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+            if reopened.request.component is not None:
+                self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         action = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, action, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
@@ -414,6 +420,8 @@ class ArtifactEvaluations:
                 settings = ArtifactEvaluationSettings.from_json(value)
                 if harness_item(settings.harness) is not None:
                     raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
+                if settings.benchmark is not None:
+                    raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
                 self.admission.checked(current, None, settings)
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:

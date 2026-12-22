@@ -294,10 +294,7 @@ def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path)
         if len(directories) != 1:
             raise ValueError(f"a task replace holds one task directory, not {len(directories)}")
         (directory,) = directories
-        try:
-            HarborTaskLoader(directory)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+        check_task_directories(directories)
         return replace_task_files(data, owner, item_id, directory)
 
 
@@ -324,6 +321,15 @@ def replace_task_files(data: DataAccess, owner: str, item_id: str, files: Path |
     return {"owner": owner, "item": item_json(item, content=False), "synced": synced}
 
 
+def check_task_directories(directories: Iterable[Path]) -> None:
+    """Raise ``ValueError`` for a directory of ``directories`` that Harbor cannot load, naming it."""
+    for directory in directories:
+        try:
+            HarborTaskLoader(directory)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+
+
 def create_task_directories(
     data: DataAccess,
     owner: str,
@@ -338,11 +344,7 @@ def create_task_directories(
     Raise ``ValueError`` for a directory that Harbor cannot load, and as ``store_task_items``; nothing is stored
     then.
     """
-    for directory in directories:
-        try:
-            HarborTaskLoader(directory)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+    check_task_directories(directories)
     return store_task_items(
         data, owner, [(directory.name, directory) for directory in directories], metadata, wait=wait
     )
@@ -715,6 +717,7 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
 __all__ = [
     "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
+    "check_task_directories",
     "create_items",
     "create_stored_set",
     "create_task_directories",

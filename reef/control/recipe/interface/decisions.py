@@ -275,8 +275,8 @@ class StartEvaluation(RecipeDecision):
     At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
 
     Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of an evaluation
-    request of the scenario, ``artifact_id`` and the evaluation's settings, without ``start_id``: control makes the
-    start ID from ``call_id``. So a ``call_id`` starts at most one evaluation, and a decision that repeats a
+    request of the scenario, ``artifact_id`` when it evaluates an artifact and the evaluation's settings, without
+    ``start_id``: control makes the start ID from ``call_id``. So a ``call_id`` starts at most one evaluation, and a decision that repeats a
     ``call_id`` with the same ``request`` gets the end of the first one.
 
     The ``result`` of the ``CallFinished`` of an evaluation that finished is ``{"evaluation_id": <ID>,

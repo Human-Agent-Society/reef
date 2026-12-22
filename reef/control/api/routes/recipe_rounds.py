@@ -5,18 +5,21 @@ Every route needs a round token (``reef.core.http.auth.round_token_for``) whose 
 (``reef.control.operations.recipe_rounds.open_round``). ``src`` reads and writes its state (``state/src``) and proposes
 candidates; the tests read it, and read and write their own state (``state/tests``). Both read the round and the
 scenario's records, read where a training stands, and set when the next round opens or finish the run. ``src`` alone
-registers trajectory sets and trains (``reef.control.operations.recipe_actions``).
+registers trajectory sets and trains (``reef.control.operations.recipe_actions``), and registers tasks, which both
+read (``reef.control.operations.recipe_tasks``).
 """
 
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 
 from aiohttp import web
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.control.api.request_handling import RequestHandling
-from reef.control.operations import recipe_actions
+from reef.control.api.routes.data import archive_response, query_int
+from reef.control.operations import recipe_actions, recipe_tasks
 from reef.control.operations.recipe_rounds import (
     RoundPermissionError,
     open_round,
@@ -28,6 +31,7 @@ from reef.control.recipe.round_store import StateNamespace, scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
+from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import JsonValue, require_text
 from reef.protocol.records import RequestType
 
@@ -165,6 +169,27 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         body = await read_object(request, strict=True)
         return web.json_response(await asyncio.to_thread(recipe_actions.register_set, dispatcher, credential, body))
 
+    async def post_tasks(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_tasks.register_tasks, dispatcher, credential, body))
+
+    async def get_tasks(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        after, limit = query_int(request, "after", 0), query_int(request, "limit", MAX_QUERY_LIMIT)
+        if after < 0 or not 1 <= limit <= MAX_QUERY_LIMIT:
+            raise ValueError(f"after is an integer from 0, and limit one from 1 to {MAX_QUERY_LIMIT}")
+        benchmark = require_text(request.query.get("benchmark"), "benchmark")
+        page = await asyncio.to_thread(
+            recipe_tasks.list_tasks, dispatcher, credential, benchmark, after=after, limit=limit
+        )
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
+
+    async def get_task_archive(request: web.Request) -> web.StreamResponse:
+        credential = credential_of(request)
+        item_id = request.match_info["item_id"]
+        return await archive_response(request, partial(recipe_tasks.task_archive, dispatcher, credential, item_id))
+
     async def post_train(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
@@ -231,6 +256,9 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
     add_public_route(app, "recipe_rounds.get_records", get_records)
     add_public_route(app, "recipe_rounds.get_record", get_record)
     add_public_route(app, "recipe_rounds.post_set", post_set)
+    add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
+    add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
+    add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
     add_public_route(app, "recipe_rounds.post_train", post_train)
     add_public_route(app, "recipe_rounds.get_training", get_training)
     add_public_route(app, "recipe_rounds.post_resume", post_resume)

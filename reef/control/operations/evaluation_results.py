@@ -169,7 +169,7 @@ class EvaluationResults:
                 try:
                     self.activations.activate_due(activation_key, retry)
                 except Exception:
-                    logger.exception("could not activate artifact %s of %s", retry[0].artifact_id, activation_key[0])
+                    logger.exception("could not activate artifact %s of %s", activation_key[2], activation_key[0])
             if not changes:
                 self.stopped.wait(RESULT_POLL_SECONDS)
 
@@ -446,8 +446,14 @@ class EvaluationResults:
                 # A score with a harness from an item says nothing of the harness that the deployment serves.
                 # A candidate's publishing commit keeps it out of automatic activation, even after a restart
                 # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
-                if harness_item(request.harness) is None and not current.artifact_catalog.isolated_artifact(
-                    request.artifact_id
+                # The tasks of a named benchmark can be tasks that the scenario trains on, and an evaluation of tasks
+                # alone has no artifact to activate.
+                if (
+                    request.artifact_id is not None
+                    and request.component is not None
+                    and request.benchmark is None
+                    and harness_item(request.harness) is None
+                    and not current.artifact_catalog.isolated_artifact(request.artifact_id)
                 ):
                     score_request = current_state.request if current_state is not None else request
                     mean_score = (

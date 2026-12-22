@@ -13,7 +13,8 @@ reads the request, calls one operation, and writes the response.
   ``evaluation_scheduling`` queues retries and waiting work.
 - ``recipe_rounds`` starts and stops a scenario's recipe runs and checks a round token's round; ``recipe_actions``
   carries out the actions of a round's scripts: read records, register a trajectory set, train, and set when the
-  next round opens or finish the run.
+  next round opens or finish the run. ``recipe_tasks`` registers the tasks that a script made as a benchmark, and
+  reads the tasks that a script reaches.
 - ``recipe_calls`` makes the calls that a recipe asks control for outside the trainer's lock: an evaluation start
   and a training request.
 - ``scored_rollouts`` is Reef's own trajectory processor: it writes the scored rollouts of an evaluation into a
