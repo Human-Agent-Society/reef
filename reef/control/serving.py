@@ -224,13 +224,14 @@ class ScenarioServing(RoundActivation):
         each component.
         """
         if not self.registry.storage.read_settings(current.name).serves:
-            return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
+            return {name: {} for name in current.artifact_status()}
         weights = dict(self.routes.read_traffic_weights(current.name))
         beside = current.artifact_catalog.served_beside()
         mapping: dict[str, dict[str, int]] = {}
         for name, status in current.artifact_status().items():
             active_id = status["active"]
             if active_id is None:
+                mapping[name] = {}
                 continue
             served = {active_id, *(artifact_id for artifact_id, entry in beside.items() if entry.component == name)}
             if set(weights) & served:

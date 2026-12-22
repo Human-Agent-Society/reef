@@ -1073,6 +1073,21 @@ def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the
 
 
 @pytest.mark.unit
+def test_an_empty_weights_start_keeps_the_harness_seed(tmp_path: Path, dispatchers: _Dispatchers) -> None:
+    weights = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
+    weights.facts.trains_scenario_models = True
+    dispatcher, _ = dispatchers.open(hold_local_cycles=True, training=weights)
+    scenario = _scenario(dispatcher)
+    status = scenario.artifact_status()
+    assert status[WEIGHTS] == {"active": None, "training_start": None}
+    harness = status[HARNESS]["active"]
+    assert harness and status[HARNESS]["training_start"] == harness
+    assert scenario.active_artifact_ids() == {HARNESS: harness}
+    assert scenario.trainer_for(HARNESS).has_training_start
+    assert not scenario.trainer_for(WEIGHTS).has_training_start
+
+
+@pytest.mark.unit
 def test_composite_registration_starts_an_unseeded_component_empty(tmp_path: Path, dispatchers: _Dispatchers) -> None:
     """A default start that seeds only the harness starts the weights component empty; it fills at its first step."""
     unseeded = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)

@@ -196,7 +196,11 @@ class Scenario:
     def serves(self) -> bool:
         """Whether control asks inference to serve this scenario (``ScenarioSettings.serves``). When it is false,
         the scenario serves nothing: it keeps its active selection, and no artifact answers its requests."""
-        return self._serves
+        # A restart can follow registration before the first write of the serving settings.
+        return self._serves and not (
+            self.snapshot_queries.root_source.empty_weights
+            and self.repository.require_current_artifact() == self.snapshot_queries.creation_artifact
+        )
 
     def set_serves(self, serves: bool) -> None:
         """Make ``serves`` the scenario's ``serves`` from the next serving request on."""
@@ -323,7 +327,7 @@ class Scenario:
         serves nothing (``serves``), since no artifact answers its requests then."""
         runtime = self.runtime
         return not (
-            self._serves
+            self.serves
             and self._binding.components.loaded_component is not None
             and runtime is not None
             and runtime.serves_requests
@@ -497,6 +501,12 @@ class Scenario:
             return None
         served = routes.read(ScenarioModel(self.name))
         return None if served is None else served.artifact_id
+
+    def active_artifact_ids(self) -> dict[str, str]:
+        """The public selection excludes a storage root that holds no weights."""
+        if self.snapshot_queries.root_source.empty_weights:
+            return {name: active for name, status in self.artifact_status().items() if (active := status["active"])}
+        return self.artifact_selection().artifact_ids
 
     def artifact_selection(self, ref: SnapshotRef | None = None) -> ArtifactSelection:
         """Return the complete component-to-artifact-ID mapping for independent serving workers."""

@@ -260,7 +260,13 @@ class ScenarioSnapshots:
         manifest = self.manifests(commit_number).get(revision)
         if manifest is None:
             return {}
-        return {name: manifest[name] for name in components if name in manifest}
+        bound = {name: manifest[name] for name in components if name in manifest}
+        if self.root_source.empty_weights:
+            # A composite can carry the empty root forward when only its harness changes.
+            creation = self.creation_components(commit_number)
+            if creation is not None and bound.get("weights") == creation.get("weights"):
+                bound.pop("weights", None)
+        return bound
 
     def served_history(self, commit_number: int, component: str, components: tuple[str, ...]) -> tuple[str, ...]:
         """The artifacts of ``component`` that the active snapshots of the scenario bound, oldest first, with no two

@@ -10,7 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent, dispatcher, train
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.policy_recipe import TestPolicyRecipe
-from tests.support.runtime_stubs import live_objects
+from tests.support.runtime_stubs import StubFacts, live_objects
 from tests.support.serving import wait_for_serving
 
 from reef.artifact.artifact import training_starts_of
@@ -62,6 +62,42 @@ def store(tmp_path: Path) -> Path:
     directory = stores / str(len(list(stores.iterdir())))
     directory.mkdir()
     return directory
+
+
+@pytest.mark.unit
+def test_empty_scenario_imports_before_serving_or_training(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(StubFacts, "trains_scenario_models", True)
+    monkeypatch.setattr(StubFacts, "default_start_inputs", property(lambda self: {}))
+    value, runtime, _ = dispatcher(tmp_path)
+    try:
+        scenario, created = value.lifecycle.create_scenario("math")
+        assert created and not scenario.serves
+        assert scenario.active_artifact_ids() == {}
+        assert value.settings.scenario_settings("math")["served"] == {"weights": {}}
+        assert value.artifacts.list_artifacts("math") == ()
+        assert scenario.artifact_status() == {"weights": {"active": None, "training_start": None}}
+        assert scenario.trainer.state["start"] is None
+        assert not scenario.trainer.job_slot_free()
+        files = weights(tmp_path / "weights")
+        imported = value.artifacts.import_artifact(
+            "math", opened(files), None, source=source(files), directory=store(tmp_path)
+        )
+        target = imported.artifact_id
+        assert [row["artifact_id"] for row in value.artifacts.list_artifacts("math")] == [target]
+        value.serving.set_served("math", {target: 100})
+        scenario = value.lifecycle.registry.reload("math")
+        assert scenario.artifact_status()["weights"] == {"active": target, "training_start": None}
+        with pytest.raises(ValueError, match="no weights to restore"):
+            value.serving.restore("math", 0)
+        assert not runtime.submitted
+        value.artifacts.train_from("math", target)
+        scenario = value.lifecycle.registry.reload("math")
+        assert scenario.artifact_status()["weights"] == {"active": target, "training_start": target}
+        assert scenario.trainer.state["start"] and scenario.trainer.job_slot_free()
+        train(value, 1)
+        assert len(runtime.submitted) == 1
+    finally:
+        value.close()
 
 
 @pytest.mark.unit
