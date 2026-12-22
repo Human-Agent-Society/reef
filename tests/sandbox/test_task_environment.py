@@ -165,8 +165,14 @@ def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.trial.config import EnvironmentConfig
 
-    task_path = harbor_e2b_environments(tmp_path)["reef"].environment_dir.parent
+    task_path = tmp_path / "task"
+    (task_path / "environment").mkdir(parents=True)
+    (task_path / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n")
     (task_path / "environment" / "docker-compose.yaml").write_text("services: {}\n")
+    (task_path / "tests").mkdir()
+    (task_path / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n")
+    (task_path / "instruction.md").write_text("Write nothing.\n")
+    (task_path / "task.toml").write_text(E2B_TASK_TOML)
     images = (prepared_image(), prepared_image("tests", VERIFIER_IMAGE))
     variants: list[dict[str, object]] = [{}]
     if environment == "e2b":

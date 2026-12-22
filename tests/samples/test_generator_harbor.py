@@ -589,6 +589,16 @@ def test_a_harbor_run_that_writes_its_error_to_stdout_raises_with_that_error(tmp
     assert stdout_path.read_text() == error + "\n", "the whole stdout stays beside the run"
 
 
+def test_a_harbor_run_with_a_long_stderr_keeps_the_end_of_its_stdout(tmp_path: Path) -> None:
+    path = tmp_path / "harbor"
+    error = "Unknown option 'task_directory'."
+    path.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('x' * 900)\nprint({error!r})\nsys.exit(1)\n")
+    path.chmod(0o755)
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    with pytest.raises(OracleUnavailableError, match=re.escape(f"| stdout: {error}")):
+        oracle_check(root, harbor=str(path))
+
+
 def test_a_nop_run_that_exits_nonzero_raises_after_a_good_oracle_run(tmp_path: Path) -> None:
     root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
     harbor = fake_harbor(tmp_path, {"oracle": 1.0, "nop": 0.0}, exits={"nop": 3})

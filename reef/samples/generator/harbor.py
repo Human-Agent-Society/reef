@@ -30,7 +30,7 @@ from pathlib import Path
 from reef.core.errors import InternalError
 from reef.core.tasks.harbor import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
-from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
+from reef.execution.sandbox.harbor_cli import FAILURE_OUTPUT_CHARS, failure_output, harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.protocol.samples.generator import SKILL_PATTERN, OracleResult
 from reef.samples.generator.designer import HarborReply
@@ -86,6 +86,9 @@ STOP_GRACE_S = 30.0
 JOBS_DIRECTORY = ".harbor-jobs"
 STDERR_FILE = "harbor-stderr.txt"
 STDOUT_FILE = "harbor-stdout.txt"
+#: The characters of the error of a harbor run that could not run: room for its first words and both tails of
+#: ``failure_output``.
+ERROR_CHARS = 200 + 2 * FAILURE_OUTPUT_CHARS
 
 
 @dataclass(frozen=True)
@@ -423,7 +426,7 @@ def oracle_check(
             task_images=task_images,
         )
     except (RuntimeError, ValueError, OSError) as exc:
-        raise OracleUnavailableError(str(exc)[:500]) from exc
+        raise OracleUnavailableError(str(exc)[:ERROR_CHARS]) from exc
     if oracle.reward is None or oracle.reward < 1.0:
         # A task the reference solution does not solve is refused here; the nop run would only cost a build.
         reason = f"the reference solution scored {oracle.reward}, not 1"
@@ -443,7 +446,7 @@ def oracle_check(
             task_images=task_images,
         )
     except (RuntimeError, ValueError, OSError) as exc:
-        raise OracleUnavailableError(str(exc)[:500]) from exc
+        raise OracleUnavailableError(str(exc)[:ERROR_CHARS]) from exc
     if nop.reward is None or nop.reward >= 1.0:
         reason = f"doing nothing scored {nop.reward}, not below 1"
         if nop.exception is not None:
