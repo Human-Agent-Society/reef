@@ -1,11 +1,16 @@
 """The admission of a variant: the document that the agent left becomes the files of a Harbor task, or is refused with
-the reason. The rules are those of Reef's task generator, which a script cannot import."""
+the reason. The rules are those of Reef's task generator, which a script cannot import.
+
+The reading of the Dockerfile, ``dockerfile_lines`` to ``missing_copy_sources``, is also in the ``designer.py`` of
+SPADE's recipe: a recipe directory holds all of its code. A test compares the two, so change both.
+"""
 
 import fnmatch
 import hashlib
 import json
+import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +27,14 @@ DOCKER_INSTRUCTIONS = frozenset(
     }
 )
 SETUP_INSTRUCTIONS = frozenset({"RUN", "COPY", "ADD", "ENV"})
-HEREDOC = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
+COPY_FLAGS = re.compile(r"(?:--\S*\s+)*")
+#: The most COPY and ADD sources with a wildcard that a Dockerfile may have, and the most characters of one, as of a path
+#: on Linux. Each one is compared with every file.
+MAX_WILDCARD_SOURCES = 100
+MAX_WILDCARD_CHARS = 4096
+#: A directive that makes another character than the backslash continue a line, which ``dockerfile_lines`` does not read.
+ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.M | re.I)
+HEREDOC_PATTERN = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
 SCAFFOLD_LINES = {
     "environment/Dockerfile": "Install or copy over any environment dependencies here",
     "solution/solve.sh": "Use this file to solve the task",
@@ -87,27 +99,22 @@ def task_defects(files: Mapping[str, str]) -> list[str]:
     if len(files["instruction.md"].strip()) < MIN_INSTRUCTION_CHARACTERS:
         defects.append(f"the instruction has fewer than {MIN_INSTRUCTION_CHARACTERS} characters")
     dockerfile = files["environment/Dockerfile"]
+    if ESCAPE_DIRECTIVE.search(dockerfile):
+        defects.append("the Dockerfile sets another escape character than the backslash")
+    defects += [f"Dockerfile: {error}" for error in dockerfile_errors(dockerfile)]
     lines = dockerfile_lines(dockerfile)
-    hint = " (a heredoc body: the classic parser reads it as instructions)" if HEREDOC.search(dockerfile) else ""
-    keywords = [line.split(None, 1)[0].upper() for line in lines]
-    defects.extend(
-        f"Dockerfile: {line[:90]}{hint}"
-        for line, keyword in zip(lines, keywords, strict=True)
-        if keyword not in DOCKER_INSTRUCTIONS
-    )
-    if "FROM" not in keywords or not SETUP_INSTRUCTIONS.intersection(keywords):
+    instructions = {line.split(None, 1)[0].upper() for line in lines if line}
+    if "FROM" not in instructions or not instructions & SETUP_INSTRUCTIONS:
         defects.append("the Dockerfile needs FROM and one of RUN, COPY, ADD or ENV")
     # The agent's container has no network, so the image must carry what Terminus 2 needs to run in it.
-    if "tmux" not in dockerfile:
+    if not any("tmux" in line for line in lines):
         defects.append("the Dockerfile does not install tmux, which the agent needs inside the container")
-    names = [path.removeprefix("environment/") for path in files if path.startswith("environment/")]
-    defects.extend(
-        f"Dockerfile: COPY {source!r} names no file under environment/ (a source is a path relative to "
-        "environment/, and the file must be in the reply's environment)"
-        for line in lines
-        for source in copy_sources(line)
-        if not is_present(source, names)
-    )
+    context = [path.removeprefix("environment/") for path in files if path.startswith("environment/")]
+    defects += [
+        f"Dockerfile: COPY {source!r} names no file under environment/ (a source is a path relative to environment/, "
+        "and the file must be in the reply's environment)"
+        for source in missing_copy_sources(dockerfile, context)
+    ]
     if not [line for line in files["solution/solve.sh"].splitlines() if line.strip() and line.lstrip()[0] != "#"]:
         defects.append("solution/solve.sh has no command")
     if not any(path in text for name, text in files.items() if name.startswith("tests/") for path in REWARD_PATHS):
@@ -122,48 +129,88 @@ def task_defects(files: Mapping[str, str]) -> list[str]:
 
 def dockerfile_lines(text: str) -> list[str]:
     """The Dockerfile as the classic parser reads it: continuations joined, comments and blank lines dropped."""
-    lines: list[str] = []
+    lines: list[list[str]] = []
     is_continued = False
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        body = line[:-1].rstrip() if line.endswith("\\") else line
+        continues = stripped.endswith("\\")
+        body = stripped[:-1].rstrip() if continues else stripped
         if is_continued and lines:
-            lines[-1] = f"{lines[-1]} {body}".rstrip()
-        elif body:
-            lines.append(body)
-        is_continued = line.endswith("\\")
-    return lines
+            lines[-1].append(body)
+        else:
+            lines.append([body])
+        is_continued = continues
+    return [" ".join(filter(None, parts)) for parts in lines]
+
+
+def dockerfile_errors(text: str) -> list[str]:
+    """The lines that the classic Docker parser rejects: each begins with no instruction."""
+    hint = " (a heredoc body: the classic parser reads it as instructions)" if HEREDOC_PATTERN.search(text) else ""
+    return [
+        f"{line[:90]}{hint}"
+        for line in dockerfile_lines(text)
+        if not line or line.split(None, 1)[0].upper() not in DOCKER_INSTRUCTIONS
+    ]
 
 
 def copy_sources(line: str) -> list[str]:
-    """The sources that a COPY or ADD instruction reads from the build context; none for another stage or a URL."""
-    keyword, _, rest = line.partition(" ")
-    if keyword.upper() not in ("COPY", "ADD"):
+    """The sources that a COPY or ADD instruction reads from the build context, as Docker splits them; empty for a COPY
+    from another stage."""
+    words = line.split(None, 1)
+    # A line that holds a backslash alone leaves an empty instruction.
+    if len(words) < 2 or words[0].upper() not in ("COPY", "ADD"):
         return []
-    words = rest.split()
-    if rest.strip().startswith("["):
+    keyword, rest = words
+    # The flags, such as --chown, come before both forms of the sources.
+    flags = COPY_FLAGS.match(rest).group()
+    if keyword.upper() == "COPY" and any(flag.startswith("--from=") for flag in flags.split()):
+        return []
+    rest = rest.removeprefix(flags)
+    # A line that starts with "[" and is no JSON list of texts is a list of words, such as [abc].txt.
+    words = [word.replace('"', "").replace("'", "") for word in rest.split()]
+    if rest.startswith("["):
         try:
-            words = json.loads(rest)
-        except json.JSONDecodeError:
-            return []
-        if not all(isinstance(word, str) for word in words):
-            return []
-    if any(word.startswith("--from=") for word in words):
-        return []
-    sources = [word for word in words if not word.startswith("--")][:-1]
-    return [source for source in sources if not source.startswith(("http://", "https://"))]
+            listed = json.loads(rest)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            words = listed if all(isinstance(word, str) for word in listed) else words
+    # Only ADD downloads a URL.
+    is_url = keyword.upper() == "ADD"
+    return [source for source in words[:-1] if not (is_url and source.startswith(("http://", "https://")))]
 
 
-def is_present(source: str, names: list[str]) -> bool:
-    """Whether the COPY ``source`` names one of the files ``names`` of ``environment/``, or a directory of them."""
-    path = source.removeprefix("./").rstrip("/")
-    if path in ("", "."):
-        return True
-    if any(character in path for character in "*?["):
-        return any(fnmatch.fnmatchcase(name, path) for name in names)
-    return any(name == path or name.startswith(f"{path}/") for name in names)
+def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
+    """The COPY and ADD sources that name nothing in ``context``, the paths of the files of the build context. A source
+    outside the context names nothing. ``AdmissionError`` for more than ``MAX_WILDCARD_SOURCES``."""
+    # Docker reads each source from the root of the context, with or without a slash before it.
+    known = {"."}
+    for name in context:
+        parts = name.split("/")
+        known.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+    split_names = [name.split("/") for name in known]
+    missing = []
+    wildcard_count = 0
+    for line in dockerfile_lines(dockerfile):
+        for source in copy_sources(line):
+            path = posixpath.normpath(source).lstrip("/") or "."
+            if any(character in path for character in "*?["):
+                wildcard_count += 1
+                if wildcard_count > MAX_WILDCARD_SOURCES:
+                    raise AdmissionError(f"the Dockerfile copies more than {MAX_WILDCARD_SOURCES} wildcards")
+                # A wildcard of Docker matches no slash, and negates a set with ^.
+                patterns = path.replace("[^", "[!").split("/")
+                is_present = len(path) <= MAX_WILDCARD_CHARS and any(
+                    len(parts) == len(patterns) and all(map(fnmatch.fnmatchcase, parts, patterns))
+                    for parts in split_names
+                )
+            else:
+                is_present = path in known
+            if not is_present:
+                missing.append(source)
+    return missing
 
 
 def content_of(files: Mapping[str, str]) -> dict[str, str]:
