@@ -912,6 +912,23 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert answer["state"] == "failed" and "server refused the weights" in answer["error"]
             assert answer["progress"]["failed"] == 0
             assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE)
+            # Restart with a terminal server failure and no progress row for this end.
+            evaluations.results.close()
+            with dispatcher.lifecycle.access.locked("s") as current:
+                store = current.store.evaluations
+                store.reopen(evaluation_id)
+                failed = store.fail(evaluation_id, error=answer["error"], finished_at=time.time())
+                assert store.ended_progress([evaluation_id]) == {}
+            evaluations.results.open()
+            async with asyncio.timeout(5):
+                while True:
+                    with dispatcher.lifecycle.access.locked("s") as current:
+                        recovered = current.store.evaluations.ended_progress([evaluation_id])
+                    if evaluation_id in recovered:
+                        break
+                    await asyncio.sleep(0.05)
+            assert recovered[evaluation_id][0] == failed.finished_at
+            assert recovered[evaluation_id][1]["failed"] == 0
             runtime.serve_error = None
             evaluations.run_again("s", evaluation_id, "resume")
             assert (await finished(client, evaluation_id))["state"] == "finished"

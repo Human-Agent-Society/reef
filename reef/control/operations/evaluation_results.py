@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     STOPPED_ERROR,
+    evaluation_progress,
     evaluation_stop_reason,
     planned_rollout,
     rollout_ended,
@@ -47,6 +48,7 @@ from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
+    PREPARATION_PREFIX,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
@@ -68,6 +70,7 @@ logger = logging.getLogger(__name__)
 RESULT_POLL_SECONDS = 0.2
 #: The seconds after which a settle at the end of a rollout's capacity wait runs again when it failed.
 DUE_SETTLE_RETRY_SECONDS = 5.0
+SERVER_FAILURE = "inference could not serve the evaluation: "
 
 
 #: How many of a scenario's newest evaluations ``fail_stopped`` reads.
@@ -128,10 +131,24 @@ class EvaluationResults:
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
         self.fail_stopped()
         sequence = 0
+        replay_preparations_at: float | None = 0.0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
         # such as a lease extension or a progress line, settles nothing: a settle would find what the last one found.
         settled: dict[str, tuple[str, int, bool]] = {}
         while not self.stopped.is_set():
+            if replay_preparations_at is not None and time.time() >= replay_preparations_at:
+                # Failure of this scan must not stall ordinary rollout settlement.
+                try:
+                    starts = self.reads.queue.items(
+                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed",), payload=False
+                    )
+                except Exception:
+                    logger.exception("could not read failed evaluation server starts")
+                    replay_preparations_at = time.time() + DUE_SETTLE_RETRY_SECONDS
+                else:
+                    for start in starts:
+                        self.settle_after(start.scenario, start.id.removeprefix(PREPARATION_PREFIX), time.time())
+                    replay_preparations_at = None
             try:
                 changes = self.reads.queue.read_changes(EVALUATIONS_QUEUE, sequence)
             except Exception:
@@ -151,9 +168,11 @@ class EvaluationResults:
                     touched[evaluation_id] = item.scenario
                     states.setdefault(evaluation_id, {})[item.id] = settled_state(item)
             for evaluation_id, scenario in touched.items():
-                # A failed settle keeps the earlier states, so the next change of a rollout settles again.
+                # A final rollout may never change again after the queue cursor advances.
                 if self.settle_changed(scenario, evaluation_id):
                     settled.update(states[evaluation_id])
+                else:
+                    self.settle_after(scenario, evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
             now = time.time()
             with self.due_settles_lock:
                 due = [key for key, due_at in self.due_settles.items() if due_at <= now]
@@ -261,7 +280,7 @@ class EvaluationResults:
                 return False
             if stopped is not None:
                 item = stopped
-        error = f"inference could not serve the evaluation: {item.error}"
+        error = f"{SERVER_FAILURE}{item.error}"
         self.clear_wait_marks(scenario, evaluation_id, error)
         failed = store.fail(evaluation_id, error=error, finished_at=now)
         self.keep_progress(scenario, store, failed)
@@ -338,18 +357,28 @@ class EvaluationResults:
             if stored.finished_at is not None:
                 # Startup replays retained items. Repair an interrupted end without repeating activation
                 # or replacing a concurrent settlement, even when it saved a null progress value.
-                if evaluation_id not in evaluations.ended_progress([evaluation_id]):
-                    items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+                if evaluation_id in evaluations.ended_progress([evaluation_id]):
+                    return
+                items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+                if not items:
+                    start = self.reads.preparation(evaluation_id)
+                    if start is None or start.state != "failed" or stored.error != f"{SERVER_FAILURE}{start.error}":
+                        return
+                else:
+                    if not all(rollout_ended(item) for item in items):
+                        return
                     if stored.result is not None:
                         scores = stored.result.scores
                         if len(items) != len(scores.tasks) * scores.count:
-                            # A partial queue after retention cannot supply the final counts.
                             return
-                    if items and all(rollout_ended(item) for item in items):
-                        progress = self.reads.progress(stored, items, time.time())
-                        evaluations.keep_ended_progress(
-                            evaluation_id, stored.finished_at, progress, only_if_missing=True
-                        )
+                    elif stored.finished_at <= time.time() - self.work_retention_seconds:
+                        # Within retention the sweeper protects even a partial plan from an early stop.
+                        # After that, missing items might have been deleted rather than never scheduled.
+                        planned = len(stored.request.task_names) * stored.request.rollouts_per_task
+                        if len(items) != planned:
+                            return
+                progress = evaluation_progress(stored, items, time.time())
+                evaluations.keep_ended_progress(evaluation_id, stored.finished_at, progress, only_if_missing=True)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
                 return
