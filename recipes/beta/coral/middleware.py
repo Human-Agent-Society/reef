@@ -29,7 +29,7 @@ ARTIFACT_ID_RESPONSE_HEADER = b"x-reef-artifact-id"
 
 #: CORAL identity headers (stamped upstream by CoralGatewayMiddleware) and the
 #: reef tag names they map to. Tag values are opaque to reef; these names are
-#: this example's contract with its reporter.
+#: this package's contract with its reporter.
 CORAL_TO_REEF_TAGS: dict[bytes, str] = {
     b"x-coral-agent-id": "coral-agent",
     b"x-coral-session-id": "coral-commit",

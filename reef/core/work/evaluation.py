@@ -150,9 +150,10 @@ class EvaluationRollout(Message):
     """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
     rollout of an evaluation.
 
-    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. A rollout of an evaluation of
-    tasks alone has no candidate: ``artifact_id``, ``component`` and ``model`` are null together, ``selection`` is empty,
-    and ``agent`` calls no model (``calls_no_model``). An item that an older Reef
+    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. A rollout without a candidate
+    has a null ``artifact_id``, a null ``component`` and an empty ``selection``. Either it calls no model: ``model`` is
+    null and ``agent`` calls none (``calls_no_model``). Or it calls the model that the scenario serves, and then
+    ``model`` and ``served`` are not null. An item that an older Reef
     queued has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
 
     JSON keys:
@@ -182,7 +183,8 @@ class EvaluationRollout(Message):
       templates; true only on ``e2b``. Missing reads as false.
     - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
       Older items omit it and use the current serving request.
-    - ``served`` (object): for a rollout of a harness artifact, the route of the model that the scenario served at
+    - ``served`` (object): for a rollout of a harness artifact, or of the model that the scenario serves, the route of
+      the model that the scenario served at
       admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The
       agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
     - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
@@ -214,8 +216,11 @@ class EvaluationRollout(Message):
     def __post_init__(self) -> None:
         if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
             raise TypeError("serving_config must be an object")
-        if self.served is not None and (not isinstance(self.served, ServedArtifact) or self.tree is None):
-            raise ValueError("served is the ServedArtifact that a rollout of a harness tree calls")
+        has_candidate = self.artifact_id is not None or self.component is not None or bool(self.selection)
+        if self.served is not None and (
+            not isinstance(self.served, ServedArtifact) or (has_candidate and self.tree is None)
+        ):
+            raise ValueError("served is the ServedArtifact that a rollout of a harness tree or of no candidate calls")
         for value, name in (
             (self.scenario, "scenario"),
             (self.evaluation_id, "evaluation_id"),
@@ -227,15 +232,16 @@ class EvaluationRollout(Message):
             if isinstance(number, bool) or not isinstance(number, int) or number < 0:
                 raise ValueError(f"{name} is a non-negative integer")
         if self.model is None:
-            if self.artifact_id is not None or self.component is not None or self.selection:
-                raise ValueError("a rollout without a model has no candidate artifact")
+            if has_candidate or self.served is not None:
+                raise ValueError("a rollout without a model has no candidate artifact and no served model")
             if not calls_no_model(self.agent):
                 raise ValueError("a rollout without a model runs an agent that calls no model")
         else:
             if not isinstance(self.model, PolicyModel):
                 raise TypeError("model is a PolicyModel")
-            require_text(self.artifact_id, "artifact_id")
-            require_text(self.component, "component")
+            if self.served is None or has_candidate:
+                require_text(self.artifact_id, "artifact_id")
+                require_text(self.component, "component")
         if (self.agent is None) == (self.tree is None):
             raise ValueError("a rollout's harness is exactly one of agent and tree")
         if self.tree is not None:

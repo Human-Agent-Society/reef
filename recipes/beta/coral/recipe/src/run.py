@@ -41,12 +41,13 @@ SET_CALLS = 10_000
 
 reef = Reef.from_env()
 config = reef.config
-group_size = int(config.get("group_size", 2))
+group_size = int(config.get("group_size", 4))
 job_samples = int(config.get("job_samples", 4))
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
-if group_size < 2:
-    raise SystemExit("group_size is at least 2: relative rewards need contrast")
+if group_size < 3:
+    # tttd sets the weight of each reward of a group at a KL divergence of log(2), which two rewards never reach.
+    raise SystemExit("group_size is at least 3: tttd has no finite advantages for a group of two")
 if job_samples < 1 or job_samples + group_size - 1 > SET_RECORDS:
     # A job takes whole groups, so it holds up to group_size - 1 attempts more than job_samples, in one set.
     raise SystemExit(f"job_samples is from 1, and job_samples + group_size - 1 at most {SET_RECORDS}")

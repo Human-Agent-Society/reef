@@ -65,7 +65,7 @@ from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, evaluation_call
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness, artifact_agent
+from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent
 from reef.evaluation.service.rollout_results import failed_attempt
 from reef.evaluation.service.trials import EvaluationTrial
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -751,6 +751,14 @@ def test_harbor_item_options_preserve_the_model_route_and_leave_defaults_alone()
     assert agent == {**DEFAULT_AGENT, "kwargs": {**DEFAULT_AGENT["kwargs"], **options}}
     assert artifact_agent(b'{"name":"terminus-2"}') == DEFAULT_AGENT
     assert "max_turns" not in DEFAULT_AGENT["kwargs"]
+    # A request that names the agent with these options alone gets the same agent.
+    assert harbor_agent({"name": "terminus-2", "kwargs": options}) == agent
+    with pytest.raises(ValueError, match="max_turns"):
+        harbor_agent({"name": "terminus-2", "kwargs": {"max_turns": 0}})
+    # Any other configuration is the whole one of the agent, as a client wrote it.
+    whole = {"name": "terminus-2", "model_name": "openai/{model}", "kwargs": {"max_turns": 5000}}
+    assert harbor_agent(whole) == whole
+    assert harbor_agent({"name": "terminus-2", "kwargs": {"api_base": "x"}})["kwargs"] == {"api_base": "x"}
 
 
 @pytest.mark.parametrize(

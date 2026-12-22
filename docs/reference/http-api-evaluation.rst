@@ -8,8 +8,14 @@ has it); a model artifact of a scenario with a harness returns 400. Reads send `
 
 An evaluation of a harness artifact runs the artifact's tree in each task's container, on the model that the scenario
 serves now. No candidate starts, so any runtime that serves the scenario can answer. The adapter must install with npm,
-uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with: when the
-scenario stops serving that model, the remaining rollouts fail.
+uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with. Reef
+checks it when a rollout starts: when the scenario serves that model no more, or at another route, the rollout fails. A
+rollout that runs goes on for as long as the model answers.
+
+An evaluation of the served model names no artifact: a ``harness`` runs the tasks on the model that the scenario
+serves now. It keeps and checks the route of that model in the same way, and any runtime that serves the scenario can answer. It
+never activates an artifact. Upgrade every evaluation worker before you start such an evaluation: an older worker
+refuses its rollouts.
 
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
@@ -32,9 +38,10 @@ Starts an evaluation.
 .. container:: config
 
    ``artifact_id`` : string
-       An artifact of the scenario. Required, except with the harness ``{"name": "oracle"}`` or ``{"name": "nop"}``,
-       which takes none. Such an evaluation refuses ``component``, ``serving_config``, ``log_probs`` and
-       ``stop_when_decided``.
+       An artifact of the scenario. Required, except in two cases, which take none. The harness
+       ``{"name": "oracle"}`` or ``{"name": "nop"}`` checks the tasks without a model. Another harness beside
+       ``model`` evaluates the model that the scenario serves. Both cases refuse ``component``, ``serving_config`` and
+       ``stop_when_decided``; the first one also refuses ``log_probs``.
 
    ``component`` : string
        Its component, when more than one component has an artifact kind.
@@ -46,11 +53,13 @@ Starts an evaluation.
        The evaluation does not change the saved settings or the live routes.
 
    ``model`` : string
-       For a harness artifact, in place of ``harness``: ``active``, the model that the scenario serves now. The stored
-       request holds the name of that model.
+       ``active``, the model that the scenario serves now. A harness artifact takes it in place of ``harness``.
+       Without an artifact, it goes beside ``harness``. The stored request holds the name of that model.
 
    ``harness`` : object
-       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
+       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``, with optional ``kwargs`` of
+       ``max_turns``, ``temperature`` and ``enable_summarize`` alone (as in ``agent.json`` below); a whole Harbor agent
+       configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 
@@ -213,7 +222,8 @@ Starts an evaluation.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
 benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state. Without an artifact,
-``request.artifact_id``, ``request.component`` and ``policy_evaluation.model`` are null. ``request.benchmark`` is
+``request.artifact_id`` and ``request.component`` are null. For an evaluation of the tasks alone,
+``policy_evaluation.model`` is null too. ``request.benchmark`` is
 present only when the request named one.
 
 **Errors:**
@@ -222,7 +232,7 @@ present only when the request named one.
 
    400
        An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, a
-       runtime that cannot serve the artifact, or a harness artifact of a scenario that serves no model.
+       runtime that cannot serve the artifact, or ``model`` in a scenario that serves no model.
    409
        A known ``start_id`` with another body.
    501
