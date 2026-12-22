@@ -2,9 +2,10 @@
 whose evaluations run on a rollout worker, with a pi harness, a proposer whose replies the test writes, and scores that
 follow from the harness alone.
 
-The first test runs one search with Reef's built-in harness method ``meta_harness`` and with the recipe, and compares
-every prompt, score and decision. The other tests cover what only a round has: an attempt that runs again, an evaluation
-that fails or goes away, a proposer that does not answer, and a tree that does not serve.
+The first test runs one search, in which no run fails, with Reef's built-in harness method ``meta_harness`` and with
+the recipe, and compares every prompt, score and decision. The other tests cover a run that fails, for which the recipe
+has a rule of its own, and what only a round has: an attempt that runs again, an evaluation that fails or goes away, a
+proposer that does not answer, and a tree that does not serve.
 """
 
 from __future__ import annotations
@@ -177,14 +178,14 @@ def endpoint() -> Iterator[Endpoint]:
 
 class SearchLab(TaskLab):
     """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the rules with
-    ``score_of``. ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open``
-    holds back every run while it is not set. The verifier of each run
-    writes one text with a credential."""
+    ``score_of``. ``runs`` holds the rules and the task of each run. A run of rules in ``broken``, or of a ``(rules,
+    task)`` in it, fails, and ``open`` holds back every run while it is not set. The verifier of each run writes one
+    text with a credential."""
 
     def __init__(self, trials: Path) -> None:
         self.trials = trials
         self.runs: list[tuple[str, str]] = []
-        self.broken: set[str] = set()
+        self.broken: set[str | tuple[str, str]] = set()
         self.open = threading.Event()
         self.open.set()
 
@@ -194,7 +195,7 @@ class SearchLab(TaskLab):
         await asyncio.to_thread(self.open.wait)
         task = (task_path / "instruction.md").read_text()
         self.runs.append((rules, task))
-        if rules in self.broken:
+        if rules in self.broken or (rules, task) in self.broken:
             return RolloutRow(rewards={}, error="the harness does not start")
         messages = [{"role": "system", "content": rules}, {"role": "user", "content": task}]
         request = urllib.request.Request(
@@ -664,7 +665,7 @@ def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: 
     run = rounds(max_runs=3)
     run.lab.broken = {tree(1).files["rules.md"]}
     run.passed(proposal_reply(SEED, tree(1)))
-    # A tree whose runs all failed is not compared, so it loses.
+    # Each failed run counts as 0, so the tree loses.
     run.passed(proposal_reply(tree(1), tree(2)))
     assert run.members()[1]["selected"] is False and run.members()[1]["runs"] == [[None], [None]]
     state = endpoint.states()[1]
@@ -682,6 +683,36 @@ def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: 
         "\n--- verifier: check ---\nno line is left, says [redacted credential]"
     )
     assert other["task"] == "t2" and "[user]\nCount the lines.\n" in other["record"]
+
+
+@pytest.mark.integration
+def test_a_tree_does_not_win_with_the_runs_that_it_breaks(rounds) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    # On the first task alone, this tree would beat the one that serves.
+    run.lab.broken = {(tree(2).files["rules.md"], TASKS[1])}
+    run.passed()
+    run.passed(proposal_reply(tree(1), tree(2)))
+    run.passed(proposal_reply(tree(1), tree(3)))
+    assert run.members()[2]["runs"] == [[0.5], [None]] and run.members()[2]["selected"] is False
+    run.passed()
+    assert run.serving() == tree(3)
+
+
+@pytest.mark.parametrize(
+    ("candidate", "head", "means"),
+    [
+        ([[1.0, None], [0.5, 0.5]], [[0.5, 0.5], [0.5, 0.5]], (0.5, 0.5)),
+        # A failed run of the harness that serves stays out, whatever the other tree did there.
+        ([[1.0, 0.0], [None, 0.5]], [[0.5, None], [None, 0.5]], (0.75, 0.5)),
+        ([[None], [1.0]], [[-1.0], [0.5]], (0.0, -0.25)),
+        ([[1.0], [1.0]], [[None], [None]], None),
+    ],
+)
+def test_a_failed_run_never_helps_the_tree_that_is_tested(candidate, head, means) -> None:
+    population = source_module("population")
+    members = [population.Member(name, "", "method", runs=runs) for name, runs in (("c", candidate), ("h", head))]
+    assert population.paired_means(*members) == means
 
 
 @pytest.mark.integration

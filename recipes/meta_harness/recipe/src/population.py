@@ -81,15 +81,17 @@ def mean(scores: Sequence[float]) -> float | None:
 
 
 def paired_means(candidate: Member, head: Member) -> tuple[float, float] | None:
-    """The mean scores of two members over the pairs of the same task and rollout that have a score on both sides; None
-    without such a pair. A run that failed for a cause outside the harness then favours neither."""
+    """The mean scores of two members over the rollouts that have a score of ``head``, the harness that serves; None
+    when there is none. A failed run of ``candidate`` counts as 0, or as the other score when that is lower, so it never
+    helps the candidate: its own code can cause the failure, and Reef does not tell such a failure from one outside the
+    harness."""
     pairs = [
-        pair
-        for mine, theirs in zip(candidate.runs or [], head.runs or [], strict=True)
-        for pair in zip(mine, theirs, strict=True)
+        (min(0.0, theirs) if mine is None else mine, theirs)
+        for mine_of_task, theirs_of_task in zip(candidate.runs or [], head.runs or [], strict=True)
+        for mine, theirs in zip(mine_of_task, theirs_of_task, strict=True)
+        if theirs is not None
     ]
-    scored = [(mine, theirs) for mine, theirs in pairs if mine is not None and theirs is not None]
-    means = mean([mine for mine, _ in scored]), mean([theirs for _, theirs in scored])
+    means = mean([mine for mine, _ in pairs]), mean([theirs for _, theirs in pairs])
     return None if means[0] is None or means[1] is None else (means[0], means[1])
 
 

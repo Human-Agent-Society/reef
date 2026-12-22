@@ -146,15 +146,19 @@ deployment's coding agent, as a folder of prompts for Reef's `AgentMethod`.
 
 ## Differences of the recipe directory
 
-The recipe directory shows the proposer the same search, refuses the same replies with the same words, and selects by
-the same rule as the built-in method. It differs in these points:
+The recipe directory shows the proposer the same search, refuses the same replies with the same words, and also compares
+mean scores as the built-in method does. It differs in these points:
 
 - The proposer reads other texts of a run: the last conversation of the agent, with its tool calls, and the texts that
   the task's verifier writes to `/logs/verifier/judge/calls.jsonl`
   ([Read a rollout](../../docs/reference/http-api-recipe-runs.rst#read-a-rollout-of-an-evaluation)). The built-in
   method shows an excerpt of all files that the run left. Both show `run_chars` characters of a run, its first and its
   last ones: raise `run_chars` with a proposer that reads long prompts.
-- A run without a score does not run again. The comparison leaves out its pair, as the built-in method's does.
+- A failed run never helps the new tree: it counts as 0, or as the score of the harness that serves when that is lower.
+  The code of the tree can cause such a failure itself. The comparison leaves out a run that failed for the harness that
+  serves. The built-in method leaves out every pair with a failed run, so a tree can win there on the runs that are
+  left.
+- A failed run does not run again. The mean score in a prompt leaves it out, as the prompt says.
 - An evaluation that failed or was cancelled runs again, up to three times. Then the tree loses; for the harness that
   serves, the run ends.
 - Each tree runs once, on the model that the scenario serves then, and a round does not learn which model that was. So
