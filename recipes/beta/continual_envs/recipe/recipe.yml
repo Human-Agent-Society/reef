@@ -1,0 +1,58 @@
+# The continual environments recipe: the failed sessions of the policy's traffic go to a generation service, which
+# builds Harbor tasks from them, and the policy trains on those tasks. Each round is short: it sends the next window of
+# sessions, takes the tasks that the service published, checks them with Harbor's oracle and nop agents, and trains the
+# next job of a pool of tasks. A recipe without tests serves each trained version. See ../README.md.
+schema: reef.recipe/1
+name: continual_envs
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round reads the sessions of a window and the tasks that a run published. It waits for no run, check or job.
+  timeout_sec: 1800
+  # The host of service_url, and the host of its signed task downloads when the service redirects to one.
+  egress: []
+  # A workspace access token of the generation service with the scope generators:write.
+  secrets: [GENERATION_ACCESS_TOKEN]
+config:
+  # The generation service, a Reef Platform: its http or https URL, the generation spec (<name> or <name>@<version>),
+  # and the generator, whose tables and stage memory every run of the scenario shares.
+  service_url: ""
+  spec: ""
+  generator: ""
+  token_env: GENERATION_ACCESS_TOKEN
+  # The build stage of the spec whose published tasks come back, and the parameters and stage targets of each run.
+  stage: tasks
+  params: {}
+  targets: {}
+  # A traffic session: a report whose every call has this tag, <name>=<value> of the header x-reef-tag-<name>. A window
+  # of window_sessions sessions gives one run, of the sessions that scored at most max_score.
+  source_tag: source=traffic
+  window_sessions: 64
+  max_score: 0.5
+  # The most bytes of the session files of one run. A session that does not fit is left out.
+  max_source_bytes: 15728640
+  # A run whose stage counts do not change for stall_seconds is cancelled. The runs are read every poll_seconds.
+  stall_seconds: 7200
+  poll_seconds: 300
+  # Check each task before it trains: the oracle agent scores 1 and the nop agent less. check_concurrency is the most
+  # sandboxes of one check.
+  check_tasks: true
+  check_concurrency: 8
+  # The pool. One job trains job_tasks tasks. A task trains again until a review retires it, and a new window starts
+  # only while the pool holds fewer than pool_capacity tasks. Every review_interval jobs (0 for no review), a review
+  # reads the last review_window rewards of each task, and retires one whose mean is outside the band or whose standard
+  # deviation is below review_min_reward_std.
+  job_tasks: 8
+  pool_capacity: 256
+  review_interval: 16
+  review_window: 32
+  review_band_low: 0.0625
+  review_band_high: 0.9375
+  review_min_reward_std: 0.0
+  # The parameters of each training job, which the training backend checks: the agent of the rollouts (harbor) and
+  # Slime's options. ../examples/terminalworld/config.json has those of the example.
+  job_parameters: {}
+permissions:
+  actions: [register_tasks, evaluate, train]
+  objectives: [slime_dataset]
