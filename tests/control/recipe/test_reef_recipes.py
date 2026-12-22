@@ -410,7 +410,7 @@ SLIME_NAMES = "opd, openclawrl, opsd, sao, sdft, sdpo, sft, slime_dataset, tttd"
             None,
             (
                 r"OpenClawRLRecipe cannot train on the tinker training backend: unknown tinker objective "
-                r"'openclawrl': the built-in ones are sft, tttd;"
+                r"'openclawrl': the built-in ones are group_mean_baseline, sft, tttd;"
             ),
         ),
         (SLIME_FACTS, "recipes.openclawrl.recipe:OpenClawRLRecipe", None, None),
