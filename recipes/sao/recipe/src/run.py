@@ -9,9 +9,9 @@ Each round does two things, in this order:
 2. Read the reports after the cursor, the last report that a job took. Each report is one rollout with its score. A
    rollout trains when the version of its last call is one of the versions that served, at most ``max_artifact_lag``
    versions before the serving one; an older rollout, or one of an unknown version, is left. Take the next
-   ``job_samples`` rollouts that train, register them with Reef's built-in ``ScoredRolloutSamples``, each rollout one
-   sample with its score as its reward, train the built-in ``sao`` objective on them, and move the cursor past the
-   last of them. The next round opens when the job ends; without a job, it opens when a report came after the last
+   ``job_samples`` rollouts that train and register them, each one sample: the reply of its last call, with the
+   messages before it as context and its score as its reward. Train the built-in ``sao`` objective on them, and move
+   the cursor past the last of them. The next round opens when the job ends; without a job, it opens when a report came after the last
    one read for each rollout that the job is missing, and reads again from the cursor.
 
 The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
@@ -25,9 +25,6 @@ import math
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
 
-#: Reef's built-in samples class and report type: each scored rollout one sample, with its score as its reward.
-SAMPLES = "reef.plugins.samples:ScoredRolloutSamples"
-REPORT = "reef.plugins.samples:ScoredRolloutReport"
 #: The most records that one register_set takes.
 SET_RECORDS = 1000
 
@@ -61,14 +58,15 @@ def served_versions() -> list[str]:
 
 
 def fresh(report: dict, versions: list[str]) -> bool:
-    """Whether the rollout of ``report`` trains: a finite score, and the version of its last call at most
-    ``max_artifact_lag`` versions before the serving one. Without a known serving version, no rollout is stale."""
+    """Whether the rollout of ``report`` trains: a finite score, one conversation, whose last call the report
+    references, and the version of that call at most ``max_artifact_lag`` versions before the serving one. Without a
+    known serving version, no rollout is stale."""
     score = report.get("score")
     if not isinstance(score, int | float) or isinstance(score, bool) or not math.isfinite(score):
         return False
-    if not report["references"]:
+    if len(report["references"]) != 1:
         return False
-    called = kept_record(report["references"][-1])
+    called = kept_record(report["references"][0])
     if called is None:
         return False
     return not versions or called.get("artifact_id") in versions
@@ -90,14 +88,15 @@ def make_plan() -> dict:
             # the versions that serve now, and the candidate joins them in the next round, as its serving artifact.
             plan["propose"] = training.artifact_id
     plan["versions"] = versions
-    rollouts: list[str] = []
+    rollouts: list[dict] = []
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
         plan["read"] = report["sequence"]
         if not fresh(report, versions):
             continue
-        rollouts.append(report["agent_record_id"])
+        # Only the reply of the last call trains: the earlier calls of the conversation may have scores of their own.
+        rollouts.append({"agent_record_id": report["agent_record_id"], "calls": report["references"]})
         if len(rollouts) == job_samples:
             # The job takes these rollouts: the cursor moves past the last one, and the next round reads on from it.
             plan["train"], plan["through"] = rollouts, plan["read"]
@@ -118,15 +117,15 @@ if plan["propose"] is not None:
     reef.propose(plan["propose"])
 made = None
 if plan["train"] is not None:
-    made = reef.register_set(plan["train"], key=f"round-{number}-rollouts", samples=SAMPLES, report=REPORT)
+    made = reef.register_set(plan["train"], key=f"round-{number}-rollouts")
 if made is None:
     reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     # The next round opens once a report came after the last one read for each rollout that the job is missing, and
     # reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif made.trajectory_count == 0:
-    # Reef made no sample of the rollouts, such as of reports that retention removed (made.skipped). The cursor moves
-    # past them all the same.
+    # No rollout gave a sample, such as reports that retention removed (made.skipped). The cursor moves past them all
+    # the same.
     reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
 else:

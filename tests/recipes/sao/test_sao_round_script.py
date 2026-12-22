@@ -1,7 +1,6 @@
 """The round script of the SAO recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
-The script takes the next scored rollouts that are not stale and registers them with Reef's generic
-``ScoredRolloutSamples``. The first test checks that its job holds the samples of the job that the recipe file of the
+The script takes the next scored rollouts that are not stale and registers the last call of each. The first test checks that its job holds the samples of the job that the recipe file of the
 IMO-AnswerBench example makes (``recipes/sao/examples/imo_answerbench/recipe.yaml``) on the same records.
 """
 
@@ -69,6 +68,9 @@ def test_a_round_trains_the_samples_that_the_recipe_file_of_the_example_trains(
     run_round(tmp_path, reef, "sao", {"job_samples": 3}, serving_artifact="v1")
     made = reef.wait_for_job()
     assert rollouts(made.samples) == rollouts(job.data.samples)
+    # The time of each rollout's call, from which sao reports how long a rollout waited.
+    times = [{sample.training["rollout_created_at"] for sample in data} for data in (made.samples, job.data.samples)]
+    assert times[0] == times[1] and None not in times[0]
     assert len(made.samples) == 3
 
 
@@ -83,6 +85,33 @@ def test_a_stale_rollout_or_one_without_a_score_does_not_train(reef: ServedReef,
     # v0 is not among the versions that served: its rollout is stale.
     job = reef.wait_for_job()
     assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.0, 1.0]
+
+
+@pytest.mark.integration
+def test_each_scored_turn_of_one_conversation_trains_its_own_reply(reef: ServedReef, tmp_path: Path) -> None:
+    messages: list[dict] = []
+    for turn, score in enumerate((0.5, -1.0)):
+        messages = [*messages, {"role": "user", "content": f"Week {turn}?"}]
+        reply = {"role": "assistant", "content": f"Decision {turn}."}
+        response = {"choices": [{"message": reply, "finish_reason": "stop"}]}
+        called = inference(f"i{turn}", scenario="s", messages=messages, response=response)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+        reef.dispatcher.records.accept_record(report(f"r{turn}", f"i{turn}", scenario="s", score=score))
+        messages = [*messages, reply]
+    accept_rollout(reef, "a", 1.0, "v1")
+    # One score of two conversations is not a rollout's.
+    reef.dispatcher.records.accept_record(report("r-both", "i1", "i-a", scenario="s", score=1.0))
+    accept_rollout(reef, "b", 0.0, "v1")
+    run_round(tmp_path, reef, "sao", {"job_samples": 4}, serving_artifact="v1")
+
+    job = reef.wait_for_job()
+    trained = [
+        (step["message"], trajectory_reward(sample))
+        for sample in job.samples
+        for step in sample.trajectory["steps"]
+        if step["source"] == "agent" and not step.get("is_copied_context")
+    ]
+    assert sorted(trained) == [("Decision 0.", 0.5), ("Decision 1.", -1.0), ("It is 4.", 0.0), ("It is 4.", 1.0)]
 
 
 @pytest.mark.integration

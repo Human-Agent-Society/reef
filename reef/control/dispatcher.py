@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from threading import Event, Lock, Thread
 from typing import ClassVar, Self
 
@@ -54,7 +54,6 @@ class Dispatcher:
 
     Assembly supplies the services, workers, stores, backend and live resources for one process.
     The lifecycle owns the scenario registry, access and local workers shared by all operations.
-    Stage builders share the environment read at assembly, empty when no loader supplies one.
     Hosted sample workers are present only when configured. Local training waits for control startup.
     When hold_local_cycles is true, it also waits for the service to call open_local_cycles.
     Retention is in seconds. The idle timeout is positive or None to keep scenarios loaded.
@@ -75,7 +74,6 @@ class Dispatcher:
     scenarios: ScenarioDirectory
     data: DataAccess
     evaluation_reads: EvaluationReads
-    stage_environ: Mapping[str, str] = field(repr=False)
     serving: ScenarioServing
     records: DispatcherRecords
     artifacts: ArtifactOperations
