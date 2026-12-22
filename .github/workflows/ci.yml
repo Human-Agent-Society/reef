@@ -400,6 +400,7 @@ jobs:
               "harbor",
               "httpx",
               "huggingface-hub",
+              "litellm",
               "pyyaml",
               "reef-client",
               "reef-eval",
