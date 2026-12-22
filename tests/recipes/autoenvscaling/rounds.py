@@ -106,7 +106,8 @@ class Designers:
         (self.programs / "agent.py").write_text(agent)
         (self.programs / "document.json").write_text(json.dumps(DOCUMENT))
         (home / "template").touch()
-        self.set(failures={}, stops=[])
+        # As in a sandbox of E2B, a run has 20 seconds to start: on a machine under load, Python can take several.
+        self.set(failures={}, stops=[], start_looks=100)
 
     def set(self, **files: object) -> None:
         for name, value in files.items():

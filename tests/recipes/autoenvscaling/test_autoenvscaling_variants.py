@@ -1088,6 +1088,7 @@ def test_a_sandbox_in_which_nothing_starts_is_an_outage_at_once(start: Callable[
     rounds = start(GOOD_AGENT)
     designers = designers_of(rounds)
     (designers.programs / "python3").write_text("#!/bin/sh\nexit 1\n")
+    designers.set(start_looks=1)
     rounds.step()
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events() == ["create", "kill"]
     assert [parent["task"] for parent in rounds.progress()["parents"]] == ["a"]
