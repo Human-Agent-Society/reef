@@ -14,11 +14,12 @@ import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, RLock
@@ -44,6 +45,31 @@ OBJECTS_WRITES_FILE = "reef-objects.writes"
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 WORKSPACE_LOCKS_LOCK = Lock()
+#: The clone of a scenario in its work directory.
+CLONE_DIRECTORY = "repository"
+#: The prefix of a directory beside the clone that holds what a clone or a removal has not finished.
+UNFINISHED_PREFIX = ".unfinished-"
+
+
+def remove_workspace(work_dir: Path) -> bool:
+    """Remove the scenario work directory ``work_dir`` and its clone; return whether it was there.
+
+    The removal does not wait for an operation that runs in the clone, such as the push of a checkpoint: the clone
+    leaves its name in one step, and what is left of it goes. The next Git command of that operation finds no
+    directory and fails. A Git command that runs now writes to the directory under its other name.
+
+    Some of it can stay: what that command writes during the removal, and the directory ``.git/lfs`` that a running
+    Git LFS program makes again under the first name, which Git reads as no repository (``GitWorkspace.has_clone``).
+    So a caller removes the directory again once the operation ended: the cleanup of a delete, which opens the
+    scenario first and so waits for the operation (``DeletedScenarioCleanup``), and the training worker whose store
+    failed. Only a deleted scenario may go: a push whose clone goes may leave out its LFS objects."""
+    if not work_dir.exists():
+        return False
+    # Without the rename, the removal still follows.
+    with suppress(OSError):
+        (work_dir / CLONE_DIRECTORY).rename(work_dir / f"{UNFINISHED_PREFIX}{uuid.uuid4().hex}")
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return True
 
 
 def local_directory(repository: str) -> Path | None:
@@ -245,7 +271,7 @@ class GitWorkspace:
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.clone_dir = self.work_dir / "repository"
+        self.clone_dir = self.work_dir / CLONE_DIRECTORY
         self.client = GitClient(self.clone_dir, git_config)
         if isinstance(repository, Path) and not repository.exists():
             initialize_local_repository(repository, self.client)
@@ -257,11 +283,10 @@ class GitWorkspace:
             self.lock = WORKSPACE_LOCKS.setdefault(self.work_dir, RLock())
 
     def open_repository(self) -> None:
-        """Clone if needed and configure the commit author, LFS hooks and file attributes."""
-        if not (self.clone_dir / ".git").exists():
-            if self.clone_dir.exists():
-                shutil.rmtree(self.clone_dir)
-            self.client.run(("git", "clone", "--no-checkout", self.repository, str(self.clone_dir)))
+        """Clone if needed and configure the commit author, LFS hooks and file attributes. The caller holds
+        ``lock``."""
+        if not self.has_clone():
+            self.make_clone()
         self.client.git("config", "user.name", "Reef Repository Backend")
         self.client.git("config", "user.email", "reef-artifacts@localhost")
         self._install_lfs(self.clone_dir)
@@ -270,6 +295,51 @@ class GitWorkspace:
         repository_attributes = self.clone_dir / ".git" / "info" / "attributes"
         repository_attributes.parent.mkdir(exist_ok=True)
         write_fresh(repository_attributes, LFS_ATTRIBUTES)
+
+    def has_clone(self) -> bool:
+        """Whether Git reads ``clone_dir`` as a repository with a remote ``origin``.
+
+        ``.git`` can exist and be none: a ``git clone`` that was killed leaves it, and so does a Git command that ran
+        while something removed the clone. The check names the directory, since Git would else go on to a repository
+        above it, such as the checkout that holds Reef's state. An error that says nothing of the clone, such as a Git
+        process that cannot start, is raised."""
+        git_directory = self.clone_dir / ".git"
+        if not git_directory.exists():
+            return False
+        try:
+            self.client.run(("git", "--git-dir", str(git_directory), "remote", "get-url", "origin"))
+        except ArtifactPublicationError as exc:
+            # Git itself answered; a negative code is the signal that ended it.
+            if isinstance(exc.__cause__, subprocess.CalledProcessError) and exc.__cause__.returncode > 0:
+                return False
+            raise
+        return True
+
+    def make_clone(self) -> None:
+        """Clone the repository to ``clone_dir``, in place of what is there. The caller holds ``lock``, and
+        ``has_clone`` is false.
+
+        The clone gets its name once it is complete, so a process that stops in between leaves only a directory with
+        ``UNFINISHED_PREFIX``, which goes with the work directory. Another process that shares the work directory can
+        finish its clone first; that one stays. Nothing is lost with what is there now: Reef names a commit only after
+        its push, so a clone holds nothing that the repository lacks."""
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=UNFINISHED_PREFIX, dir=self.work_dir))
+        try:
+            clone = temporary / CLONE_DIRECTORY
+            # What is there now stays when this fails, such as for a Git setting that no command can read.
+            self.client.run(("git", "clone", "--no-checkout", self.repository, str(clone)))
+            if self.has_clone():
+                return
+            if self.clone_dir.exists():
+                self.clone_dir.rename(temporary / "replaced")
+            try:
+                clone.rename(self.clone_dir)
+            except OSError:
+                if not self.has_clone():
+                    raise
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
 
     def _install_lfs(self, repository: Path) -> None:
         # Keep LFS hooks separate from global hooks and hooks copied by Git templates.
