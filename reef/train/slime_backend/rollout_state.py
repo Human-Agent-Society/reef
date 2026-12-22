@@ -14,9 +14,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
+from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
-from reef.train.task_rollouts import HarborSettings, harbor_values
+from reef.train.task_rollouts import HarborSettings
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
@@ -90,7 +91,7 @@ class TaskJobSource:
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**harbor_values(record["harbor"])),
+            HarborSettings(**rename_legacy_sandbox_key(record["harbor"])),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],

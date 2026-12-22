@@ -22,17 +22,18 @@ from reef.storage.data.training_job import TrainingJob
 from reef.train.objectives import TrainingSignal
 from reef.train.task_rollouts import (
     ChatEndpoint,
+    RolloutSettings,
     RolloutTokens,
     TaskJobRollouts,
     TooManyRolloutsFailedError,
     run_train_tasks,
+    task_rollout_settings,
 )
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
 from reef.train.tinker_backend.client import SingleModelClients, TinkerClient
 from reef.train.tinker_backend.component import ROLLOUTS_FILE, TinkerTrainingComponent
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.parameters import rollout_settings
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import TinkerSettings
 
@@ -103,7 +104,7 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
 
     rollouts = run_train_tasks(
         tasks,
-        rollout_settings({"rollout": ROLLOUT}),
+        task_rollout_settings({"rollout": ROLLOUT}, "rollout", RolloutSettings),
         SamplerChat(sampler, "tinker://start/sampler", model=MODEL, runtime_load_id="tinker:start", topk_logprobs=0),
         model=MODEL,
         work_dir=tmp_path / "work",
@@ -139,7 +140,9 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
 def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path, limit, fails):
     # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third, which a limit of a third allows.
     tasks = tuple(harbor_task(tmp_path, name) for name in ("add", "sort", "broken"))
-    settings = rollout_settings({"rollout": {**ROLLOUT, "max_failed_fraction": limit}})
+    settings = task_rollout_settings(
+        {"rollout": {**ROLLOUT, "max_failed_fraction": limit}}, "rollout", RolloutSettings
+    )
     lab = AgentLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))
 
     def run() -> TaskJobRollouts:
@@ -185,7 +188,7 @@ def test_a_streaming_agent_gets_a_stream_and_its_rollout_trains_the_same_tokens(
 
     rollouts = run_train_tasks(
         (harbor_task(tmp_path, "add"),),
-        rollout_settings({"rollout": ROLLOUT}),
+        task_rollout_settings({"rollout": ROLLOUT}, "rollout", RolloutSettings),
         SamplerChat(Sampler(), "tinker://start/sampler", model=MODEL, runtime_load_id="tinker:start", topk_logprobs=0),
         model=MODEL,
         work_dir=tmp_path / "work",
@@ -251,7 +254,7 @@ def test_a_rollout_counts_its_response_tokens_and_the_tokens_that_train(tmp_path
 
     rollouts = run_train_tasks(
         tasks,
-        rollout_settings({"rollout": {"rollouts_per_task": 2, "concurrency": 1}}),
+        task_rollout_settings({"rollout": {"rollouts_per_task": 2, "concurrency": 1}}, "rollout", RolloutSettings),
         SamplerChat(ScaffoldSampler(), None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=0),
         model=MODEL,
         work_dir=tmp_path / "work",
@@ -282,7 +285,7 @@ def test_a_rollout_counts_its_response_tokens_and_the_tokens_that_train(tmp_path
 def test_a_sample_longer_than_max_tokens_is_left_out_before_its_group_forms(tmp_path):
     rollouts = run_train_tasks(
         (harbor_task(tmp_path, "add"),),
-        rollout_settings({"rollout": {"rollouts_per_task": 2, "concurrency": 1}}),
+        task_rollout_settings({"rollout": {"rollouts_per_task": 2, "concurrency": 1}}, "rollout", RolloutSettings),
         SamplerChat(ScaffoldSampler(), None, model=MODEL, runtime_load_id="tinker:base", topk_logprobs=0),
         model=MODEL,
         work_dir=tmp_path / "work",
@@ -330,7 +333,7 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
     # The deployment names the task by the path that the job reads; a redundant part of the path does not count.
     images_file.write_text(json.dumps({f"{task.task_path.parent}/./add": [image]}))
     monkeypatch.setenv("REEF_TASK_IMAGES", str(images_file))
-    settings = replace(rollout_settings({"rollout": ROLLOUT}), sandbox="e2b")
+    settings = replace(task_rollout_settings({"rollout": ROLLOUT}, "rollout", RolloutSettings), sandbox="e2b")
     lab = EnvironmentAgentLab({"add": 1.0, "sort": 0.0})
 
     def run(tasks: tuple[TaskSample, ...]) -> TaskJobRollouts:
@@ -397,7 +400,7 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
 )
 def test_the_rollout_parameter_is_checked(rollout, message):
     with pytest.raises(ValueError, match=message):
-        rollout_settings({} if rollout is None else {"rollout": rollout})
+        task_rollout_settings({} if rollout is None else {"rollout": rollout}, "rollout", RolloutSettings)
 
 
 class Client(TinkerClient):

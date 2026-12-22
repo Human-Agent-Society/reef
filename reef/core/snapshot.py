@@ -8,6 +8,9 @@ from typing import Any, Literal
 
 SCENARIO_METADATA_KEY = "scenario_commit_record"
 
+#: Reserved input of a default root whose weights component has no initial artifact.
+EMPTY_WEIGHTS = "reef.empty_weights"
+
 #: Revision prefix of a process-local snapshot: staged or unpublished, with no durable bytes.
 LOCAL_SNAPSHOT_PREFIX = "local:"
 #: Revision prefix of a local view composed from an ``ArtifactSelection``, with no durable bytes.
@@ -112,6 +115,11 @@ class RootSource:
                 raise ValueError("an item root source's version is a string")
         else:
             raise ValueError(f"a root source's kind is 'default' or 'item', not {self.kind!r}")
+
+    @property
+    def empty_weights(self) -> bool:
+        """Whether the root has no weights, in a flat or a composite snapshot."""
+        return self.inputs.get(EMPTY_WEIGHTS) == "true" or self.inputs.get(f"weights.{EMPTY_WEIGHTS}") == "true"
 
     def to_dict(self) -> dict[str, Any]:
         """``{kind: "default", inputs}`` or ``{kind: "item", item, uri, version}``; ``from_dict`` reads it back."""

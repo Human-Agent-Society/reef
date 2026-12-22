@@ -559,6 +559,12 @@ round's decision does.
 **Response:** 200 with ``{"evaluation_id": "..."}``. A request that `Start an evaluation
 <http-api-evaluation.rst#start-an-evaluation>`__ refuses returns 400.
 
+A round can open before the version that the last round chose has loaded. A request with ``"model": "active"`` then
+returns 409 ``model_not_ready`` and uses no key. The script ends its round with ``{"at": ...}`` (`Set when the next round
+opens`_) and sends the same request in the next round. A version can also fail to load, so a script limits how often it
+waits. The message then has the error. An evaluation that a round started before its decision runs on the version
+before it: propose first, and evaluate the new version in the next round.
+
 Read an evaluation
 ------------------
 

@@ -1,7 +1,9 @@
 """The evaluations of one iteration: start them, start one again that gave nothing, and read what the runs left.
 
-Each entry of the step's ``evaluations`` is ``{"artifact", "tries", "started"}``. The key of an evaluation follows from
-the iteration, the entry's name and the number of tries, so an attempt that runs again finds what the first one started.
+Each entry of the step's ``evaluations`` is ``{"artifact", "tries", "started", "first_wait"}``. ``first_wait`` is the
+first of the rounds in a row that waited for the scenario's model to load, or None. The key of an evaluation follows
+from the iteration, the entry's name and the number of tries, so an attempt that runs again finds what the first one
+started.
 """
 
 import tempfile
@@ -18,6 +20,10 @@ from reef_client.recipe import Evaluation, Reef
 
 #: The evaluations that one entry starts before its version counts as one that Reef cannot run.
 TRIES = 3
+#: The seconds until the next round while the scenario loads the model that the harness runs on, and the rounds in a row
+#: that wait for it before the run ends.
+WAIT_SECONDS = 300.0
+MAX_WAITS = 12
 #: The seconds that ``read_examples`` waits for the replies of the runs, which can arrive after the evaluation ended.
 REPLY_WAIT_SECONDS = 60.0
 
@@ -28,17 +34,19 @@ class NoScoresError(Exception):
 
 def entry_of(artifact: str) -> dict:
     """A new entry of the step's ``evaluations``, for the version ``artifact``."""
-    return {"artifact": artifact, "tries": 1, "started": False}
+    return {"artifact": artifact, "tries": 1, "started": False, "first_wait": None}
 
 
 def ended_evaluation(
     reef: Reef, key: str, entry: dict, benchmark: str, tasks: Sequence[str], rollouts: int
-) -> Evaluation | str:
-    """The evaluation of ``entry`` when it finished, or the key of one that still runs, for ``resume_when``.
+) -> Evaluation | dict:
+    """The evaluation of ``entry`` when it finished, or the condition of the next round for ``resume_when``: while the
+    evaluation runs, or while the scenario loads its model.
 
     It starts the evaluation when the entry has none yet, and another one when the last one failed or was cancelled, or
     when Reef no longer keeps it. ``NoScoresError`` after ``TRIES`` of them. The caller saves ``entry``.
-    ``SettingsError`` when Reef refuses to evaluate these tasks.
+    ``SettingsError`` when Reef refuses to evaluate these tasks. A wait for the model is no try and no metric call;
+    ``SettingsError`` after ``MAX_WAITS`` rounds of it.
     """
     while entry["tries"] <= TRIES:
         name = f"{key}-{entry['tries']}"
@@ -57,6 +65,15 @@ def ended_evaluation(
                 )
                 entry["started"] = True
         except ReefClientError as exc:
+            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+                # The number of the round counts, so a round that runs again counts once.
+                if entry["first_wait"] is None:
+                    entry["first_wait"] = reef.round.round
+                waits = reef.round.round - entry["first_wait"] + 1
+                if waits < MAX_WAITS:
+                    print(f"the evaluation {name} waits: {exc.body}")
+                    return {"at": time.time() + WAIT_SECONDS}
+                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {exc.body}") from exc
             if entry["started"] and exc.status == 404:
                 print(f"the evaluation {name} is gone")
             elif not entry["started"] and exc.status in (400, 404):
@@ -65,11 +82,11 @@ def ended_evaluation(
                 raise
         if evaluation is not None:
             if not evaluation.ended:
-                return name
+                return {"done": name}
             if evaluation.state == "finished":
                 return evaluation
             print(f"the evaluation {name} failed: {evaluation.error}")
-        entry["tries"], entry["started"] = entry["tries"] + 1, False
+        entry.update(tries=entry["tries"] + 1, started=False, first_wait=None)
     raise NoScoresError(f"{TRIES} evaluations of the version {entry['artifact']} gave no score")
 
 

@@ -42,15 +42,20 @@ from tests.support.serving import wait_for_serving
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.operations import recipe_evaluations
+from reef.control.operations.evaluation_admission import ModelNotReadyError
+from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RecipeRun, RoundRecord, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
@@ -819,6 +824,84 @@ def test_a_cancelled_evaluation_starts_again_and_the_third_one_counts(rounds) ->
         assert run.round() is not None
     run.lab.open.set()
     assert "3 evaluations of the version" in run.finished()
+
+
+@pytest.mark.integration
+def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    # The first round gives the harness its base rules.
+    run.passed()
+    wait_for_serving(run.dispatcher, "s")
+    # As when inference starts again: the scenario serves its model, and has no route to it yet.
+    routes, publisher = run.dispatcher.coordination.served_models, run.dispatcher.lifecycle.publisher
+    for name in list(routes.read_scenario("s")):
+        routes.delete(ScenarioModel("s", name), control_lease_number=publisher.lease_number)
+    waits = run.passed()
+    before = run.state()["archive"]["metric_calls"]
+    for _ in range(4):
+        assert "model_not_ready: scenario 's' does not serve its active artifact" in run.output.stdout
+        entry = run.state()["step"]["evaluations"]["parent"]
+        assert (entry["tries"], entry["started"], entry["first_wait"]) == (1, False, 1)
+        open_next_round(run, waits)
+        waits = run.passed()
+    assert run.state()["archive"]["metric_calls"] == before and run.lab.runs == []
+    run.dispatcher.serving.redeploy("s")
+    wait_for_serving(run.dispatcher, "s")
+    open_next_round(run, waits)
+    # One round starts the parent's evaluation, and the next one reflects on it.
+    run.passed()
+    run.passed()
+    assert run.state()["step"]["phase"] == "compare" and run.lab.runs != []
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    evaluate, refused = recipe_evaluations.evaluate, []
+
+    def refusing(dispatcher, evaluations, credential, body):
+        # The model of the scenario loads between this call and the one of the seed's validation.
+        if body["key"].endswith("-validation-1") and not refused:
+            refused.append(body["key"])
+            raise ModelNotReadyError("the model loads")
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    while not refused:
+        waits = run.passed()
+    entries = run.state()["step"]["evaluations"]
+    assert not refused[0].endswith("seed-validation-1")
+    assert (entries["validation"]["started"], entries["seed-validation"]["started"]) == (False, True)
+    # The next round opens at a time, while the validation of the seed still runs.
+    assert waits.resume is not None and waits.resume.at is not None
+    open_next_round(run, waits)
+    run.passed()
+    step = run.state()["step"]
+    assert step is None or step["evaluations"]["validation"]["started"]
+
+
+@pytest.mark.integration
+def test_a_model_that_does_not_load_ends_the_run_with_its_reason(rounds, monkeypatch) -> None:
+    refusal: RequestStatusError = ModelNotReadyError("the model loads")
+
+    def refusing(dispatcher, evaluations, credential, body):
+        raise refusal
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    run = rounds()
+    run.set_constant("evaluations.py", "MAX_WAITS = 12", "MAX_WAITS = 2")
+    run.passed()
+    open_next_round(run, run.passed())
+    assert "did not load in 2 rounds: model_not_ready: the model loads" in run.finished()
+
+    # Another conflict fails the attempt: a script never uses a key for two requests.
+    refusal = ActionConflictError("src used the key for another evaluate request")
+    run = rounds()
+    run.passed()
+    run.round()
+    assert run.output.returncode != 0 and "action_conflict" in run.output.stderr
 
 
 @pytest.mark.integration

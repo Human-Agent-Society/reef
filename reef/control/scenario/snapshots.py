@@ -30,6 +30,7 @@ class ScenarioSnapshots:
         store: ScenarioStore,
         publication_lock: RLock,
         root_source: RootSource,
+        root_artifacts: ArtifactSelection,
     ) -> None:
         self._name = name
         self._repository = repository
@@ -37,6 +38,8 @@ class ScenarioSnapshots:
         self.publication_lock = publication_lock
         #: Where the creation artifact, the scenario's root snapshot, came from; its row lists it as ``source``.
         self.root_source = root_source
+        # The factory read this identity at load. A later failure to fetch the manifest must not stop serving.
+        self.empty_weights_id = root_artifacts.components.get("weights") if root_source.empty_weights else None
         self.recorded_creation_components: Mapping[str, str] | None = None
         self.creation_components_read = False
         self.creation_read_failed_at: int | None = None
@@ -260,7 +263,14 @@ class ScenarioSnapshots:
         manifest = self.manifests(commit_number).get(revision)
         if manifest is None:
             return {}
-        return {name: manifest[name] for name in components if name in manifest}
+        bound = {name: manifest[name] for name in components if name in manifest}
+        if self.binds_empty_weights(bound):
+            bound.pop("weights", None)
+        return bound
+
+    def binds_empty_weights(self, components: Mapping[str, str]) -> bool:
+        """A harness change can carry the empty weights of creation into another snapshot."""
+        return self.empty_weights_id is not None and components.get("weights") == self.empty_weights_id
 
     def served_history(self, commit_number: int, component: str, components: tuple[str, ...]) -> tuple[str, ...]:
         """The artifacts of ``component`` that the active snapshots of the scenario bound, oldest first, with no two
