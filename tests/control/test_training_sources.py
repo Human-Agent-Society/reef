@@ -113,6 +113,23 @@ def test_sets_that_share_a_trajectory_need_the_same_repeat():
     assert resolve_selection(request, same, samples).repeated_samples == {"a": 2, "b": 2, "c": 2}
 
 
+def test_sets_cannot_split_the_copies_of_a_comparison_group():
+    samples = memory_samples("s", memory_data_store())
+    for name, held in (("a", "one"), ("b", "two")):
+        metadata = {"kind": "trajectory", "trajectory_sets": [held], "group_id": "g"}
+        samples.data.create("s", [NewItem(name, TRAJECTORY, metadata)])
+    request = TrainingRequest("fit", "", "", id="fit")
+
+    def resolved(first, second):
+        sets = request_sets([{"name": "one", "repeat": first}, {"name": "two", "repeat": second}])
+        return resolve_selection(request, sets, samples)
+
+    for first, second in ((2, 1), (0.5, 0.5)):
+        with pytest.raises(ValueError, match="group"):
+            resolved(first, second)
+    assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
+
+
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
     saved = TrainingRequest("fit", "", "", id="fit", samples=("a",))
     request = TrainingRequest("fit", "", "", id="fit")

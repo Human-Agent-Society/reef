@@ -196,7 +196,8 @@ def resolve_selection(
     """Resolve selectors once. Keep an ID once even when several sources select it.
 
     A source with a fraction as ``repeat`` keeps that share of its members (``member_share``). ``ValueError`` for an
-    empty source, and for a trajectory that two sources with different ``repeat`` select."""
+    empty source, and for sources that would split a comparison group: two sources that select a trajectory or members
+    of one group need the same ``repeat``, and a fraction takes no group that another source selects too."""
     if not sets:
         return request
     indexes: dict[str, int] = {}
@@ -204,13 +205,21 @@ def resolve_selection(
     if samples is None:
         raise ValueError("no sample store to read the sets from")
     tasks = task_members(samples, sets) if sets[0].kind != "set" else {}
-    is_uniform = len({source.repeat for source in sets}) == 1
+    # The ``repeat`` of each group (``trajectory_members``) that the sources so far select.
     repeats: dict[str, int | float] = {}
     for source in sets:
         if source.kind == "set":
             groups = dict(trajectory_members(samples, source))
-            if not is_uniform and any(repeats.setdefault(item, source.repeat) != source.repeat for item in groups):
-                raise ValueError(f"set {source.name!r} shares trajectories with a set that has another repeat")
+            selected = set(groups.values())
+            if any(repeats[group] != source.repeat for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares trajectories or groups with a set that has another repeat"
+                )
+            if source.repeat < 1 and any(group.startswith("group:") for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares a comparison group with another set, so no share can train"
+                )
+            repeats.update(dict.fromkeys(selected, source.repeat))
             ids: Iterable[str] = member_share(groups, source.repeat, request.id) if source.repeat < 1 else groups
         else:
             ids = tasks[source]

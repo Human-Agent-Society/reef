@@ -19,6 +19,7 @@ from tests.support.trajectory_uploads import (
 )
 
 from reef.control.api.app import create_app
+from reef.control.trainers import pipeline_job_data
 from reef.core.work.queue import WorkItem
 from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
@@ -205,6 +206,8 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
 @pytest.mark.parametrize("batches", [False, True])
 def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, batches):
     monkeypatch.setattr(Jobs, "builds_job_data_in_batches", batches)
+    # One entry for each batch, so the copies of the set span several batches.
+    monkeypatch.setattr(pipeline_job_data, "REQUEST_BATCH_SAMPLES", 1)
     recipe = UploadRecipe(training_mode="manual")
     dispatcher = dispatcher_for(tmp_path, recipe)
     train = {"x-reef-scenario": "s", **AUTH}

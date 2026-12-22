@@ -44,8 +44,9 @@ Queues a training request. A training commit uses it and stores ``training_reque
        "agent-runs"}]``. An integer from 1 to 100 is the number of times that the job trains each trajectory; the
        default is 1. A fraction between 0 and 1 is the share of the trajectories that the job trains once. Reef chooses
        that share at random when it accepts the request, and trajectories of one comparison group stay together. The
-       other trajectories stay untrained. A benchmark takes no ``repeat``. Reef refuses two sets with different ``repeat``
-       that share a trajectory.
+       other trajectories stay untrained. A recipe that needs complete steps of several groups can fail such a request.
+       A benchmark takes no ``repeat``. Reef refuses two sets with different ``repeat`` that share a trajectory or a
+       comparison group.
 
        Reef resolves the selection once when it accepts the request. Shared members train once. A retry must
        keep the same references and ``repeat`` values, and uses the saved membership even after a set changes. Callers cannot submit
