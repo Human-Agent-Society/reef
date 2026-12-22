@@ -7,7 +7,9 @@ metrics of records and requests. They do not start training: the caller wakes th
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+import hashlib
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -175,10 +177,15 @@ def replay_selection(
     request: TrainingRequest, sets: tuple[TrainingSource, ...], saved: TrainingRequest
 ) -> TrainingRequest:
     """Compare selectors, never live membership. The queue compares the remaining request fields."""
-    if saved.sources and sets != tuple(source for source, _ in saved.sources):
+    saved_sets = tuple(source for source, _ in saved.sources)
+    # Equality of sources leaves ``repeat`` out, so compare it on its own.
+    changed = sets != saved_sets or [source.repeat for source in sets] != [source.repeat for source in saved_sets]
+    if saved.sources and changed:
         raise RecordConflictError(f"request {request.id!r} already has different content")
-    # Old queue items kept the union only. A retry of a set request keeps that exact union.
-    if not saved.sources and (bool(saved.samples) != bool(sets) or any(source.kind != "set" for source in sets)):
+    # Old queue items kept the union only. A retry of a set request keeps that exact union, which trains once.
+    if not saved.sources and (
+        bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
+    ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
     return replace(request, samples=saved.samples, sources=saved.sources)
 
@@ -186,7 +193,11 @@ def replay_selection(
 def resolve_selection(
     request: TrainingRequest, sets: tuple[TrainingSource, ...], samples: SampleStore | None
 ) -> TrainingRequest:
-    """Resolve selectors once. Keep an ID once even when several sources select it."""
+    """Resolve selectors once. Keep an ID once even when several sources select it.
+
+    A source with a fraction as ``repeat`` keeps that share of its members (``member_share``). ``ValueError`` for an
+    empty source, and for sources that would split a comparison group: two sources that select a trajectory or members
+    of one group need the same ``repeat``, and a fraction takes no group that another source selects too."""
     if not sets:
         return request
     indexes: dict[str, int] = {}
@@ -194,8 +205,24 @@ def resolve_selection(
     if samples is None:
         raise ValueError("no sample store to read the sets from")
     tasks = task_members(samples, sets) if sets[0].kind != "set" else {}
+    # The ``repeat`` of each group (``trajectory_members``) that the sources so far select.
+    repeats: dict[str, int | float] = {}
     for source in sets:
-        ids = trajectory_members(samples, source) if source.kind == "set" else tasks[source]
+        if source.kind == "set":
+            groups = dict(trajectory_members(samples, source))
+            selected = set(groups.values())
+            if any(repeats[group] != source.repeat for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares trajectories or groups with a set that has another repeat"
+                )
+            if source.repeat < 1 and any(group.startswith("group:") for group in selected & repeats.keys()):
+                raise ValueError(
+                    f"set {source.name!r} shares a comparison group with another set, so no share can train"
+                )
+            repeats.update(dict.fromkeys(selected, source.repeat))
+            ids: Iterable[str] = member_share(groups, source.repeat, request.id) if source.repeat < 1 else groups
+        else:
+            ids = tasks[source]
         positions = tuple(indexes.setdefault(item, len(indexes)) for item in ids)
         if not positions:
             raise ValueError(f"no training samples for {source}")
@@ -203,8 +230,27 @@ def resolve_selection(
     return replace(request, samples=tuple(indexes), sources=tuple(members))
 
 
-def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator[str]:
-    """IDs in store order, without reading trajectory content."""
+def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str]:
+    """The trajectories that a job trains for ``share``, a fraction between 0 and 1, in the order of ``groups``.
+
+    ``groups`` maps each trajectory ID to its group (``trajectory_members``). The digest of ``seed`` and the group's
+    name orders the groups, so equal arguments give an equal result. The result holds the whole groups of the shortest
+    prefix of that order with at least ``share`` of the trajectories, rounded, and at least one."""
+    target = max(1, round(len(groups) * share))
+    sizes = Counter(groups.values())
+    chosen: set[str] = set()
+    count = 0
+    for group in sorted(sizes, key=lambda name: hashlib.sha256(f"{seed}\0{name}".encode()).digest()):
+        if count >= target:
+            break
+        chosen.add(group)
+        count += sizes[group]
+    return [item for item, group in groups.items() if group in chosen]
+
+
+def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator[tuple[str, str]]:
+    """Each trajectory ID and its group, in store order, without reading trajectory content. The group is the one that
+    the trajectory trains in, or its own ID when it trains alone."""
     after = 0
     while page := samples.data.query(
         samples.owner,
@@ -215,7 +261,11 @@ def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator
         limit=MAX_QUERY_LIMIT,
         content=False,
     ):
-        yield from (item.item_id for item in page)
+        for item in page:
+            # Only a stage of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
+            stage_group = None if samples.own_origin(item) is None else item.metadata.get("group")
+            group = item.metadata.get("group_id") or stage_group
+            yield item.item_id, f"group:{group}" if group else f"item:{item.item_id}"
         after = page[-1].sequence
 
 
