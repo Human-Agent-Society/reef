@@ -109,6 +109,9 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             content: dict[str, Any] = {"choices": [{"message": {"role": "assistant", "content": reply}}]}
             if self.path == "/v1/messages":
                 content = {"type": "message", "content": [{"type": "text", "text": reply}]}
+            elif self.path == "/v1/responses":
+                message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}
+                content = {"output": [{"type": "reasoning"}, message]}
             answer, status = json.dumps(content).encode(), 200
         self.send_response(status)
         if 300 <= status < 400:
@@ -171,8 +174,8 @@ class AceRounds:
         self.run = self.start(**config)
 
     def start(self, **config: Any) -> RecipeRun:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            return scenario_recipe_runs(self.current).start(
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_runs(current).start(
                 self.source,
                 "harness",
                 {**self.manifest.config, "base_rules": "", **config},
@@ -233,8 +236,8 @@ class AceRounds:
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
         )
         self.loop.step_scenario("s")
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            return scenario_recipe_rounds(self.current, self.run.run_id).current()
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run.run_id).current()
 
     def passed(self, *replies: str | int | bytes) -> RoundRecord:
         """``round``, whose script must end without an error."""
@@ -243,11 +246,15 @@ class AceRounds:
         assert self.endpoint.replies == []
         return record
 
+    def notes(self) -> dict[str, Any]:
+        """What the last script says that it did."""
+        return json.loads(self.output.stdout)
+
     def state(self) -> dict[str, Any]:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            value = scenario_recipe_rounds(self.current, self.run.run_id).read_state("state", "ace")
-        assert isinstance(value, dict)
-        return value
+        """The state of the script."""
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            rounds = scenario_recipe_rounds(current, self.run.run_id)
+            return {key: rounds.read_state("state", key) for key in rounds.state_keys("state")}
 
 
 @pytest.fixture
@@ -394,9 +401,16 @@ def without_random_words(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
 def script_playbook(rounds: AceRounds) -> dict[str, Any]:
     """The playbook that the next round starts from: that of the served rules, read by the script's own module."""
     code = "import json, sys; from playbook import playbook_in; "
-    code += "print(json.dumps(playbook_in(sys.argv[1], int(sys.argv[2])).to_json()))"
-    command = [sys.executable, "-B", "-c", code, rounds.rules(), str(rounds.state()["next_number"])]
-    return json.loads(subprocess.run(command, cwd=RECIPE / "src", capture_output=True, text=True, check=True).stdout)
+    code += "print(json.dumps(playbook_in(*json.load(sys.stdin)).to_json()))"
+    made = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        input=json.dumps([rounds.rules(), rounds.state()["progress"]["next_number"]]),
+        cwd=RECIPE / "src",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(made.stdout)
 
 
 @pytest.mark.integration
@@ -450,7 +464,7 @@ def test_the_rounds_do_what_the_built_in_method_does(
         asked = [without_random_words(body["messages"]) for _, body in model.requests]
         assert asked == [without_random_words(messages) for messages in built_in.model.asked]
         assert {path for path, _ in model.requests} == {"/v1/chat/completions"}
-        assert json.loads(ace.output.stdout) == notes
+        assert ace.notes() == {**notes, "skipped_more": 0, "refusal": None}
         assert ace.tree() == built_in.tree.files
         assert script_playbook(ace) == built_in.playbook
         # Each batch that changed the rules serves a new version, and the other one keeps the version.
@@ -501,12 +515,12 @@ def test_the_script_reads_at_most_the_cap_of_runs_and_skips_a_run_whose_records_
     ace = rounds(job_samples=3, max_traces_per_step=1)
     ace.accept(*session("a", "First."), *session("b", "Second."), *session("c", "Third."))
     # The model fails for the first run, and retention removes the run before the next round.
-    waits = ace.passed(503, 503, 503)
+    waits = ace.passed(503)
     assert waits.resume is not None and waits.resume.at is not None and waits.candidates == ()
     forget_records(ace, monkeypatch, "i-a")
     open_next_round_now(ace)
     ace.passed(reflection(), curation("From the second."))
-    notes = json.loads(ace.output.stdout)
+    notes = ace.notes()
     assert notes["skipped"] == [{"trace": "r-a", "reason": "the scenario no longer keeps its records"}]
     assert (notes["traces"], notes["runs"], notes["read"], notes["bullets"]) == (3, 2, 1, 1)
     assert "[user] Second." in model.requests[-2][1]["messages"][1]["content"]
@@ -522,8 +536,8 @@ def forget_records(ace: AceRounds, monkeypatch: pytest.MonkeyPatch, *record_ids:
 
 def open_next_round_now(ace: AceRounds) -> None:
     """Drop the time that the last round set for the next one."""
-    with ace.dispatcher.lifecycle.registry.lock_for("s"):
-        store = scenario_recipe_rounds(ace.current, ace.run.run_id)
+    with ace.dispatcher.lifecycle.access.locked("s") as current:
+        store = scenario_recipe_rounds(current, ace.run.run_id)
         record = store.current()
         assert record is not None and record.resume is not None
         store.write(RoundRecord(**{**vars(record), "resume": None}))
@@ -534,14 +548,14 @@ def test_a_model_that_fails_loses_no_finished_run(rounds: Callable[..., AceRound
     ace = rounds(job_samples=3)
     ace.accept(*session("a", "First."), *session("b", "Second."), *session("c", "Third."))
     # The Curator does not answer for the second run: the round ends without a version.
-    record = ace.passed(reflection(), curation("From a."), reflection(), 429, 503, 500)
+    record = ace.passed(reflection(), curation("From a."), reflection(), 429)
     assert record.stage == "decided" and record.candidates == () and ace.tree() == {}
     open_next_round_now(ace)
     model.requests.clear()
     # The next round goes on with the second run, whose Reflector refuses the request. An answer without text and one
     # that is no JSON are no usable replies.
     ace.passed(400, reflection(("ace-00001", "helpful")), b"<html>")
-    assert [skip["trace"] for skip in json.loads(ace.output.stdout)["skipped"]] == ["i-b", "i-c"]
+    assert [skip["trace"] for skip in ace.notes()["skipped"]] == ["i-b", "i-c"]
     assert "[ace-00001] helpful=1 harmful=0 :: From a." in ace.rules()
     assert len(model.requests) == 3
 
@@ -580,30 +594,84 @@ setattr(owner, name, lost)
 """
 
 
+def stopping(tmp_path: Path, module: str, **environ: object) -> dict[str, str]:
+    """The environment of a script that runs with ``module`` as its ``sitecustomize``."""
+    (tmp_path / "patched").mkdir(exist_ok=True)
+    (tmp_path / "patched" / "sitecustomize.py").write_text(module)
+    path = f"{tmp_path / 'patched'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    return {"PYTHONPATH": path, **{name: str(value) for name, value in environ.items()}}
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("lost_after", "lost_call"), [("set", 1), ("import_artifact", 1), ("set", 2), ("propose", 1), ("resume_when", 1)]
+    ("lost_after", "lost_call", "runs_kept"),
+    # The writes of the state: the served playbook, the job, then the playbook and the job after each of the two runs,
+    # and the finished job. The next attempt asks the model again for the runs that the state does not hold.
+    [
+        *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
+        ("import_artifact", 1, 2),
+        ("propose", 1, 2),
+        ("resume_when", 1, 2),
+    ],
 )
-def test_an_attempt_after_a_lost_one_asks_no_model_again_and_serves_one_version(
-    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path, lost_after: str, lost_call: int
+def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
+    rounds: Callable[..., AceRounds], tmp_path: Path, lost_after: str, lost_call: int, runs_kept: int
 ) -> None:
-    ace = rounds()
-    ace.accept(*session("a", "First."))
-    (tmp_path / "lost").mkdir()
-    (tmp_path / "lost" / "sitecustomize.py").write_text(LOST)
-    path = f"{tmp_path / 'lost'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-    environ = {"PYTHONPATH": path, "LOST_AFTER": lost_after, "LOST_CALL": str(lost_call)}
-    lost = ace.round(reflection(), curation("From a."), environ=environ)
+    sessions = [*session("a", "First."), *session("b", "Second.")]
+    first = [reflection(), curation("From a.", "Also from a.", section="Common mistakes to avoid")]
+    second = [reflection(("ace-00001", "helpful")), "no JSON"]
+    whole = rounds(job_samples=2, base_rules=BASE_RULES)
+    whole.accept(*sessions)
+    whole.passed(*first, *second)
+
+    ace = rounds(job_samples=2, base_rules=BASE_RULES)
+    ace.accept(*sessions)
+    environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
+    lost = ace.round(*first, *second, environ=environ)
     assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, ace.output.stderr
-    again = ace.passed()
-    assert len(model.requests) == 2
+    again = ace.passed(*[*first, *second][2 * runs_kept :])
+    assert ace.tree() == whole.tree() and ace.notes() == whole.notes()
     imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
     assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1
-    assert "From a." in ace.rules()
-    # The next round starts after the run.
-    ace.accept(*session("b", "Second."))
-    ace.passed(reflection(), curation("From b."))
-    assert "[ace-00002] helpful=0 harmful=0 :: From b." in ace.rules()
+    # The next round starts after the runs.
+    ace.accept(*session("c", "Third."), *session("d", "Fourth."))
+    ace.passed(reflection(), curation("From c."), reflection(), curation())
+    assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules()
+
+
+@pytest.mark.integration
+def test_the_base_rules_come_once_also_after_a_lost_attempt(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
+    ace = rounds(base_rules=BASE_RULES)
+    lost = ace.round(environ=stopping(tmp_path, LOST, LOST_AFTER="set", LOST_CALL=1))
+    assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2
+    assert ace.passed().candidates == (ace.serving(),) and ace.rules() == BASE_RULES
+    # A person removes the rules: no later round adds the base rules again.
+    activate_files(ace, PI_SEED.files)
+    ace.accept(*session("a", "First."))
+    ace.passed(reflection(), curation("From a."))
+    assert "From a." in ace.rules() and BASE_RULES not in ace.rules()
+
+
+#: A module of this name on the path of the script makes its clock run 1000 seconds ahead at each look.
+FAST_CLOCK = """\
+import itertools, time
+
+seconds = itertools.count(0, 1000)
+time.monotonic = lambda: float(next(seconds))
+"""
+
+
+@pytest.mark.integration
+def test_a_long_job_goes_on_in_the_next_round(rounds: Callable[..., AceRounds], tmp_path: Path) -> None:
+    ace = rounds(job_samples=3)
+    ace.accept(*session("a", "First."), *session("b", "Second."), *session("c", "Third."))
+    clock = stopping(tmp_path, FAST_CLOCK)
+    # The clock passes half an hour before the second run.
+    stopped = ace.round(reflection(), curation("From a."), environ=clock)
+    assert stopped is not None and (stopped.stage, stopped.candidates) == ("decided", ()), ace.output.stderr
+    assert "1 of 3 runs are done" in ace.output.stdout
+    ace.passed(reflection(), curation("From b."), reflection(), curation("From c."))
+    assert (ace.notes()["runs"], ace.notes()["added"], ace.notes()["bullets"]) == (3, 3, 3)
 
 
 @pytest.mark.integration
@@ -612,7 +680,7 @@ def test_a_version_that_does_not_serve_leaves_no_lesson_behind(rounds: Callable[
     root = ace.serving()
     ace.accept(*session("a", "First."))
     refused = ace.passed(reflection(), curation("From a."))
-    assert refused.candidates == () and "does not serve" in ace.output.stdout
+    assert refused.candidates == () and "waits for a person's review" in ace.notes()["refusal"]
     assert ace.serving() == root and ace.tree() == {}
     held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
     # The next batch starts from the served harness, with a new number.
@@ -627,6 +695,34 @@ def test_a_version_that_does_not_serve_leaves_no_lesson_behind(rounds: Callable[
     assert newest["parent_artifact_id"] == held
     assert "[ace-00001] helpful=1 harmful=0 :: From a." in rules and "[ace-00003]" in rules
     assert "From b." not in rules
+
+
+@pytest.mark.integration
+def test_the_oldest_bullet_goes_first_after_a_return_to_an_earlier_harness(rounds: Callable[..., AceRounds]) -> None:
+    ace = rounds(max_bullets=2)
+    serving = []
+    # rules.md shows the section of the second bullet above that of the first one.
+    for name, section in (("a", "Others"), ("b", "Strategies and insights"), ("c", "Others"), ("d", "Others")):
+        ace.accept(*session(name, "Fix it."))
+        ace.passed(reflection(), curation(f"From {name}.", section=section))
+        serving.append(ace.serving())
+    ace.dispatcher.serving.activate("s", serving[1], None)
+    ace.accept(*session("e", "Fix it."))
+    ace.passed(reflection(), curation("From e."))
+    kept = [(bullet["id"], bullet["content"]) for bullet in script_playbook(ace)["bullets"]]
+    assert kept == [("ace-00002", "From b."), ("ace-00005", "From e.")]
+
+
+@pytest.mark.integration
+def test_an_open_job_starts_again_from_the_harness_that_a_person_activates(rounds: Callable[..., AceRounds]) -> None:
+    ace = rounds(job_samples=2)
+    ace.accept(*session("a", "First."), *session("b", "Second."))
+    ace.passed(reflection(), curation("From a."), 503)
+    activate_files(ace, {**PI_SEED.files, "rules.md": "Mine.\n"})
+    open_next_round_now(ace)
+    ace.passed(reflection(), curation("From a."), reflection(), curation("From b."))
+    assert ace.rules().startswith("Mine.\n") and ace.notes()["added"] == 2 and ace.notes()["runs"] == 2
+    assert ace.tree()["config/primary.json"] == PI_SEED.files["config/primary.json"]
 
 
 @pytest.mark.integration
@@ -678,21 +774,23 @@ def test_the_script_calls_the_model_that_the_scenario_serves(
 
 
 @pytest.mark.integration
-def test_the_script_calls_an_anthropic_model_outside_reef(
-    rounds: Callable[..., AceRounds], model: ScriptedModel
+@pytest.mark.parametrize(("api", "route"), [("anthropic", "/v1/messages"), ("responses", "/v1/responses")])
+def test_the_config_can_name_a_model_outside_reef(
+    rounds: Callable[..., AceRounds], model: ScriptedModel, api: str, route: str
 ) -> None:
-    ace = rounds(
-        model="claude",
-        model_url=f"http://127.0.0.1:{model.server_port}/",
-        model_api="anthropic",
-        model_api_key_env="ACE_API_KEY",
-    )
+    url = f"http://127.0.0.1:{model.server_port}/"
+    outside = {"url": url, "model": "big-model", "api": api, "api_key_env": "ACE_API_KEY"}
+    ace = rounds(model="big", models={"big": outside})
     ace.accept(*session("a", "First."))
     record = ace.round(reflection(), curation("From a."), environ={"ACE_API_KEY": "k", "REEF_MODEL_GATEWAY_URL": ""})
     assert record is not None and record.candidates == (ace.serving(),), ace.output.stderr
     path, body = model.requests[0]
-    assert (path, body["model"], body["max_tokens"]) == ("/v1/messages", "claude", 4096)
-    assert body["system"].startswith("You review one session") and body["messages"][0]["role"] == "user"
+    assert (path, body["model"]) == (route, "big-model")
+    if api == "anthropic":
+        assert body["max_tokens"] == 4096 and body["system"].startswith("You review one session")
+        assert [message["role"] for message in body["messages"]] == ["user"]
+    else:
+        assert [message["role"] for message in body["input"]] == ["system", "user"]
 
 
 @pytest.mark.integration
@@ -711,8 +809,9 @@ def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], mode
     try:
         ace = rounds()
         ace.accept(*session("a", "First."))
-        record = ace.passed(status)
-        assert record.finish_reason is not None and "answers with a redirect" in record.finish_reason
+        ace.round(status)
+        # The round fails: a wait does not correct a setting.
+        assert ace.output.returncode != 0 and f"answered with a redirect (HTTP {status})" in ace.output.stderr
         assert asked == [] and len(model.requests) == 1
     finally:
         other.shutdown()
@@ -720,59 +819,41 @@ def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], mode
         thread.join()
 
 
-#: Builds the largest state that the script can write, with its own functions, and prints the size of its JSON.
-LARGEST_STATE = """\
-import json, run
-from playbook import MAX_CONTENT_CHARS, Playbook, merged
-from runs import call_mark
-
-wide = chr(0x1F600)
-state = run.initial_state()
-state["learned"] = [call_mark(wide * 1000 + str(n)) for n in range(run.LEARNED_CALLS)]
-state["proposed"] = {"round": 10**9, "artifact": "artifact:" + "0" * 32}
-batch = {
-    "artifact": "artifact:" + "0" * 32, "playbook": None, "reports": [10**12 + n for n in range(run.MAX_JOB_SAMPLES)],
-    "done": 1000, "runs": 1000, "read": 1000, "counts": {}, "skipped": [], "waited": 12,
-}
-playbook = Playbook(next_number=10**9)
-for n in range(20):
-    texts = [str(n) + "." + str(m) + wide * (MAX_CONTENT_CHARS - 10) for m in range(10)]
-    operations = [{"type": "ADD", "section": "Others", "content": text} for text in texts]
-    playbook, _ = merged(playbook, operations, ("Others",))
-    playbook = playbook.within(run.PLAYBOOK_BYTES)
-batch["playbook"] = playbook.to_json()
-for n in range(run.MAX_JOB_SAMPLES):
-    run.skip(batch, wide * 1000, wide * 1000)
-state["batch"] = batch
-print(json.dumps([len(json.dumps(batch["playbook"])), len(playbook.bullets), len(json.dumps(state)), batch["counts"]]))
-"""
-
-
-@pytest.mark.unit
-def test_the_largest_state_fits_what_reef_takes(tmp_path: Path) -> None:
-    context = {"recipe": {"name": "ace", "version": "1"}, "round": 0, "attempt": 1}
-    (tmp_path / "round.json").write_text(json.dumps(context))
-    environ = {
-        **os.environ,
-        "REEF_RECIPE_API_URL": "http://127.0.0.1:9",
-        "REEF_RECIPE_TOKEN": "t",
-        "REEF_ROUND_FILE": str(tmp_path / "round.json"),
-    }
-    command = [sys.executable, "-B", "-c", LARGEST_STATE]
-    made = subprocess.run(command, cwd=RECIPE / "src", env=environ, capture_output=True, text=True, check=True)
-    playbook_bytes, bullets, state_bytes, counts = json.loads(made.stdout)
-    # The playbook is as full as its limit allows, and the skipped runs past the list are counted.
-    assert (1 << 19) * 0.7 < playbook_bytes <= 1 << 19 and bullets >= 4
-    assert counts == {"skipped_more": 900} and state_bytes < MAX_STATE_VALUE_BYTES
+@pytest.mark.integration
+def test_the_state_keeps_every_lesson_that_the_harness_can_hold(rounds: Callable[..., AceRounds]) -> None:
+    wide = chr(0x1F600)
+    ace = rounds(job_samples=104)
+    names = [f"{number}{wide * 200}" for number in range(104)]
+    ace.accept(*(record for name in names for record in session(name, "Fix it.")))
+    lessons = [f"{number} {wide * 50_000}" for number in range(10)]
+    # The model refuses all runs but the first two. The second one stops the round, so the state holds the open job.
+    ace.passed(reflection(), curation(*lessons), 503)
+    assert ace.state()["progress"]["playbook"]["parts"] > 1
+    open_next_round_now(ace)
+    ace.passed(reflection(), curation("Short."), *[400] * 102)
+    notes = ace.notes()
+    assert (notes["added"], notes["bullets"], len(notes["skipped"]), notes["skipped_more"]) == (11, 11, 100, 2)
+    assert all(lesson in ace.rules() for lesson in (*lessons, "Short."))
+    assert all(len(json.dumps(value)) < MAX_STATE_VALUE_BYTES for value in ace.state().values())
+    # The next job starts from all of them.
+    assert len(script_playbook(ace)["bullets"]) == 11
 
 
 @pytest.mark.integration
-def test_a_lesson_that_is_too_long_is_refused(rounds: Callable[..., AceRounds]) -> None:
+def test_the_lessons_that_the_harness_cannot_hold_go_as_those_past_the_cap(rounds: Callable[..., AceRounds]) -> None:
     ace = rounds()
     ace.accept(*session("a", "First."))
-    ace.passed(reflection(), curation("x" * 10_001, "Short."))
-    notes = json.loads(ace.output.stdout)
-    assert (notes["refused"], notes["added"]) == (1, 1) and "Short." in ace.rules()
+    record = ace.passed(reflection(), curation(*(letter * 6_000_000 for letter in "xyz")))
+    assert (ace.notes()["capped"], ace.notes()["bullets"], ace.notes()["refusal"]) == (1, 2, None)
+    assert record.candidates == (ace.serving(),) and "[ace-00001]" not in ace.rules()
+
+
+@pytest.mark.integration
+def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Callable[..., AceRounds]) -> None:
+    ace = rounds()
+    ace.accept(*session("a", "First."))
+    ace.passed(reflection(), curation("Use -----BEGIN RSA\nPRIVATE KEY-----", "Short."))
+    assert (ace.notes()["refused"], ace.notes()["added"]) == (1, 1) and "Short." in ace.rules()
 
 
 @pytest.mark.integration
@@ -782,17 +863,19 @@ def test_a_lesson_that_is_too_long_is_refused(rounds: Callable[..., AceRounds]) 
         ({"sections": ["Others", "others "]}, {}, "sections must be one or more names"),
         ({"max_bullets": 0}, {}, "must be at least 1"),
         ({"job_samples": 1001}, {}, "job_samples is from 1 to 1000"),
-        ({"model_api": "responses"}, {}, "model_api is openai or anthropic"),
+        ({"served_api": "other"}, {}, "the api of a model is one of"),
         ({}, {"REEF_MODEL_GATEWAY_URL": ""}, "the scenario serves no model"),
-        ({"model_url": "http://x", "model_api_key_env": "ACE_API_KEY"}, {}, "add it to src.secrets"),
+        ({"model": "big"}, {}, "models has no entry 'big'"),
+        (
+            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "ACE_API_KEY"}}},
+            {},
+            "list it in src.secrets",
+        ),
     ],
 )
-def test_settings_that_cannot_run_end_the_run_with_the_reason(
+def test_settings_that_cannot_run_fail_the_round_with_the_reason(
     rounds: Callable[..., AceRounds], config: dict, environ: dict, reason: str
 ) -> None:
     ace = rounds(**config)
-    record = ace.round(environ=environ)
-    assert record is not None and record.finish_reason is not None and reason in record.finish_reason
-    ace.loop.step_scenario("s")
-    ended = scenario_recipe_runs(ace.current).read(ace.run.run_id)
-    assert ended is not None and ended.state == "finished" and ended.reason == record.finish_reason
+    ace.round(environ=environ)
+    assert ace.output.returncode != 0 and reason in ace.output.stderr

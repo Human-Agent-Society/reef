@@ -8,11 +8,12 @@ version: "1"
 target: harness
 src:
   entry: src/run.py
-  # A round makes up to two model calls for each run. The next attempt continues after the last run that it finished.
+  # A round makes at most two model calls for each of its runs. It keeps what it learned of each run, so a round that
+  # stops here goes on from there. After half of this time, the script leaves the rest of its runs to the next round.
   timeout_sec: 3600
-  # To call a model outside Reef (model_url), add its host to egress and the variable of its key to secrets:
-  # egress: [api.example.com]
-  # secrets: [ACE_API_KEY]
+  # For a model outside Reef (models below): its host in egress, and the name of its key in secrets.
+  egress: []
+  secrets: []
 config:
   # The reported runs of one round, at most 1000.
   job_samples: 1
@@ -31,12 +32,13 @@ config:
   prune_margin: 2
   # The rules of a harness that has none when the run starts. The playbook goes below them. Empty adds none.
   base_rules: Work in small steps. Check the result of each step before you take the next one.
-  # The model of the Reflector and the Curator: the model that the scenario serves, as in the paper. For another one,
-  # set model_url to its address without /v1, model to its name, and model_api_key_env to the variable of its key.
-  model: active
-  model_url: ""
-  model_api_key_env: ""
-  # The API of the model: openai (Chat Completions) or anthropic (Messages).
-  model_api: openai
+  # The model of the Reflector and the Curator: served, the model that the scenario serves, as in the paper, or a name
+  # of models.
+  model: served
+  # Models outside Reef by name: {url, model, api_key_env, api, timeout_s}. api is openai (the default), responses or
+  # anthropic; url goes without /v1; api_key_env is a name of src.secrets.
+  models: {}
+  # The API of the model that the scenario serves.
+  served_api: openai
 permissions:
   actions: [import_artifact]

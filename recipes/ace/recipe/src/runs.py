@@ -23,10 +23,10 @@ class Run:
     """One reported run.
 
     Values: ``record`` is the ID of the last model call that the report references. ``calls`` are the marks
-    (``call_mark``) of every call of its conversations. ``score`` is a finite number or None, and
-    ``feedback`` the client's text or None.
-    ``messages`` is the conversation, oldest first, in the form of chat messages, each message once. Purpose:
-    ``read_run`` makes it; the Reflector reads its ``text``, and the Curator its ``task``.
+    (``call_mark``) of every call of its conversations. ``score`` is a finite number or None, and ``feedback`` the
+    client's text or None. ``messages`` is the conversation, oldest first, in the form of chat messages, each message
+    once. Purpose:
+    ``read_run`` makes it; the Reflector reads its ``text()``, and the Curator its ``task``.
     """
 
     record: str
@@ -55,7 +55,6 @@ class Run:
         """Whether there is something to learn from: a score or a final reply."""
         return self.score is not None or bool(self.reply)
 
-    @property
     def text(self) -> str:
         """What the Reflector reads: the score and the feedback, each when the run has one, then the conversation
         without the system prompt, one line for each message and for each tool call. A longer text than ``RUN_CHARS``
@@ -117,12 +116,12 @@ def kept_record(reef: Reef, record_id: str) -> dict | None:
         raise
 
 
-def read_run(reef: Reef, report_id: str, learned: Collection[str]) -> Run | None:
+def read_run(reef: Reef, report_id: str, taken: Collection[str]) -> Run | None:
     """The run of the report ``report_id``, or None for a report that gives no run of its own:
 
     - the scenario no longer keeps the report, or a call that it references;
     - it references no call, one call twice, or a call inside the conversation of another one that it references;
-    - the mark of one of the calls of its conversations is in ``learned``, those of the runs before it: no call is
+    - the mark of one of the calls of its conversations is in ``taken``, those of the runs before it: no call is
       learned from twice.
     """
     report = kept_record(reef, report_id)
@@ -141,7 +140,7 @@ def read_run(reef: Reef, report_id: str, learned: Collection[str]) -> Run | None
         ended = [reference, *(str(call["record"]) for call in last.get("trajectory") or ())]
         marks = [call_mark(call) for call in ended]
         others = {call_mark(other) for other in references if other != reference}
-        if others.union(learned).intersection(marks):
+        if others.union(taken).intersection(marks):
             return None
         calls.update(dict.fromkeys(marks))
         messages = call_messages(last)

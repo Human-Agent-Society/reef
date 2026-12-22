@@ -8,7 +8,6 @@ playbook always is the one of the harness version that serves.
 The code follows Reef's built-in harness method ``ace``. A recipe directory imports no Reef code.
 """
 
-import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -27,8 +26,6 @@ BULLET_ID = re.compile(r"ace-(\d{5,})")
 #: A bullet's line in the block (``Bullet.line``).
 BULLET_LINE = re.compile(r"- \[(ace-\d{5,})\] helpful=(\d+) harmful=(\d+) :: (.*)")
 SECTION_LINE = re.compile(r"### (.*)")
-#: The most characters of a bullet's text. A lesson is one or two sentences; a longer text is no lesson.
-MAX_CONTENT_CHARS = 10_000
 #: The tags that a reflection gives a bullet.
 TAGS = ("helpful", "harmful", "neutral")
 #: Texts that carry a credential, by the shapes that Reef refuses in a harness.
@@ -154,15 +151,16 @@ class Playbook:
         first, and of two bullets with equal counts, the older one goes first. The kept bullets keep their order."""
         return self.without(self.ranked()[: max(0, len(self.bullets) - size)])
 
-    def within(self, json_bytes: int) -> "Playbook":
-        """The playbook without the bullets that ``capped`` drops first, as many as it takes for the JSON of
-        ``to_json`` to hold at most ``json_bytes`` bytes."""
-        size, dropped = len(json.dumps(self.to_json())), []
+    def within(self, line_bytes: int) -> "Playbook":
+        """The playbook without the bullets that ``capped`` drops first, as many as it takes for the lines of the kept
+        ones, each with its line end, to hold at most ``line_bytes`` bytes of UTF-8."""
+        sizes = {bullet.id: len(f"{bullet.line()}\n".encode()) for bullet in self.bullets}
+        size, dropped = sum(sizes.values()), []
         for bullet in self.ranked():
-            if size <= json_bytes:
+            if size <= line_bytes:
                 break
             dropped.append(bullet)
-            size -= len(json.dumps(asdict(bullet)))
+            size -= sizes[bullet.id]
         return self.without(dropped)
 
     def ranked(self) -> list[Bullet]:
@@ -209,10 +207,10 @@ def merged(playbook: Playbook, operations: Sequence[object], sections: Sequence[
     """``playbook`` with a new bullet for each operation that adds one, and the count of each outcome.
 
     An operation adds a bullet (``added``) when it is an object whose ``type`` is ``ADD``, whose ``section`` is one of
-    ``sections`` by ``normalized``, and whose ``content`` is non-empty text, unless the text is longer than
-    ``MAX_CONTENT_CHARS``, has the shape of a credential or of an instruction override, is no valid Unicode text, or
-    holds ``BLOCK_BEGIN`` or ``BLOCK_END`` once its whitespace runs are single spaces (``refused``), or a bullet has
-    the text (``duplicates``). Every other operation is ``ignored``.
+    ``sections`` by ``normalized``, and whose ``content`` is non-empty text, unless the text, with single spaces
+    between its words as its bullet has it, has the shape of a credential or of an instruction override, is no valid
+    Unicode text, or holds ``BLOCK_BEGIN`` or ``BLOCK_END`` (``refused``), or a bullet has the text (``duplicates``).
+    Every other operation is ``ignored``.
     """
     by_name = {normalized(section): section for section in sections}
     outcomes: Counter = Counter()
@@ -224,14 +222,16 @@ def merged(playbook: Playbook, operations: Sequence[object], sections: Sequence[
         content = operation.get("content")
         if operation.get("type") != "ADD" or section is None or not isinstance(content, str) or not content.strip():
             outcomes["ignored"] += 1
-        elif (
-            len(content) > MAX_CONTENT_CHARS
-            or SECRET_TEXT.search(content)
+            continue
+        content = " ".join(content.split())
+        if (
+            # Reef refuses the whole harness for a credential in one bullet.
+            SECRET_TEXT.search(content)
             or DIRECTIVE_TEXT.search(content)
             # A lone surrogate, which a JSON reply can hold and a file cannot.
             or content.encode("utf-8", "ignore").decode() != content
             # A bullet line that holds a marker would end the block early when the next round reads rules.md.
-            or any(marker in " ".join(content.split()) for marker in (BLOCK_BEGIN, BLOCK_END))
+            or any(marker in content for marker in (BLOCK_BEGIN, BLOCK_END))
         ):
             outcomes["refused"] += 1
         elif playbook.holds(content):

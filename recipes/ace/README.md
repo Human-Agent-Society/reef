@@ -117,9 +117,11 @@ key):
 
 - `job_samples` (1), `max_traces_per_step`, `sections`, `max_bullets` and `prune_margin`: as above.
 - `base_rules`: the rules of a harness that has none when the run starts; empty adds none.
-- `model_url`, `model`, `model_api` (`openai` or `anthropic`) and `model_api_key_env`: a model outside Reef for the
-  Reflector and the Curator. Also add its host to `src.egress` and the variable of its key to `src.secrets` of a copy
-  of the directory. Without a `model_url`, they call the model that the scenario serves.
+- `model`: the model of the Reflector and the Curator, `served` or a name of `models`. `served_api` is the API of the
+  served model: `openai`, `responses` or `anthropic`.
+- `models`: models outside Reef, such as
+  `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}`. Copy the directory
+  and add the host to `src.egress` and the key's name to `src.secrets` of its `recipe.yml`.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -147,19 +149,19 @@ The recipe directory has the prompts, the limits and the merge of the built-in m
 
 - The playbook is that of the served `rules.md`. The built-in method keeps it in `state/playbook.json`, also when its
   version does not serve, and writes over a person's edit of the block.
-- A model that does not answer loses no run: the next round tries again after five minutes. After an hour, the batch
+- A model that does not answer loses no run: the next round tries again after five minutes. After an hour, the job
   goes on without the run. A run that the model refuses, such as one that is too long for it, is skipped.
-- A model call follows no redirect, so its key goes to no other host. A redirect ends the run, with the reason.
-- A lesson over 10,000 characters is refused. Between the runs of a round, the playbook holds at most 512 KiB, and the
-  lessons past that go as those past `max_bullets` do.
+- A model call follows no redirect, so its key goes to no other host. A redirect fails the round, with the reason.
+- Reef imports a harness of at most 16 MiB. The lessons past that go as those past `max_bullets` do.
+- A lesson with a credential across two lines is refused alone. The built-in method keeps the last playbook then, and
+  loses the other lessons of the job.
 - The Reflector reads each message once, as the last call of the session sent it, and no mark for an image.
-- Settings that cannot run, such as an adapter without `rules.md`, end the run as `finished`, with the reason. The
-  built-in method refuses them when the recipe file is mounted.
+- Settings that cannot run, such as an adapter without `rules.md`, fail the rounds and then the run, with the reason.
+  The built-in method refuses them when the recipe file is mounted.
 - A bullet does not keep the number of the job that added it. The built-in method keeps the number and does not read it.
-- A model outside Reef answers the Chat Completions or the Messages API. The built-in method also calls the Responses
-  API.
 - No task runs, so there is no evaluation policy.
-- A report needs no score. A report on a conversation that an earlier report covered teaches nothing more.
+- A report needs no score. A second report on a conversation teaches nothing more; the script remembers the last 2000
+  model calls for this.
 - A new run of the recipe reads every report that the scenario still keeps, also those that an earlier run learned from.
 
 ## Files
@@ -171,10 +173,11 @@ ace/
     recipe.yml           the manifest: the script, its config and what it may do
     environment/Dockerfile  the image of each round
     src/run.py           one round: learn from the next runs, and propose the harness with the new playbook
-    src/playbook.py      the playbook, the merge, and its block in rules.md
     src/runs.py          what a report and its call say of a run
-    src/model.py         the calls to the Reflector's and the Curator's model
-    src/prompts/         their instructions
+    src/algorithm.py     the Reflector and the Curator
+    src/playbook.py      the playbook, the merge, and its block in rules.md
+    src/models.py        the served model, or one outside Reef
+    src/prompts/         the Reflector's and the Curator's prompts, the same as the built-in method's
   examples/serve.yaml    an online deployment on pi
   examples/recipe.yaml   its recipe file, which a scenario mounts: the method ace and the none policy
   examples/seed/rules.md the first tree: base rules
