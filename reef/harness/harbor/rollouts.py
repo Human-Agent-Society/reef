@@ -53,6 +53,9 @@ DEFAULT_AGENT: Mapping[str, object] = {
     "model_name": "openai/{model}",
     "kwargs": {"api_base": "{base_url}/v1", "llm_kwargs": {"api_key": "{api_key}"}},
 }
+#: The import path of Terminus 2 whose run ends for the verifier when its context is full, instead of failing
+#: (``ContextEndedTerminus2``). It takes the configuration of ``DEFAULT_AGENT``.
+CONTEXT_ENDED_TERMINUS = "reef.harness.harbor.terminus:ContextEndedTerminus2"
 #: What the agent presents as its key: the proxy replaces it with Reef's bearer, so no trial directory holds the token.
 PLACEHOLDER_API_KEY = "reef"
 #: The file of a task directory that holds the task's own extra instructions.
