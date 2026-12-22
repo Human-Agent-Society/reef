@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.api.app import assemble_evaluations
 from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -115,7 +115,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
         monkeypatch.setattr(idle_dispatcher.storage, "read_settings", lambda name: settings)
         if queue is not None:
             monkeypatch.setattr(idle_dispatcher.evaluation_reads, "queue", queue)
-        return ArtifactEvaluations(idle_dispatcher), settings
+        return assemble_evaluations(idle_dispatcher), settings
 
     return bind
 

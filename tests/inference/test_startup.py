@@ -31,7 +31,7 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
 from reef.control.scenario.factory import FixedRecipe
-from reef.control.scenario.live_objects import LiveObjects, close_runtimes
+from reef.control.scenario.live_objects import LiveObjects, RuntimeLifecycle, close_runtimes
 from reef.control.scenario.registration import ModelStart
 from reef.control.workers import serving
 from reef.control.workers.serving import ServingWorker
@@ -126,6 +126,28 @@ class PausedRuntime(StubInferenceRuntime):
 class Answer(InferenceHandler):
     async def inference(self, artifact, path, payload):
         return {"choices": [{"message": {"content": "ready"}}]}
+
+
+@pytest.mark.unit
+def test_one_lease_opens_once_and_only_its_owner_can_close():
+    runtime = PausedRuntime()
+    owner = RuntimeLifecycle(runtime)
+    stopped, lost = threading.Event(), threading.Event()
+    barrier = threading.Barrier(2)
+
+    def start():
+        barrier.wait(timeout=5)
+        return owner.open(7, stopped, lost)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(start) for _ in range(2)]
+        assert sorted(attempt.result() for attempt in attempts) == [False, True]
+    owner.shutdown(6)
+    owner.shutdown()
+    assert runtime.opens == 1 and runtime.shutdowns == 0
+    owner.shutdown(7)
+    owner.shutdown(7)
+    assert runtime.shutdowns == 1
 
 
 def test_service_copies_close_each_runtime_once():
@@ -404,6 +426,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
                 assert await asyncio.wait_for(work, 5)
 
             assert control.coordination.served_models.read_scenario("math") == {}
+            assert control.serving.published_routes("math") is None
             assert (await client.get(STATUS)).status == 404
 
     asyncio.run(run())
@@ -412,7 +435,9 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
 @pytest.mark.unit
 def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_ready(startup):
     control, worker, runtime, inference_app = startup
+    assert control.serving.published_routes("math") is None
     control.lifecycle.create_scenario("math")
+    assert control.serving.published_routes("math") == ()
     queue = control.coordination.work_queue
     previous_owner = take_inference_owner(queue, "previous-process")
     abandoned = queue.take(SERVING_QUEUE, "previous-process", [SERVING_KIND])
@@ -433,7 +458,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
             assert ready["state"] == "ready"
             completed = control.coordination.serving_requests.current_request("math")
             assert completed.id == abandoned.id and completed.attempt_count == 2
-            assert completed.result and control.coordination.served_models.read_scenario("math")
+            assert completed.result and control.serving.published_routes("math")
             with pytest.raises(WorkLeaseLostError):
                 control.coordination.serving_requests.complete_request(
                     abandoned, "previous-process", {}, owner=previous_owner, serving_config={}, stop_delay_seconds=0
@@ -624,6 +649,27 @@ def test_owner_lease_loss_stops_the_runtime_and_prevents_reacquisition(startup):
     owner.stop()
     assert runtime.shutdowns == 1 and worker.stopped.is_set()
     assert not worker.run_once()
+
+
+@pytest.mark.unit
+def test_a_late_slot_cannot_close_the_runtime_while_an_activation_drains(startup):
+    control, worker, runtime, _ = startup
+    control.lifecycle.create_scenario("math")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active = executor.submit(worker.run_once)
+        try:
+            assert runtime.entered.wait(5)
+            owner = worker.owner
+            assert owner is not None
+            worker.begin_stop()
+            with pytest.raises(WorkLeaseLostError):
+                owner.open_runtime()
+            assert runtime.shutdowns == 0
+        finally:
+            runtime.release.set()
+        active.result(timeout=5)
+    worker.stop()
+    assert runtime.shutdowns == 1
 
 
 @pytest.mark.unit

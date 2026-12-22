@@ -28,7 +28,7 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
@@ -36,7 +36,6 @@ from reef.control.evaluation_progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
 from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
 from reef.control.operations.recipe_calls import RecipeCallRunner
@@ -67,7 +66,7 @@ def test_a_runtime_that_serves_only_its_current_artifact_or_a_scenario_with_a_ha
     tmp_path: Path,
 ) -> None:
     async def run(dispatcher: Dispatcher, root: Path, message: str, *, harness: bool) -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, root, "add")
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "component": "weights"}
@@ -121,7 +120,7 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
     )
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
             request = ArtifactEvaluationRequest(artifact_id, "weights", harness={"name": "terminus-2"})
@@ -132,7 +131,7 @@ def test_a_started_evaluation_service_fails_the_evaluations_whose_rollouts_the_q
             # A read changes nothing.
             answer = await (await client.get("/reef/scenarios/s/evaluations/stale", headers=AUTH)).json()
             assert answer["state"] == "running"
-            restarted = ArtifactEvaluations(dispatcher)
+            restarted = assemble_evaluations(dispatcher)
             restarted.open()
             try:
                 for _ in range(100):
@@ -217,7 +216,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
     monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         tries: list[str] = []
 
         def activate(scenario: str, artifact_id: str, component: str | None) -> None:
@@ -258,7 +257,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     monkeypatch.setattr("reef.control.operations.evaluation_activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         tries: list[str] = []
 
         def activate(scenario: str, artifact_id: str, component: str | None) -> None:
@@ -294,7 +293,7 @@ def test_a_waiting_activation_does_not_replace_a_later_activation_of_its_compone
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     calls: list[str] = []
     waiting = {"a1"}
 
@@ -323,7 +322,7 @@ def test_waiting_activations_of_two_components_of_one_artifact_do_not_replace_ea
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
 
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
         raise CommitPendingError("a training result waits for its commit")
@@ -340,7 +339,7 @@ def test_a_waiting_activation_is_tried_at_most_the_attempt_limit(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     calls: list[str] = []
 
     def activate(scenario: str, artifact_id: str, component: str | None) -> None:
@@ -363,7 +362,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
 
     called: list[tuple[str, str, str | None]] = []
 
@@ -737,7 +736,7 @@ def test_recipe_cancels_only_its_existing_evaluation(dispatcher_stack, tmp_path:
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     calls = RecipeCalls()
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     runner = RecipeCallRunner(dispatcher, calls, evaluations)
 
     async def run() -> None:
@@ -823,7 +822,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
     runtime = ArtifactRuntime()
     monkeypatch.setattr(runtime, "serving_config", dict)
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime)))
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     queue = dispatcher.coordination.work_queue
     entered = [threading.Event() for _ in range(3)]
     ready = [threading.Event() for _ in entered]
@@ -856,6 +855,19 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 assert await asyncio.to_thread(entered[0].wait, 8)
                 evaluations.cancel("s", evaluation_id)
                 assert evaluations.reads.preparation(evaluation_id).cancelled
+                # Replay a cancellation interrupted between its terminal write and its progress write.
+                evaluations.results.close()
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    store = current.store.evaluations
+                    previous = store.read(evaluation_id)
+                    store.reopen(evaluation_id)
+                    store.fail(evaluation_id, error=previous.error, finished_at=time.time(), stop_reason="cancelled")
+                    assert store.ended_progress([evaluation_id]) == {}
+                evaluations.results.settle("s", evaluation_id)
+                with dispatcher.lifecycle.access.locked("s") as current:
+                    progress = current.store.evaluations.ended_progress([evaluation_id])[evaluation_id][1]
+                    assert (progress["total"], progress["ended"]) == (2, 0)
+                evaluations.results.open()
                 evaluations.run_again("s", evaluation_id, "resume")
                 # The old attempt returns after resume. Its answer cannot release the new attempt.
                 ready[0].set()
@@ -913,6 +925,23 @@ def test_dedicated_start_failure_ends_the_evaluation_without_failing_any_rollout
             assert answer["state"] == "failed" and "server refused the weights" in answer["error"]
             assert answer["progress"]["failed"] == 0
             assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE)
+            # Restart with a terminal server failure and no progress row for this end.
+            evaluations.results.close()
+            with dispatcher.lifecycle.access.locked("s") as current:
+                store = current.store.evaluations
+                store.reopen(evaluation_id)
+                failed = store.fail(evaluation_id, error=answer["error"], finished_at=time.time())
+                assert store.ended_progress([evaluation_id]) == {}
+            evaluations.results.open()
+            async with asyncio.timeout(5):
+                while True:
+                    with dispatcher.lifecycle.access.locked("s") as current:
+                        recovered = current.store.evaluations.ended_progress([evaluation_id])
+                    if evaluation_id in recovered:
+                        break
+                    await asyncio.sleep(0.05)
+            assert recovered[evaluation_id][0] == failed.finished_at
+            assert recovered[evaluation_id][1]["failed"] == 0
             runtime.serve_error = None
             evaluations.run_again("s", evaluation_id, "resume")
             assert (await finished(client, evaluation_id))["state"] == "finished"

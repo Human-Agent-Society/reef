@@ -143,6 +143,14 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
     finally:
         dispatcher.close()
 
+    # Recovery must restore the sync without appending a second record or overwriting the edited tree.
+    dispatcher, recovered = harness_scenario(tmp_path, lambda workspace, services: MARKER)
+    try:
+        assert snapshot_files(recovered).head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
+        assert recovered.store.history() == history
+    finally:
+        dispatcher.close()
+
 
 def test_without_a_durable_history_the_head_is_the_served_artifact(tmp_path: Path) -> None:
     dispatcher, scenario = harness_scenario(tmp_path, lambda workspace, services: MARKER, durable=False)

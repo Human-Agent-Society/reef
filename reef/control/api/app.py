@@ -23,6 +23,9 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.automatic_evaluations import NewArtifacts
+from reef.control.operations.evaluation_admission import EvaluationAdmission
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -390,6 +393,36 @@ def open_local_cycles_once_listening(app: web.Application, dispatcher: Dispatche
     app.cleanup_ctx.append(open_local_cycles)
 
 
+def assemble_evaluations(
+    dispatcher: Dispatcher,
+    *,
+    task_sandbox_provider: str = "docker",
+    new_artifacts: NewArtifacts | None = None,
+    sources: ArtifactSources | None = None,
+    requires_prepared_templates: bool = False,
+    pin_task_files: bool = False,
+) -> ArtifactEvaluations:
+    """Build the evaluation writers against the reader and queue of this deployment. Start no worker."""
+    if not isinstance(requires_prepared_templates, bool):
+        raise TypeError("requires_prepared_templates is a bool")
+    if not isinstance(pin_task_files, bool):
+        raise TypeError("pin_task_files is a bool")
+    results = EvaluationResults(
+        dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
+    )
+    admission = EvaluationAdmission(
+        dispatcher.lifecycle.candidates,
+        results,
+        dispatcher.data,
+        task_sandbox_provider=task_sandbox_provider,
+        sources=ArtifactSources.from_setting(()) if sources is None else sources,
+        served_models=dispatcher.coordination.served_models,
+        requires_prepared_templates=requires_prepared_templates,
+        pin_task_files=pin_task_files,
+    )
+    return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
+
+
 def create_app(
     dispatcher: Dispatcher,
     *,
@@ -483,7 +516,7 @@ def create_app(
     configure_browser_access(app, console_origins)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.
-    artifact_evaluations = ArtifactEvaluations(dispatcher) if evaluations is None else evaluations
+    artifact_evaluations = assemble_evaluations(dispatcher) if evaluations is None else evaluations
     if routing is None:
         if dispatcher.services.runs_inference:
             replica = deployment_replica(
