@@ -19,7 +19,7 @@ class CallRecord:
 
     ``artifact_id`` is absent when the response has no artifact header;
     otherwise it is a nonempty string identifying the served weights.
-    The journal and result bundle use it to group calls by artifact.
+    A reader of the journal groups the calls by it.
     """
 
     request_id: str

@@ -11,7 +11,7 @@ For each newly finalized attempt the watcher resolves the attempt's
 inference references from the call journal and posts one
 :class:`~recipes.beta.coral.reporter.AttemptReport`. What gets reported:
 
-- ``real`` attempts, whatever their score — the samples class decides what
+- ``real`` attempts, whatever their score — the recipe's round script decides what
   trains; the report is the record of what happened.
 - ``grader_error`` and ``tune`` attempts are skipped: the former is the
   eval machinery failing (no policy signal in it), the latter is a config
@@ -129,10 +129,10 @@ def read_finalized_attempts(coral_dir: Path) -> list[FinalizedAttempt]:
 class AttemptWatcher:
     """Poll a run's attempts and report each finalized one to Reef once.
 
-    Drive it with :meth:`poll_once` from any loop the caller owns (the
-    example runs it on a thread beside CORAL's monitor loop, with a final
-    drain after the run stops). ``self.reports`` accumulates every
-    acknowledged report in post order — the bundle builder's input.
+    Drive it with :meth:`poll_once` from any loop the caller owns, or run
+    :meth:`run` on a thread beside CORAL's monitor loop, with a final
+    :meth:`poll_once` after the run stops (see ``README.md``).
+    ``self.reports`` accumulates every acknowledged report in post order.
     """
 
     def __init__(
