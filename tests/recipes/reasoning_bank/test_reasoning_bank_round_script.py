@@ -510,6 +510,56 @@ def test_a_model_that_does_not_answer_now_delays_the_round_and_loses_no_reply(st
     assert [item["outcome"] for item in rounds.bank()] == ["success", "failure"]
 
 
+@pytest.mark.integration
+def test_a_run_whose_model_never_answers_is_left_out_after_its_waits(start: Any) -> None:
+    rounds = start({"job_samples": 3})
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(3)))
+    # The extractor does not answer for the first run. Each of the first 11 rounds ends without a harness.
+    for _ in range(11):
+        assert rounds.step(judged("success"), 429).returncode == 0
+        assert rounds.files() == dict(SEED.files) and rounds.record()["resume"]["at"] > 0
+        open_now(rounds)
+    # The next run waits from the start again.
+    assert rounds.step(judged("success"), 429, 429).returncode == 0
+    open_now(rounds)
+    notes = rounds.notes(judged("success"), extracted("Two"), judged("failure"), extracted("Three"))
+    reason = "no answer in 12 rounds: the model active answered HTTP 429"
+    assert notes["skipped"] == [{"record": "i0", "reason": reason}]
+    assert (notes["runs"], notes["judged"], notes["added"]) == (3, 3, ["two", "three"])
+
+
+#: Makes the clock of the script run 1000 seconds ahead at each look, as a ``sitecustomize`` module.
+FAST_CLOCK = """\
+import itertools, time
+
+seconds = itertools.count(0, 1000)
+time.monotonic = lambda: float(next(seconds))
+"""
+
+
+@pytest.mark.integration
+def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, tmp_path: Path) -> None:
+    (tmp_path / "clock").mkdir()
+    (tmp_path / "clock" / "sitecustomize.py").write_text(FAST_CLOCK)
+    clock = {"PYTHONPATH": f"{tmp_path / 'clock'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    rounds = start({"job_samples": 5}, extra=clock)
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(5)))
+    # Half an hour passes in each round before its second run.
+    for number, title in enumerate(("One", "Two", "Three", "Four")):
+        finished = rounds.step(judged("success"), extracted(title))
+        assert finished.returncode == 0 and f"{number + 1} of 5 runs are done" in finished.stdout, finished.stderr
+        assert (rounds.record()["round"], rounds.record()["attempt"]) == (number, 1)
+        assert rounds.files() == dict(SEED.files)
+    notes = rounds.notes(judged("success"), extracted("Five"))
+    assert (notes["runs"], notes["added"]) == (5, ["one", "two", "three", "four", "five"])
+
+
+@pytest.mark.unit
+def test_a_round_leaves_the_rest_of_its_job_after_half_of_its_time() -> None:
+    seconds = re.search(r"^ROUND_SECONDS = (\d+)$", (RECIPE / "src" / "run.py").read_text(), re.MULTILINE)
+    assert seconds is not None and 2 * int(seconds[1]) == read_recipe_manifest(RECIPE).src.timeout_seconds
+
+
 def open_now(rounds: Rounds) -> None:
     """Let the time of the current round's resume condition pass."""
     with rounds.dispatcher.lifecycle.access.locked("s") as current:

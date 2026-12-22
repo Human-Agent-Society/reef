@@ -9,7 +9,7 @@ target: harness
 src:
   entry: src/run.py
   # A round makes at most two model calls for each of its runs. It keeps what it learned of each run, so a round that
-  # stops here goes on from there.
+  # stops here goes on from there. After half of this time, the script leaves the rest of its runs to the next round.
   timeout_sec: 3600
   # For a model outside Reef (models below): its host in egress, and the name of its key in secrets.
   egress: []
@@ -34,7 +34,8 @@ config:
   success_score: 1.0
   # The most memory items that one run adds, at least 1.
   max_items_per_trace: 3
-  # The most items that the bank keeps; the oldest go first. 0 sets no limit.
+  # The most items that the bank keeps; the oldest go first. 0 sets no limit. The bank also holds at most 500 KB of
+  # items as JSON.
   max_items: 50
 permissions:
   actions: [import_artifact]
