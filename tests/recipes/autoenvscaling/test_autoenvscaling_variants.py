@@ -608,10 +608,10 @@ def test_an_artifact_that_waited_is_not_proposed_after_a_person_went_back(start:
     rounds.step()
     waiting = rounds.progress()["proposal"]["artifact"]
     # A person tries the artifact that waits, and goes back to the version before it.
-    rounds.dispatcher.serving.activate(SCENARIO, waiting, "weights")
+    rounds.activate(waiting)
     rounds.step()
     assert rounds.progress()["proposal"] is None and slots(rounds)[0]["calibration"]["artifact"] == waiting
-    rounds.dispatcher.serving.activate(SCENARIO, first, "weights")
+    rounds.activate(first)
     drain(rounds, lambda: "variant" in rounds.progress()["results"])
     assert rounds.serving() == first
 
@@ -636,7 +636,7 @@ def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
         # The attempt stopped, and the next one is not open yet.
         if rounds.stops:
             monkeypatch.setattr(rounds, "step_loop", step_loop)
-            rounds.dispatcher.serving.activate(SCENARIO, first, "weights")
+            rounds.activate(first)
         step_loop()
 
     monkeypatch.setattr(rounds, "step_loop", activate_then_step)
