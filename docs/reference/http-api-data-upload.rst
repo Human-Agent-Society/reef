@@ -88,8 +88,8 @@ Creates task items from Harbor task directories. A task name is its item ID and 
        64-character lowercase hex files digest (``reef.storage.data.local_tasks.TaskDirectoryDigest``). Reef copies no
        files and runs neither Harbor nor the limits.
 
-``metadata`` has ``kind`` ``task``. A ``train`` assignment needs a recipe that trains on imported tasks; ``eval``
-works with any recipe.
+``metadata`` has ``kind`` ``task``. A ``train`` assignment to a scenario that mounts a recipe file needs a
+recipe that trains on imported tasks. ``eval``, and a scenario that mounts none, take any task.
 
 **Response:** 201 with ``{owner, items, synced}``, sorted by name.
 

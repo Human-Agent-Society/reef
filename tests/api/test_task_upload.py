@@ -12,7 +12,8 @@ from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import configured_live, evolution_config
+from tests.support.harness_jobs import IdleMethod, configured_live, evolution_config, harness_recipe
+from tests.support.harness_service import harness_dispatcher, mode_mount
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -24,6 +25,7 @@ from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.item_kinds import task_partition
@@ -172,21 +174,41 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
         dispatcher.close()
 
 
-def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_does_not(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe(RecordOnlyJobData))
+def test_a_train_use_needs_a_mounted_recipe_that_reads_imported_tasks_or_no_mounted_recipe(tmp_path: Path) -> None:
+    _, live = harness_recipe(tmp_path, IdleMethod())
+    dispatcher = harness_dispatcher(tmp_path, task_recipe(RecordOnlyJobData), live)
+    benchmarks = "/reef/namespaces/s/scenarios/s/benchmarks"
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
-            response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
-            assert response.status == 400
-            assert "does not train on imported tasks" in await response.text()
-            assert dispatcher.data.store.query("s", kind="task") == ()
-            # Artifact evaluations run the eval split, so it takes tasks whatever the recipe trains on.
-            evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "t"))
-            assert evaluated.status == 201
+            stored = await client.post(
+                tasks_url(None, benchmarks=["practice"]), headers=GZIP, data=archive(tmp_path, "p")
+            )
+            assert stored.status == 201, await stored.text()
+
+            # The harness scenario mounts no recipe: the scripts of a recipe run use the tasks, and nothing trains.
+            held = await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"})
+            assert held.status == 200, await held.text()
+            direct = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
+            assert direct.status == 201, await direct.text()
             samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
-            assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["t"]
+            assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
+            current = dispatcher.lifecycle.registry.require("s")
+            assert not any(each.trainer.trains for each in current.trainers)
+            assert dispatcher.coordination.work_queue.items(JOBS_QUEUE, scenario="s") == ()
+
+            dispatcher.settings.set_recipe("s", mode_mount("manual"))
+            for refused in (
+                await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "u")),
+                await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"}),
+            ):
+                assert refused.status == 400
+                assert "does not train on imported tasks" in await refused.text()
+            assert dispatcher.data.store.read("s", "u") is None
+            # Artifact evaluations run the eval split, so it takes tasks whatever the recipe trains on.
+            evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "u"))
+            assert evaluated.status == 201
 
     try:
         asyncio.run(run())
@@ -205,17 +227,19 @@ OFFLINE_STAGE = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTa
 def test_a_harness_scenario_takes_a_train_upload_when_its_stage_trains_imported_tasks(
     tmp_path: Path, pipeline: dict, published: list[str]
 ) -> None:
-    """Only the offline stage trains imported tasks, so only it takes a train upload, even when the evaluation reads
-    the imported eval split. An eval upload is open to every recipe, because an evaluation runs it."""
+    """Only the offline stage trains imported tasks, so only it takes a train upload when the scenario mounts the
+    recipe, even when the evaluation reads the imported eval split. An eval upload is open to every recipe, because an evaluation runs it.
+    """
     evaluation = {"tasks": [], "imported_tasks": True}
     config = {**evolution_config(evaluation=evaluation, state_dir=str(tmp_path / "state")), **pipeline}
     # In manual mode no train task starts a step while the test runs.
     recipe = load_recipe(HarnessEvolutionRecipe, config, {})
-    dispatcher = dispatcher_for(tmp_path, replace(recipe, training_mode="manual"), live=configured_live(recipe))
+    dispatcher = harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), configured_live(recipe))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
+            dispatcher.settings.set_recipe("s", mode_mount("manual"))
             response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "task-a"))
             assert response.status == (201 if published else 400), await response.text()
             held_out = archive(tmp_path, "held-out", port=9100)

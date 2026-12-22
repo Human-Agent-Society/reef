@@ -94,9 +94,15 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 self.work.finish_owner_copy(scenario, settings=settings, just_loaded=False)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
-        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.work.access.locked(scenario) as current:
-            ingest.check_use(current, trajectories, train_tasks)
+        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``).
+
+        A scenario that mounts no recipe may use any train task: the ``src`` script of a recipe run reads, evaluates
+        and trains on them, whatever Reef's own trainer reads (RFC #2370).
+        """
+        access = self.work.access
+        with access.locked(scenario) as current:
+            mounts_recipe = access.registry.storage.read_settings(scenario).recipe is not None
+            ingest.check_use(current, trajectories, train_tasks and mounts_recipe)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
         """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items.

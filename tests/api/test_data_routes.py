@@ -274,8 +274,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         assert (await (await client.delete(f"{held}/extra?split=eval", headers=AUTH)).json())["released"] is False
         tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
         assert {task["benchmark"] for task in tasks} == {"full", "lite"}
-        # This recipe trains no imported task, so its scenario holds a benchmark for evaluation only.
-        for body in ({"split": "train"}, {"split": "dev"}, {"split": "eval", "more": 1}, {}):
+        for body in ({"split": "dev"}, {"split": "eval", "more": 1}, {}):
             assert (await client.put(f"{held}/extra", headers=AUTH, json=body)).status == 400, body
 
         # A scenario holds trajectory sets too: it trains the trajectories of the set, with no mark on them.

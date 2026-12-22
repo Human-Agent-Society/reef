@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_service import harness_dispatcher, mode_mount
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -391,12 +393,16 @@ def test_a_recipe_without_the_permission_and_a_train_split_that_nothing_trains_a
 
     with_round(tmp_path / "unlisted", unlisted, actions=("train",))
 
-    dispatcher = dispatcher_for(tmp_path / "untrained", Recipe())
+    (tmp_path / "untrained").mkdir()
+    _, live = harness_recipe(tmp_path / "untrained", IdleMethod())
+    dispatcher = harness_dispatcher(tmp_path / "untrained", Recipe(), live)
     dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            # Without a mounted recipe, the scenario takes any train task, for the scripts of the run.
+            dispatcher.settings.set_recipe("s", mode_mount("auto"))
             opened = Round(client, dispatcher, ("register_tasks",))
             body = {"key": "k", "archive": packed(tmp_path, "one")}
             assert "does not train on imported tasks" in await opened.register(400, **body, split="train")
