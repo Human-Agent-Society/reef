@@ -30,7 +30,7 @@ pip install -e .     # the example's harness and its dependencies, such as reef-
 ```
 
 Most `run.sh` scripts keep their state and logs in `./work`. Each example's README says what it needs (GPUs, a model
-key, Docker) and what it prints. A few drivers, such as GEPA's and Meta-Harness's, run the Reef server inside `run.py`.
+key, Docker) and what it prints. A few drivers, such as GEPA's, run the Reef server inside `run.py`.
 
 To run the two files by hand:
 
@@ -57,11 +57,12 @@ results. Their integration and smoke tests check the wiring, not the learning pe
 | [minimal](minimal/README.md) | Every task type; the template for a new recipe | A reported run that passes your check is one sample. Each new version serves at once. | `sft` | [Slime and Tinker](minimal/examples/) |
 | [TTT-Discover](tttd/README.md) | Open-ended discovery | The scored attempts of one step form a grid of groups. One complete grid is one job. | `tttd` | [Circle packing and Erdős minimum overlap](tttd/examples/tttd/README.md); [Guidance-TTT](tttd/examples/guidance_ttt/README.md) on TriMul, where a guidance model trains and the executor stays frozen |
 | [OpenClaw-RL](openclawrl/README.md) | Online learning from usage | A judge model scores each turn of a session from what follows it. Each judged turn is one sample. The agent sends no report. | `openclawrl` | [GSM8K homework stream](openclawrl/examples/openclawrl/README.md) |
+| [Meta-Harness](meta_harness/README.md) | Offline tasks with a known answer | A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes one new harness tree, code included. The tree serves when its mean score on a benchmark is higher. | None: its script runs the search | No example: [how to run it](meta_harness/README.md#run-the-example) |
 | [CORAL TTT](beta/coral/README.md) (beta) | Open-ended discovery | [CORAL](https://github.com/Human-Agent-Society/CORAL) agents make graded attempts in git worktrees. The sibling attempts of one parent commit form one group. | `tttd` | No example: [how to connect a CORAL run](beta/coral/README.md#run-the-example) |
 | [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
 | [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | A pi coding agent rebuilds recorded coding-agent sessions as Harbor tasks, and revises each task until its oracle and nop checks pass. | `slime_dataset` on Slime; its own algorithm on Tinker | [Recorded sessions and TMax seeds](beta/autoenvscaling/examples/) |
 | [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
-| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | A Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
+| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | The recipe directory trains `group_mean_baseline`; the example needs a Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
 
 AutoEnvScaling, Continual environments and SPADE are task generators: each names Reef's generated-task classes and its
 generator in `recipe.samples.generator` ([Generated tasks](../docs/user-guide/recipes/generated-tasks.rst)).
@@ -82,7 +83,6 @@ Each algorithm is a built-in of its backend. A recipe file names it by the name 
 | `openclawrl` | Slime | Online learning from usage | Weights: the judge's reward, and distillation toward a frozen teacher that reads a hint | The [OpenClaw-RL](openclawrl/README.md) recipe names it |
 | `slime_dataset` | Slime | Generated tasks | Weights: Slime's own rollouts and loss on a prompt dataset | The [Continual environments](beta/continual_envs/README.md) and [AutoEnvScaling](beta/autoenvscaling/README.md) recipes name it |
 | `gepa` | Harness | Offline tasks with a known answer | Harness text: rules, skills and agent commands, one file at each reflection | [GEPA](gepa/README.md): AIME 2025 |
-| `meta_harness` | Harness | Offline tasks with a known answer | Complete harness trees, code included | [Meta-Harness](meta_harness/README.md): Terminal-Bench ([results](meta_harness/RESULTS.md)) |
 | `ace` | Harness | Online learning from usage | A playbook of lessons in the harness rules | [ACE](ace/README.md): [`serve.yaml` and `recipe.yaml`](ace/examples/) |
 | `reasoning_bank` | Harness | Online learning from usage | Memory items, served as harness skills | [ReasoningBank](reasoning_bank/README.md): [`serve.yaml` and `recipe.yaml`](reasoning_bank/examples/) |
 | `reefine` (beta) | Harness | Requests in plain language | Changes to the harness tree: skills, rules, agent commands or pi extensions | The [Reefine](beta/reefine/README.md) recipe names it |

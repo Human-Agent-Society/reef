@@ -14,7 +14,7 @@ from urllib.parse import quote
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding, ModelBindings, writes_model_metadata
+from reef.harness.runs.model_binding import ModelBinding, ModelBindingError, ModelBindings, writes_model_metadata
 from reef.inference.contracts import InferenceRuntime
 
 
@@ -62,11 +62,16 @@ class HarnessModels:
                 "harness evolution requires an inference runtime: set inference.upstream-url "
                 "in the deployment config"
             )
+        descriptor = get_adapter(self.adapter)
         try:
-            binding = ModelBinding.from_runtime(self.runtime, model=model or self.model_name)
-        except ValueError as exc:
+            binding = ModelBinding.from_runtime(
+                self.runtime,
+                model=model or self.model_name,
+                descriptor=descriptor if len(self.runtime.apis) > 1 else None,
+            )
+        except (ValueError, ModelBindingError) as exc:
             raise ConfigError(str(exc)) from exc
-        if writes_model_metadata(get_adapter(self.adapter)):
+        if writes_model_metadata(descriptor):
             # Only an adapter that writes the metadata needs it; the others start without reading /models.
             binding = binding.with_metadata(self.model_metadata.get(binding.model))
         if self.service_url is None or scenario is None:

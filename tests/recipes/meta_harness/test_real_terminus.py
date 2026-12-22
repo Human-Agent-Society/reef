@@ -9,7 +9,7 @@ runs in CI.
     REEF_REAL_TERMINUS_TASK=recipes/basic/harbor \\
     REEF_REAL_TERMINUS_MODEL=openai/gpt-4o \\
     OPENAI_API_KEY=... \\
-    python -m pytest tests/smoke/test_real_terminus.py
+    python -m pytest tests/recipes/meta_harness/test_real_terminus.py
 """
 
 from __future__ import annotations

@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,7 @@ from reef.inference.contracts import (
     RuntimeLoadId,
     full_weight_name,
     new_runtime_load_id_incarnation,
+    normalize_provider_apis,
 )
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
@@ -213,6 +214,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         if not engines.request_pinning:
             raise RuntimeContractError(
@@ -220,6 +222,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
                 "each request on its weights (ServingEngines.request_pinning)"
             )
         super().__init__(base_url=engines.base_url, inference_timeout_s=inference_timeout_s)
+        self._apis = normalize_provider_apis(apis=apis, label="serving runtime api")
         self._weights = ArtifactWeightFiles() if weights is None else weights
         self.engines = engines
         self._opened: InferenceBackend | None = None
@@ -235,6 +238,16 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.health_interval_s = health_interval_s
         self.stopping = threading.Event()
         self._watcher: threading.Thread | None = None
+
+    @property
+    def api(self) -> str:
+        """The primary API dialect served by these engines."""
+        return self._apis[0]
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects served by these engines, in preference order."""
+        return self._apis
 
     def set_owner_sequence(self, sequence: int) -> None:
         self.engines.set_owner_sequence(sequence)
@@ -397,6 +410,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.residency = AdapterResidencyManager(adapter_capacity)
         #: The artifact ID of each resident adapter, indexed by its runtime load ID.
@@ -411,6 +425,7 @@ class AdapterServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     @property
@@ -620,6 +635,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
         inference_timeout_s: float = 300.0,
         health_interval_s: float = HEALTH_INTERVAL_S,
         weights: ArtifactWeights | None = None,
+        apis: Sequence[str] | None = None,
     ) -> None:
         self.served_artifact_id: str | None = None
         self.served_files: WeightFiles | None = None
@@ -630,6 +646,7 @@ class FullWeightServingRuntime(SavedWeightServingRuntime):
             inference_timeout_s=inference_timeout_s,
             health_interval_s=health_interval_s,
             weights=weights,
+            apis=apis,
         )
 
     def prepare_generation(self, opened: OpenedEngines) -> None:

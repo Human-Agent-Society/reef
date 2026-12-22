@@ -26,6 +26,7 @@ from recipes.beta.autoenvscaling import (
     DesignedTask,
     DesignerOutageError,
     Repository,
+    SeedVariantDesigner,
     SessionSource,
     SourceError,
     TaskDesigner,
@@ -602,3 +603,110 @@ class ClaudeExecutor(E2BExecutor):
         if self.session is None:
             raise ProgramLaunchError("no scripted session")
         return self.session
+
+
+def seed_task(number: int, config: Mapping[str, Mapping[str, object]] | None = None) -> HarborTask:
+    """A seed as the TMax converter writes one: its own image and fixture, and a solution that does nothing."""
+    document = json.loads(json.dumps(DOCUMENT).replace("8471", str(9100 + number)))
+    environment = {**document["environment"], "fixtures/data.txt": f"seed {number}\n"}
+    return HarborTask(
+        name=f"tmax-{number}",
+        files={
+            "instruction.md": document["instruction"],
+            **{f"tests/{path}": text for path, text in document["tests"].items()},
+            **{f"environment/{path}": text for path, text in environment.items()},
+            "solution/solve.sh": "#!/bin/bash\nexit 0\n",
+        },
+        metadata={"tmax_task": f"TMax_{number}"},
+        config=dict(config or {}),
+    )
+
+
+class SeedDesigner(SeedVariantDesigner):
+    """Writes a task as the agent would, from a session or, without one, from the parent alone; it checks the task
+    once through the generator's checks and returns two receipts. ``sources``, ``variants`` and ``checks`` keep
+    what each run got and what its check answered."""
+
+    def __init__(self) -> None:
+        self.sources: list[str | None] = []
+        self.variants: list[TaskVariant | None] = []
+        self.checks: list[dict[str, object]] = []
+
+    def design(
+        self,
+        source: SessionSource,
+        work_dir: Path,
+        checks: CandidateChecks,
+        *,
+        tags: Mapping[str, str],
+        stop: threading.Event,
+    ) -> DesignedTask:
+        return self.write(source, work_dir, checks, tags=tags, variant=None)
+
+    def vary(
+        self,
+        source: SessionSource,
+        work_dir: Path,
+        checks: CandidateChecks,
+        *,
+        tags: Mapping[str, str],
+        stop: threading.Event,
+        variant: TaskVariant,
+    ) -> DesignedTask:
+        return self.write(source, work_dir, checks, tags=tags, variant=variant)
+
+    def vary_seed(
+        self,
+        work_dir: Path,
+        checks: CandidateChecks,
+        *,
+        tags: Mapping[str, str],
+        stop: threading.Event,
+        variant: TaskVariant,
+    ) -> DesignedTask:
+        return self.write(None, work_dir, checks, tags=tags, variant=variant)
+
+    def write(
+        self,
+        source: SessionSource | None,
+        work_dir: Path,
+        checks: CandidateChecks,
+        *,
+        tags: Mapping[str, str],
+        variant: TaskVariant | None,
+    ) -> DesignedTask:
+        self.sources.append(None if source is None else source.record_id)
+        self.variants.append(variant)
+        port = 8000 + 100 * int(tags["generation"]) + int(tags["index"])
+        task_dir = write_workspace_task(work_dir / "workspace" / "task", port)
+        self.checks.append(checks.check(task_dir))
+        return DesignedTask(workspace_reply(task_dir), ("agent-1", "agent-2"))
+
+
+def files_under(root: Path, *folders: str) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): path.read_text()
+        for folder in folders
+        for path in sorted((root / folder).rglob("*"))
+        if path.is_file()
+    }
+
+
+class SnapshotSession(ScriptedSession):
+    """The scripted pi sandbox; it keeps the inputs and the workspace as the agent finds them."""
+
+    seen: dict[str, str] = {}
+
+    def launch(self, argv: Sequence[str], *, root: Path, workspace: Path, **options: object) -> ProcessOutcome:
+        self.seen = files_under(root, "inputs", "workspace")
+        return super().launch(argv, root=root, workspace=workspace, **options)
+
+
+class SnapshotClaudeSession(ScriptedClaudeSession):
+    """The scripted Claude Code sandbox; it keeps the inputs and the workspace as the agent finds them."""
+
+    seen: dict[str, str] = {}
+
+    def launch(self, argv: Sequence[str], *, root: Path, workspace: Path, **options: object) -> ProcessOutcome:
+        self.seen = files_under(root, "inputs", "workspace")
+        return super().launch(argv, root=root, workspace=workspace, **options)

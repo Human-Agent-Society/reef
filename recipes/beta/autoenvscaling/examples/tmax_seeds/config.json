@@ -5,6 +5,7 @@
   "job_tasks": 8,
   "min_job_tasks": 8,
   "refill_tasks": 16,
+  "designer_concurrency": 6,
   "objective": "slime_dataset",
   "job_parameters": {
     "harbor": {

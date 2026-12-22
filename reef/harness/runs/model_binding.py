@@ -36,12 +36,36 @@ from reef_client.provider_protocol import fold_stream, provider_headers, stream_
 from reef.core.model_metadata import ModelMetadata
 from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.inference.contracts import InferenceRuntime
+from reef.inference.contracts import PROVIDER_APIS, InferenceRuntime
 from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
-MODEL_APIS = ("openai", "responses", "anthropic")
+MODEL_APIS = PROVIDER_APIS
+
+
+def select_runtime_api(runtime: InferenceRuntime, descriptor: AdapterDescriptor) -> str:
+    """Select the first dialect in ``runtime.apis`` that ``descriptor`` declares a ``model_binding`` for.
+
+    Raises :class:`ModelBindingError` when ``descriptor`` supports none of the runtime's declared dialects.
+    """
+    for dialect in runtime.apis:
+        if dialect in descriptor.model_binding:
+            return dialect
+    declared = sorted(descriptor.model_binding)
+    known = ", ".join(declared) or "none"
+    served = ", ".join(runtime.apis)
+    hint = (
+        f": serve with --inference.upstream-api {declared[0]} (or include it in --inference.upstream-apis) "
+        "on an upstream that speaks it"
+        if declared
+        else ""
+    )
+    raise ModelBindingError(
+        f"adapter {descriptor.name!r} declares no model_binding for this runtime's API dialects ({served}) "
+        f"(declared: {known}); runs cannot reach a model{hint}"
+    )
+
 
 #: What a run's rendered config carries where the key goes when the
 #: endpoint needs none (a local vllm or ollama, the tutorial's case). Agent
@@ -151,8 +175,20 @@ class ModelBinding:
         object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
 
     @classmethod
-    def from_runtime(cls, runtime: InferenceRuntime, *, model: str | None = None) -> ModelBinding:
-        """Bind to ``runtime``'s endpoint; ``model`` overrides its model path."""
+    def from_runtime(
+        cls,
+        runtime: InferenceRuntime,
+        *,
+        model: str | None = None,
+        api: str | None = None,
+        descriptor: AdapterDescriptor | None = None,
+    ) -> ModelBinding:
+        """Bind to ``runtime``'s endpoint; ``model`` overrides its model path.
+
+        When ``api`` is given, it must be one of ``runtime.apis`` (and supported by ``descriptor`` when provided).
+        When ``api`` is omitted and ``descriptor`` is given, picks the first dialect in ``runtime.apis`` that
+        ``descriptor`` supports (:func:`select_runtime_api`). Otherwise uses ``runtime.api``.
+        """
 
         name = model or runtime.model_path
         if not name:
@@ -160,11 +196,26 @@ class ModelBinding:
                 "model binding requires a model name: name the scenario's model in its recipe file, or set "
                 "inference.upstream-model"
             )
+        if api is not None:
+            if api not in runtime.apis:
+                raise ValueError(
+                    f"requested api {api!r} is not served by this runtime (supported: {', '.join(runtime.apis)})"
+                )
+            if descriptor is not None and api not in descriptor.model_binding:
+                declared = ", ".join(sorted(descriptor.model_binding)) or "none"
+                raise ModelBindingError(
+                    f"adapter {descriptor.name!r} declares no model_binding for the {api!r} api (declared: {declared})"
+                )
+            selected_api = api
+        elif descriptor is not None:
+            selected_api = select_runtime_api(runtime, descriptor)
+        else:
+            selected_api = runtime.api
         return cls(
             base_url=runtime.base_url,
             model=name,
             api_key=runtime.provider_key,
-            api=runtime.api,
+            api=selected_api,
             timeout_s=float(runtime.inference_timeout_s),
         )
 
@@ -530,5 +581,6 @@ __all__ = [
     "ModelBinding",
     "ModelBindingError",
     "ModelBindings",
+    "select_runtime_api",
     "writes_model_metadata",
 ]

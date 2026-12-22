@@ -95,7 +95,7 @@ Deployment file ([`configs/serve.yaml`](examples/configs/serve.yaml),
 [the deployment file](../../../docs/reference/configuration.rst)):
 
 - `harness.adapter`: `pi` in the example. Serve `claude` with `--inference.upstream-api anthropic` and `codex` with
-  `responses`. `terminus` needs `pip install -e recipes/meta_harness/examples/terminal_bench`.
+  `responses`. `terminus` needs `pip install -e recipes/meta_harness/terminus`.
   [`harness_facts/`](../../../reef/train/harness_backend/methods/reefine/harness_facts/) holds what the prompts say
   about each adapter other than pi.
 - `harness.agent`: the `timeout_s` (1800 s) of the agent, as

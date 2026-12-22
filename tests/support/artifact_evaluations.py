@@ -257,16 +257,19 @@ class EnvironmentCallingLab(ModelCallingLab):
 
 
 class PayloadReads:
-    """The ``payload`` flag of each ``items`` read of ``queue`` since the wrap, in ``flags``. Each rollout's payload
-    repeats the evaluation's harness, so a read of all the rollouts with payloads grows with the harness size."""
+    """The ``payload`` flag of each ``items`` read of the evaluations in ``queue`` since the wrap, in ``flags``. Each
+    rollout's payload repeats the evaluation's harness, so a read of all the rollouts with payloads grows with the
+    harness size. The other queues do not count: a training worker of the same process can read its requests at any
+    time."""
 
     def __init__(self, queue: Any) -> None:
         self.flags: list[bool] = []
         read = queue.items
 
-        def items(*args: Any, payload: bool = True, **kwargs: Any) -> Any:
-            self.flags.append(payload)
-            return read(*args, payload=payload, **kwargs)
+        def items(queue_name: str, *args: Any, payload: bool = True, **kwargs: Any) -> Any:
+            if queue_name == EVALUATIONS_QUEUE:
+                self.flags.append(payload)
+            return read(queue_name, *args, payload=payload, **kwargs)
 
         queue.items = items
 

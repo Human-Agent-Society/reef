@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from reef.harness.adapters import get_adapter
-from reef.harness.tree.checks import directive_shaped
+from reef.harness.tree.checks import directive_shaped, redact_secret_shaped
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 
@@ -134,3 +134,35 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
         corpus.extend(task_prompts(yaml.safe_load((REPO_ROOT / relative).read_text(encoding="utf-8"))))
     assert len(corpus) > len(BENIGN_BODIES)
     assert [text for text in corpus if directive_shaped(text)] == []
+
+
+@pytest.mark.parametrize(
+    ("body", "left"),
+    [
+        ("\n" + "A1b/" * 16 + "\nc3==\n-----END RSA PRIVATE KEY-----\nNext line.", "\nNext line."),
+        # Without an end, a line of one word can be a part of the key.
+        ("\n" + "A1b/" * 16 + "\nDone\nNext line.", "\nNext line."),
+        # A key in a JSON string.
+        ("\\n" + "A1b/" * 16 + "\\nc3==\\n-----END RSA PRIVATE KEY-----\\nNext line.", "\\nNext line."),
+        # An encrypted key has header lines.
+        ("\nDEK-Info: AES-128-CBC,0A\n\n" + "A1b/" * 16 + "\n-----END RSA PRIVATE KEY-----", ""),
+        # The end of the key is cut off: in its last line, in a JSON string, and after the header lines.
+        ("\n" + "A1b/" * 16 + "\nABCDEFGHIJKLMNO", ""),
+        ("\\n" + "A1b/" * 16 + '\\nABCDEFGHIJKLMNO", "b"', '", "b"'),
+        ("\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n\n" + "A1b/" * 16 + "\n" + "A1b/" * 5, ""),
+        ("\n" + "A1b/" * 16 + "\n" + "A1b/" * 5, ""),
+        (
+            "\n" + "A1b/" * 16 + "\n-----BEGIN PRIVATE " + "KEY-----\n-----END PRIVATE KEY-----",
+            "\n[redacted credential]",
+        ),
+        ("\n" + "A1b/" * 8 + "\n" + "A1b/" * 8 + "\nThe next line.", "\nThe next line."),
+        ("\\n" + "A1b/" * 8 + "\\n" + "A1b/" * 8, ""),
+        ("\n" + "A1b/" * 8 + " \n" + "A1b/" * 8 + "` and more", "` and more"),
+        ("\n" + "A1b/" * 16 + "\nThe next line.", "\nThe next line."),
+        ("\nis the first line of /usr/share/keys/example.", "\nis the first line of /usr/share/keys/example."),
+        (" is the first line of the file.", " is the first line of the file."),
+    ],
+)
+def test_a_private_key_is_redacted_as_a_whole(body: str, left: str) -> None:
+    text = "Before. -----BEGIN RSA PRIVATE " + "KEY-----" + body
+    assert redact_secret_shaped(text) == "Before. [redacted credential]" + left

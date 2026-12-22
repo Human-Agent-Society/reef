@@ -1,5 +1,7 @@
 {
   "seeds": "tmax-seeds",
+  "jobs_per_batch": 1,
+  "designer_concurrency": 4,
   "job_parameters": {
     "rollout": {
       "rollouts_per_task": 8,

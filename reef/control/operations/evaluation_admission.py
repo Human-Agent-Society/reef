@@ -6,7 +6,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, cast
 
@@ -67,29 +67,38 @@ QUEUE_OWNER = "evaluations-queue"
 class CheckedEvaluation:
     """A request that the scenario can run, with the policy that its rollouts run.
 
-    Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names, ``api``
-    the API dialect of its calls, and ``serving_config`` the serving fields of its engine; ``model`` and
-    ``serving_config`` are None for an evaluation of the tasks alone. ``served`` is the route of the model that the
-    scenario serves, for a harness artifact and for an evaluation of that model; else None. For a harness artifact,
-    ``adapter`` is the adapter of the harness, and ``harness_artifact`` the artifact, whose files may still be remote;
-    else the two are None.
+    Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names,
+    ``apis`` are the runtime's supported API dialects in preference order (first entry is the primary ``api``), and
+    ``serving_config`` the serving fields of its engine; ``model`` and ``serving_config`` are None for an evaluation
+    of the tasks alone. ``served`` is the route of the model that the scenario serves, for a harness artifact and for
+    an evaluation of that model; else None. For a harness artifact, ``adapter`` is the adapter of the harness, and
+    ``harness_artifact`` the artifact, whose files may still be remote; else the two are None.
     """
 
     request: ArtifactEvaluationRequest
     model: PolicyModel | None = None
-    api: str = "openai"
+    apis: tuple[str, ...] = ("openai",)
     serving_config: Mapping[str, JsonValue] | None = None
     served: ServedArtifact | None = None
     adapter: AdapterDescriptor | None = None
     harness_artifact: Artifact | None = None
 
+    @property
+    def api(self) -> str:
+        """The primary API dialect of this evaluation."""
+        return self.apis[0]
 
-def check_adapter(descriptor: AdapterDescriptor, api: str) -> None:
-    """Raise ``ValueError`` unless the agent of ``descriptor`` runs in a task's container and calls ``api``."""
+
+def select_adapter_api(descriptor: AdapterDescriptor, apis: str | Sequence[str]) -> str:
+    """Return the first dialect in ``apis`` that ``descriptor`` calls; raise ``ValueError`` otherwise."""
     if not can_run_in_task_container(descriptor):
         raise ValueError(f"adapter {descriptor.name!r} cannot run in a task's container")
-    if api not in descriptor.model_binding:
-        raise ValueError(f"adapter {descriptor.name!r} cannot call this runtime's API dialect {api!r}")
+    supported = (apis,) if isinstance(apis, str) else tuple(apis)
+    for dialect in supported:
+        if dialect in descriptor.model_binding:
+            return dialect
+    dialects = repr(supported[0]) if len(supported) == 1 else ", ".join(repr(dialect) for dialect in supported)
+    raise ValueError(f"adapter {descriptor.name!r} cannot call this runtime's API dialect {dialects}")
 
 
 def tree_harness(
@@ -219,7 +228,7 @@ class EvaluationAdmission:
             runtime.serving_config(fields)
         serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
         model = runtime.evaluation_model(artifact, serving_config=serving_config)
-        return CheckedEvaluation(request, model, runtime.api, serving_config)
+        return CheckedEvaluation(request, model, runtime.apis, serving_config)
 
     def checked_harness(
         self,
@@ -237,11 +246,12 @@ class EvaluationAdmission:
         files = current.components.components[component].files
         if not isinstance(files, HarnessFiles):
             raise ValueError(f"component {component!r} names no harness adapter")
-        check_adapter(files.descriptor, runtime.api)
+        selected_api = select_adapter_api(files.descriptor, runtime.apis)
         checked = self.checked_served(current, runtime, request)
         _, snapshot = current.resolve_artifact(artifact_id, component)
         return replace(
             checked,
+            apis=(selected_api,),
             adapter=files.descriptor,
             harness_artifact=current.components.component_artifact(snapshot, component),
         )
@@ -271,7 +281,7 @@ class EvaluationAdmission:
         return CheckedEvaluation(
             replace(request, model=served.model_name),
             PolicyModel(served.model_name),
-            runtime.api,
+            runtime.apis,
             serving_config,
             served,
         )
@@ -318,7 +328,7 @@ class EvaluationAdmission:
         self,
         scenario: str,
         item_id: str,
-        api: str,
+        apis: str | Sequence[str],
         env: Mapping[str, str],
         config: Mapping[str, Mapping[str, Any]],
         sandbox: str,
@@ -329,6 +339,7 @@ class EvaluationAdmission:
         with optional environment variables and config overlays. Reject unsupported settings before
         starting the model. Each worker still checks its own task against the selected harness.
         """
+        supported = (apis,) if isinstance(apis, str) else tuple(apis)
         owner = self.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
@@ -346,7 +357,7 @@ class EvaluationAdmission:
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
         if "harbor_package" in item.metadata:
-            if adapter not in (None, "harbor") or env or config or api != "openai":
+            if adapter not in (None, "harbor") or env or config or "openai" not in supported:
                 raise ValueError("a Harbor package requires openai and no overrides")
             package = item.metadata["harbor_package"]
             has_manifest = package.get("deps_manifest", False) if isinstance(package, Mapping) else False
@@ -362,7 +373,7 @@ class EvaluationAdmission:
         if adapter == "harbor":
             if env or config:
                 raise ValueError("a Harbor agent item takes no env or config overrides")
-            if api != "openai":
+            if "openai" not in supported:
                 raise ValueError("a Harbor agent item requires the openai API")
             files = self.sources.open(uri)
             paths = set(files.paths())
@@ -374,10 +385,10 @@ class EvaluationAdmission:
             descriptor = get_adapter(adapter)
         except DescriptorError as exc:
             raise ValueError(str(exc)) from exc
-        check_adapter(descriptor, api)
+        selected_api = select_adapter_api(descriptor, supported)
         files = self.sources.open(uri)
         contents = {path: files.read_bytes(path).decode("utf-8") for path in files.paths()}
-        return tree_harness(descriptor, api, contents, f"item {item_id!r}", env, config)
+        return tree_harness(descriptor, selected_api, contents, f"item {item_id!r}", env, config)
 
     def accept(
         self,
@@ -444,7 +455,7 @@ class EvaluationAdmission:
             harness = self.item_harness(
                 scenario,
                 item,
-                checked.api,
+                checked.apis,
                 harness_item_env(request.harness),
                 harness_item_config(request.harness),
                 request.sandbox,

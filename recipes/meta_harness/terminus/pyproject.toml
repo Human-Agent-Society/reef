@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reef-terminus"
+version = "0.1.0"
+description = "Harbor's Terminus 2 as a Reef harness adapter"
+requires-python = ">=3.12"
+dependencies = [
+    # Reef supplies Harbor in this environment. The "harbor" extra of reef-eval pins a version that Reef refuses.
+    "reef-eval>=0.1.1",
+    "harbor[e2b]",
+    "litellm==1.100.4",
+    "openai==2.54.0",
+    "e2b==2.46.4",
+]
+
+# The adapter, which Reef does not bundle.
+[project.entry-points."reef.harness_adapters"]
+terminus = "reef_terminus:descriptor"
+
+[project.scripts]
+reef-terminus = "reef_terminus:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["reef_terminus*"]
+
+[tool.setuptools.package-data]
+reef_terminus = ["adapter.yaml"]
