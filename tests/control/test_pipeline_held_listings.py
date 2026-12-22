@@ -18,7 +18,7 @@ from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.core.training_request import TrainingRequest
-from reef.protocol.samples import TrajectorySample
+from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import ListedSample
@@ -280,26 +280,22 @@ def test_untrained_reconciles_deleted_held_samples_and_samples_still_raises_for_
 
 
 @pytest.mark.unit
-def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache() -> None:
+def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache(tmp_path) -> None:
+    original = TaskSample(tmp_path / "first")
     first_listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
     replaced_listing = ListedSample(1, "t1", "task", "d2", "train", {}, None, None, None, False)
-    store = RecordingStore(
-        [first_listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)}
-    )
-    built: list[dict[str, Any]] = []
+    store = RecordingStore([first_listing], {"t1": FakeStored(1, "t1", "train", original, component=None, group=None)})
 
     def plan_job(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
         seen = queries.samples(("t1",))
-        assert seen == ({"version": 1},)
+        assert seen == (original,)
         # Simulate an authorized replacement committing between planning and job construction.
         store.replace_contents({})
         store.replace_listings([replaced_listing])
-        store.replace_contents({"t1": FakeStored(1, "t1", "train", {"version": 2}, component=None, group=None)})
-        plan = SimpleNamespace(
-            taken_sample_ids=("t1",),
-            job_data=lambda samples, groups, data_id: built.append(dict(samples)) or {"data_id": data_id},
+        store.replace_contents(
+            {"t1": FakeStored(1, "t1", "train", TaskSample(tmp_path / "replacement"), component=None, group=None)}
         )
-        return (StartJob(plan),)  # type: ignore[arg-type]
+        return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
     pipeline.recipe = SimpleNamespace(
@@ -310,32 +306,25 @@ def test_build_job_data_uses_planned_sample_snapshot_and_clears_cache() -> None:
     )
 
     data = pipeline.build_job_data(1)
-    assert data == {"data_id": "s:data:1"}
-    assert built == [{"t1": {"version": 1}}]
+    assert data.data_id == "s:data:1"
+    assert data.samples == (original,)
     assert store.read_calls == [["t1"]]
     assert pipeline.job_data.planned_samples is None
 
 
 @pytest.mark.unit
-def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving() -> None:
+def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(tmp_path) -> None:
+    original = TaskSample(tmp_path / "first")
     train_listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
     eval_listing = ListedSample(1, "t1", "task", "d1", "eval", {}, None, None, None, False)
-    store = RecordingStore(
-        [train_listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)}
-    )
+    store = RecordingStore([train_listing], {"t1": FakeStored(1, "t1", "train", original, component=None, group=None)})
 
     def plan_without_reading(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
         # Simulate a Data update moving t1 to eval-only after readiness passed and before the fresh build read.
         store.replace_contents({})
         store.replace_listings([eval_listing])
-        store.replace_contents({"t1": FakeStored(1, "t1", "eval", {"version": 1}, component=None, group=None)})
-        plan = SimpleNamespace(
-            taken_sample_ids=("t1",),
-            job_data=lambda samples, groups, data_id: (_ for _ in ()).throw(
-                AssertionError("must not build eval sample")
-            ),
-        )
-        return (StartJob(plan),)  # type: ignore[arg-type]
+        store.replace_contents({"t1": FakeStored(1, "t1", "eval", original, component=None, group=None)})
+        return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
     pipeline.recipe = SimpleNamespace(
@@ -353,22 +342,17 @@ def test_build_job_data_rejects_freshly_read_non_train_sample_without_reserving(
 
 
 @pytest.mark.unit
-def test_build_job_data_rejects_deleted_cached_sample_without_reserving() -> None:
+def test_build_job_data_rejects_deleted_cached_sample_without_reserving(tmp_path) -> None:
+    original = TaskSample(tmp_path / "first")
     listing = ListedSample(1, "t1", "task", "d1", "train", {}, None, None, None, False)
-    store = RecordingStore([listing], {"t1": FakeStored(1, "t1", "train", {"version": 1}, component=None, group=None)})
+    store = RecordingStore([listing], {"t1": FakeStored(1, "t1", "train", original, component=None, group=None)})
 
     def plan_then_delete(event: Any, queries: PipelineQueries) -> tuple[StartJob]:
-        assert queries.samples(("t1",)) == ({"version": 1},)
+        assert queries.samples(("t1",)) == (original,)
         # Simulate deletion after the recipe cached the planned content snapshot.
         store.replace_contents({})
         store.replace_listings([])
-        plan = SimpleNamespace(
-            taken_sample_ids=("t1",),
-            job_data=lambda samples, groups, data_id: (_ for _ in ()).throw(
-                AssertionError("must not build deleted sample")
-            ),
-        )
-        return (StartJob(plan),)  # type: ignore[arg-type]
+        return (StartJob(JobPlan((JobPlanEntry("t1"),))),)
 
     pipeline = make_pipeline(store, auto_ids=["t1"])
     pipeline.recipe = SimpleNamespace(
