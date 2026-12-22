@@ -21,7 +21,7 @@ from tests.support.trajectories import policy_trajectory
 
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.pipeline_job_data import JobReservation, PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
@@ -46,7 +46,7 @@ from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import NewItem
-from reef.storage.data.job_data import StoredJobData, WrittenSamples, job_data_key
+from reef.storage.data.job_data import JobDataRef, LocalJobData, StoredJobData, WrittenSamples, job_data_key
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.train.jobs.base import Jobs, JobsSettings
@@ -818,6 +818,20 @@ def training_request(*samples: str) -> TrainingRequest:
     """A queued request that names ``samples``."""
     payload = {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {"rollout": {}}}
     return TrainingRequest.from_json({**payload, **({"samples": list(samples)} if samples else {})}, request_id="t")
+
+
+@pytest.mark.unit
+def test_reservation_matches_the_written_rows_and_keeps_left_out_ids(tmp_path):
+    request = training_request("trained", "left")
+    data = StoredJobData("s:request:t", (), request=request, written_samples=WrittenSamples("trajectory", 1))
+    directory = JobDataRef(tmp_path.as_uri(), "key", data.data_id, 1, "trajectory", LocalJobData(tmp_path))
+    held = JobReservation(data, ("trained", "left"), {}, directory)
+    for change in ({"kind": "task"}, {"sample_count": 2}, {"data_id": "other"}):
+        with pytest.raises(ValueError, match="directory"):
+            replace(held, directory=replace(directory, **change))
+    for ids in ((), ("trained", "trained"), ("",), ("other",)):
+        with pytest.raises(ValueError, match="sample"):
+            replace(held, reserved_sample_ids=ids)
 
 
 @pytest.mark.unit

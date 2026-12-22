@@ -53,11 +53,13 @@ class PlanBatches(SampleBatches):
 
 @dataclass(frozen=True)
 class JobReservation:
-    """One prepared job held until release or acknowledgement.
+    """The job and sample IDs held until release or acknowledgement.
 
-    Data identifies the job. The sample IDs are the plan's ordered selection and parameters
-    are the recipe's job settings. Only a batched job has a directory. A failed request
-    reserves no samples and carries empty parameters. Preparation publishes all fields at once.
+    The distinct nonempty IDs are the plan's entries in row order followed by all its left-out
+    IDs. Acknowledgement consumes both groups. A queued control request can reserve only IDs it names. The
+    tuple can be empty when the job has no rows and leaves no samples out. Parameters are
+    the recipe's job settings. A failed request has no rows, reserved IDs or parameters.
+    Only stored data has a directory. Its job ID, sample count and kind match the data.
     """
 
     data: JobData
@@ -66,30 +68,45 @@ class JobReservation:
     directory: JobDataRef | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.data, StoredJobData) != (self.directory is not None):
+        ids = self.reserved_sample_ids
+        if not isinstance(ids, tuple) or not all(isinstance(name, str) and name for name in ids):
+            raise ValueError("reserved sample IDs must be a tuple of nonempty strings")
+        unique = set(ids)
+        if len(ids) < self.data.sample_count or len(unique) != len(ids):
+            raise ValueError("reserve each sample once, including every job row")
+        request = self.data.request
+        if request is not None:
+            if not isinstance(request, TrainingRequest):
+                raise TypeError("a reservation requires the queued control request")
+            if unique.difference(request.samples):
+                raise ValueError("reserved samples must belong to the request")
+        if isinstance(self.data, StoredJobData):
+            directory = self.directory
+            if (
+                directory is None
+                or directory.data_id != self.data.data_id
+                or directory.sample_count != self.data.sample_count
+                or directory.kind != self.data.sample_kind
+            ):
+                raise ValueError("job directory must match the stored data ID, sample count and kind")
+        elif self.directory is not None:
             raise ValueError("only stored job data requires a directory")
 
 
 @dataclass(frozen=True)
 class WrittenRequestJobData:
-    """The job data directory that the pipeline last wrote for a training request.
+    """A prepared request and the digest of its input samples when its directory was written.
 
-    Values: ``request_id`` is that request. ``identity`` is ``SampleStore.identity_digest`` of the samples that it
-    names, as they were when the directory was written. ``directory`` is the reference of the directory.
-    ``reserved_sample_ids`` are the samples that its commit consumes, in job order, ``samples`` describes its
-    rows, and ``parameters`` are its job's parameters, which the recipe gave with the plan.
-
-    Purpose: ``PipelineJobData.request_job_data`` makes it and reads it. A later call for the same request
-    whose samples give the same ``identity`` returns these values again, and reads no sample content. It holds no
-    sample, so it does not reserve the job's data and the scenario's other operations run.
+    The pipeline reuses the reservation only for the same request and digest. The cache holds
+    no sample content. Only the pending reservation prevents other jobs from taking samples.
     """
 
-    request_id: str
     identity: str
-    directory: JobDataRef
-    reserved_sample_ids: tuple[str, ...]
-    samples: WrittenSamples
-    parameters: Mapping[str, Any]
+    reservation: JobReservation
+
+    def __post_init__(self) -> None:
+        if self.reservation.directory is None or self.reservation.data.request is None:
+            raise ValueError("cached job data requires a written request")
 
 
 def grouped(stored: StoredSample, sample: Sample) -> Sample:
@@ -276,15 +293,13 @@ class PipelineJobData:
             )
 
     def request_job_data(self, request: TrainingRequest) -> JobReservation:
-        """Write the data of ``request``'s job, which the recipe plans (``TrainingRequested``), and return it. Set
-        ``reserved_sample_ids`` and ``parameters``, and ``directory`` when it writes a directory.
+        """Prepare the reservation for a queued request, including its directory for batched jobs.
 
         A jobs class that ``builds_job_data_in_batches`` reads each sample on its own, so the pipeline writes the job
         data directory from the plan in batches of ``REQUEST_BATCH_SAMPLES`` samples (``PlanBatches``): the store
         reads ``JOB_DATA_WRITERS`` batches at once and writes each before it reads another, so the call holds that
-        many batches, and its memory does not grow with the number of samples that the request names. It returns
-        data that names the written samples. It keeps what it wrote (``written_request``), and plans and writes again
-        only when the request names other samples, or one of them changed: a job that waits for the check of its
+        many batches of sample content. The reservation keeps the IDs and a summary of the written rows.
+        The pipeline plans and writes again only when the request or its samples change. A job that waits for its
         training component releases its data, and the worker polls every two seconds, so the pipeline would otherwise
         read every named sample again every two seconds, which is gigabytes for a request of many trajectories.
         Another jobs class gets data that holds its samples.
@@ -298,9 +313,13 @@ class PipelineJobData:
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = store.identity_digest(request.samples) if batches else ""
         written = self.written_request
-        if batches and written is not None and written.request_id == request.id and written.identity == identity:
-            data = StoredJobData(data_id, (), request=request, written_samples=written.samples)
-            return JobReservation(data, written.reserved_sample_ids, written.parameters, written.directory)
+        if (
+            batches
+            and written is not None
+            and written.reservation.data.request == request
+            and written.identity == identity
+        ):
+            return written.reservation
         start = self.start_job(TrainingRequested(request))
         if start is None:
             raise ValueError(f"the recipe planned no job for training request {request.id!r}")
@@ -317,11 +336,10 @@ class PipelineJobData:
         plan_batches = PlanBatches(store, tuple(batched(plan.entries, REQUEST_BATCH_SAMPLES)), data_id)
         directory = store.data.job_directories.write_batches(data_id, plan_batches)
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
-        self.written_request = WrittenRequestJobData(
-            request.id, identity, directory, plan.taken_sample_ids, written_samples, start.parameters
-        )
         data = StoredJobData(data_id, (), request=request, written_samples=written_samples)
-        return JobReservation(data, plan.taken_sample_ids, start.parameters, directory)
+        reservation = JobReservation(data, plan.taken_sample_ids, start.parameters, directory)
+        self.written_request = WrittenRequestJobData(identity, reservation)
+        return reservation
 
     def discard_request(self, request_id: str) -> frozenset[str]:
         """Consume one queued request without job data; the committed row that names it is what recovery skips."""
@@ -337,7 +355,8 @@ class PipelineJobData:
         """Consume the request and drop only its own cached job data."""
         self.pipeline.requests.consume(request_id)
         written = self.written_request
-        if written is not None and written.request_id == request_id:
+        request = None if written is None else written.reservation.data.request
+        if request is not None and request.id == request_id:
             # The request trains no more job, so what was written for it is of no use.
             self.written_request = None
 
