@@ -55,7 +55,7 @@ from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest
 from reef.core.work.samples import SetToMake
-from reef.protocol.base import JsonValue, require_text
+from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError
 from reef.protocol.samples import TrajectorySample
@@ -654,9 +654,7 @@ def called_trajectory(
     for record in inferences:
         if record.request_type is not RequestType.INFERENCE:
             raise ValueError(f"record {record.agent_record_id!r} is no call: a record's calls are inference records")
-    if any(
-        (record.payload.get("tools") or None) != (inferences[-1].payload.get("tools") or None) for record in inferences
-    ):
+    if len({canonical_json(record.payload.get("tools") or None) for record in inferences}) > 1:
         # A trajectory has one list of tools, with which the trainer renders each reply.
         raise ValueError(
             f"the calls of record {report.agent_record_id!r} have different tools: one sample has one list"
