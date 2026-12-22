@@ -328,10 +328,13 @@ class GitWorkspace:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=UNFINISHED_PREFIX, dir=self.work_dir))
         try:
+            clone = temporary / CLONE_DIRECTORY
+            # What is there now stays when this fails, such as for a Git setting that no command can read.
+            self.client.run(("git", "clone", "--no-checkout", self.repository, str(clone)))
+            if self.has_clone():
+                return
             if self.clone_dir.exists():
                 self.clone_dir.rename(temporary / "replaced")
-            clone = temporary / CLONE_DIRECTORY
-            self.client.run(("git", "clone", "--no-checkout", self.repository, str(clone)))
             try:
                 clone.rename(self.clone_dir)
             except OSError:

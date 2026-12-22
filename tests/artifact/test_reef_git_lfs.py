@@ -726,6 +726,25 @@ def test_a_clone_stays_when_git_cannot_check_it(
     assert (clone / "here").exists()
 
 
+@pytest.mark.integration
+def test_a_clone_stays_when_git_can_make_no_new_one(tmp_path: Path, fake_git_lfs: None) -> None:
+    def backend(git_config: dict[str, str]) -> GitLFSRepositoryBackend:
+        return GitLFSRepositoryBackend(
+            "demo",
+            tmp_path / "artifacts.git",
+            work_dir=tmp_path / "work",
+            cache_dir=tmp_path / "cache",
+            git_config=git_config,
+        )
+
+    backend({}).register(root_tree(tmp_path / "root"), metadata={})
+    (tmp_path / "work" / "repository" / "here").touch()
+    # Git reads no repository with a setting that has no section.
+    with pytest.raises(ArtifactPublicationError):
+        backend({"invalid": "value"})
+    assert (tmp_path / "work" / "repository" / "here").exists()
+
+
 @pytest.mark.unit
 def test_a_default_start_writes_its_text_files_and_refuses_other_values(tmp_path: Path) -> None:
     start = DefaultStart(
