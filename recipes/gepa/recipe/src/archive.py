@@ -108,14 +108,9 @@ class Archive:
         self.candidates[number].runs = [list(task) for task in runs]
         self.changed.add(number)
 
-    def forget_empty_validation(self, number: int) -> bool:
-        """Drop the validation pass of the candidate ``number`` when it gave no score at all, and say whether it did."""
-        runs = self.candidates[number].runs
-        if runs is None or any(score is not None for scores in runs for score in scores):
-            return False
-        self.candidates[number].runs = None
-        self.changed.add(number)
-        return True
+    def is_validated(self, number: int) -> bool:
+        """Whether the validation pass of the candidate ``number`` ended with a score of at least one rollout."""
+        return any(score is not None for scores in self.candidates[number].runs or () for score in scores)
 
     def scored_runs(self, number: int) -> list[list[float]] | None:
         """The validation pass of the candidate ``number`` with a score for each rollout; None without a pass.

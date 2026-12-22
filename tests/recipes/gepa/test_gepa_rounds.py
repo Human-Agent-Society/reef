@@ -1107,7 +1107,10 @@ def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate()
 
 
 @pytest.mark.integration
-def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_person_activates_it(rounds) -> None:
+@pytest.mark.parametrize("write", [0, 1, 2, 3, 4, 5, 6])
+def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_person_activates_it(
+    rounds, tmp_path: Path, write: int
+) -> None:
     run = rounds()
     run.script((0.25, 0.25), better=(0.5, 0.5), other=(0.75, 0.75), best=(1.0, 1.0))
     run.lab.broken = {("better", f"aime-validation-{number:03d}") for number in range(4)}
@@ -1119,10 +1122,20 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     run.lab.broken = set()
     run.dispatcher.serving.activate("s", run.state("candidate-1")["artifact"])
     # The open iteration goes on against the seed, so its child does not serve. The next one has the candidate as its head.
-    for _ in range(6):
-        run.passed()
-    assert run.rules() == "best"
+    # The first attempt of each round stops after its ``write``th write, and 0 stops none.
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    crashes = 0
+    while run.rules() != "best":
+        assert run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}) is not None
+        assert run.output.returncode in (0, 9), run.output.stderr
+        if run.output.returncode:
+            crashes += 1
+            run.passed()
+    assert bool(crashes) == bool(write)
     assert run.candidates()[1]["runs"] == [[0.5]] * 4
+    # Three iterations of two minibatches and a validation, the validation of the seed, and the repeated one.
+    assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
 
 
 def test_the_archive_draws_as_that_of_the_built_in_method(monkeypatch) -> None:

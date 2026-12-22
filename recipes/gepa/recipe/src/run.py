@@ -210,9 +210,6 @@ def plan(search: Search, serving: str) -> bool:
         if known:
             # A proposal serves now, or a person went back to a candidate.
             archive.served = known[-1]
-            if archive.forget_empty_validation(archive.served):
-                # No child could beat it: it runs again, as a seed does.
-                archive.metric_calls += len(search.validation) * settings.validation_rollouts
         else:
             # GEPA scores its seed before its first iteration. Here the pass runs with the first child that needs it,
             # at the same price.
@@ -348,8 +345,11 @@ def compare(search: Search, serving: str) -> bool:
     step.update(phase="validate", row={**row, "accepted": True, "candidate": candidate}, candidate=candidate)
     step["served"] = archive.served
     step["evaluations"]["validation"] = entry_of(child)
-    if archive.candidates[archive.served].runs is None:
+    if not archive.is_validated(archive.served):
         step["evaluations"]["seed-validation"] = entry_of(step["head"])
+        if archive.candidates[archive.served].runs is not None:
+            # A pass without a score runs again, for its price. That of a seed's first pass is counted since ``plan``.
+            archive.metric_calls += len(search.validation) * search.settings.validation_rollouts
     print(f"{summary}, so candidate {candidate} goes to validation")
     return True
 
@@ -361,7 +361,7 @@ def validate(search: Search, serving: str) -> bool:
     order = [task for task, _ in search.validation]
     waits = False
     for name, number in (("validation", step["candidate"]), ("seed-validation", step["served"])):
-        if name not in step["evaluations"] or archive.candidates[number].runs is not None:
+        if name not in step["evaluations"] or archive.is_validated(number):
             continue
         runs: list[list[float | None]] = [[None] * settings.validation_rollouts for _ in order]
         try:

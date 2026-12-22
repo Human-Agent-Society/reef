@@ -80,9 +80,14 @@ of the first and the last version with `rollouts_per_task` 5. The recipe's scrip
 
 - The agent keeps pi's own system prompt and tools. The other example replaces the system prompt with the rules and
   turns the tools off.
-- The verifier reads the last reply of the agent from its trajectory and looks for `### <answer>` in it. As there, a
-  run whose command failed scores 0. The other example also gives 0 to a run that left files behind; here each run has
-  its own container, and nothing looks for them.
+- The verifier reads the last reply of the agent from its trajectory.
+
+These points are the same:
+
+- A reply that contains `### <answer>` scores 1, as in GEPA's AIME quickstart. So a longer number that starts with the
+  answer counts too: for the answer 42, `### 420` scores 1.
+- A run whose command failed scores 0. The other example also gives 0 to a run that left files behind. Here each run has
+  its own container, and nothing looks for such files.
 
 ## Results
 

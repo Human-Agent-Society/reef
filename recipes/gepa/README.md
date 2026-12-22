@@ -142,8 +142,8 @@ and accepts and archives by the same rules. It differs in these points:
   changes, start a new run: its search starts with the harness that serves, and scores it again.
 - The minibatches always follow GEPA's epoch order over the training benchmark, whose tasks are sorted by name.
 - A new version that a person serves is a new seed also when only a config or code file changed. A version of the
-  archive that a person serves again keeps its scores, and is no new seed. When its validation gave no score at all, it
-  runs again.
+  archive that a person serves again keeps its scores, and is no new seed. When its validation gave no score at all, the
+  validation runs again with the next child that goes to validation.
 - The child serves when its mean is higher over the validation runs that have a score of the harness that serves. A
   failed run counts as 0, or as the lowest score that a version has for the same run when that is lower. This holds
   for the child in this comparison and on the minibatch, and for each version in the draw of the parents. The version
