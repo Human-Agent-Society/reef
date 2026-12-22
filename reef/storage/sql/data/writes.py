@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -29,7 +29,7 @@ from reef.storage.data.item_writes import (
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import check_item_id, declared_item_id, patched_metadata, record_link_scope
 from reef.storage.data.segments import SegmentLine
-from reef.storage.data.sets import SET_KEYS, held_sets
+from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
@@ -384,6 +384,28 @@ class ItemWrites:
             ]
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
+        return self.patch_items(owner, item_ids, patch, lambda metadata: patch)
+
+    def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        check_set_key(kind, name, None)
+        key = SET_KEYS[kind]
+        return self.patch_items(
+            owner,
+            item_ids,
+            {key: [name]},
+            lambda metadata: {key: list(dict.fromkeys((*metadata.get(key, ()), name)))},
+        )
+
+    def patch_items(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    ) -> tuple[StoredItem, ...]:
+        """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
+        transaction. ``patch`` names the scenarios and the sets that these patches add, so that the transaction
+        locks the scenarios whose uses can change."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
         with self.database.transaction() as connection:
@@ -415,8 +437,9 @@ class ItemWrites:
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
             patched = {
-                item_id: patched_metadata(json.loads(existing[item_id]["metadata_json"]), patch)
+                item_id: patched_metadata(metadata, patch_of(metadata))
                 for item_id in unique_ids
+                for metadata in (json.loads(existing[item_id]["metadata_json"]),)
             }
             items = self.database.items_table
             connection.execute(

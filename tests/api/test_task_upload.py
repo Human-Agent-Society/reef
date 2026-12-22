@@ -17,6 +17,7 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
+from reef.control.operations.tasks import unpack_task_archive
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
@@ -300,6 +301,43 @@ def test_a_body_over_the_archive_setting_is_refused_and_a_task_over_a_file_limit
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+def test_an_archive_is_refused_before_more_than_its_limit_unpacks(tmp_path: Path) -> None:
+    def packed(name: str, *members: tuple[tarfile.TarInfo, bytes]) -> Path:
+        path = tmp_path / f"{name}.tar.gz"
+        with tarfile.open(path, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            for info, content in members:
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        return path
+
+    limit = 64 * 1024
+    commented = entry("task/a")
+    commented.pax_headers = {"comment": "x" * limit}
+    sparse = tarfile.TarInfo("task/sparse")
+    sparse.pax_headers = {"GNU.sparse.map": "0,1", "GNU.sparse.size": str(limit + 1)}
+    for name, member in (
+        ("file", (entry("task/a"), b"x" * limit)),
+        # tarfile reads a header record into memory whole.
+        ("header", (commented, b"x")),
+        ("sparse", (sparse, b"x")),
+    ):
+        archive_path = packed(name, member)
+        target = tmp_path / name
+        target.mkdir()
+        with pytest.raises(ValueError, match=f"unpacks to more than {limit} bytes"):
+            unpack_task_archive(archive_path, target, max_unpacked_bytes=limit)
+        assert list(target.iterdir()) == []
+    many = packed("many", *((entry(f"task/{index}"), b"") for index in range(200)))
+    with pytest.raises(ValueError, match="unpacks to more than"):
+        unpack_task_archive(many, tmp_path / "many", max_unpacked_bytes=limit)
+    # Bytes that end early are refused as no archive.
+    cut = tmp_path / "cut.tar.gz"
+    cut.write_bytes(many.read_bytes()[:-200])
+    with pytest.raises(ValueError, match="not a gzip-compressed tar"):
+        unpack_task_archive(cut, tmp_path / "cut")
+    assert [path.name for path in unpack_task_archive(many, tmp_path / "whole")] == ["task"]
 
 
 def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store(tmp_path: Path) -> None:
