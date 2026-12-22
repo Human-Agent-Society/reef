@@ -289,6 +289,13 @@ def test_src_reaches_no_held_out_task_and_the_tests_reach_each_used_one(tmp_path
             store.create("s", [NewItem(item_id, directory, {"kind": "task", "benchmarks": [f"{item_id}-set"]})])
             for split in splits:
                 store.holds.hold("s", "s", "benchmark", f"{item_id}-set", split)
+        # A client wrote metadata that would name a file outside the archive's directory: the ID names the task.
+        directory = write_harbor_task(task_for("named", "record-1", 9000), tmp_path / "stored")
+        forged = {"scenario": "x", "run_id": "x", "key": "k", "name": "../escaped"}
+        store.create(
+            "s", [NewItem("named", directory, {"kind": "task", "scenarios": {"s": "train"}, "recipe_round": forged})]
+        )
+        assert (await opened.files("named", tmp_path / "named")).name == "named"
         # A task of the scenario's own mark, without a benchmark.
         directory = write_harbor_task(task_for("marked", "record-1", 9000), tmp_path / "stored")
         store.create("s", [NewItem("marked", directory, {"kind": "task", "scenarios": {"s": "eval"}})])

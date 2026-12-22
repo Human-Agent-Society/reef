@@ -382,8 +382,9 @@ The action makes a benchmark, a named set of tasks, of the scenario's owner:
 - ``split``: optional, ``train`` or ``eval``. With it, the scenario holds the benchmark in this split, as
   ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}`` does. A ``train`` split needs a scenario
   that trains on imported tasks (else 400). A task that the scenario uses in one split cannot get the other (400), so
-  no evaluated task trains. Without ``split``, the scenario does not use the tasks, and nothing trains on them. A
-  script can store its candidates first. It then registers the accepted ones by ID with a split, under another key.
+  no evaluated task trains. Without ``split``, the scenario does not use the new benchmark, so nothing trains on new
+  tasks; a task that it already uses by another benchmark stays in use. A script can store its candidates first. It
+  then registers the accepted ones by ID with a split, under another key.
 - ``title``: optional, the benchmark's title, and the key without one.
 
 **Response:** 200 with ``{"set": "...", "tasks": {"<name>": "<item ID>"}}``. ``set`` is the benchmark's name, which

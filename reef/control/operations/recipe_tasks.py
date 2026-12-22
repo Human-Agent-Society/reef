@@ -30,6 +30,7 @@ from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_arch
 from reef.control.recipe.round_store import TaskSetPlan, fingerprint_of
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
@@ -321,10 +322,12 @@ def reachable_tasks(
 
 def task_name(item: StoredItem) -> str:
     """The name of the task ``item``: the name of the directory that a run registered it with, else the last part of
-    its item ID."""
+    its item ID. A client can write the metadata of an item too, so a text that is no task name does not count: the
+    name becomes a path (``task_archive``)."""
     made = item.metadata.get(ROUND_KEY)
-    if isinstance(made, Mapping) and isinstance(made.get("name"), str):
-        return made["name"]
+    name = made.get("name") if isinstance(made, Mapping) else None
+    if isinstance(name, str) and TASK_NAME_PATTERN.fullmatch(name) and ".." not in name:
+        return name
     return item.item_id.rsplit("/", 1)[-1]
 
 
