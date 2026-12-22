@@ -990,6 +990,27 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
 
 
 @pytest.mark.unit
+def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.lifecycle.create_scenario("math")
+        assert data.artifacts.serving_artifacts("math") is not None
+        _import_weights(control, tmp_path)
+        factory = data.lifecycle.registry.factory
+        load = factory.load_or_create
+
+        def delete_before_load(scenario: str, start=None):
+            control.lifecycle.delete_scenario(scenario)
+            return load(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", delete_before_load)
+        assert data.artifacts.serving_artifacts("math") is None
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1009,7 +1030,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
         monkeypatch.setattr(factory, "load_or_create", failing_load)
         with pytest.raises(OSError, match="not reachable"):
-            data.artifacts.list_artifacts("math")
+            data.artifacts.serving_artifacts("math")
         assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()

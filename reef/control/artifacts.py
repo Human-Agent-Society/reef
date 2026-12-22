@@ -11,7 +11,7 @@ from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ScenarioNotFoundError
+from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
 from reef.protocol.base import JsonValue
 
@@ -60,7 +60,7 @@ class ArtifactOperations:
                 if self.registry.was_deleted(scenario):
                     return None
                 return listed, override
-        except ScenarioNotFoundError:
+        except (ScenarioNotFoundError, ScenarioDeletedError):
             return None
 
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
