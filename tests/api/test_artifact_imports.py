@@ -75,6 +75,7 @@ def test_empty_scenario_imports_before_serving_or_training(tmp_path, monkeypatch
     try:
         scenario, created = value.lifecycle.create_scenario("math")
         assert created and not scenario.serves
+        assert scenario.served_artifacts().artifact_ids == ()
         assert scenario.active_artifact_ids() == {}
         assert value.settings.scenario_settings("math")["served"] == {"weights": {}}
         assert value.artifacts.list_artifacts("math") == ()

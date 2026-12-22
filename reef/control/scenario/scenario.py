@@ -410,6 +410,8 @@ class Scenario:
         if self._binding.components.loaded_component is None or self.runtime is None or served_component is None:
             return ServedArtifacts()
         if not self.store.durable:
+            if self.missing_weights():
+                return ServedArtifacts()
             selected = self.serving_artifact_id()
             if not self.selected_artifacts or self.selected_artifacts[-1] != selected:
                 self.selected_artifacts.append(selected)
@@ -417,7 +419,7 @@ class Scenario:
             return ServedArtifacts(tuple(self.selected_artifacts), frozenset(), self.selected_commit_number)
         records = self.snapshot_queries.records()
         if not records:
-            return ServedArtifacts((self.serving_artifact_id(),))
+            return ServedArtifacts() if self.missing_weights() else ServedArtifacts((self.serving_artifact_id(),))
         newest = records[-1].commit_number
         components = self.commit_artifacts.component_names()
         with self.snapshot_queries.publication_lock:
