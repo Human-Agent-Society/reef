@@ -300,9 +300,7 @@ class TrainingJobWorker(QueueWorker):
                         lease=item,
                     )
                     backend = self.backends(job.scenario)
-                    backend.contents.store(content, Path(checkpoint.artifact_path))
-                    if self.refuses_deleted_scenario(item):
-                        raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
+                    self.store_content(item, content, Path(checkpoint.artifact_path))
                     stored = replace(
                         checkpoint,
                         artifact_path=None,
@@ -340,14 +338,6 @@ class TrainingJobWorker(QueueWorker):
         except WorkLeaseLostError:
             self.check_lost_runs(item)
             raise
-        except (ArtifactError, OSError) as exc:
-            # The delete of the scenario can remove the clone under a store, which then fails after its push.
-            # The cached backend cannot answer without its clone: a deleted scenario's is dropped first.
-            self.backends.forget_scenario(job.scenario)
-            if self.refuses_deleted_scenario(item):
-                self.check_lost_runs(item)
-                raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted") from exc
-            raise
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:
         """Raise WorkLeaseLostError unless the queue still assigns this attempt to this worker."""
@@ -370,9 +360,7 @@ class TrainingJobWorker(QueueWorker):
             return
         self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
         backend = self.backends(job.scenario)
-        backend.contents.store(job_records_content(item.id), records)
-        if self.refuses_deleted_scenario(item):
-            raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
+        self.store_content(item, job_records_content(item.id), records)
         current = self.queue.read(JOBS_QUEUE, item.id)
         if (
             current is not None
@@ -384,6 +372,27 @@ class TrainingJobWorker(QueueWorker):
             # lock: it can be a slow push, and only a retry of the final item could reuse the name meanwhile.
             backend.contents.discard(job_records_content(item.id))
         self.check_job_claim(item, current)
+
+    def store_content(self, item: WorkItem, name: str, directory: Path) -> None:
+        """Store ``directory`` as the content ``name`` of the scenario of the job ``item``. Raise
+        ``WorkLeaseLostError`` when the scenario was deleted, whose content does not stay
+        (``refuses_deleted_scenario``)."""
+        try:
+            self.backends(item.scenario).contents.store(name, directory)
+        except (ArtifactError, OSError) as exc:
+            # A delete can remove the clone under a store, which then fails, also after its push.
+            is_deleted = False
+            try:
+                # The cached backend cannot answer without its clone: a deleted scenario's is dropped first.
+                self.backends.forget_scenario(item.scenario)
+                is_deleted = self.refuses_deleted_scenario(item)
+            except (ArtifactError, OSError):
+                logger.exception("cannot tell whether the scenario %s was deleted under a store", item.scenario)
+            if is_deleted:
+                raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted") from exc
+            raise
+        if self.refuses_deleted_scenario(item):
+            raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted")
 
     def refuses_deleted_scenario(self, item: WorkItem) -> bool:
         """Whether the scenario of the job ``item`` has no registration in the artifact store

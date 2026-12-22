@@ -950,6 +950,50 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
             replacement.stop()
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("is_reachable", [True, False], ids=("scenario exists", "artifact store away"))
+def test_a_job_fails_with_the_error_of_its_store(
+    is_reachable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    backends = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    backends("s").register(Artifact.local(root), metadata={})
+
+    def fails(*_: object) -> None:
+        if not is_reachable:
+            monkeypatch.setattr(backends, "has_archived_registration", lookup_fails)
+        raise ArtifactPublicationError("command failed: git push")
+
+    def lookup_fails(scenario: str) -> bool:
+        raise ArtifactPublicationError("command failed: git ls-remote")
+
+    monkeypatch.setattr(GitLFSContents, "store", fails)
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    worker = TrainingJobWorker(
+        StepComponent(tmp_path / "jobs"),
+        queue,
+        data_store,
+        backends,
+        checks=ACCEPT_ALL,
+        worker_id="training-1",
+        poll_seconds=0.02,
+    )
+    try:
+        assert worker.run_once()
+    finally:
+        worker.stop()
+    assert "git push" in str(queue.read(JOBS_QUEUE, "j1").error)
+    assert backends.has_registration("s")
+
+
 class LosingQueue:
     """The work queue of a worker that loses its job between the store of a checkpoint and its record."""
 
