@@ -9,7 +9,7 @@ started.
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from example import Example
@@ -33,8 +33,9 @@ class NoScoresError(Exception):
 
 
 def entry_of(artifact: str) -> dict:
-    """A new entry of the step's ``evaluations``, for the version ``artifact``."""
-    return {"artifact": artifact, "tries": 1, "started": False, "first_wait": None}
+    """A new entry of the step's ``evaluations``, for the version ``artifact``. ``model`` is the model of its scores
+    (``evaluated_model``), None before it ended."""
+    return {"artifact": artifact, "tries": 1, "started": False, "first_wait": None, "model": None}
 
 
 def ended_evaluation(
@@ -98,21 +99,21 @@ def evaluated_model(reef: Reef, key: str) -> dict:
     return {"artifact_id": value.get("model_artifact_id"), "name": value.get("model")}
 
 
-def same_model(known: dict | None, found: dict) -> dict:
-    """The model of scores on ``known`` (None without a score) and on ``found``, with what either one says.
-    ``SettingsError`` when they are two models: their scores do not compare.
+def check_model(found: dict, known: Iterable[dict | None]) -> None:
+    """``SettingsError`` when the model ``found`` of new scores is another one than one of ``known``, the models of the
+    scores that they join: scores of two models do not compare. None in ``known`` stands for no scores.
 
-    Two artifacts decide when both are known. The names decide only when neither side has an artifact, since the same
-    weights can get another name when an engine starts again."""
-    if known is None:
-        return found
-    field = "artifact_id" if known["artifact_id"] or found["artifact_id"] else "name"
-    if known[field] and found[field] and known[field] != found[field]:
-        raise SettingsError(
-            f"the scenario's model changed from {known[field]} to {found[field]}, so the new scores do not compare with "
-            "the earlier ones: start a new run"
-        )
-    return {name: found[name] or known[name] for name in found}
+    Two artifacts decide when both sides name one. The names decide only when neither side has an artifact, since the
+    same weights can get another name when an engine starts again."""
+    for model in known:
+        if model is None:
+            continue
+        field = "artifact_id" if model["artifact_id"] or found["artifact_id"] else "name"
+        if model[field] and found[field] and model[field] != found[field]:
+            raise SettingsError(
+                f"the scenario's model changed from {model[field]} to {found[field]}, so the new scores do not compare "
+                "with the earlier ones: start a new run"
+            )
 
 
 def places(minibatch: Sequence[int], tasks: Sequence[str]) -> tuple[list[str], int, list[tuple[str, int]]]:

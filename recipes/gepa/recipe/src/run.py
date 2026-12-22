@@ -28,13 +28,13 @@ from collections.abc import Mapping
 from archive import Archive
 from evaluations import (
     NoScoresError,
+    check_model,
     ended_evaluation,
     entry_of,
     evaluated_model,
     places,
     read_examples,
     rollouts_of,
-    same_model,
     score_of,
 )
 from model import Model, ModelRefusedError, ModelUnavailableError, SettingsError
@@ -96,9 +96,8 @@ class Search:
     that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact, head}``
     that a round proposed, where ``head`` is the harness that the artifact was compared with. ``waited`` holds the
     numbers of the rounds in which the iteration got no answer of the model. ``adds_base_rules`` says whether the harness
-    may still get ``base_rules``. ``scored_model`` is the model that every score of the state comes from
-    (``same_model``), or None before the first one. ``wait`` is the condition that this round set for the next one in
-    ``ended``, or None; the state does not hold it.
+    may still get ``base_rules``. ``wait`` is the condition that this round set for the next one in ``ended``, or None;
+    the state does not hold it.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -110,7 +109,6 @@ class Search:
             self.step: dict | None = None
             self.proposed: dict | None = None
             self.waited, self.adds_base_rules = [], bool(settings.base_rules)
-            self.scored_model: dict | None = None
             reef.state.set(
                 TASKS,
                 {
@@ -124,7 +122,6 @@ class Search:
             self.archive = Archive.from_index(held, [reef.state.get(f"candidate-{n}") for n in range(count)])
             self.step, self.proposed = index["step"], index["proposed"]
             self.waited, self.adds_base_rules = index["waited"], index["adds_base_rules"]
-            self.scored_model = index["scored_model"]
         tasks = reef.state.get(TASKS)
         self.train, self.validation = tasks["train"], tasks["validation"]
 
@@ -139,7 +136,6 @@ class Search:
             "proposed": self.proposed,
             "waited": self.waited,
             "adds_base_rules": self.adds_base_rules,
-            "scored_model": self.scored_model,
         }
         reef.state.set(INDEX, index)
 
@@ -156,8 +152,9 @@ class Search:
             tasks = [task for task, _ in self.validation]
         found = ended_evaluation(reef, f"i{self.step['iteration']}-{name}", entry, benchmark, tasks, rollouts)
         if isinstance(found, Evaluation):
-            # Saved with the scores, so an attempt that runs again finds the same model with them.
-            self.scored_model = same_model(self.scored_model, evaluated_model(reef, found.key))
+            entry["model"] = evaluated_model(reef, found.key)
+            step_models = [each["model"] for each in self.step["evaluations"].values()]
+            check_model(entry["model"], [*(each.model for each in self.archive.candidates), *step_models])
             return found
         self.save()
         if self.wait is None or "at" not in self.wait:
@@ -388,6 +385,7 @@ def validate(search: Search, serving: str) -> bool:
         if name not in step["evaluations"] or archive.is_validated(number):
             continue
         runs: list[list[float | None]] = [[None] * settings.validation_rollouts for _ in order]
+        model = None
         try:
             evaluation = search.ended(name)
         except NoScoresError:
@@ -399,7 +397,8 @@ def validate(search: Search, serving: str) -> bool:
                 continue
             tasks = {task["task"]: task["rollouts"] for task in evaluation.tasks}
             runs = [[rollout["score"] for rollout in tasks[task]] for task in order]
-        archive.record_validation(number, runs)
+            model = step["evaluations"][name]["model"]
+        archive.record_validation(number, runs, model)
     if waits:
         # Both evaluations run at once. ``ended`` saved the state before the scores that came after it: save again.
         search.save()

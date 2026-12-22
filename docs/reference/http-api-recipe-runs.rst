@@ -595,7 +595,8 @@ a script knows from them whether two evaluations ran on the same model:
 
 - ``model_artifact_id``: the artifact with the weights. It is the evaluated artifact when that is a model, and else the
   one that the scenario served when the evaluation started. It is null for a model that is no artifact of the scenario,
-  such as a provider's, for ``oracle`` and ``nop``, and for an evaluation that an older release started.
+  such as a provider's, and for ``oracle`` and ``nop``. When an older release started the evaluation, it is null too,
+  unless the evaluated artifact is the model.
 - ``model``: the name of the served model that the evaluation called. It is null for an evaluation that names no
   ``"model": "active"``. The same weights can get another name when an engine starts again, so compare the names only
   when neither evaluation has a ``model_artifact_id``.
