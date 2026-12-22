@@ -182,8 +182,10 @@ def replay_selection(
     changed = sets != saved_sets or [source.repeat for source in sets] != [source.repeat for source in saved_sets]
     if saved.sources and changed:
         raise RecordConflictError(f"request {request.id!r} already has different content")
-    # Old queue items kept the union only. A retry of a set request keeps that exact union.
-    if not saved.sources and (bool(saved.samples) != bool(sets) or any(source.kind != "set" for source in sets)):
+    # Old queue items kept the union only. A retry of a set request keeps that exact union, which trains once.
+    if not saved.sources and (
+        bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
+    ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
     return replace(request, samples=saved.samples, sources=saved.sources)
 
@@ -251,7 +253,9 @@ def trajectory_members(samples: SampleStore, source: TrainingSource) -> Iterator
         content=False,
     ):
         for item in page:
-            group = item.metadata.get("group_id") or item.metadata.get("group")
+            # Only a stage of this scenario gives a stored group its meaning (``SampleStore.own_origin``).
+            stage_group = None if samples.own_origin(item) is None else item.metadata.get("group")
+            group = item.metadata.get("group_id") or stage_group
             yield item.item_id, f"group:{group}" if group else f"item:{item.item_id}"
         after = page[-1].sequence
 

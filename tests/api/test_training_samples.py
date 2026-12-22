@@ -8,7 +8,15 @@ from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import (
+    DATA,
+    HEADERS,
+    TOKEN,
+    UploadJobData,
+    UploadRecipe,
+    dispatcher_for,
+    upload_trajectories,
+)
 
 from reef.control.api.app import create_app
 from reef.core.work.queue import WorkItem
@@ -230,6 +238,32 @@ def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, b
                 {"kind": "set", "name": "short", "repeat": 3, "count": 2},
                 {"kind": "set", "name": "long", "count": 1},
             ]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_the_copies_of_a_repeated_set_count_toward_the_limit_of_a_job(tmp_path):
+    class LimitedJobData(UploadJobData):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.max_job_samples = 4
+
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", batch_stage=LimitedJobData))
+    train = {"x-reef-scenario": "s", **AUTH}
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            await upload_trajectories(client, HEADERS, "t1")
+            patch = {"ids": ["t1"], "patch": {"trajectory_sets": ["short"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
+            for record_id, repeat, status in (("r1", 5, 400), ("r2", 4, 200)):
+                body = {**train_body(record_id), "sets": [{"name": "short", "repeat": repeat}]}
+                answer = await client.post("/reef/train", headers=train, json=body)
+                assert answer.status == status, await answer.text()
 
     try:
         asyncio.run(run())

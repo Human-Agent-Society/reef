@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
@@ -67,14 +68,21 @@ class PlanBatches(SampleBatches):
         return repeated(JobPlan(entries).job_data(samples, groups, self.data_id).samples, self.copies[index])
 
 
+def copied_group(group: str, copy: int) -> str:
+    """The name of the copy ``copy``, counted from 1, of the comparison group ``group``."""
+    digest = hashlib.sha256(f"{copy}\0{group}".encode()).hexdigest()
+    return f"{group}#{copy + 1}:{digest}"
+
+
 def repeated(samples: tuple[Sample, ...], copy: int) -> tuple[Sample, ...]:
     """``samples`` as the job trains them for the time ``copy``, counted from 0. A later copy of a comparison group is
-    a group of its own, because the trajectories of one group are contiguous in a job (``trajectory_groups``)."""
+    a group of its own, because the trajectories of one group are contiguous in a job (``trajectory_groups``). Its name
+    ends with a digest of the original name, so it is not the name of another group."""
     if copy == 0:
         return samples
     return tuple(
         (
-            replace(sample, group_id=f"{sample.group_id}#{copy + 1}")
+            replace(sample, group_id=copied_group(sample.group_id, copy))
             if isinstance(sample, TrajectorySample) and sample.group_id is not None
             else sample
         )

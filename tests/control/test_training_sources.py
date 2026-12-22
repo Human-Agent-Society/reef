@@ -4,12 +4,16 @@ import pytest
 
 from reef.control.ingest import member_share, replay_selection, resolve_selection
 from reef.control.trainers.memory_store import memory_data_store
+from reef.control.trainers.pipeline_job_data import repeated
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
-from reef.protocol.training import request_sets
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training import JobData, request_sets, trajectory_groups
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import memory_samples
+
+TRAJECTORY = {"schema_version": "ATIF-v1.7", "agent": {"name": "a", "version": "1"}, "steps": [{"step_id": 1}]}
 
 
 def test_only_train_uses_of_this_scenario_contribute_and_memberships_can_overlap(tmp_path):
@@ -57,10 +61,9 @@ def test_set_references_cannot_select_an_unknown_group_or_mix_kinds(sets):
 def trajectory_samples(**sets):
     samples = memory_samples("s", memory_data_store())
     names = sorted({name for members in sets.values() for name in members})
-    trajectory = {"schema_version": "ATIF-v1.7", "agent": {"name": "a", "version": "1"}, "steps": [{"step_id": 1}]}
     for name in names:
         held = [key for key, members in sets.items() if name in members]
-        samples.data.create("s", [NewItem(name, trajectory, {"kind": "trajectory", "trajectory_sets": held})])
+        samples.data.create("s", [NewItem(name, TRAJECTORY, {"kind": "trajectory", "trajectory_sets": held})])
     return samples
 
 
@@ -108,6 +111,29 @@ def test_sets_that_share_a_trajectory_need_the_same_repeat():
         resolve_selection(request, request_sets([{"name": "one", "repeat": 2}, {"name": "two"}]), samples)
     same = request_sets([{"name": "one", "repeat": 2}, {"name": "two", "repeat": 2}])
     assert resolve_selection(request, same, samples).repeated_samples == {"a": 2, "b": 2, "c": 2}
+
+
+def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
+    saved = TrainingRequest("fit", "", "", id="fit", samples=("a",))
+    request = TrainingRequest("fit", "", "", id="fit")
+    assert replay_selection(request, request_sets([{"name": "one"}]), saved) == saved
+    with pytest.raises(RecordConflictError):
+        replay_selection(request, request_sets([{"name": "one", "repeat": 2}]), saved)
+
+
+def test_the_group_of_an_upload_does_not_keep_its_share_together():
+    samples = memory_samples("s", memory_data_store())
+    for name in "abcdef":
+        metadata = {"kind": "trajectory", "trajectory_sets": ["one"], "group": "g"}
+        samples.data.create("s", [NewItem(name, TRAJECTORY, metadata)])
+    request = TrainingRequest("fit", "", "", id="fit")
+    assert len(resolve_selection(request, request_sets([{"name": "one", "repeat": 0.5}]), samples).samples) == 3
+
+
+def test_a_copied_group_never_takes_the_name_of_another_group():
+    rows = tuple(TrajectorySample(TRAJECTORY, group_id=group) for group in ("g", "g#2", "g#2", "h"))
+    data = JobData("d", repeated(rows, 0) + repeated(rows, 1) + repeated(rows, 2))
+    assert [len(group) for group in trajectory_groups(data)] == [1, 2, 1] * 3
 
 
 @pytest.mark.parametrize("repeat", [0, -1, 101, 1.5, 2.0, 0.0, float("nan"), True, "2", None])
