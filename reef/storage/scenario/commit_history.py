@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from threading import RLock
@@ -22,6 +23,14 @@ from reef.storage.scenario.evaluations import EvaluationStore
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
+
+
+def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | None:
+    """Find a retry in increasing commit order, allowing gaps before a recovered checkpoint."""
+    if not records or number > records[-1].commit_number:
+        return None
+    record = records[bisect_left(records, number, key=lambda row: row.commit_number)]
+    return record if record.commit_number == number else None
 
 
 def same_commit(left: CommitRecord, right: CommitRecord) -> bool:
@@ -149,7 +158,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._read_history: tuple[CommitRecord, ...] = ()
         self._cached_history: tuple[CommitRecord, ...] = ()
         self._snapshots: CommitSnapshots | None = None
-        self._commits_by_number: dict[int, CommitRecord] = {}
         self._lock = RLock()
         self._closed = False
 
@@ -194,7 +202,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
             self._snapshots = snapshots
             self._read_history = ()
             self._cached_history = ()
-            self._commits_by_number.clear()
 
     def history(self) -> tuple[CommitRecord, ...]:
         # Commits are append-only, so a read needs no lock against other writers.
@@ -224,7 +231,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"commit number must be {expected_commit_number + 1}, got {commit.commit_number}"
                 )
             history = self._history()
-            existing = self._commits_by_number.get(commit.commit_number)
+            existing = commit_at(history, commit.commit_number)
             if existing is not None:
                 if not same_commit(existing, commit):
                     raise ScenarioStoreConflictError(
@@ -301,8 +308,6 @@ class CommitHistoryScenarioStore(ScenarioStore):
             return self._cached_history
         previous = self._read_history
         appended = len(previous) <= len(records) and (not previous or records[len(previous) - 1] is previous[-1])
-        if not appended:
-            self._commits_by_number.clear()
         for record in records[len(previous) if appended else 0 :]:
             if record.scenario != self._scenario:
                 raise ReefError(
@@ -310,10 +315,9 @@ class CommitHistoryScenarioStore(ScenarioStore):
                     f"not {self._scenario!r}"
                 )
         located = records if self._snapshots is None else self._snapshots.locate(records)
-        self._commits_by_number.update({record.commit_number: record for record in located})
         self._read_history = records
         self._cached_history = located
         return located
 
 
-__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "same_commit"]
+__all__ = ["CommitHistory", "CommitHistoryScenarioStore", "commit_at", "same_commit"]

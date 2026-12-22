@@ -3,7 +3,7 @@ trainer, without Harbor or Docker.
 
 ``ServedReef`` serves the app on a port of this host. ``run_round`` starts a run of a recipe directory on the
 scenario ``s`` and runs ``src/run.py`` of its round 0 as a process, with the round's environment variables and
-``round.json``.
+``round.json``. ``registered_trajectories`` reads the set that a round registered.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -72,27 +72,36 @@ class ServedReef:
 
 
 def run_round(
-    tmp_path: Path, reef: ServedReef, recipe: str | Path, config: dict, *, serving_artifact: str | None = None
+    tmp_path: Path,
+    reef: ServedReef,
+    recipe: str | Path,
+    config: dict,
+    *,
+    serving_artifact: str | None = None,
+    run_id: str | None = None,
 ) -> str:
     """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
     ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``recipe`` is the
-    name of a recipe of ``recipes/``, or a recipe directory."""
+    name of a recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run
+    again."""
     dispatcher, served = reef.dispatcher, reef.served
     directory = recipe if isinstance(recipe, Path) else REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
     current = dispatcher.lifecycle.registry.get_or_create("s")
     target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(dispatcher, "s").start(
-            "0" * 64,
-            target,
-            {**manifest.config, **config},
-            actions=manifest.permissions.actions,
-            objectives=manifest.permissions.objectives,
-        )
-        scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
+    if run_id is None:
+        with dispatcher.lifecycle.access.locked("s") as current:
+            run = scenario_recipe_runs(current).start(
+                "0" * 64,
+                target,
+                {**manifest.config, **config},
+                actions=manifest.permissions.actions,
+                objectives=manifest.permissions.objectives,
+            )
+            run_id = run.run_id
+            scenario_recipe_rounds(current, run_id).open(0, 1, None, None)
     work = RoundWork(
-        run_id=run.run_id,
+        run_id=run_id,
         round=0,
         attempt=1,
         source="0" * 64,
@@ -105,7 +114,7 @@ def run_round(
     )
     round_file = tmp_path / "round.json"
     round_file.write_text(json.dumps(RoundTrialWorker.context(manifest, work).document(for_tests=False)))
-    credential = RoundCredential("s", run.run_id, 0, 1, "src", work.expires_at)
+    credential = RoundCredential("s", run_id, 0, 1, "src", work.expires_at)
     environ = {
         **os.environ,
         "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{served.port}", "s"),
@@ -117,7 +126,7 @@ def run_round(
     finished = subprocess.run([sys.executable, str(script)], env=environ, capture_output=True, text=True, timeout=300)
     if finished.returncode != 0:
         raise RuntimeError(f"src/run.py of {recipe} failed: {finished.stderr}")
-    return run.run_id
+    return run_id
 
 
 def accept_reports(dispatcher, count: int, **payload: object) -> None:
@@ -131,13 +140,23 @@ def accept_reports(dispatcher, count: int, **payload: object) -> None:
 def set_plan_sizes(reef: ServedReef, run_id: str, prefix: str, count: int) -> list[int | None]:
     """The number of records of the ``register_set`` requests ``<prefix>-0`` to ``<prefix>-<count - 1>`` of round 0
     of the run ``run_id``; None for a key that no request used."""
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plans = [rounds.set_plan(f"{prefix}-{index}") for index in range(count)]
     return [None if plan is None else plan.records for plan in plans]
 
 
+def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dict]:
+    """The trajectories of the set that the ``register_set`` request ``key`` of the run ``run_id`` wrote."""
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
+    if plan is None:
+        raise LookupError(f"the run registered no set {key!r}")
+    items = reef.dispatcher.data.store.query("s", kind="trajectory", trajectory_set=plan.set_name)
+    return [dict(item.content) for item in items]
+
+
 def current_resume(reef: ServedReef, run_id: str):
     """When the round of the run ``run_id`` that is open now asked to open the next round."""
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
-        return scenario_rounds(reef.dispatcher, "s", run_id).current().resume
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().resume

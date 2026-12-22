@@ -23,9 +23,8 @@ from tests.support.serving import wait_for_serving
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.sources import DirectorySource
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
@@ -109,7 +108,7 @@ def test_a_harness_artifact_runs_in_the_task_container_on_the_model_that_the_sce
     )
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         activated: list[str | None] = []
         evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:

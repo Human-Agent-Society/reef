@@ -267,7 +267,8 @@ def test_a_round_with_fewer_judged_turns_than_a_job_waits_for_the_missing_calls(
     try:
         for record in stream(time.time())[:2]:
             reef.dispatcher.records.accept_record(replace(record, scenario="s"))
-        last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
+        with reef.dispatcher.lifecycle.access.locked("s") as current:
+            last = current.records.last_sequence("s")
         run_id = run_round(tmp_path, reef, "openclawrl", script_config(prm, job_samples=3), serving_artifact="v1")
     finally:
         prm.close()

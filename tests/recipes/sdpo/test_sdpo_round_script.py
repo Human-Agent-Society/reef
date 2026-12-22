@@ -9,7 +9,8 @@ import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
-from reef.control.operations.recipe_rounds import scenario_rounds
+from reef.control.operations import recipe_actions
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 
 
 @pytest.fixture
@@ -59,8 +60,8 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     accept_grid(reef, 1, 2, 2, as_float=True)
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plan = rounds.set_plan("round-0-step")
     assert plan is not None and plan.records == 4
     job = reef.wait_for_job()
@@ -68,6 +69,27 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     # Each question's wrong attempt reads its correct sibling's response, and trains.
     weights = sorted(sample.training["distill_sample_weight"] for sample in job.samples)
     assert weights == [0.0, 0.0, 1.0, 1.0]
+
+
+@pytest.mark.integration
+def test_an_attempt_after_retention_removed_a_report_trains_the_registered_step(
+    reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    accept_grid(reef, 0, 2, 2)
+    config = {"groups_per_step": 2, "rollouts_per_group": 2}
+    # The first attempt registers the step, and stops before its job.
+    with monkeypatch.context() as patched:
+        patched.setattr(recipe_actions, "train", lambda *args: 1 / 0)
+        with pytest.raises(RuntimeError):
+            run_round(tmp_path, reef, "sdpo", config)
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).running()
+    assert run is not None
+    records = reef.dispatcher.lifecycle.registry.require("s").records
+    kept = records.read_for_audit
+    monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "r0-0-0" else kept(s, r))
+    run_round(tmp_path, reef, "sdpo", config, run_id=run.run_id)
+    assert len(reef.wait_for_job().samples) == 4
 
 
 @pytest.mark.integration

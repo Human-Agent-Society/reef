@@ -1,12 +1,13 @@
 """The round script of the CORAL recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
-The script groups the graded attempts by their parent commit and registers complete groups with Reef's generic
-``ScoredRolloutSamples``. The first test checks that its job holds the comparison sets of the job that the example's
+The script groups the graded attempts by their parent commit and registers complete groups, each attempt with all its
+calls. The first test checks that its job holds the comparison sets of the job that the example's
 recipe file makes (``recipes/beta/coral/examples/coral_demo/recipe.yaml``, ``CoralRecipe``) on the same records.
 """
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import pytest
 import yaml
 from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
@@ -144,6 +145,42 @@ def test_sizes_that_one_set_cannot_hold_fail_before_a_report_is_read(reef: Serve
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(("most_calls", "set_sizes"), [(4, [2, 2]), (7, [2, 2]), (8, [4])])
+def test_a_job_whose_calls_one_set_cannot_hold_registers_several(
+    reef: ServedReef, tmp_path: Path, most_calls: int, set_sizes: list[int]
+) -> None:
+    # Each group has four calls. The recipe with a smaller limit stands for groups of thousands of calls.
+    recipe = tmp_path / "recipe"
+    shutil.copytree(RECIPE, recipe)
+    script = recipe / "src" / "run.py"
+    script.write_text(script.read_text().replace("SET_CALLS = 10_000", f"SET_CALLS = {most_calls}"))
+    for commit, parent, score in (("a", "p", 0.1), ("c", "q", 0.2), ("b", "p", 0.9), ("d", "q", 0.8)):
+        accept_attempt(reef, commit, parent, score)
+    run_id = run_round(tmp_path, reef, recipe, {"group_size": 2, "job_samples": 4})
+
+    samples = reef.wait_for_job().samples
+    groups: dict[str | None, list[float | None]] = {}
+    for sample in samples:
+        groups.setdefault(sample.group_id, []).append(trajectory_reward(sample))
+    assert sorted(sorted(rewards) for rewards in groups.values()) == [[0.1, 0.9], [0.2, 0.8]]
+    assert set_plan_sizes(reef, run_id, "round-0-groups", 3) == [*set_sizes, *[None] * (3 - len(set_sizes))]
+
+
+@pytest.mark.integration
+def test_a_group_whose_calls_no_set_can_hold_never_trains(reef: ServedReef, tmp_path: Path) -> None:
+    recipe = tmp_path / "recipe"
+    shutil.copytree(RECIPE, recipe)
+    script = recipe / "src" / "run.py"
+    script.write_text(script.read_text().replace("SET_CALLS = 10_000", "SET_CALLS = 3"))
+    accept_attempt(reef, "a", None, 0.1)
+    accept_attempt(reef, "b", None, 0.9)
+    run_id = run_round(tmp_path, reef, recipe, {"group_size": 2, "job_samples": 2})
+    resume = current_resume(reef, run_id)
+    assert resume is not None and resume.new_records == 2
+    assert not reef.batches
+
+
+@pytest.mark.integration
 def test_an_attempt_of_several_calls_is_one_sample(reef: ServedReef, tmp_path: Path) -> None:
     accept_attempt(reef, "a", None, 0.1)
     accept_attempt(reef, "b", None, 0.9)
@@ -151,6 +188,61 @@ def test_an_attempt_of_several_calls_is_one_sample(reef: ServedReef, tmp_path: P
 
     job = reef.wait_for_job()
     assert len(job.samples) == 2 and len({sample.group_id for sample in job.samples}) == 1
+    assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.1, 0.9]
+    # Each reply of an attempt trains.
+    for sample in job.samples:
+        replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
+        assert [step.get("is_copied_context", False) for step in replies] == [False, False]
+
+
+@pytest.mark.integration
+def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef, tmp_path: Path) -> None:
+    first = [{"role": "user", "content": "Work on a."}]
+    answered = [*first, {"role": "assistant", "content": "It is 4."}]
+    # Two calls continue the first one: a branch of the conversation each.
+    second, third = ([*answered, {"role": "user", "content": text}] for text in ("Go on.", "Try again."))
+    for name, messages in (("i-a0", first), ("i-a1", second), ("i-a2", third)):
+        called = inference(name, scenario="s", messages=messages, response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+    for commit, references in (("a", ("i-a1",)), ("b", ("i-a1", "i-a2"))):
+        metadata = {"coral": {"commit_hash": commit}}
+        reef.dispatcher.records.accept_record(
+            report(f"r-{commit}", *references, scenario="s", score=0.5, metadata=metadata)
+        )
+    run_round(tmp_path, reef, "beta/coral", {"group_size": 2, "job_samples": 2})
+
+    calls = {
+        tuple(record["agent_record_id"] for record in sample.metadata["records"])
+        for sample in reef.wait_for_job().samples
+    }
+    assert calls == {("i-a0", "i-a1"), ("i-a0", "i-a1", "i-a2")}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ({"type": "object"}, {"type": "object", "required": ["path"]}),
+        # Equal in Python, and not as JSON text, as register_set compares them.
+        ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1}),
+    ],
+)
+def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes_the_next_sibling(
+    reef: ServedReef, tmp_path: Path, parameters: tuple[dict, dict]
+) -> None:
+    accept_attempt(reef, "a", None, 0.1)
+    for name, schema in zip(("i-x0", "i-x1"), parameters, strict=True):
+        messages = [{"role": "user", "content": f"Work on x in {name}."}]
+        tools = [{"type": "function", "function": {"name": "read", "parameters": schema}}]
+        called = inference(name, scenario="s", messages=messages, tools=tools, response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+    reef.dispatcher.records.accept_record(
+        report("r-x", "i-x0", "i-x1", scenario="s", score=0.5, metadata={"coral": {"commit_hash": "x"}})
+    )
+    accept_attempt(reef, "b", None, 0.9)
+    run_round(tmp_path, reef, "beta/coral", {"group_size": 2, "job_samples": 2})
+
+    job = reef.wait_for_job()
     assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.1, 0.9]
 
 

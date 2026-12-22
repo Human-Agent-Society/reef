@@ -333,7 +333,7 @@ Import from ``reef.plugins.samples``.
 
 **Built-in classes to build on or to select**
 
-``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``StudentSequenceSamples``, ``TrainTaskJobData``.
+``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``TrainTaskJobData``.
 
 **Functions**
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,15 +23,15 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import DirectorySource
+from reef.control import serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_artifacts
 from reef.control.operations.evaluation_results import EvaluationResults
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_access import RoundClosedError
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun
+from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -40,7 +41,7 @@ from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.core.requirements import artifact_chain
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles, HarnessLayout
@@ -48,6 +49,7 @@ from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
 TOKEN = "service-token"
+SKILL = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
 ROUND = "/reef/scenarios/s/rounds/v1"
 MANIFEST = b"""\
 schema: reef.recipe/1
@@ -58,6 +60,7 @@ src: {entry: src/run.sh, timeout_sec: 600}
 tests: {entry: tests/test.sh, timeout_sec: 300}
 permissions: {actions: [import_artifact]}
 """
+SRC_ONLY = MANIFEST.replace(b"tests: {entry: tests/test.sh, timeout_sec: 300}\n", b"")
 
 
 def src_credential(run: RecipeRun) -> RoundCredential:
@@ -89,10 +92,38 @@ def open_run(
     actions: tuple[str, ...] = ("import_artifact",),
 ) -> RecipeRun:
     """A started run of ``s`` with its round 0 open."""
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(dispatcher, "s").start(source, target, {}, actions=actions)
-        scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).start(source, target, {}, actions=actions)
+        scenario_recipe_rounds(current, run.run_id).open(0, 1, None, None)
     return run
+
+
+def loop_run(dispatcher: Dispatcher, tmp_path: Path, manifest: bytes) -> tuple[RoundLoop, RecipeRun]:
+    """A started run of ``s`` for the recipe of ``manifest``, and the loop that runs it; no round is open yet."""
+    files = {
+        "recipe.yml": manifest,
+        "environment/Dockerfile": b"FROM python:3.12-slim\n",
+        "src/run.sh": b"#!/bin/bash\n",
+    }
+    if b"tests:" in manifest:
+        files["tests/test.sh"] = b"#!/bin/bash\n"
+    data = tar_gz(files)
+    sources = DirectorySources(tmp_path / "sources")
+    sources.put(source_digest(data), data)
+    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).start(source_digest(data), "harness", {}, actions=("import_artifact",))
+    return loop, run
+
+
+def finish_trial(dispatcher: Dispatcher, check: RoundCheckResult | None) -> RoundWork:
+    """End the queued trial with ``check``, as the evaluation service does, and return its payload."""
+    queue = dispatcher.coordination.work_queue
+    item = queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+    assert item is not None
+    result = RoundTrialResult(None, check)
+    queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
+    return RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
 
 
 def rows(dispatcher: Dispatcher) -> list[dict]:
@@ -109,19 +140,7 @@ async def served(dispatcher: Dispatcher) -> AsyncIterator[TestClient]:
 @pytest.mark.integration
 def test_src_imports_an_edited_tree_that_serves_once_the_round_chooses_it(tmp_path: Path) -> None:
     dispatcher = pi_dispatcher(tmp_path)
-    data = tar_gz(
-        {
-            "recipe.yml": MANIFEST,
-            "environment/Dockerfile": b"FROM python:3.12-slim\n",
-            "src/run.sh": b"#!/bin/bash\n",
-            "tests/test.sh": b"#!/bin/bash\n",
-        }
-    )
-    sources = DirectorySources(tmp_path / "sources")
-    sources.put(source_digest(data), data)
-    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(dispatcher, "s").start(source_digest(data), "harness", {}, actions=("import_artifact",))
+    loop, run = loop_run(dispatcher, tmp_path, MANIFEST)
     loop.step_scenario("s")
     (creation,) = rows(dispatcher)
     status = dispatcher.lifecycle.registry.require("s").artifact_status()
@@ -174,10 +193,8 @@ def test_src_imports_an_edited_tree_that_serves_once_the_round_chooses_it(tmp_pa
         imported = asyncio.run(run_src())
         loop.step_scenario("s")
         assert dispatcher.lifecycle.registry.require("s").artifact_status() == status
-        item = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
-        assert item is not None and RECIPE_ROUND_KIND_CONTRACT.payload_of(item).serving_artifact is not None
-        result = RoundTrialResult(None, RoundCheckResult(imported, "better"))
-        dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result.to_json(), claim=item)
+        work = finish_trial(dispatcher, RoundCheckResult(imported, "better"))
+        assert work.serving_artifact == creation["artifact_id"]
         loop.step_scenario("s")
         assert dispatcher.lifecycle.registry.require("s").artifact_status() == {
             "harness": {**status["harness"], "active": imported}
@@ -257,8 +274,8 @@ def test_an_import_whose_run_ends_meanwhile_publishes_nothing(tmp_path: Path, mo
     check = recipe_artifacts.validate_tree
 
     def stop_and_check(tree, descriptor):
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            scenario_runs(dispatcher, "s").end(run, "stopped", "a person stopped the run")
+        with dispatcher.lifecycle.access.locked("s") as current:
+            scenario_recipe_runs(current).end(run, "stopped", "a person stopped the run")
         return check(tree, descriptor)
 
     monkeypatch.setattr(recipe_artifacts, "validate_tree", stop_and_check)
@@ -339,8 +356,8 @@ async def propose(client: TestClient, run: RecipeRun, artifact_id: str) -> tuple
 
 def candidates(dispatcher: Dispatcher, run: RecipeRun) -> tuple[str, ...]:
     """The candidates of the current round of ``run``."""
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        return scenario_rounds(dispatcher, "s", run.run_id).current().candidates
+    with dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run.run_id).current().candidates
 
 
 @pytest.mark.integration
@@ -388,9 +405,8 @@ def test_src_imports_a_change_of_a_reviewed_part_and_cannot_propose_it(tmp_path:
 
 @pytest.mark.integration
 def test_a_round_cannot_propose_a_trained_artifact_that_waits_for_a_review(tmp_path: Path) -> None:
-    skill = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
     rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
-    trained = TreePatch({"rules.md": "marker rules\n", **skill})
+    trained = TreePatch({"rules.md": "marker rules\n", **SKILL})
     dispatcher = pi_dispatcher(tmp_path, activation=rule, method=lambda workspace, services: trained)
     scenario = dispatcher.lifecycle.registry.require("s")
 
@@ -406,7 +422,7 @@ def test_a_round_cannot_propose_a_trained_artifact_that_waits_for_a_review(tmp_p
             assert status == 400 and "changes skill" in text, text
 
             # An edit of the held artifact keeps its skill, which still waits for the review.
-            files = {**PI_SEED.files, **skill, "rules.md": "Be brief.\n"}
+            files = {**PI_SEED.files, **SKILL, "rules.md": "Be brief.\n"}
             edited = await import_files(client, run, "edited", held["artifact_id"], files)
             status, text = await propose(client, run, edited)
             assert status == 400 and "changes skill" in text, text
@@ -447,7 +463,6 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
     dispatcher = pi_dispatcher(tmp_path, activation=rule)
     run = open_run(dispatcher)
     (creation,) = rows(dispatcher)
-    skill = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
     compare = recipe_artifacts.unreviewed_changes
 
     def after_comparison(change):
@@ -463,7 +478,7 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
         monkeypatch.setattr(recipe_artifacts, "unreviewed_changes", compared)
 
     try:
-        body = {"key": "k", "files": {**PI_SEED.files, **skill}, "parent_artifact_id": creation["artifact_id"]}
+        body = {"key": "k", "files": {**PI_SEED.files, **SKILL}, "parent_artifact_id": creation["artifact_id"]}
         imported = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
         dispatcher.serving.activate("s", imported)
         after_comparison(lambda: dispatcher.serving.activate("s", creation["artifact_id"]))
@@ -471,8 +486,8 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
             recipe_artifacts.propose(dispatcher, src_credential(run), imported)
 
         def stop() -> None:
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                scenario_runs(dispatcher, "s").end(run, "stopped", "a person stopped the run")
+            with dispatcher.lifecycle.access.locked("s") as current:
+                scenario_recipe_runs(current).end(run, "stopped", "a person stopped the run")
 
         after_comparison(stop)
         with pytest.raises(RoundClosedError):
@@ -503,8 +518,7 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Pat
             source={"uri": given.as_uri(), "version": ""},
             directory=stored,
         ).artifact_id
-        scenario = dispatcher.lifecycle.registry.require("s")
-        results = EvaluationResults(dispatcher.evaluation_reads, dispatcher.serving, 3600)
+        results = EvaluationResults(dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, 3600)
         passed = PolicyEvaluation(
             harness=PolicyHarness("pi"),
             model=PolicyModel("served"),
@@ -513,12 +527,84 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Pat
         activates = {}
         for artifact_id in (of_round, of_person):
             request = ArtifactEvaluationRequest(artifact_id, "harness", model="served")
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                scenario.store.evaluations.create(
+            with dispatcher.lifecycle.access.locked("s") as current:
+                current.store.evaluations.create(
                     evaluation_id=f"evaluation-{artifact_id}", owner="test", request=request, created_at=time.time()
                 )
-                activates[artifact_id] = results.end(scenario, f"evaluation-{artifact_id}", request, passed)
+                activates[artifact_id] = results.end(current, f"evaluation-{artifact_id}", request, passed)
         assert activates == {of_round: False, of_person: True}
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("manifest", [MANIFEST, SRC_ONLY], ids=["tests", "src-only"])
+def test_a_decision_compares_the_choice_with_what_a_person_activated_meanwhile(
+    tmp_path: Path, manifest: bytes
+) -> None:
+    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    dispatcher = pi_dispatcher(tmp_path, activation=rule)
+    loop, run = loop_run(dispatcher, tmp_path, manifest)
+    credential = src_credential(run)
+    (creation,) = rows(dispatcher)
+    root = str(creation["artifact_id"])
+
+    def imported(key: str, files: dict) -> str:
+        body = {"key": key, "files": files, "parent_artifact_id": root}
+        return str(recipe_artifacts.import_artifact(dispatcher, credential, body)["artifact_id"])
+
+    try:
+        loop.step_scenario("s")
+        reviewed = imported("skill", {**PI_SEED.files, **SKILL})
+        candidate = imported("candidate", {**PI_SEED.files, **SKILL, "rules.md": "Be brief.\n"})
+        # The candidate keeps the skill that a person activated. Then the person goes back to the first harness.
+        dispatcher.serving.activate("s", reviewed)
+        recipe_artifacts.propose(dispatcher, credential, candidate)
+        dispatcher.serving.activate("s", root)
+        check = RoundCheckResult(candidate, "better", feedback={"try": "x"}) if manifest is MANIFEST else None
+        finish_trial(dispatcher, check)
+        loop.step_scenario("s")
+        assert dispatcher.lifecycle.registry.require("s").artifact_status()[HARNESS]["active"] == root
+
+        # The round is decided and keeps what serves: no attempt failed, and the next round starts from there.
+        loop.step_scenario("s")
+        work = finish_trial(dispatcher, None if check is None else RoundCheckResult(None, "no candidate"))
+        assert (work.round, work.attempt, work.serving_artifact) == (1, 1, root)
+        (summary,) = work.history
+        assert (summary.outcome, summary.candidates, summary.served_artifact) == ("kept", (candidate,), None)
+        assert f"{candidate} does not serve: it changes skill of the artifact that is active now" in summary.reason
+        assert summary.feedback == ({} if check is None else {"try": "x"})
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_choice_without_a_reviewed_change_serves_and_no_activation_comes_between(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rule = activation_reference({"module": "always", "config": {"review_kinds": ["skill"]}})
+    dispatcher = pi_dispatcher(tmp_path, activation=rule)
+    run = open_run(dispatcher)
+    (creation,) = rows(dispatcher)
+    root = str(creation["artifact_id"])
+    scenario = dispatcher.lifecycle.registry.require("s")
+    person = threading.Thread(target=dispatcher.serving.activate, args=("s", root))
+    compare = serving.unreviewed_changes
+
+    def compared(*arguments):
+        person.start()
+        person.join(0.2)
+        assert person.is_alive()
+        return compare(*arguments)
+
+    try:
+        body = {"key": "k", "files": {**PI_SEED.files, "rules.md": "Be brief.\n"}, "parent_artifact_id": root}
+        choice = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
+        monkeypatch.setattr(serving, "unreviewed_changes", compared)
+        dispatcher.serving.activate_round_artifact("s", choice, None)
+        person.join(30)
+        # The person's activation waited for the scenario's lock, so it came after the round's.
+        assert scenario.artifact_status()[HARNESS]["active"] == root
     finally:
         dispatcher.close()
 

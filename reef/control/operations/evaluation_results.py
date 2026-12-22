@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from reef.control.evaluation_progress import (
     CANCELLED_ERROR,
     STOPPED_ERROR,
+    evaluation_progress,
     evaluation_stop_reason,
     planned_rollout,
     rollout_ended,
@@ -37,6 +38,7 @@ from reef.control.operations.evaluation_settlement import (
 )
 from reef.control.recipe.interface.decisions import Activate
 from reef.control.recipe.interface.events import ArtifactEvaluated
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.core.errors import InternalError, ScenarioNotFoundError
@@ -46,6 +48,7 @@ from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
+    PREPARATION_PREFIX,
     RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     TASK_TEMPLATE_KIND,
@@ -67,6 +70,7 @@ logger = logging.getLogger(__name__)
 RESULT_POLL_SECONDS = 0.2
 #: The seconds after which a settle at the end of a rollout's capacity wait runs again when it failed.
 DUE_SETTLE_RETRY_SECONDS = 5.0
+SERVER_FAILURE = "inference could not serve the evaluation: "
 
 
 #: How many of a scenario's newest evaluations ``fail_stopped`` reads.
@@ -76,7 +80,7 @@ MAX_STOPPED_EVALUATIONS = 1000
 class EvaluationResults:
     """Ends the artifact evaluations of a service's scenarios as their rollouts end.
 
-    The reader supplies scenario access and the rollout queue for the same deployment as serving.
+    Scenario access, rollout reads and serving belong to one deployment. Only settlement needs write access.
     The work retention interval determines how long missing initial work can be recovered.
     Service settings require a positive, finite interval.
     For a pending start with missing initial work, start_work_expired compares the evaluation's age
@@ -92,7 +96,10 @@ class EvaluationResults:
     rollouts the queue lost (``fail_stopped``).
     """
 
-    def __init__(self, reads: EvaluationReads, serving: ScenarioServing, work_retention_seconds: float) -> None:
+    def __init__(
+        self, access: ScenarioAccess, reads: EvaluationReads, serving: ScenarioServing, work_retention_seconds: float
+    ) -> None:
+        self.access = access
         self.reads = reads
         self.work_retention_seconds = work_retention_seconds
         self.thread: threading.Thread | None = None
@@ -101,7 +108,7 @@ class EvaluationResults:
         #: capacity wait of a parked rollout (``settle``). By scenario and evaluation ID; ``read_results`` runs them.
         self.due_settles: dict[tuple[str, str], float] = {}
         self.due_settles_lock = threading.Lock()
-        self.activations = EvaluationActivations(self.reads.access, serving, self.due_settles_lock)
+        self.activations = EvaluationActivations(self.access, serving, self.due_settles_lock)
 
     def open(self) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
@@ -124,10 +131,24 @@ class EvaluationResults:
         the changes reads every item, so a new thread settles each evaluation, and finds the due times again."""
         self.fail_stopped()
         sequence = 0
+        replay_preparations_at: float | None = 0.0
         # The state of each rollout that its evaluation was settled with (``settled_state``). A change that leaves it,
         # such as a lease extension or a progress line, settles nothing: a settle would find what the last one found.
         settled: dict[str, tuple[str, int, bool]] = {}
         while not self.stopped.is_set():
+            if replay_preparations_at is not None and time.time() >= replay_preparations_at:
+                # Failure of this scan must not stall ordinary rollout settlement.
+                try:
+                    starts = self.reads.queue.items(
+                        SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=("failed", "finished"), payload=False
+                    )
+                except Exception:
+                    logger.exception("could not read evaluation server starts")
+                    replay_preparations_at = time.time() + DUE_SETTLE_RETRY_SECONDS
+                else:
+                    for start in starts:
+                        self.settle_after(start.scenario, start.id.removeprefix(PREPARATION_PREFIX), time.time())
+                    replay_preparations_at = None
             try:
                 changes = self.reads.queue.read_changes(EVALUATIONS_QUEUE, sequence)
             except Exception:
@@ -147,9 +168,11 @@ class EvaluationResults:
                     touched[evaluation_id] = item.scenario
                     states.setdefault(evaluation_id, {})[item.id] = settled_state(item)
             for evaluation_id, scenario in touched.items():
-                # A failed settle keeps the earlier states, so the next change of a rollout settles again.
+                # A final rollout may never change again after the queue cursor advances.
                 if self.settle_changed(scenario, evaluation_id):
                     settled.update(states[evaluation_id])
+                else:
+                    self.settle_after(scenario, evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
             now = time.time()
             with self.due_settles_lock:
                 due = [key for key, due_at in self.due_settles.items() if due_at <= now]
@@ -215,10 +238,14 @@ class EvaluationResults:
         without rollouts or a dedicated start. Later reads can use that progress even after the queue deletes the
         items. The caller holds the scenario's lock and ended the rollouts
         before the call; it keeps nothing while a rollout has not ended."""
-        items = self.reads.rollouts(ended.evaluation_id, scenario, payload=False)
-        if ended.finished_at is not None and all(rollout_ended(item) for item in items):
-            progress = self.reads.progress(ended, items, time.time())
-            store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+        try:
+            items = self.reads.rollouts(ended.evaluation_id, scenario, payload=False)
+            if ended.finished_at is not None and all(rollout_ended(item) for item in items):
+                progress = self.reads.progress(ended, items, time.time())
+                store.keep_ended_progress(ended.evaluation_id, ended.finished_at, progress)
+        except (ReefError, OSError, ValueError):
+            self.settle_after(scenario, ended.evaluation_id, time.time() + DUE_SETTLE_RETRY_SECONDS)
+            raise
 
     def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
         """Settle the evaluation ``evaluation_id`` of ``scenario``, whose rollout items changed (``settle``), and log
@@ -253,7 +280,7 @@ class EvaluationResults:
                 return False
             if stopped is not None:
                 item = stopped
-        error = f"inference could not serve the evaluation: {item.error}"
+        error = f"{SERVER_FAILURE}{item.error}"
         self.clear_wait_marks(scenario, evaluation_id, error)
         failed = store.fail(evaluation_id, error=error, finished_at=now)
         self.keep_progress(scenario, store, failed)
@@ -322,10 +349,45 @@ class EvaluationResults:
         (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
         next wait for capacity is longer."""
         activates = False
-        with self.reads.access.locked(scenario) as current:
+        with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             stored = evaluations.read(evaluation_id)
-            if stored is None or stored.state in ("finished", "failed"):
+            if stored is None:
+                return
+            if stored.finished_at is not None:
+                # Startup replays retained items. Repair an interrupted end without repeating activation
+                # or replacing a concurrent settlement, even when it saved a null progress value.
+                if evaluation_id in evaluations.ended_progress([evaluation_id]):
+                    return
+                items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+                if not items:
+                    start = self.reads.preparation(evaluation_id)
+                    if start is None or not start.final:
+                        return
+                    failed_start = start.state == "failed" and stored.error == f"{SERVER_FAILURE}{start.error}"
+                    # A cancellation can race with readiness. Only infer zero published rollouts
+                    # while the sweeper still protects every item of this end.
+                    cancelled = (
+                        evaluation_stop_reason(stored) == "cancelled"
+                        and stored.finished_at > time.time() - self.work_retention_seconds
+                    )
+                    if not (failed_start or cancelled):
+                        return
+                else:
+                    if not all(rollout_ended(item) for item in items):
+                        return
+                    if stored.result is not None:
+                        scores = stored.result.scores
+                        if len(items) != len(scores.tasks) * scores.count:
+                            return
+                    elif stored.finished_at <= time.time() - self.work_retention_seconds:
+                        # Within retention the sweeper protects even a partial plan from an early stop.
+                        # After that, missing items might have been deleted rather than never scheduled.
+                        planned = len(stored.request.task_names) * stored.request.rollouts_per_task
+                        if len(items) != planned:
+                            return
+                progress = evaluation_progress(stored, items, time.time())
+                evaluations.keep_ended_progress(evaluation_id, stored.finished_at, progress, only_if_missing=True)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
                 return
@@ -517,9 +579,9 @@ class EvaluationResults:
         Complete each pending keyed start first. An evaluation without initial work after this step lost its queue.
         Load each known scenario once.
         """
-        for scenario in self.reads.access.registry.directory.names():
+        for scenario in self.access.registry.directory.names():
             try:
-                with self.reads.access.locked(scenario) as current:
+                with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
                     if isinstance(evaluations, KeyedEvaluationStore):
                         for evaluation_id, first_work_json in evaluations.pending_starts():

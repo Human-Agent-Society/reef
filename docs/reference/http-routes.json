@@ -315,6 +315,11 @@
     "path": "/reef/scenarios/{scenario}/rounds/v1/sets"
   },
   {
+    "operation": "recipe_rounds.get_set",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/sets/{key}"
+  },
+  {
     "operation": "recipe_rounds.post_tasks",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"

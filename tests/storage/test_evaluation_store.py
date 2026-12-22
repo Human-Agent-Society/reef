@@ -245,9 +245,14 @@ def test_the_store_gives_the_kept_progress_of_the_end_that_the_evaluation_has(st
         assert evaluations.keep_ended_progress("e1", 15.0, {"total": 2, "benchmarks": []})
         # An evaluation without rollouts has no progress, and the store keeps that too.
         assert evaluations.keep_ended_progress("e2", 16.0, None)
-        assert evaluations.ended_progress(["e1", "e2"]) == {"e1": {"total": 2, "benchmarks": []}, "e2": None}
+        assert not evaluations.keep_ended_progress("e2", 16.0, {"total": 3}, only_if_missing=True)
+        assert not evaluations.keep_ended_progress("e1", 15.0, None, only_if_missing=True)
+        assert evaluations.ended_progress(["e1", "e2"]) == {
+            "e1": (15.0, {"total": 2, "benchmarks": []}),
+            "e2": (16.0, None),
+        }
         assert evaluations.keep_ended_progress("e1", 15.0, {"total": 3})
-        assert evaluations.ended_progress(["e1"]) == {"e1": {"total": 3}}
+        assert evaluations.ended_progress(["e1"]) == {"e1": (15.0, {"total": 3})}
         # A new end has a new progress: the store does not give the progress of the earlier end.
         evaluations.reopen("e1")
         assert evaluations.ended_progress(["e1"]) == {}

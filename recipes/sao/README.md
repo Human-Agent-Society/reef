@@ -41,8 +41,8 @@ of the example's `recipe.yaml`: `{"job_samples": 1, "job_parameters": {"options"
 Keep `algorithm_options` in `job_parameters` when you replace it.
 
 Each round reads the reports after the last job, takes the next `job_samples` scored rollouts that are not stale,
-registers them with Reef's built-in `ScoredRolloutSamples` (each rollout one sample, its score the reward) and
-trains `sao` on them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
+registers them (each rollout one sample: the reply of its last call, with its score as the reward) and trains `sao` on
+them. A report of several conversations does not train. The next round proposes the trained artifact, and the recipe, which has no tests, serves it. A
 rollout is stale when the version of its last call is not among the `max_artifact_lag + 1` newest versions that
 served; it does not train. Without enough rollouts, a round waits for the missing ones.
 

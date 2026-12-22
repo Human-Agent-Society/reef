@@ -9,7 +9,7 @@ import pytest
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.api.app import assemble_evaluations
 from reef.control.operations.evaluation_activations import ACTIVATION_ATTEMPTS
 from reef.control.recipe.base import Recipe
 from reef.core.errors import CommitPendingError
@@ -71,7 +71,7 @@ def test_fail_stopped_reconciles_persisted_pending_activation(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
 
     with dispatcher.lifecycle.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
@@ -86,7 +86,7 @@ def test_fail_stopped_reconciles_persisted_pending_activation(
         activated.append((scenario, artifact_id, component))
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    restarted = ArtifactEvaluations(dispatcher).results
+    restarted = assemble_evaluations(dispatcher).results
     restarted.fail_stopped()
 
     assert activated == [("s", "a1", "weights")]
@@ -101,7 +101,7 @@ def test_exhausted_activation_attempts_stay_pending_until_reconciled(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req = _request("a1")
 
     with dispatcher.lifecycle.access.locked("s") as current:
@@ -143,7 +143,7 @@ def test_permanent_failure_clears_pending_activation(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req = _request("a1")
 
     with dispatcher.lifecycle.access.locked("s") as current:
@@ -167,7 +167,7 @@ def test_superseding_activation_clears_older_pending_activation(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     older = _request("a1")
     later = _request("a2")
 
@@ -198,7 +198,7 @@ def test_end_persists_pending_activation_atomically_with_finish(dispatcher_stack
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req_pass = _request("a-pass")
     req_skip = _request("a-skip")
 
@@ -220,7 +220,7 @@ def test_activation_rule_error_still_finishes_and_later_activation_clears_older_
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req_err = _request("a-err")
     older = _request("a-old")
     newer = _request("a-new")
@@ -259,7 +259,7 @@ def test_reopened_evaluation_drops_queued_activation_retry(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req = _request("a1")
 
     with dispatcher.lifecycle.access.locked("s") as current:
@@ -298,7 +298,7 @@ def test_transient_marker_read_failure_requeues_activation_retry(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     req = _request("a1")
 
     with dispatcher.lifecycle.access.locked("s") as current:

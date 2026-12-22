@@ -152,8 +152,9 @@ class TrainingRequest(LearningRequest, Message):
     - ``samples`` (list of string): the distinct non-empty IDs of the samples that the request's job trains; not empty
       when present. Left out when empty; missing reads as none.
     - ``sources`` (list of object): control's snapshot. Each entry gives the source ``kind`` (set or
-      benchmark), its ``name``, optional set ``scenario`` and non-empty
-      ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
+      benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and
+      non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that
+      train, so a source with a fraction as ``repeat`` lists that share. Sources can overlap. Missing on old requests.
     - ``train_from`` (string): the non-empty ID of the artifact that the request's job starts from. Left out when
       null; when it is missing, the job starts from the scenario's training start.
     - ``isolated`` (boolean): true for a recipe's candidate job. Requires ``train_from``. Its checkpoints
@@ -183,6 +184,16 @@ class TrainingRequest(LearningRequest, Message):
     @property
     def source_counts(self) -> SourceCounts:
         return tuple((source, len(positions)) for source, positions in self.sources)
+
+    @property
+    def repeated_samples(self) -> dict[str, int]:
+        """The number of times that the job trains each sample, by ID, for the samples that train more than once."""
+        return {
+            self.samples[position]: source.repeat
+            for source, positions in self.sources
+            if isinstance(source.repeat, int) and source.repeat > 1
+            for position in positions
+        }
 
     @classmethod
     def from_command(cls, body: Mapping[str, Any], *, request_id: str = "") -> tuple[Self, tuple[TrainingSource, ...]]:

@@ -6,10 +6,20 @@ import asyncio
 import time
 from dataclasses import replace
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.trajectory_uploads import DATA, HEADERS, TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import (
+    DATA,
+    HEADERS,
+    TOKEN,
+    UploadJobData,
+    UploadRecipe,
+    dispatcher_for,
+    upload_trajectories,
+)
 
 from reef.control.api.app import create_app
+from reef.control.trainers import pipeline_job_data
 from reef.core.work.queue import WorkItem
 from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
@@ -18,6 +28,7 @@ from reef.core.work.samples import (
     RecordSelection,
 )
 from reef.storage.coordination.work_queue import WorkQueue
+from reef.train.jobs.base import Jobs
 
 AUTH = {"Authorization": HEADERS["Authorization"]}
 #: The seconds until the test's own selections are due: no samples worker takes them while the test runs.
@@ -185,6 +196,77 @@ def test_a_request_trains_the_trajectories_of_the_sets_that_it_names(tmp_path):
             assert second["sources"] == [{"kind": "set", "name": "day-1", "count": 3}]
             assert (second["id"], second["state"], second["error"]) == ("r2", "failed", "cancelled by request")
             assert (await client.get("/reef/scenarios/missing/requests", headers=AUTH)).status == 404
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("batches", [False, True])
+def test_a_repeated_set_trains_several_times_in_one_job(tmp_path, monkeypatch, batches):
+    monkeypatch.setattr(Jobs, "builds_job_data_in_batches", batches)
+    # One entry for each batch, so the copies of the set span several batches.
+    monkeypatch.setattr(pipeline_job_data, "REQUEST_BATCH_SAMPLES", 1)
+    recipe = UploadRecipe(training_mode="manual")
+    dispatcher = dispatcher_for(tmp_path, recipe)
+    train = {"x-reef-scenario": "s", **AUTH}
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            await upload_trajectories(client, HEADERS, "t1", "t2", "t3")
+            for name, selected in (("short", ["t1", "t2"]), ("long", ["t3"])):
+                patch = {"ids": selected, "patch": {"trajectory_sets": [name]}}
+                assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
+            body = {**train_body("r1"), "sets": [{"name": "short", "repeat": 3}, {"name": "long"}]}
+            trained = await client.post("/reef/train", headers=train, json=body)
+            assert trained.status == 200, await trained.text()
+            async with asyncio.timeout(20):
+                while not recipe.batches:
+                    await asyncio.sleep(0.01)
+            names = [sample.trajectory["session_id"] for sample in recipe.batches[0].samples]
+            assert names == ["t1", "t2", "t3", "t1", "t2", "t1", "t2"]
+            async with asyncio.timeout(20):
+                while True:
+                    listing = await (await client.get("/reef/scenarios/s/samples", headers=AUTH)).json()
+                    counts = {sample["sample_id"]: sample["train_counts"] for sample in listing["samples"]}
+                    if counts["t1"]:
+                        break
+                    await asyncio.sleep(0.01)
+            # One job counts once, however often it trains the trajectory.
+            assert counts == {"t1": {"": 1}, "t2": {"": 1}, "t3": {"": 1}}
+            requests = await (await client.get("/reef/scenarios/s/requests", headers=AUTH)).json()
+            assert requests["requests"][0]["sources"] == [
+                {"kind": "set", "name": "short", "repeat": 3, "count": 2},
+                {"kind": "set", "name": "long", "count": 1},
+            ]
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def test_the_copies_of_a_repeated_set_count_toward_the_limit_of_a_job(tmp_path):
+    class LimitedJobData(UploadJobData):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.max_job_samples = 4
+
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe(training_mode="manual", batch_stage=LimitedJobData))
+    train = {"x-reef-scenario": "s", **AUTH}
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            await client.post("/reef/scenarios", headers=HEADERS, json={"name": "s"})
+            await upload_trajectories(client, HEADERS, "t1")
+            patch = {"ids": ["t1"], "patch": {"trajectory_sets": ["short"]}}
+            assert (await client.post(f"{DATA}/metadata", headers=AUTH, json=patch)).status == 200
+            for record_id, repeat, status in (("r1", 5, 400), ("r2", 4, 200)):
+                body = {**train_body(record_id), "sets": [{"name": "short", "repeat": repeat}]}
+                answer = await client.post("/reef/train", headers=train, json=body)
+                assert answer.status == status, await answer.text()
 
     try:
         asyncio.run(run())
