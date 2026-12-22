@@ -4,11 +4,15 @@ generation service, the checks of its tasks, and the jobs that train them, as th
 from __future__ import annotations
 
 import asyncio
-import importlib.util
+import contextlib
 import json
-import sys
+import shutil
+import signal
+import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +29,11 @@ from tests.support.task_service_stubs import generator_state, task_for
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
 from recipes.beta.continual_envs.generation_service import GenerationRefusedError, PublishedTask
+from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS
+from recipes.beta.continual_envs.recipe.src.task_files import name_source_records
 from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
-from reef.core.tasks.harbor import write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.storage.data.local_tasks import task_directory_digest
@@ -276,6 +282,16 @@ def test_a_full_pool_starts_no_window(start: Callable[..., Rounds]) -> None:
 
 
 @pytest.mark.integration
+def test_an_oracle_score_other_than_1_refuses_the_task(start: Callable[..., Rounds]) -> None:
+    lab = CheckLab({("oracle", "above"): 2.0, ("oracle", "below"): 0.99, ("nop", "free"): 2.0, ("nop", "part"): 0.5})
+    rounds = start(NamedTasks(("above", "below", "free", "one", "part")), lab)
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    assert rounds.job() == ["one", "part"]
+    assert ("nop", "above") not in lab.checks
+
+
+@pytest.mark.integration
 def test_a_task_without_a_score_is_checked_again_and_then_refused(start: Callable[..., Rounds]) -> None:
     lab = CheckLab({("oracle", "never"): None})
     rounds = start(NamedTasks(("one", "never", "two")), lab)
@@ -361,6 +377,9 @@ class LimitedState(ScriptState):
             raise ConnectionError("the script stopped")
         self.writes_left -= 1
         self.values[key] = document
+
+    def delete(self, key: str) -> None:
+        self.values.pop(key, None)
 
 
 @pytest.mark.unit
@@ -490,6 +509,80 @@ def test_a_start_whose_answer_was_lost_finds_its_run_and_a_changed_spec_gets_a_n
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("start_was", ["accepted", "refused"])
+def test_a_start_goes_out_as_it_was_after_retention_removed_its_records(
+    start: Callable[..., Rounds], start_was: str
+) -> None:
+    service = NamedTasks(("one", "two"))
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"))
+    if start_was == "accepted":
+        # The third save has the ID of the run. It stops before the value that makes it count.
+        rounds.stop_after("PUT", "/state/src/progress", 5)
+    else:
+        rounds.platform.answers["runs"] = 429
+    rounds.step()
+    assert len(service.started) == (1 if start_was == "accepted" else 0)
+    assert rounds.progress()["runs"] == [] and len(rounds.progress()["starts"]) == 1
+    assert len(rounds.state_keys("source-")) == len(rounds.state_keys("records-")) == 1
+    rounds.forget_records()
+    rounds.platform.answers.pop("runs", None)
+    drain(rounds, lambda: rounds.job() is not None)
+    assert len(service.started) == 1 and rounds.job() == ["one", "two"]
+    (source,) = service.started[0]["sources"]  # type: ignore[misc]
+    assert sorted(source["files"]) == ["a-report/session.json", "b-report/session.json"]
+    # The documents of the window go once its run ended and its tasks are registered.
+    assert rounds.progress()["windows"] == {} and rounds.state_keys("source-") == rounds.state_keys("records-") == []
+
+
+@pytest.mark.integration
+def test_a_registration_without_an_answer_waits_for_its_archives_alone(start: Callable[..., Rounds]) -> None:
+    rounds = start(NamedTasks(("one", "two"), ("three", "four"), polls_to_end=1), pool_capacity=9)
+    rounds.accept(*failed_window("a", "b", "c", "d"))
+    # Reef keeps the first tasks, and the script does not get the answer.
+    rounds.stop_after("POST", "/tasks")
+    rounds.step()
+    rounds.platform.answers["run-1-one"] = 503
+    drain(rounds, lambda: rounds.job() is not None)
+    assert sorted(rounds.job() or []) == ["four", "three"]
+    (waiting,) = rounds.progress()["batches"]
+    assert [task["name"] for task in waiting["publications"]] == ["one", "two"] and "at" in (rounds.resume() or {})
+    assert [*rounds.progress()["windows"]] == ["0"]
+    del rounds.platform.answers["run-1-one"]
+    drain(rounds, lambda: len(rounds.accepted()) == 4)
+    owned = rounds.dispatcher.data.store.query("traffic", kind="task", content=False)
+    assert sorted(task_name(item.item_id) for item in owned) == ["four", "one", "three", "two"]
+
+
+@pytest.mark.integration
+def test_a_registered_task_names_the_records_of_its_sessions_as_the_recipe_classes_do(
+    start: Callable[..., Rounds], tmp_path: Path
+) -> None:
+    window = [record for name in ("a", "team/b") for record in session(name, 0.0)]
+    settings = TrafficGeneratorSettings(
+        service_url="https://console.example", spec="terminal-failures", generator="tw-ours"
+    )
+    generator = TrafficTaskGenerator(MemoryGenerationService(), settings, generator_state(tmp_path / "state"))
+    made = asyncio.run(generator.generate(TaskGenerationRequest(tuple(window), "terminal work", generation=0)))
+    old = {task.name: task for task in made}
+    assert {ids for task in made for ids in task.source_agent_record_ids} == {
+        record.agent_record_id for record in window
+    }
+
+    rounds = start(MemoryGenerationService())
+    rounds.accept(*window)
+    drain(rounds, lambda: len(rounds.accepted()) == 2)
+    store = rounds.dispatcher.data.require_store()
+    found = {}
+    for item in store.query("traffic", kind="task", content=False):
+        # The digest covers the name of the directory.
+        copy = tmp_path / "read" / task_name(item.item_id)
+        shutil.copytree(store.task_path(item), copy)
+        found[copy.name] = read_harbor_task(copy)
+    assert {name: task.digest for name, task in found.items()} == {name: task.digest for name, task in old.items()}
+
+
+@pytest.mark.integration
 def test_a_refused_start_is_tried_again_and_ends_after_its_last_failure(start: Callable[..., Rounds]) -> None:
     service = MemoryGenerationService()
     rounds = start(service)
@@ -553,6 +646,10 @@ def test_a_run_gives_its_tasks_over_several_rounds_and_a_stuck_one_is_cancelled(
     [
         # Each save writes a piece of the progress, and then the value that names the pieces.
         *((("PUT", "/state/src/progress"), count) for count in range(1, 23)),
+        (("PUT", "/state/src/source-"), 1),
+        (("PUT", "/state/src/records-"), 1),
+        (("DELETE", "/state/src/"), 1),
+        (("DELETE", "/state/src/"), 2),
         (("PUT", "/state/src/call-"), 1),
         (("PUT", "/state/src/name-"), 1),
         (("PUT", "/state/src/name-"), 2),
@@ -599,23 +696,73 @@ def test_the_attempt_after_a_stop_proposes_the_trained_artifact_again(start: Cal
 
 
 @pytest.mark.unit
-def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    spec = importlib.util.spec_from_file_location("continual_envs_service", RECIPE / "src" / "service.py")
-    assert spec is not None and spec.loader is not None
-    service = importlib.util.module_from_spec(spec)
-    # A dataclass finds its module by name.
-    monkeypatch.setitem(sys.modules, spec.name, service)
-    spec.loader.exec_module(service)
+def test_a_task_names_only_the_sessions_of_its_run(tmp_path: Path) -> None:
+    task = replace(
+        task_for("one", "folder-a", 9001),
+        files={**task_for("one", "folder-a", 9001).files, "data/raw.bin": b"\xff\x00"},
+        metadata={"difficulty": "hard"},
+        source_agent_record_ids=("folder-b", "other", "folder-a"),
+    )
+    directory = write_harbor_task(task, tmp_path)
+    name_source_records(directory, {"folder-a": ["shared", "a-report"], "folder-b": ["shared", "b-report"]})
+    named = ("shared", "b-report", "a-report")
+    assert read_harbor_task(directory) == replace(task, source_agent_record_ids=named)
+    # Neither names a source.
+    for text in ('version = "1.0"\n', "not = [toml"):
+        (directory / "task.toml").write_text(text)
+        name_source_records(directory, {})
+        assert (directory / "task.toml").read_text() == text
+
+
+class Trickle(BaseHTTPRequestHandler):
+    """Answers with a byte every 0.05 seconds, without an end: the headers for ``/headers``, else the body, with the
+    status that the path names."""
+
+    def do_GET(self) -> None:
+        if self.path != "/headers":
+            self.send_response(int(self.path.strip("/")))
+            self.end_headers()
+        with contextlib.suppress(OSError):
+            while True:
+                self.wfile.write(b"x")
+                time.sleep(0.05)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@pytest.mark.unit
+def test_a_slow_answer_ends_at_the_deadline_of_its_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(service_module, "CALL_TIMEOUT_SECONDS", 0.5)
+    before = signal.getsignal(signal.SIGALRM)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        for path in ("200", "404", "headers"):
+            started = time.monotonic()
+            with pytest.raises(service_module.ServiceDownError, match="no complete answer after"):
+                service_module.GenerationService(url, "token").fetch(f"{url}/{path}", {})
+            assert time.monotonic() - started < 10
+        assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.unit
+def test_the_digests_of_a_download_are_those_of_reef(tmp_path: Path) -> None:
     task = write_harbor_task(task_for("one", "a-report", 9001), tmp_path)
     for path in ("a-b", "a/b"):
         (task / path).parent.mkdir(exist_ok=True)
         (task / path).write_text(path)
     (task / "a-b").chmod(0o755)
     digest = task_directory_digest(task)
-    assert service.directory_digests(task) == (digest.hexdigest(), digest.content.hexdigest())
+    assert service_module.directory_digests(task) == (digest.hexdigest(), digest.content.hexdigest())
     (task / "link").symlink_to("a-b")
     with pytest.raises(ValueError, match="not a file"):
-        service.directory_digests(task)
+        service_module.directory_digests(task)
 
 
 @pytest.mark.unit

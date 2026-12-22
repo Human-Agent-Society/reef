@@ -41,10 +41,21 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-Copy `recipe/`, and add the host of the Platform to `src.egress` of its `recipe.yml`, with the host of its signed task
-downloads when it redirects to one. Set `GENERATION_ACCESS_TOKEN`, the workspace access token, in the environment of
-Reef. Copy [`config.json`](examples/terminalworld/config.json) and set `service_url`, `spec` and `generator`. Then start
-the recipe directory on the scenario of the traffic:
+Docker Desktop gives the host this name, and Docker on Linux does not. There, set `reef.host` and `reef.recipe-api-url`
+to addresses that a container reaches, as [Minimal](../../minimal/README.md#run-the-example) explains, and keep
+`reef.tokens`.
+
+Copy the recipe directory and the config of the example:
+
+```bash
+cp -R recipes/beta/continual_envs/recipe my-continual-envs
+cp recipes/beta/continual_envs/examples/terminalworld/config.json config.json
+```
+
+In `my-continual-envs/recipe.yml`, add the host of the Platform to `src.egress`, with the host of its signed task
+downloads when it redirects to one. In `config.json`, set `service_url`, `spec` and `generator`. An `http` URL sends the
+access token and the sessions unencrypted: use one only in a network that you trust. Set `GENERATION_ACCESS_TOKEN`, the
+workspace access token, in the environment of Reef. Then start the recipe directory on the scenario of the traffic:
 
 ```bash
 reef recipe run traffic my-continual-envs --model "$REEF_CONTINUAL_ENVS_MODEL_PATH" --config @config.json
@@ -57,8 +68,9 @@ A round is short: it looks at everything that is under way, does what it can, an
 2. It reads the new reports. Each window of `window_sessions` sessions gives one run of the generation service, of the
    sessions that scored at most `max_score`. A new window starts only while the pool has room and fewer than 16 windows
    are under way. The other reports wait in Reef.
-3. It downloads the tasks that the runs published since the last look, and registers them as candidates.
-4. It evaluates the candidates with Harbor's `oracle` agent, which must score 1, and then with `nop`, which must score
+3. It downloads the tasks that the runs published since the last look, names in each one the records of its sessions, and
+   registers them as candidates.
+4. It evaluates the candidates with Harbor's `oracle` agent, which must score exactly 1, and then with `nop`, which must score
    less. The tasks that pass join the pool.
 5. When no job runs, it trains `slime_dataset` on the first `job_tasks` tasks of the pool's queue. After the job, these
    tasks wait again behind the others, until a review retires them.
@@ -68,10 +80,13 @@ it opens when the check or the job ended, or when enough reports came for the ne
 
 The state of the script keeps the progress in pieces below Reef's limit of 1 MiB for one value, so a large pool fits. It
 also keeps one small value for each reported session and each accepted task: a session goes out once, and a task name
-trains as one task, however long the run is.
+trains as one task, however long the run is. The session files of each window, at most `max_source_bytes`, stay in the
+state until its run ended and its tasks are registered.
 
-A round that stops goes on in its next attempt: a start carries a request ID that follows from its sessions, and each
-task and job is registered once. A service that is down stops only its own steps. A window whose start was refused or
+A round that stops goes on in its next attempt: a start is sent again with the same session files and request ID, also
+when Reef no longer keeps the records, and each task and job is registered once. When a round stops while it registers
+tasks, the next attempt downloads their archives again. These tasks wait while the service does not give one of the
+archives; the others go on. A service that is down stops only its own steps. A window whose start was refused or
 whose run ended without a task starts again, up to nine times.
 
 `reef recipe status traffic` shows the runs, and `reef recipe stop traffic RUN_ID` stops one.
@@ -213,6 +228,7 @@ continual_envs/
   recipe/src/run.py        one round: the job, the traffic, the runs, the checks and the next job
   recipe/src/sessions.py   the traffic sessions, and the folders that a run reads
   recipe/src/service.py    the client of the Reef Platform's generation API
+  recipe/src/task_files.py the records of the sessions in each task's task.toml
   recipe/src/pool.py       the training pool and its reviews
   recipe/src/progress.py   the progress of the script in the state of the run
   __init__.py              exports TrafficTaskGenerator and TrafficGeneratorSettings

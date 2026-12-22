@@ -9,12 +9,14 @@ when to look again:
 2. The traffic: read the reports after the cursor. While the pool has room and fewer than ``OPEN_WINDOWS`` windows are
    under way, each window of ``window_sessions`` sessions gives one start: the sessions of the window that scored at most
    ``max_score``. The other reports wait in Reef, after the cursor.
-3. The starts: ask the generation service for a run on the sessions of each start, oldest first.
-4. The runs: download each task that a run published since the last look, and register the tasks as candidates, without
-   a split, so nothing trains on them yet. A run that is stuck is cancelled. A run that ended before it published a
-   task starts again, in a new attempt.
-5. The candidates: evaluate them with Harbor's oracle agent, which must score 1, and then with the nop agent, which
-   must score less. The tasks that pass both join the pool.
+3. The starts: ask the generation service for a run on the sessions of each start, oldest first. The state keeps the
+   session files from the start of the window on. So a start is sent again as it was, also when Reef no longer keeps its
+   records.
+4. The runs: download each task that a run published since the last look, name in it the records of its sessions, and
+   register the tasks as candidates, without a split, so nothing trains on them yet. A run that is stuck is cancelled.
+   A run that ended before it published a task starts again, in a new attempt.
+5. The candidates: evaluate them with Harbor's oracle agent, which must score exactly 1, and then with the nop agent,
+   which must score less. The tasks that pass both join the pool.
 6. The next job: take the first ``job_tasks`` tasks of the pool's queue, register them in the ``train`` split, and
    train the built-in ``slime_dataset`` objective on them. The tasks train again until a review retires them.
 
@@ -38,6 +40,7 @@ from reef_client import ReefClientError
 from reef_client.recipe import Reef, pack_tasks
 from service import GenerationService, Publication, RefusedError, ServiceDownError, ServiceError
 from sessions import Session, failed_sessions, read_session, run_source, start_request_id
+from task_files import name_source_records
 
 #: The refusals of a start, and the failed runs of a window without a task, after which the window builds none.
 WINDOW_FAILURES = 9
@@ -90,12 +93,14 @@ progress: dict[str, Any] = {
     "waiting": [],
     # The number of the next window.
     "window": 0,
-    # Each start that waits for a run: {window, sessions, attempt, failures, after}.
+    # Each window that has a start, a run or tasks to register, by its number: {source, records}, the numbers of pieces
+    # of the documents source-<window>, which its run reads, and records-<window>, the records of each source folder.
+    "windows": {},
+    # Each start that waits for a run: {window, attempt, failures, after}.
     "starts": [],
-    # Each run that works or has tasks to take: {window, sessions, attempt, failures, run_id, stage, seen, since,
-    # taken}.
+    # Each run that works or has tasks to take: {window, attempt, failures, run_id, stage, seen, since, taken}.
     "runs": [],
-    # Each benchmark of candidates: {publications, benchmark, names, agent, attempt, checking, passed}.
+    # Each benchmark of candidates: {window, publications, benchmark, names, agent, attempt, checking, passed}.
     "batches": [],
     "pool": Pool.empty(),
     # The job that runs or is about to: {number, tasks, filed}; and the number of the next job.
@@ -173,13 +178,17 @@ def make_windows(read: dict[str, Session]) -> None:
     found = [read.get(report) or read_session(reef, report, tag, {}) for report in progress["waiting"]]
     window = [session for session in found if session is not None]
     repeated = {session.report for session in window if not store.first_use("call", session.last, session.report)}
-    sessions = failed_sessions(window, max_score, repeated)
-    if sessions:
-        progress["starts"].append(
-            {"window": progress["window"], "sessions": sessions, "attempt": 0, "failures": 0, "after": 0.0}
-        )
+    failed = failed_sessions(window, max_score, repeated)
+    window_number = progress["window"]
+    source, records = run_source(reef, window_number, failed, int(config["max_source_bytes"]))
+    if source["files"]:
+        progress["windows"][str(window_number)] = {
+            "source": store.save_document(f"source-{window_number}", source),
+            "records": store.save_document(f"records-{window_number}", records),
+        }
+        progress["starts"].append({"window": window_number, "attempt": 0, "failures": 0, "after": 0.0})
     else:
-        print(f"window {progress['window']} has no failed session")
+        print(f"window {window_number} builds no task: it has no failed session that fits")
     progress["waiting"] = []
     progress["window"] += 1
     store.save(progress)
@@ -195,12 +204,7 @@ def start_runs() -> None:
         if start["after"] > time.time():
             continue
         window = start["window"]
-        source = run_source(reef, window, start["sessions"], int(config["max_source_bytes"]))
-        if not source["files"]:
-            print(f"window {window} builds no task: none of its sessions is left")
-            progress["starts"].remove(start)
-            store.save(progress)
-            continue
+        source = store.load_document(f"source-{window}", progress["windows"][str(window)]["source"])
         try:
             run = started_run(start, source)
         except RefusedError as exc:
@@ -215,7 +219,7 @@ def start_runs() -> None:
             continue
         progress["runs"].append(
             {
-                **{name: start[name] for name in ("window", "sessions", "attempt", "failures")},
+                **{name: start[name] for name in ("window", "attempt", "failures")},
                 "run_id": run.run_id,
                 "stage": stage,
                 "seen": "",
@@ -279,9 +283,7 @@ def collect_run(record: dict[str, Any], work: Path) -> None:
     published = service.publications(run.run_id, record["stage"])
     if run.ended and run.state != "finished" and not published:
         # The service could not start its work. The window's next attempt has a new request ID, so it gets a new run.
-        start = {name: record[name] for name in ("window", "sessions", "failures")} | {
-            "attempt": record["attempt"] + 1
-        }
+        start = {"window": record["window"], "failures": record["failures"], "attempt": record["attempt"] + 1}
         progress["runs"].remove(record)
         progress["starts"].append(start)
         progress["starts"].sort(key=lambda entry: entry["window"])
@@ -292,7 +294,7 @@ def collect_run(record: dict[str, Any], work: Path) -> None:
     fresh = []
     for task in left:
         try:
-            download(task, work)
+            download(task, record["window"], work)
         except ServiceDownError:
             raise
         except ServiceError as exc:
@@ -300,7 +302,7 @@ def collect_run(record: dict[str, Any], work: Path) -> None:
             continue
         fresh.append(task)
     if fresh:
-        progress["batches"].extend(batches_of(fresh))
+        progress["batches"].extend(batches_of(record["window"], fresh))
         record["taken"].extend(task.item_id for task in fresh)
         store.save(progress)
     if run.ended:
@@ -317,16 +319,21 @@ def collect_run(record: dict[str, Any], work: Path) -> None:
         service.cancel(run.run_id)
 
 
-def download(task: Publication, work: Path) -> Path:
-    """The directory of ``task`` below ``work``, downloaded once in a round. Two runs can publish one task name, so
-    each task has a directory of its own."""
+def download(task: Publication, window: int, work: Path) -> Path:
+    """The directory of ``task``, of the run of ``window``, below ``work``, downloaded once in a round. It names the
+    records of its sessions (``name_source_records``). Two runs can publish one task name, so each task has a directory
+    of its own."""
     parent = work / digest_of(task.run_id, task.stage, task.item_id)
-    parent.mkdir(exist_ok=True)
-    return parent / task.name if (parent / task.name).exists() else service.download(task, parent)
+    if not (parent / task.name).exists():
+        parent.mkdir(exist_ok=True)
+        records = store.load_document(f"records-{window}", progress["windows"][str(window)]["records"])
+        name_source_records(service.download(task, parent), records)
+    return parent / task.name
 
 
-def batches_of(tasks: list[Publication]) -> list[dict[str, Any]]:
-    """``tasks`` in batches of at most ``BATCH_TASKS`` with distinct names, as the state keeps them."""
+def batches_of(window: int, tasks: list[Publication]) -> list[dict[str, Any]]:
+    """``tasks``, of the run of ``window``, in batches of at most ``BATCH_TASKS`` with distinct names, as the state keeps
+    them."""
     batches: list[list[Publication]] = []
     for task in tasks:
         free = (batch for batch in batches if len(batch) < BATCH_TASKS and task.name not in {t.name for t in batch})
@@ -335,12 +342,13 @@ def batches_of(tasks: list[Publication]) -> list[dict[str, Any]]:
             batches.append([task])
         else:
             batch.append(task)
-    return [new_batch([vars(task) for task in batch]) for batch in batches]
+    return [new_batch(window, [vars(task) for task in batch]) for batch in batches]
 
 
-def new_batch(publications: list[dict[str, str]]) -> dict[str, Any]:
-    """A batch of ``publications`` before its registration."""
+def new_batch(window: int, publications: list[dict[str, str]]) -> dict[str, Any]:
+    """A batch of ``publications`` of the run of ``window`` before its registration."""
     return {
+        "window": window,
         "publications": publications,
         "benchmark": None,
         # The item ID of each task, by its name; those that the next check runs, and those that passed this agent.
@@ -360,9 +368,10 @@ def register_batches(work: Path) -> None:
         batch = waiting.pop(0)
         tasks = [Publication(**publication) for publication in batch["publications"]]
         try:
-            directories = [download(task, work) for task in tasks]
+            directories = [download(task, batch["window"], work) for task in tasks]
         except ServiceError as exc:
-            # The files came before: an attempt that stopped had them.
+            # An attempt that stopped had the files. Reef can have registered them, and tells it only for the same
+            # request: the batch waits for its files, and the other batches go on.
             print(f"a batch of {len(tasks)} tasks waits for the next look: {exc}")
             continue
         refusal = None
@@ -382,7 +391,7 @@ def register_batches(work: Path) -> None:
             print(f"the task {tasks[0].name} is refused: {refusal}")
             progress["batches"].pop(position)
         else:
-            singles = [new_batch([publication]) for publication in batch["publications"]]
+            singles = [new_batch(batch["window"], [publication]) for publication in batch["publications"]]
             progress["batches"][position : position + 1] = singles
             waiting = [*singles, *waiting]
         store.save(progress)
@@ -433,7 +442,7 @@ def take_check(batch: dict[str, Any], rollouts: dict[str, dict[str, Any]]) -> No
         score = rollout["score"]
         if score is None:
             unscored.append(task)
-        elif (score >= 1) == (batch["agent"] == "oracle"):
+        elif (batch["agent"] == "oracle" and score == 1) or (batch["agent"] == "nop" and score < 1):
             batch["passed"].append(task)
         else:
             print(f"the task {task} is refused: the {batch['agent']} agent scored {score}")
@@ -462,6 +471,18 @@ def accept(batch: dict[str, Any]) -> None:
         pool.add(task)
     progress["batches"].remove(batch)
     store.save(progress)
+
+
+def forget_windows() -> None:
+    """Remove the documents of each window that has no start, no run and no task to register."""
+    used = {entry["window"] for entry in [*progress["starts"], *progress["runs"]]}
+    used |= {batch["window"] for batch in progress["batches"] if batch["benchmark"] is None}
+    done = [window for window in progress["windows"] if int(window) not in used]
+    for window in done:
+        for name, pieces in progress["windows"].pop(window).items():
+            store.delete_document(f"{name}-{window}", pieces)
+    if done:
+        store.save(progress)
 
 
 # --------------------------------------------------------------------------------------------------- 6. the next job
@@ -506,6 +527,7 @@ with tempfile.TemporaryDirectory(prefix="continual-envs-") as directory:
     except ServiceDownError as exc:
         print(f"the generation service does not answer, the next look tries again: {exc}")
     register_batches(Path(directory))
+forget_windows()
 checking = check_batches()
 start_job()
 

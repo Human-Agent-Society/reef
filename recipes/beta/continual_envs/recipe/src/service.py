@@ -17,15 +17,18 @@ import http.client
 import io
 import json
 import re
+import signal
 import stat
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from urllib.parse import quote, urlencode, urljoin
 
@@ -35,6 +38,7 @@ ENDED_STATES = ("finished", "failed", "cancelled")
 #: The tries of one call within a round, and the wait before the second one. The next round tries again.
 ATTEMPTS = 3
 RETRY_SECONDS = 1.0
+#: The longest time of one request, from the connection to the last byte of its answer.
 CALL_TIMEOUT_SECONDS = 60.0
 #: The most tasks of one page of a run's publications.
 PAGE_ITEMS = 500
@@ -208,20 +212,42 @@ class GenerationService:
     def fetch(
         self, url: str, headers: Mapping[str, str], *, method: str = "GET", data: bytes | None = None
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
-        """The status below 500, the headers and the body of one request; ``ServiceDownError`` else."""
+        """The status below 500, the headers and the body of one request; ``ServiceDownError`` for another status, no
+        answer, or an answer that is not complete after ``CALL_TIMEOUT_SECONDS``."""
         if not url.startswith(("http://", "https://")):
             raise ServiceError("the generation service gave an address that is no http or https URL")
         request = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
         where = f"{method} {url.split('?', 1)[0]}"
         try:
-            with self.opener.open(request, timeout=CALL_TIMEOUT_SECONDS) as response:
-                return response.status, response.headers, response.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code >= 500:
-                raise ServiceDownError(f"{where} answered {exc.code}") from exc
-            return exc.code, exc.headers, exc.read()
+            with deadline(CALL_TIMEOUT_SECONDS):
+                try:
+                    with self.opener.open(request, timeout=CALL_TIMEOUT_SECONDS) as response:
+                        return response.status, response.headers, response.read()
+                except urllib.error.HTTPError as exc:
+                    if exc.code >= 500:
+                        raise ServiceDownError(f"{where} answered {exc.code}") from exc
+                    return exc.code, exc.headers, exc.read()
         except (OSError, http.client.HTTPException) as exc:
             raise ServiceDownError(f"{where} did not reach the generation service: {exc!r}") from exc
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Raise ``TimeoutError`` in the block once it took ``seconds``.
+
+    The timeout of a socket starts again with each byte that comes, so a slow answer would never end. The timer
+    interrupts the read that waits. It works in the main thread alone, where the script runs."""
+
+    def _expire(signal_number: int, frame: FrameType | None) -> None:
+        raise TimeoutError(f"no complete answer after {seconds} s")
+
+    before = signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 def path_part(value: str) -> str:

@@ -34,6 +34,7 @@ from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_roun
 from reef.control.recipe.round_training import train_action_progress
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.training_jobs import JobStatus
@@ -90,12 +91,15 @@ class StoredState(ScriptState):
     def set(self, key: str, value: Any) -> None:
         self.rounds.write_state("state", key, value)
 
+    def delete(self, key: str) -> None:
+        self.rounds.write_state("state", key, None)
+
 
 class Platform:
     """The generation API of a Reef Platform on a port of this host, over the runs of ``service``.
 
-    ``answers`` maps the last part of a call's path to an answer that the API gives in its place: a status, or a text
-    with status 200. A test changes it while the API runs. Each task's archive comes from a signed address, which gets
+    ``answers`` maps the last part of a call's path, or the item of an archive, to an answer that the API gives in its
+    place: a status, or a text with status 200. A test changes it while the API runs. Each task's archive comes from a signed address, which gets
     no access token.
     """
 
@@ -114,7 +118,7 @@ class Platform:
             return web.Response(status=401)
         parts = request.match_info["path"].split("/")
         name = "archive" if "archive" in parts else "run" if len(parts) == 2 else parts[-1]
-        answer = self.answers.get(name)
+        answer = self.answers.get(name, self.answers.get(parts[4]) if name == "archive" else None)
         if isinstance(answer, int):
             return web.Response(status=answer, text="the test says so")
         if answer is not None:
@@ -320,8 +324,15 @@ class Rounds:
             self.stops += 1
         else:
             assert finished.returncode == 0, finished.stderr
-        self.loop.step_scenario(SCENARIO)
-        return finished
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                self.loop.step_scenario(SCENARIO)
+                return finished
+            except CommitPendingError:
+                # The loop decides the round again at its next step.
+                assert time.monotonic() < deadline, "a training result still waits for its commit"
+                time.sleep(0.05)
 
     def settle(self) -> None:
         """Wait until every evaluation ended and each filed job runs in the component."""
@@ -376,6 +387,18 @@ class Rounds:
         with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
             store = ProgressStore(StoredState(scenario_recipe_rounds(current, self.run.run_id)))
             store.save({**store.load(), **values})
+
+    def state_keys(self, prefix: str) -> list[str]:
+        """The keys of the script's state that start with ``prefix``."""
+        with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
+            keys = scenario_recipe_rounds(current, self.run.run_id).state_keys("state")
+        return [key for key in keys if key.startswith(prefix)]
+
+    def forget_records(self) -> None:
+        """Remove every record of the scenario, as retention does."""
+        store = self.dispatcher.data.require_store()
+        for item in store.query(SCENARIO, kind="record", content=False):
+            assert store.delete(SCENARIO, item.item_id)
 
     def accepted(self) -> list[str]:
         """The names of the tasks in the pool, in the order in which they came."""

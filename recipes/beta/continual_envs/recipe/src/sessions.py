@@ -85,8 +85,8 @@ def read_session(
 
 
 def failed_sessions(window: Sequence[Session], max_score: float, repeated: Set[str]) -> list[dict[str, Any]]:
-    """The sessions of ``window`` that a run builds from, as the state keeps them: ``{report, last, calls}``, with the
-    number of calls up to the last one. These are the sessions that scored at most ``max_score``. A call belongs to the
+    """The sessions of ``window`` that a run builds from: each ``{report, last, calls}``, with the IDs of its calls up to
+    the last one. These are the sessions that scored at most ``max_score``. A call belongs to the
     first session of the window that has it: a session whose last call an earlier session has gives none, and neither
     does one of the reports ``repeated``, whose last call an earlier report scored."""
     chosen = []
@@ -96,31 +96,37 @@ def failed_sessions(window: Sequence[Session], max_score: float, repeated: Set[s
         seen.update(own)
         if session.report in repeated or session.last not in own or session.score is None or session.score > max_score:
             continue
-        chosen.append({"report": session.report, "last": session.last, "calls": own.index(session.last) + 1})
+        chosen.append({"report": session.report, "last": session.last, "calls": own[: own.index(session.last) + 1]})
     return chosen
 
 
-def run_source(reef: Reef, window: int, sessions: Sequence[Mapping[str, Any]], max_bytes: int) -> dict[str, Any]:
-    """The source of the run of the window number ``window``: ``{name, kind, id, files}``.
+def run_source(
+    reef: Reef, window: int, sessions: Sequence[Mapping[str, Any]], max_bytes: int
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """The source of the run of the window number ``window``, ``{name, kind, id, files}``, and the IDs of the records of
+    each session in it, its calls and then its report, by its source folder.
 
     The files are ``{"<source folder>/session.json": text}`` in canonical JSON, so the same sessions give the same
     source. The sessions fit in order while their files together hold at most ``max_bytes`` bytes. A session that does
     not fit, or whose records the scenario no longer keeps, is left out."""
     files: dict[str, str] = {}
+    records: dict[str, list[str]] = {}
     size_bytes = 0
     for session in sessions:
         report, last = kept_record(reef, session["report"]), kept_record(reef, session["last"])
         if report is None or last is None:
             print(f"window {window} leaves out the session {session['report']}: its records are gone")
             continue
-        text = json.dumps(session_document(report, last, session["calls"]), ensure_ascii=False, sort_keys=True)
+        text = json.dumps(session_document(report, last, len(session["calls"])), ensure_ascii=False, sort_keys=True)
         length_bytes = len(text.encode())
         if size_bytes + length_bytes > max_bytes:
             print(f"window {window} leaves out the session {session['report']}: it is over the source limit")
             continue
-        files[f"{source_folder(session['report'])}/session.json"] = text
+        folder = source_folder(session["report"])
+        files[f"{folder}/session.json"] = text
+        records[folder] = [*session["calls"], session["report"]]
         size_bytes += length_bytes
-    return {"name": SOURCE_NAME, "kind": "records", "id": f"generation-{window:05d}", "files": files}
+    return {"name": SOURCE_NAME, "kind": "records", "id": f"generation-{window:05d}", "files": files}, records
 
 
 def session_document(report: Mapping[str, Any], last: Mapping[str, Any], calls: int) -> dict[str, Any]:
