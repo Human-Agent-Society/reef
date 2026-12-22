@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import gzip
 import io
 import tarfile
 import time
@@ -23,8 +22,8 @@ from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.plugins import PluginReference
@@ -60,13 +59,13 @@ class Round:
 
     def __init__(self, client: TestClient, dispatcher: Dispatcher, actions: tuple[str, ...]) -> None:
         self.client, self.dispatcher = client, dispatcher
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            runs = scenario_runs(dispatcher, "s")
+        with dispatcher.lifecycle.access.locked("s") as current:
+            runs = scenario_recipe_runs(current)
             running = runs.running()
             if running is not None:
                 runs.end(running, "stopped", "the test starts another run")
             self.run_id = runs.start("0" * 64, "weights", {}, actions=actions).run_id
-            scenario_rounds(dispatcher, "s", self.run_id).open(0, 1, None, None)
+            scenario_recipe_rounds(current, self.run_id).open(0, 1, None, None)
 
     def headers(self, phase: str) -> dict[str, str]:
         credential = RoundCredential("s", self.run_id, 0, 1, phase, int(time.time()) + 600)  # type: ignore[arg-type]
@@ -94,8 +93,8 @@ class Round:
         return directory
 
     def plan(self, key: str):
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            return scenario_rounds(self.dispatcher, "s", self.run_id).task_set_plan(key)
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run_id).task_set_plan(key)
 
 
 def with_round(
@@ -118,9 +117,10 @@ def with_round(
 
 def selected(dispatcher: Dispatcher, benchmark: str) -> tuple[str, ...]:
     """The tasks that ``train(sets=[{"benchmark": benchmark}])`` of the scenario selects."""
-    samples = dispatcher.lifecycle.registry.storage.sample_store("s", dispatcher.lifecycle.registry.require("s").store)
-    request = TrainingRequest("fit", "", "", id="fit")
-    return resolve_selection(request, request_sets([{"benchmark": benchmark}]), samples).samples
+    with dispatcher.lifecycle.access.locked("s") as current:
+        samples = dispatcher.lifecycle.registry.storage.sample_store("s", current.store)
+        request = TrainingRequest("fit", "", "", id="fit")
+        return resolve_selection(request, request_sets([{"benchmark": benchmark}]), samples).samples
 
 
 def tasks_of(dispatcher: Dispatcher) -> dict[str, Mapping[str, object]]:

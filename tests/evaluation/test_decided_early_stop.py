@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 
+from reef.control.api.app import assemble_evaluations
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_progress import (
@@ -170,16 +171,20 @@ def evaluation_control(queue: Any, scenario: SimpleNamespace) -> ArtifactEvaluat
     """Use one stored evaluation and a real work queue for settlement and retries."""
     registry = {scenario.name: scenario}
     access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name]))
+    source = SimpleNamespace(
+        evaluation_store=lambda name: nullcontext(registry[name].store.evaluations),
+        scenario_owner=lambda name: registry[name].store.evaluations.stored.owner,
+    )
     dispatcher = SimpleNamespace(
         work_retention_seconds=3600,
-        lifecycle=SimpleNamespace(candidates=None),
+        lifecycle=SimpleNamespace(candidates=None, access=access),
         settings=None,
         serving=SimpleNamespace(registry=registry),
         data=DataAccess(None, queue, None),
-        evaluation_reads=EvaluationReads(access, queue, None, None),
+        evaluation_reads=EvaluationReads(source, queue, None),
         coordination=SimpleNamespace(served_models=None),
     )
-    return ArtifactEvaluations(cast(Dispatcher, dispatcher))
+    return assemble_evaluations(cast(Dispatcher, dispatcher))
 
 
 def make_harness_eval(

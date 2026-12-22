@@ -16,14 +16,19 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import artifact_evaluations
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import NEVER, RoundResume, ScenarioRounds
+from reef.control.recipe.round_store import (
+    NEVER,
+    RoundResume,
+    ScenarioRounds,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
+)
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
@@ -53,8 +58,8 @@ class Round:
         self.start(("register_tasks", "evaluate"))
 
     def start(self, actions: tuple[str, ...]) -> None:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
-            runs = scenario_runs(self.dispatcher, "s")
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            runs = scenario_recipe_runs(current)
             running = runs.running()
             if running is not None:
                 runs.end(running, "stopped", "the test starts another run")
@@ -64,10 +69,11 @@ class Round:
 
     @property
     def rounds(self) -> ScenarioRounds:
-        return scenario_rounds(self.dispatcher, "s", self.run_id)
+        with self.dispatcher.lifecycle.access.locked("s") as current:
+            return scenario_recipe_rounds(current, self.run_id)
 
     def next_round(self) -> None:
-        with self.dispatcher.lifecycle.registry.lock_for("s"):
+        with self.dispatcher.lifecycle.access.locked("s"):
             self.rounds.advance(self.rounds.current(), "decided")
             self.number += 1
             self.rounds.open(self.number, 1, None, None)
@@ -119,7 +125,7 @@ def with_round(tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, lab
 
     async def run() -> None:
         if lab is None:
-            evaluations = ArtifactEvaluations(dispatcher)
+            evaluations = assemble_evaluations(dispatcher)
             server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         else:
             server, evaluations = evaluating_server(dispatcher, lab)
@@ -331,10 +337,10 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
         loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, None, dispatcher.serving)
 
         def resumes() -> bool:
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 resume = opened.rounds.current().resume
                 assert RoundResume.from_document(resume.document()) == resume
-                return loop.resumes(dispatcher.lifecycle.registry.require("s"), opened.rounds, resume)
+                return loop.resumes(current, opened.rounds, resume)
 
         benchmark, _ = await opened.tasks("made", "a")
         await opened.evaluate("e", benchmark=benchmark)

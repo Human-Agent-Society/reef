@@ -20,10 +20,12 @@ from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.samples import ListedSample
 from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.jobs.base import NoJobData
 
 VALID_SPLITS = frozenset({"train", "eval"})
 
@@ -163,9 +165,20 @@ class RecordingStore:
         return tuple(by_id[sid] for sid in ids if sid in by_id)
 
 
-def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None) -> TrainingPipeline:
-    pipeline = TrainingPipeline(PipelineContext("s"), stores=PipelineStores(samples=store))
-    pipeline.facts = replace(pipeline.facts, accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)
+def make_pipeline(
+    store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None, batches: bool = False
+) -> TrainingPipeline:
+    context = PipelineContext("s")
+    recipe = ClassicRecipe(NoSamples(), NoJobData(context), context)
+    recipe.facts = replace(
+        recipe.facts,
+        accepts_trajectories=True,
+        accepts_imported_tasks=True,
+        buffer_size=None,
+        builds_job_data_in_batches=batches,
+        reads_requests=False,
+    )
+    pipeline = TrainingPipeline(context, stores=PipelineStores(samples=store), recipe=recipe)
     pipeline.recipe = SimpleNamespace(
         trains_upload=trains_upload or (lambda sample_id, sample: True),
         automatic_job_samples=lambda queries: list(auto_ids or []),
@@ -458,14 +471,7 @@ def test_build_job_data_keeps_no_reservation_when_request_read_fails(batches: bo
         return (StartJob(plan, {"objective": "sft"}, request_id=event.request.id),)
 
     with closing(SQLiteDataStore(None, LocalTaskFileStore())) as data:
-        pipeline = make_pipeline(RequestStore(data))
-        pipeline.facts = SimpleNamespace(  # type: ignore[assignment]
-            accepts_trajectories=True,
-            accepts_imported_tasks=True,
-            buffer_size=None,
-            builds_job_data_in_batches=batches,
-            reads_requests=False,
-        )
+        pipeline = make_pipeline(RequestStore(data), batches=batches)
         pipeline.recipe = SimpleNamespace(
             trains_upload=lambda sample_id, sample: True,
             automatic_job_samples=lambda queries: [],

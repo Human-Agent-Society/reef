@@ -196,7 +196,7 @@ def test_a_run_that_ended_has_its_open_round_closed_and_its_trial_cancelled(tmp_
         loop.step_scenario("s")
         # A stop writes the run alone; the next step cancels the trial and decides the round, also when control
         # stopped right after the stop.
-        stop_recipe_run(dispatcher, "s", run.run_id)
+        stop_recipe_run(dispatcher.lifecycle.access, "s", run.run_id)
         loop.step_scenario("s")
         item = dispatcher.coordination.work_queue.read(RECIPE_ROUNDS_QUEUE, f"{run.run_id}:0:1")
         assert item is not None and item.final and item.error is not None

@@ -25,9 +25,9 @@ from reef.control.evaluation_trajectories import call_record
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.collections import benchmark_task_items
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, call_view, permitted_run
-from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, scenario_rounds
+from reef.control.operations.recipe_rounds import RoundPermissionError, open_round
 from reef.control.operations.recipe_tasks import owner_data, reachable_tasks
-from reef.control.recipe.round_store import FiledEvaluation, fingerprint_of, round_evaluation
+from reef.control.recipe.round_store import FiledEvaluation, fingerprint_of, round_evaluation, scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import EvaluationCall
 from reef.core.evaluation.requests import MODEL_FREE_AGENTS
@@ -104,9 +104,9 @@ def evaluate(
         raise ValueError("src evaluates a benchmark: name one whose tasks it reaches")
     fingerprint = fingerprint_of(request)
     conflict = f"{credential.phase} used the key {key!r} for another evaluate request"
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, "evaluate", either_script=True)
-        rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
+        rounds = scenario_recipe_rounds(current, credential.run_id)
         filed = rounds.filed_evaluation(credential.phase, key)
         call = EvaluationRecipeCall.of_round(run.target, credential.run_id, credential.phase, key)
         request["start_id"] = RECIPE_CALL_PREFIX + call.call_id
@@ -182,13 +182,11 @@ def filed_evaluation(
 
     ``RoundPermissionError`` when ``src`` asks for one of the tests, whether or not it exists. ``MissingResourceError``
     for a key that the script used for no evaluation, or whose evaluation the scenario no longer keeps."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        rounds, _ = open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, _ = open_round(current, credential)
         if credential.phase == "src" and script != "src":
             raise RoundPermissionError("only the tests read the evaluations of the tests")
-        stored = round_evaluation(
-            dispatcher.lifecycle.registry.require(credential.scenario), rounds, script, action_key(key)
-        )
+        stored = round_evaluation(current, rounds, script, action_key(key))
     if stored is None:
         raise MissingResourceError(f"{script} started no evaluation with the key {key!r}, or Reef no longer keeps it")
     return stored

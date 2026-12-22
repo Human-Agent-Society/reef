@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Any
@@ -11,7 +10,7 @@ from typing import Any
 from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
 from reef.control.recipe.interface.algorithm import RecipeFacts
 from reef.control.recipe.interface.decisions import RecipeDecision, StartJob
-from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, TrainingRequested
+from reef.control.recipe.interface.events import JobSlotFree, TrainingRequested
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.sample_selection import SampleSelection
@@ -130,37 +129,21 @@ class PipelineStores:
     samples: TrainerSamples | None = None
 
 
-class JobDataPipeline(ABC):
-    """The pipeline whose job data a ``PipelineJobData`` builds.
+type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeDecision, ...]]
+"""Deliver one free slot or explicit training request to the pipeline's recipe.
 
-    Values: ``scenario`` names the scenario and ``facts`` describes its trainer's recipe. ``store`` holds the
-    trainer's samples. The sample selection owns untrained listings and local acknowledgements. The trainer keeps queued
-    requests in ``requests``.
-
-    Purpose: ``TrainingPipeline`` implements it. Its ``PipelineJobData`` asks it for the recipe's plan of each job,
-    and reads the planned samples from its store.
-    """
-
-    scenario: str
-    facts: RecipeFacts
-    untrained: SampleSelection
-    requests: PipelineRequests
-
-    @property
-    @abstractmethod
-    def store(self) -> TrainerSamples:
-        """The trainer's samples."""
-
-    @abstractmethod
-    def give(self, event: RecipeEvent) -> tuple[RecipeDecision, ...]:
-        """Give the recipe ``event``, carry out its decisions about samples and records, and return every decision."""
+Finish pending task writes and refresh queries before handling the event. Apply the recipe's
+decisions in order, leaving each StartJob for PipelineJobData to validate and reserve.
+Return the complete ordered decision tuple. Propagate failures without returning a partial plan.
+"""
 
 
 class PipelineJobData:
     """The data of the one job that a training pipeline hands out, from its build until the trainer acknowledges or
     releases it.
 
-    Values: ``pipeline`` owns the recipe and sample state for this trainer, including its queued requests.
+    The scenario and recipe facts identify the trainer. Its selection and request queue own the samples
+    and requests eligible for a reservation. The caller supplies the store and recipe operation only while building.
     ``pending`` is the reservation handed out, or None. It holds the job data, ordered sample IDs,
     parameters and optional directory until acknowledgement or release.
     ``written_request`` is what ``request_job_data`` last wrote, or None. ``data_number`` counts the job data built;
@@ -172,8 +155,13 @@ class PipelineJobData:
     the pending reservation and ``planned_samples``.
     """
 
-    def __init__(self, pipeline: JobDataPipeline) -> None:
-        self.pipeline = pipeline
+    def __init__(
+        self, scenario: str, facts: RecipeFacts, untrained: SampleSelection, requests: PipelineRequests
+    ) -> None:
+        self.scenario = scenario
+        self.facts = facts
+        self.untrained = untrained
+        self.requests = requests
         #: The job data handed out and not yet acknowledged. While it exists the pipeline is ready, hands out the
         #: same object, and must not reshuffle what it references.
         self.pending: JobReservation | None = None
@@ -183,25 +171,27 @@ class PipelineJobData:
         self.data_number = 0
         self.planned_samples: dict[str, StoredSample] | None = None
 
-    def build(self, sample_count: int | None, request: TrainingRequest | None, *, request_failed: bool) -> JobData:
+    def build(
+        self, store: TrainerSamples, sample_count: int | None, request: TrainingRequest | None, give: PlanJob
+    ) -> JobData:
         """Build the next job's data, hand it out (``pending``), and return it.
 
-        With ``request``, the job trains that request. The data of a failed request (``request_failed``) holds no
+        With ``request``, the job trains that request. The data of a failed request holds no
         sample: the trainer consumes the request with a skip row, so the recipe plans nothing. Else the recipe plans
         the request's job (``request_job_data``). Without ``request``, the recipe plans the next automatic job of at
         least ``sample_count`` samples (``automatic_job_data``). Raise as those two do.
         """
         self.data_number += 1
-        if request is not None and request_failed:
-            data = JobData(f"{self.pipeline.scenario}:request:{request.id}", (), request=request)
+        if request is not None and request.id in self.requests.failures:
+            data = JobData(f"{self.scenario}:request:{request.id}", (), request=request)
             self.pending = JobReservation(data, (), {})
         elif request is not None:
-            self.pending = self.request_job_data(request)
+            self.pending = self.request_job_data(store, request, give)
         else:
-            self.pending = self.automatic_job_data(sample_count)
+            self.pending = self.automatic_job_data(store, sample_count, give)
         return self.pending.data
 
-    def automatic_job_data(self, sample_count: int | None) -> JobReservation:
+    def automatic_job_data(self, store: TrainerSamples, sample_count: int | None, give: PlanJob) -> JobReservation:
         """The data of the automatic job that the recipe plans (``JobSlotFree``) for ``sample_count``, from the
         samples that the plan takes. Set ``reserved_sample_ids`` and ``parameters``.
 
@@ -209,22 +199,22 @@ class PipelineJobData:
         ``RuntimeError`` when the recipe plans no job, and when a sample of the plan left the store or no longer
         trains (``check_taken_samples``); raise ``ValueError`` as ``start_job`` does.
         """
-        data_id = f"{self.pipeline.scenario}:data:{self.data_number}"
+        data_id = f"{self.scenario}:data:{self.data_number}"
         planned: dict[str, StoredSample] = {}
         self.planned_samples = planned
         try:
-            start = self.start_job(JobSlotFree(data_id, sample_count))
+            start = self.start_job(JobSlotFree(data_id, sample_count), give)
             if start is None:
                 raise RuntimeError(
-                    f"the recipe of scenario {self.pipeline.scenario!r} planned no job, although its samples wait"
+                    f"the recipe of scenario {self.scenario!r} planned no job, although its samples wait"
                 )
             taken = start.plan.taken_sample_ids
             # The listing reads no content, so a sample that left the store or its split fails before any read.
-            listed = {entry.sample_id: entry for entry in self.pipeline.store.listed(taken)} if taken else {}
+            listed = {entry.sample_id: entry for entry in store.listed(taken)} if taken else {}
             self.check_taken_samples(data_id, taken, listed)
             unread = [sample_id for sample_id in dict.fromkeys(taken) if sample_id not in planned]
             if unread:
-                for stored in self.pipeline.store.read(unread):
+                for stored in store.read(unread):
                     planned[stored.sample_id] = stored
             # The content that the recipe read can be older than the listing, so check it too.
             self.check_taken_samples(data_id, taken, planned)
@@ -246,25 +236,23 @@ class PipelineJobData:
             for sample_id in taken
             if sample_id in found and (found[sample_id].split != "train" or found[sample_id].stale)
         ]
-        self.pipeline.untrained.discard((*missing, *untrainable))
+        self.untrained.discard((*missing, *untrainable))
         if missing:
             raise RuntimeError(
-                f"scenario {self.pipeline.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
+                f"scenario {self.scenario!r} is missing samples planned for job {data_id}: {sorted(missing)}"
             )
         if untrainable:
             raise RuntimeError(
-                f"scenario {self.pipeline.scenario!r} samples planned for job {data_id} are no longer trainable: "
+                f"scenario {self.scenario!r} samples planned for job {data_id} are no longer trainable: "
                 f"{sorted(untrainable)}"
             )
 
-    def start_job(self, event: JobSlotFree | TrainingRequested) -> StartJob | None:
+    def start_job(self, event: JobSlotFree | TrainingRequested, give: PlanJob) -> StartJob | None:
         """Give the recipe ``event`` and return the job that it plans, or None. ``ValueError``: the recipe planned more
         than one job, or a job of a sample that its trainer cannot take now (``check_plan``)."""
-        starts = [decision for decision in self.pipeline.give(event) if isinstance(decision, StartJob)]
+        starts = [decision for decision in give(event) if isinstance(decision, StartJob)]
         if len(starts) > 1:
-            raise ValueError(
-                f"the recipe of scenario {self.pipeline.scenario!r} planned {len(starts)} jobs for one free slot"
-            )
+            raise ValueError(f"the recipe of scenario {self.scenario!r} planned {len(starts)} jobs for one free slot")
         if not starts:
             return None
         self.check_plan(starts[0], event)
@@ -284,7 +272,7 @@ class PipelineJobData:
         else:
             if start.request_id is not None:
                 raise ValueError("the recipe planned a request's job for a free slot")
-            unknown = {sample_id for sample_id in taken if sample_id not in self.pipeline.untrained.held}
+            unknown = {sample_id for sample_id in taken if sample_id not in self.untrained.held}
             if self.pending is not None:
                 unknown |= set(taken) & set(self.pending.reserved_sample_ids)
         if unknown:
@@ -292,7 +280,7 @@ class PipelineJobData:
                 f"the recipe planned a job of samples that the trainer cannot take now: {sorted(unknown)}"
             )
 
-    def request_job_data(self, request: TrainingRequest) -> JobReservation:
+    def request_job_data(self, store: TrainerSamples, request: TrainingRequest, give: PlanJob) -> JobReservation:
         """Prepare the reservation for a queued request, including its directory for batched jobs.
 
         A jobs class that ``builds_job_data_in_batches`` reads each sample on its own, so the pipeline writes the job
@@ -307,9 +295,8 @@ class PipelineJobData:
         The commit consumes every sample that the plan takes, including one that the recipe leaves out of the data.
         Raise ``ValueError`` when the recipe plans no job, and as ``start_job`` does.
         """
-        data_id = f"{self.pipeline.scenario}:request:{request.id}"
-        batches = self.pipeline.facts.builds_job_data_in_batches
-        store = self.pipeline.store
+        data_id = f"{self.scenario}:request:{request.id}"
+        batches = self.facts.builds_job_data_in_batches
         # The digest reads no content, so an unchanged request costs one query for each batch and no sample.
         identity = store.identity_digest(request.samples) if batches else ""
         written = self.written_request
@@ -320,7 +307,7 @@ class PipelineJobData:
             and written.identity == identity
         ):
             return written.reservation
-        start = self.start_job(TrainingRequested(request))
+        start = self.start_job(TrainingRequested(request), give)
         if start is None:
             raise ValueError(f"the recipe planned no job for training request {request.id!r}")
         plan = start.plan
@@ -346,14 +333,14 @@ class PipelineJobData:
         pending = self.pending
         if pending is not None and pending.data.request is not None and pending.data.request.id == request_id:
             raise ValueError(f"training request {request_id!r} is reserved; release its job data first")
-        if request_id not in self.pipeline.requests.queued:
+        if request_id not in self.requests.queued:
             raise ValueError(f"unknown training request {request_id!r}")
         self.consume_request(request_id)
         return frozenset({request_id})
 
     def consume_request(self, request_id: str) -> None:
         """Consume the request and drop only its own cached job data."""
-        self.pipeline.requests.consume(request_id)
+        self.requests.consume(request_id)
         written = self.written_request
         request = None if written is None else written.reservation.data.request
         if request is not None and request.id == request_id:
@@ -372,7 +359,7 @@ class PipelineJobData:
         trained, whatever the job's outcome; this process no longer holds them. ``ValueError``: ``data_id`` is not the
         handed out data."""
         held = self.reservation(data_id)
-        self.pipeline.untrained.consume(held.reserved_sample_ids)
+        self.untrained.consume(held.reserved_sample_ids)
         consumed = frozenset(consumed_sample_id(sample_id) for sample_id in held.reserved_sample_ids)
         if held.data.request is not None:
             self.consume_request(held.data.request.id)

@@ -48,7 +48,7 @@ class ComponentArtifact:
 
 
 class CommitArtifacts:
-    """Resolve artifacts and recover training starts for the component trainers of one scenario.
+    """Resolve artifacts and report training starts for the component trainers of one scenario.
 
     Binding defines the components of the nonempty trainer tuple. The commit sequence
     supplies the matching repository, source snapshots and current publication number.
@@ -62,45 +62,6 @@ class CommitArtifacts:
         self.commits = commits
         self.binding = binding
         self.trainers = trainers
-
-    def resume_training_starts(self) -> None:
-        """After a restart, give each trainer its newest ``"train_from"`` or ``"sync"`` start that its training
-        records do not hold.
-
-        The trainer's next training commit records the start in its state;
-        a restart before that commit recovers the state of the earlier
-        commit, so the start is taken again here.
-        """
-        with self.commits.lock:
-            records = self.commits.store.history() if self.commits.store.durable else ()
-            for component_trainer in self.trainers:
-                component = component_trainer.component
-                name = self.component_on_record(component)
-                for record in reversed(records):
-                    if self.own_record(record, name):
-                        break
-                    if record.operation in ("train_from", "sync") and self.starts_trainer(record, component):
-                        self.start_trainer(component_trainer, self.commits.repository.snapshot(record.snapshot))
-                        break
-
-    def training_start(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> str:
-        """The start of a job of ``component_trainer`` that trains from its component of ``snapshot``: the name of
-        the snapshot, after the backend's facts checked the component (``Trainer.import_start``). Only the files
-        that the check reads are made local (``Trainer.start_files``). The training service imports it when it
-        takes the job. Raise ``TrainingStartRefusedError`` when the trainer cannot start from it."""
-        trainer = component_trainer.trainer
-        name = None if self.binding.components.single else component_trainer.component
-        return trainer.data.import_start(snapshot.component_files(name, trainer.data.start_files))
-
-    def request_start(self, artifact_id: str, component: str) -> str:
-        """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise
-        as :meth:`CommitArtifacts.resolve_artifact` does, and ``TrainingStartRefusedError``."""
-        selected, snapshot = self.resolve_artifact(artifact_id, component)
-        return self.training_start(self.component_trainer(selected.component), snapshot)
-
-    def start_trainer(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> None:
-        """Start ``component_trainer`` from its component of ``snapshot``."""
-        component_trainer.trainer.data.start_from(self.training_start(component_trainer, snapshot))
 
     def component_trainer(self, component: str | None) -> ComponentTrainer:
         """Return the component trainer of ``component``. ``None`` selects the first, for scenario-wide operations."""
@@ -181,12 +142,6 @@ class CommitArtifacts:
                 "training_start": start,
             }
         return status
-
-    def last_record_for(self, component: str | None) -> CommitRecord | None:
-        """The newest durable training commit made by ``component``'s trainer."""
-        records = self.commits.store.history() if self.commits.store.durable else ()
-        name = self.component_on_record(self.component_trainer(component).component)
-        return next((record for record in reversed(records) if self.own_record(record, name)), None)
 
     def snapshot_manifest(self, artifact: Artifact) -> SnapshotComponents:
         """The manifest a snapshot carries: its own, or the one-component manifest a flat snapshot implies."""

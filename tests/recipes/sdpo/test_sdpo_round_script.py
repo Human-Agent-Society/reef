@@ -9,7 +9,7 @@ import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
-from reef.control.operations.recipe_rounds import scenario_rounds
+from reef.control.recipe.round_store import scenario_recipe_rounds
 
 
 @pytest.fixture
@@ -59,8 +59,8 @@ def test_a_round_trains_the_first_complete_step_and_leaves_an_older_incomplete_o
     accept_grid(reef, 1, 2, 2, as_float=True)
     run_id = run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
 
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plan = rounds.set_plan("round-0-step")
     assert plan is not None and plan.records == 4
     job = reef.wait_for_job()

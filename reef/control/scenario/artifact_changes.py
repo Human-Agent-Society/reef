@@ -10,6 +10,7 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import CommitArtifacts, ComponentArtifact
+from reef.control.scenario.training_starts import training_start
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY
 from reef.core.snapshot import ItemIdentity, SnapshotRef
@@ -226,7 +227,9 @@ class ArtifactChanges:
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             component_trainer = self.artifacts.component_trainer(selected.component)
             self.artifacts.require_no_pending_commit("set the training start")
-            self.artifacts.start_trainer(component_trainer, snapshot)
+            component_trainer.trainer.data.start_from(
+                training_start(component_trainer, snapshot, single=self.artifacts.binding.components.single)
+            )
             with self.commits.publication_lock:
                 record = self.append_operation_record(
                     "train_from",
@@ -397,7 +400,9 @@ class ArtifactChanges:
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
-                self.artifacts.start_trainer(component_trainer, published)
+                component_trainer.trainer.data.start_from(
+                    training_start(component_trainer, published, single=self.artifacts.binding.components.single)
+                )
                 record = self.append_operation_record(
                     "sync",
                     published_ref,
