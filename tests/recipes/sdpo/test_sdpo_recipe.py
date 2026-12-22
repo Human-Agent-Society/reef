@@ -109,7 +109,7 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_defaults_are_the_ex
     )
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("sdpo",)
-    assert 'reef-client>=0.12"' in (RECIPE / "environment" / "Dockerfile").read_text()
+    assert 'reef-client>=0.16"' in (RECIPE / "environment" / "Dockerfile").read_text()
     recipe = example_recipe()["recipe"]
     samples, jobs, asked = recipe["samples"], recipe["jobs"], recipe["config"]["job-parameters"]
     config = manifest.config

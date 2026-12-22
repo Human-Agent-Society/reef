@@ -69,9 +69,10 @@ class CheckedEvaluation:
 
     Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names, ``api``
     the API dialect of its calls, and ``serving_config`` the serving fields of its engine; ``model`` and
-    ``serving_config`` are None for an evaluation without an artifact. For a harness artifact, ``served`` is the route
-    of the model that the scenario serves, ``adapter`` the adapter of the harness, and ``harness_artifact`` the
-    artifact, whose files may still be remote; else the three are None.
+    ``serving_config`` are None for an evaluation of the tasks alone. ``served`` is the route of the model that the
+    scenario serves, for a harness artifact and for an evaluation of that model; else None. For a harness artifact,
+    ``adapter`` is the adapter of the harness, and ``harness_artifact`` the artifact, whose files may still be remote;
+    else the two are None.
     """
 
     request: ArtifactEvaluationRequest
@@ -237,6 +238,20 @@ class EvaluationAdmission:
         if not isinstance(files, HarnessFiles):
             raise ValueError(f"component {component!r} names no harness adapter")
         check_adapter(files.descriptor, runtime.api)
+        checked = self.checked_served(current, runtime, request)
+        _, snapshot = current.resolve_artifact(artifact_id, component)
+        return replace(
+            checked,
+            adapter=files.descriptor,
+            harness_artifact=current.components.component_artifact(snapshot, component),
+        )
+
+    def checked_served(
+        self, current: Scenario, runtime: InferenceRuntime | None, request: ArtifactEvaluationRequest
+    ) -> CheckedEvaluation:
+        """``request``, which names a model, with the model that ``current`` serves now: its ``active`` route, and the
+        serving fields of that route. ``runtime`` is the runtime of ``current``. ``ReefError`` when the scenario serves
+        no model that its runtime reaches, and ``ValueError`` when ``request`` names another model."""
         # The route and its serving fields are two reads: a model published between them changes the sequence.
         while True:
             sequence = self.served_models.changed_sequence()
@@ -244,7 +259,7 @@ class EvaluationAdmission:
             serving_config = self.served_models.read_serving_config(current.name)
             if self.served_models.changed_sequence() == sequence:
                 break
-        if served is None:
+        if served is None or runtime is None:
             raise ReefError(f"scenario {current.name!r} serves no model now, so none can answer the harness")
         if request.model not in (ACTIVE, served.model_name):
             raise ValueError(
@@ -253,15 +268,12 @@ class EvaluationAdmission:
             )
         if runtime.handler_for(served.url) is None:
             raise ReefError(f"the runtime of scenario {current.name!r} reaches no model at the route that it serves")
-        _, snapshot = current.resolve_artifact(artifact_id, component)
         return CheckedEvaluation(
             replace(request, model=served.model_name),
             PolicyModel(served.model_name),
             runtime.api,
             serving_config,
             served,
-            files.descriptor,
-            current.components.component_artifact(snapshot, component),
         )
 
     def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
@@ -379,8 +391,9 @@ class EvaluationAdmission:
         override: Mapping[str, JsonValue] | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
-        (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the tasks alone,
-        with a harness that calls no model, so it works whatever the scenario's runtime and artifacts are.
+        (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
+        ``settings`` with the model that the scenario serves (``settings.model``), whatever the scenario's artifacts
+        are. Without a model, it runs the tasks alone, with a harness that calls none, whatever the runtime is.
 
         A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
@@ -393,9 +406,11 @@ class EvaluationAdmission:
             if artifact_id is None:
                 if override:
                     raise ValueError("an evaluation without an artifact takes no serving_config")
-                checked = CheckedEvaluation(
-                    settings.request(None, settings.component, task_sandbox_provider=self.task_sandbox_provider)
-                )
+                request = settings.request(None, settings.component, task_sandbox_provider=self.task_sandbox_provider)
+                if request.model is None:
+                    checked = CheckedEvaluation(request)
+                else:
+                    checked = self.checked_served(current, current.runtime, request)
             else:
                 checked = self.checked(current, artifact_id, settings, override)
                 evaluated_id, component = checked.request.evaluated_artifact()

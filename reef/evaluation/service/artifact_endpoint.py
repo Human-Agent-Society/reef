@@ -243,7 +243,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
 
     Values: ``runtime`` is an ``InferenceRuntime`` that serves artifacts on request, and ``artifact``
     the materialized artifact that every call samples. ``served`` is the value that reaches an engine that answers
-    for the artifact, or None for the runtime's own handler. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
+    for the artifact, or None for the runtime's own handler. When ``artifact`` is None, ``served`` is the route that
+    the scenario serves now: every call samples the model of ``served``, under its artifact ID, as the inference
+    service sends a client's call. Any runtime with a handler for the route's URL can answer then. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
     body that is not a JSON object 400, a runtime that admits no call 503, a handler refusal its own status, and
     any other handler failure 502 with the reason. A call that a rate limit refused is sent again (``answer``). A call
     whose body asks for a stream (``"stream": true``) gets the engine's own stream as it comes, its bytes unchanged
@@ -254,39 +256,38 @@ class ArtifactEndpoint(ArtifactCallResponder):
     ``session_key`` is the session key of every call, which the handler reads (``REQUEST_SESSION_KEY``), or None.
     ``closed`` is set from the exit on, so that no call waits or is sent after its rollout ended. ``server`` is the
     ``ArtifactEndpointServer`` that owns the loopback socket, event loop, connection pool, and in-flight tracking.
-    With ``live_route``, ``served`` is the route that the scenario serves now, and ``artifact`` is a harness that calls
-    it: every call samples the model of ``served``, under its artifact ID, as the inference service sends a client's
-    call. Any runtime with a handler for the route's URL can answer then.
     Purpose: the artifact evaluation service points its rollouts at ``url``. Use it as a context manager: it binds its
     loopback port and sets ``url`` when it is entered, and closes the port when it exits. Raise ``ValueError`` at
-    construction when the runtime cannot serve ``artifact`` on request, or for a ``live_route`` without ``served``.
+    construction when the runtime cannot serve ``artifact`` on request, or without both ``artifact`` and ``served``.
     """
 
     def __init__(
         self,
         runtime: InferenceRuntime,
-        artifact: Artifact,
+        artifact: Artifact | None,
         served: ServedArtifact | None = None,
         *,
         log_probs: bool = False,
         cooldowns: ProviderCooldowns | None = None,
         session_key: str | None = None,
         serving_config: Mapping[str, JsonValue] | None = None,
-        live_route: bool = False,
     ) -> None:
-        if live_route and served is None:
-            raise ValueError("a live route needs the served model that it reaches")
-        if not live_route and not runtime.serves_any_artifact:
+        if artifact is not None and not runtime.serves_any_artifact:
             raise ValueError(f"the runtime serves only its current artifact, not {artifact.ref.revision!r}")
         self.runtime = runtime
-        self.artifact = artifact
         self.served = served
+        self.serving_config = dict(serving_config or {})
+        if artifact is not None:
+            sampled = InferenceArtifact(artifact.artifact_id, artifact.local_path, serving_config=self.serving_config)
+        elif served is not None:
+            sampled = InferenceArtifact(
+                served.artifact_id, served_model=served.model_name, serving_config=self.serving_config
+            )
+        else:
+            raise ValueError("an endpoint without an artifact needs the served model that it reaches")
+        super().__init__(sampled, session_key)
         self.log_probs = log_probs
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
-        self.session_key = session_key
-        self.serving_config = dict(serving_config or {})
-        self.live_route = live_route
-        self.closed = threading.Event()
         self.server = ArtifactEndpointServer(self)
 
     @property
@@ -455,7 +456,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
             self.cooldowns.hold(handler, model, tries.own_resume_at)
             tries.rate_wait_seconds = min(2 * tries.rate_wait_seconds, RATE_LIMIT_MAX_WAIT_SECONDS)
             logger.info(
-                "a rate limit refused try %d of a call to artifact %s", tries.rate_tries, self.artifact.artifact_id
+                "a rate limit refused try %d of a call to artifact %s",
+                tries.rate_tries,
+                self.sampled_artifact.artifact_id,
             )
             return tries.rate_tries < RATE_LIMIT_TRIES
         if isinstance(failure, UpstreamStatusError) and (
@@ -479,7 +482,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             "transient error on try %d/%d of a call to artifact %s (%s); retrying in %.2f s",
             tries.transient_tries,
             TRANSIENT_ERROR_TRIES,
-            self.artifact.artifact_id,
+            self.sampled_artifact.artifact_id,
             failure,
             wait_seconds,
         )
@@ -498,16 +501,6 @@ class ArtifactEndpoint(ArtifactCallResponder):
         if self.served is not None:
             body = handler.address_model(body, self.served.model_name)
         return handler, body
-
-    def sampled_artifact(self) -> InferenceArtifact:
-        """The artifact that each call samples: ``artifact``, or with ``live_route`` the one that ``served`` names."""
-        if self.live_route and self.served is not None:
-            return InferenceArtifact(
-                self.served.artifact_id, served_model=self.served.model_name, serving_config=self.serving_config
-            )
-        return InferenceArtifact(
-            self.artifact.artifact_id, self.artifact.local_path, serving_config=self.serving_config
-        )
 
     async def call_handler(
         self,
@@ -541,7 +534,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             # The handler reads the key in this task, or in a copy of its context.
             session = REQUEST_SESSION_KEY.set(self.session_key)
             try:
-                artifact = self.sampled_artifact()
+                artifact = self.sampled_artifact
                 if not streams:
                     call = handler.inference(artifact, path, payload)
                     return await (call if bounds is None else asyncio.wait_for(call, bounds[1] - now))

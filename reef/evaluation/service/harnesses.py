@@ -12,7 +12,7 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from reef.artifact.files import ArtifactFiles
 from reef.core.evaluation.policy import PolicyHarness
@@ -46,11 +46,39 @@ from reef.harness.tree.tree import HarnessTree
 TREE_AGENT_TIMEOUT_S = 24 * 3600.0
 
 
+#: The ``kwargs`` of terminus-2 that a harness item, and a request that names the agent alone, can set. Each is a number
+#: or a boolean (``terminus_agent``), so none can name a class that the evaluation service imports, a file, or a
+#: variable of its environment. A kwarg that takes a text or an object does not belong here.
+TERMINUS_OPTIONS = frozenset({"max_turns", "temperature", "enable_summarize"})
+
+
+def terminus_agent(options: object) -> Mapping[str, object]:
+    """Reef's terminus-2 configuration (``DEFAULT_AGENT``) with ``options`` among its ``kwargs``.
+
+    ``options`` is a JSON object with keys of ``TERMINUS_OPTIONS`` alone: ``max_turns`` is an integer from 1 to 1000,
+    ``temperature`` a number from 0 to 2, and ``enable_summarize`` a boolean. ``ValueError`` for another value. The
+    deployment supplies the model, the credentials and the execution settings.
+    """
+    if not isinstance(options, Mapping) or set(options) - TERMINUS_OPTIONS:
+        raise ValueError(f"the kwargs of terminus-2 are an object of {', '.join(sorted(TERMINUS_OPTIONS))} alone")
+    turns = options.get("max_turns", 1)
+    if isinstance(turns, bool) or not isinstance(turns, int) or not 1 <= turns <= 1000:
+        raise ValueError("max_turns must be an integer from 1 to 1000")
+    temperature = options.get("temperature", 0)
+    if isinstance(temperature, bool) or not isinstance(temperature, (float, int)) or not 0 <= temperature <= 2:
+        raise ValueError("temperature must be a number from 0 to 2")
+    if not isinstance(options.get("enable_summarize", True), bool):
+        raise ValueError("enable_summarize must be a boolean")
+    defaults = cast(Mapping[str, object], DEFAULT_AGENT["kwargs"])
+    return {**DEFAULT_AGENT, "kwargs": {**defaults, **options}}
+
+
 def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
     """The Harbor agent configuration that runs a request's ``harness``.
 
-    A harness that names ``terminus-2`` alone runs Reef's default terminus-2 configuration (``DEFAULT_AGENT``),
-    which points the agent at the rollout's endpoint. Any other harness is the agent's whole configuration, with
+    A harness that names ``terminus-2`` alone, or with ``kwargs`` of ``TERMINUS_OPTIONS`` alone, runs Reef's default
+    terminus-2 configuration with them (``terminus_agent``), which points the agent at the rollout's endpoint. Any
+    other harness is the agent's whole configuration, with
     ``{model}``, ``{base_url}`` and ``{api_key}`` where the runner fills them in, as Tinker's ``rollout.agent``.
     Raise ``ValueError`` for a request without a harness.
     """
@@ -62,8 +90,14 @@ def harbor_agent(harness: Mapping[str, Any] | None) -> Mapping[str, object]:
             raise ValueError("a Harbor release requires a harness item")
         if isinstance(selector, str) and ("{" in selector or "}" in selector):
             raise ValueError("a Harbor agent selector must be a literal")
-    if dict(harness) == {"name": DEFAULT_AGENT["name"]}:
-        return DEFAULT_AGENT
+    options = harness.get("kwargs", {})
+    if (
+        harness.get("name") == DEFAULT_AGENT["name"]
+        and set(harness) <= {"name", "kwargs"}
+        and isinstance(options, Mapping)
+        and set(options) <= TERMINUS_OPTIONS
+    ):
+        return terminus_agent(options)
     return harness
 
 
@@ -73,37 +107,22 @@ DEP_TERMINUS = "reef.harness.harbor.terminus:Terminus2WithDeps"
 def artifact_agent(data: bytes, deps: tuple[str, ...] = ()) -> Mapping[str, object]:
     """Resolve an uploaded Harbor AgentConfig to a runnable agent with Reef's model binding.
 
-    An item can select a built-in agent and its supported options. The deployment supplies all model,
-    credential and execution settings. Check the input keys before Harbor can discard unknown fields.
+    An item can select a built-in agent and its supported options (``terminus_agent``).
     """
-    from harbor.models.trial.config import AgentConfig
-
     if len(data) > 16384:
         raise ValueError("agent.json exceeds 16 KiB")
     raw = strict_json_object(data)
     if raw.keys() - {"name", "kwargs"} or raw.get("name") != DEFAULT_AGENT["name"]:
         raise ValueError("agent.json requires name terminus-2 and accepts only optional kwargs")
-    options = raw.get("kwargs", {})
-    if not isinstance(options, dict) or options.keys() - {"max_turns", "temperature", "enable_summarize"}:
-        raise ValueError("agent.json kwargs accepts only max_turns, temperature and enable_summarize")
-    turns = options.get("max_turns", 1)
-    if isinstance(turns, bool) or not isinstance(turns, int) or not 1 <= turns <= 1000:
-        raise ValueError("max_turns must be an integer from 1 to 1000")
-    temperature = options.get("temperature", 0)
-    if isinstance(temperature, bool) or not isinstance(temperature, (float, int)) or not 0 <= temperature <= 2:
-        raise ValueError("temperature must be a number from 0 to 2")
-    if not isinstance(options.get("enable_summarize", True), bool):
-        raise ValueError("enable_summarize must be a boolean")
-    agent = AgentConfig.model_validate(raw)
-    defaults = AgentConfig.model_validate(DEFAULT_AGENT)
-    kwargs = {**defaults.kwargs, **agent.kwargs}
+    agent = terminus_agent(raw.get("kwargs", {}))
     if deps:
+        kwargs = cast(Mapping[str, object], agent["kwargs"])
         return {
             "import_path": DEP_TERMINUS,
-            "model_name": defaults.model_name,
+            "model_name": agent["model_name"],
             "kwargs": {**kwargs, "deps": list(deps)},
         }
-    return {**DEFAULT_AGENT, "kwargs": kwargs}
+    return agent
 
 
 def package_deps(root: Path) -> tuple[str, ...]:
@@ -317,4 +336,4 @@ def rollout_harness(rollout: EvaluationRollout) -> PolicyHarness:
     return agent_harness(rollout.agent)
 
 
-__all__ = ["TreeHarness", "agent_harness", "artifact_agent", "harbor_agent", "rollout_harness"]
+__all__ = ["TreeHarness", "agent_harness", "artifact_agent", "harbor_agent", "rollout_harness", "terminus_agent"]
