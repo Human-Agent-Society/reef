@@ -342,6 +342,8 @@ class TrainingJobWorker(QueueWorker):
             raise
         except (ArtifactError, OSError) as exc:
             # The delete of the scenario can remove the clone under a store, which then fails after its push.
+            # The cached backend cannot answer without its clone: a deleted scenario's is dropped first.
+            self.backends.forget_scenario(job.scenario)
             if self.refuses_deleted_scenario(item):
                 self.check_lost_runs(item)
                 raise WorkLeaseLostError(f"the scenario of job {item.id} was deleted") from exc

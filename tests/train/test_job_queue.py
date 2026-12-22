@@ -25,6 +25,7 @@ from reef.artifact.backend import ArtifactBackend, StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import GitLFSContents
+from reef.artifact.git_lfs_workspace import remove_workspace
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
@@ -884,10 +885,11 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
             if deleted == "and its clone went under the store":
                 control.archive_registration("s")
                 queue.cancel(JOBS_QUEUE, "j1", SCENARIO_DELETED_ERROR)
-                # The push comes after control's discard. Then the check worker of this process forgets the scenario, so
-                # the next command of the store fails, and the Git LFS program made a directory again.
+                # The push comes after control's discard. Then another service with this work directory removes the
+                # clone, which this process still has a backend for. So the next command of the store fails, and the Git
+                # LFS program made a directory again.
                 super().store(name, directory)
-                backends.forget_scenario("s")
+                remove_workspace(self.workspace.work_dir)
                 (self.workspace.clone_dir / ".git" / "lfs" / "tmp").mkdir(parents=True)
                 raise ArtifactPublicationError("command failed: git reset")
             super().store(name, directory)
