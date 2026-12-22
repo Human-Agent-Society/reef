@@ -10,7 +10,7 @@ from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.work.inference import ServedBesideArtifact
-from reef.storage.scenario.commits import active_record
+from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
 
 #: The keys of a ``ScenarioArtifactCatalog.harness_snapshot_rows`` row that hold private storage locators.
@@ -46,33 +46,25 @@ class ScenarioArtifactCatalog:
                 self.commit_artifacts.commits.commit_number, self.commit_artifacts.component_names()
             )
 
+    def made_artifact_id(self, record: CommitRecord) -> str | None:
+        """The ID of the artifact that the trainer of the checkpoint ``record`` made, or None when it made none. The
+        snapshot of a checkpoint also carries the artifacts of the other components, which that trainer did not make.
+        A record of a scenario with one trainer names no component."""
+        ids = record.artifact_ids or {}
+        return ids.get(record.component or self.committer.trainers[0].component)
+
     def isolated_artifact(self, artifact_id: str) -> bool:
-        """Whether an isolated job published this artifact. A multi-component checkpoint also carries unchanged
-        components whose activation rules still apply."""
-        for record in reversed(self.store.history()):
-            if not record.isolated or not (ids := record.artifact_ids):
-                continue
-            if record.component is None:
-                if artifact_id in ids.values():
-                    return True
-            elif ids.get(record.component) == artifact_id:
-                return True
-        return False
+        """Whether an isolated job published this artifact."""
+        return any(record.isolated and self.made_artifact_id(record) == artifact_id for record in self.store.history())
 
     def training_request_id(self, artifact_id: str) -> str | None:
         """The ID of the training request whose job made ``artifact_id``, or None for an artifact of an automatic job or
-        of no job, such as an import. A checkpoint of another component also carries the artifact, and did not make it.
-        """
+        of no job, such as an import."""
         records = self.store.history()
         for record in records:
-            ids = record.artifact_ids if record.trained_artifact else None
-            if not ids or artifact_id not in (
-                ids.values() if record.component is None else (ids.get(record.component),)
-            ):
-                continue
-            return (
-                None if record.training_job_id is None else committed_jobs(records)[record.training_job_id].request_id
-            )
+            if record.trained_artifact and self.made_artifact_id(record) == artifact_id:
+                job_id = record.training_job_id
+                return None if job_id is None else committed_jobs(records)[job_id].request_id
         return None
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:

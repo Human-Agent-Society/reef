@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.support.polling import became_true
@@ -22,6 +23,7 @@ from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_training import round_request_id
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -235,3 +237,23 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         assert activates == {of_round: False, ordinary: True}
     finally:
         run.close()
+
+
+@pytest.mark.unit
+def test_a_checkpoint_of_the_weights_did_not_make_the_harness_that_its_snapshot_carries() -> None:
+    # A scenario with one trainer, of the weights: its records name no component.
+    checkpoint = SimpleNamespace(
+        artifact_ids={"weights": "w1", "harness": "h0"},
+        component=None,
+        isolated=True,
+        trained_artifact=True,
+        training_job_id=None,
+    )
+    catalog = ScenarioArtifactCatalog(
+        store=SimpleNamespace(history=lambda: (checkpoint,)),
+        components=None,
+        committer=SimpleNamespace(trainers=(SimpleNamespace(component="weights"),)),
+        snapshot_queries=None,
+    )
+    assert catalog.made_artifact_id(checkpoint) == "w1"
+    assert catalog.isolated_artifact("w1") and not catalog.isolated_artifact("h0")
