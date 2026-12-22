@@ -16,23 +16,20 @@ from reef.storage.data.job_data import JobDataRef
 class TrainingJob(JobSource):
     """One bounded training job: its data directory, the weights it starts from, and the backend's parameters.
 
-    A value has a non-empty ``job_id``, a non-empty ``backend`` name, ``start``
-    (the non-empty start: one that the component made, such as ``SavedCheckpoint.path``, or in a job that control
-    queued the name of a snapshot, ``SnapshotStart.to_text``, which the training service replaces by the component's
-    start of that snapshot before the component reads the job),
-    ``data`` (the reference to the job data directory that the job trains, ``reef.storage.data.job_data``; a component
-    that trains on Reef's host reads it with ``job.data.read()`` and cuts it into optimizer batches by its own batch
-    size, and a component that runs the job elsewhere gives that place ``job.data.uri``),
-    ``parameters``, a mapping that encodes as JSON, and ``scenario``, the non-empty name of the scenario whose
-    trainer submits the job. The jobs of one scenario can run at the same time when the component has
-    ``concurrent_jobs``; each starts from its own ``start``.
-    ``request_id`` is the ID of the training request that the job trains, or None. Reef's job listing reads it; a
-    component does not need it. ``component`` is the scenario component that the job trains, or None when the
-    trainer names none. ``previous_job_id`` is the last job whose end the trainer committed, or None before the
-    first: a component whose state advances also in a job that saves no checkpoint, such as a harness, continues the
-    state after it. ``train_from_artifact_id`` is the artifact that ``start`` came from, or None when the trainer did
-    not give it. Reef's job listing reads it; a component does not need it. ``model`` is the model that the
-    scenario names, or None for a scenario that names none; a harness binds its runs to it.
+    The strings ``job_id``, ``backend``, ``start`` and ``scenario`` are non-empty. They identify the job, its
+    backend, its starting weights and the scenario whose trainer submits it. Control queues a snapshot name
+    (``SnapshotStart.to_text``). The training service replaces it with the component's start for that snapshot,
+    such as ``SavedCheckpoint.path``. Concurrent jobs each have their own start.
+
+    ``data`` is a ``JobDataRef``. A local backend reads ``job.data.read()`` and divides the samples into optimizer
+    batches. A remote backend can mount ``job.data.uri``. The ``parameters`` mapping must encode as JSON without
+    non-finite numbers.
+
+    Each remaining field is either None or a non-empty string. None means the corresponding value is absent.
+    The job listing uses ``request_id`` for the training request and ``train_from_artifact_id`` for the artifact
+    that supplied the start. The trainer names the scenario component in ``component``. A harness binds its runs
+    to ``model`` and can continue state from ``previous_job_id``, the last job whose end the trainer committed,
+    even if that job saved no checkpoint.
 
     Reef makes the value and names the job with ``job_id_for``, so a retry of
     the same request has the same ID. A component reads it in ``submit``.
@@ -70,7 +67,11 @@ class TrainingJob(JobSource):
         json.dumps(dict(self.parameters), allow_nan=False)
 
     def job_payload(self, request: JobRequestSummary | None, sources: SourceCounts) -> JobPayload:
-        """Describe the data by reference. Only the local job keeps its reader."""
+        """Return the queue payload with the supplied request summary and source counts.
+
+        Copy the job's backend, start, parameters, component, previous job ID, source artifact ID and model.
+        Encode the data reference without its reader. The queue item carries the job ID and scenario separately.
+        """
         return JobPayload(
             self.backend,
             self.start,
