@@ -19,8 +19,8 @@ What the script keeps in its state:
   learned from, and imports the same files.
 - ``bank-<artifact>``: the bank that an artifact serves. A round starts from the bank of the harness that serves, so
   the bank never runs ahead of it: not when Reef refuses a harness, when a round fails, or when a person goes back to
-  an earlier harness. A serving harness without a stored bank, such as one of an earlier run, gives its own skills as
-  the bank.
+  an earlier harness. The state keeps the last ``MAX_BANKS`` of them. A serving harness without a stored bank, such as
+  one of an earlier run, gives its own skills as the bank, in the order of their names.
 """
 
 import hashlib
@@ -54,6 +54,8 @@ MAX_REASON_CHARACTERS = 160
 MAX_BANK_BYTES = 500_000
 #: The most slugs of dropped items that a job remembers for its notes: the last ones.
 MAX_DROPPED_SLUGS = 200
+#: The banks that the state keeps: those of the harnesses that this run proposed last, for a person who goes back.
+MAX_BANKS = 10
 #: Why a screened item stays out of the bank.
 SCREEN_REFUSAL = "an item carries a credential or an instruction override"
 #: Why the items of a whole run stay out of the bank.
@@ -184,11 +186,11 @@ def publish(files: Mapping[str, str], bank: Sequence[MemoryItem]) -> str | None:
         reef.propose(artifact_id)
     except ReefClientError as exc:
         return refused(exc)
-    kept_banks.add(bank_key(artifact_id))
+    progress["banks"] = [*(key for key in progress["banks"] if key != bank_key(artifact_id)), bank_key(artifact_id)]
     return None
 
 
-progress = {"through": 0, "waiting": [], "taken": [], "job": None, **reef.state.get("progress", {})}
+progress = {"through": 0, "waiting": [], "taken": [], "banks": [], "job": None, **reef.state.get("progress", {})}
 job = progress["job"]
 if job is not None and job["round"] not in (None, number):
     # An earlier round finished it. A job of this round is there when an attempt finished it and then stopped: the
@@ -250,7 +252,6 @@ if max_items:
     dropped += [item.slug for item in bank[:-max_items]]
     bank = bank[-max_items:]
 candidate = with_skills(files, bank)
-kept_banks = {bank_key(serving)}
 refusal = None
 if candidate == files:
     # Nothing to serve: the serving harness serves this bank too.
@@ -276,9 +277,10 @@ notes = {
 }
 print(json.dumps(notes, ensure_ascii=False))
 job["round"] = number
+progress["banks"] = progress["banks"][-MAX_BANKS:]
 save_progress()
 state_keys = reef.state.keys()
 for key in state_keys:
-    if key.startswith("bank-") and key not in kept_banks:
+    if key.startswith("bank-") and key not in (bank_key(serving), *progress["banks"]):
         reef.state.delete(key)
 next_round_for(job_samples)

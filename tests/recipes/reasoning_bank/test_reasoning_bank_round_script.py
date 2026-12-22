@@ -662,6 +662,21 @@ def test_the_bank_follows_the_harness_that_serves(start: Any) -> None:
 
 
 @pytest.mark.integration
+def test_the_oldest_item_leaves_first_after_a_return_to_an_older_harness(start: Any) -> None:
+    rounds = start({"max_items": 2})
+    serving = []
+    for number, title in enumerate(("Z", "A", "B", "C")):
+        rounds.accept(recorded_call(f"i{number}", "t"))
+        rounds.notes(judged("success"), extracted(title))
+        serving.append(rounds.serving())
+    # The harness of Z and A serves again, two harnesses back. Its skills are A and Z by name, and Z is the older one.
+    rounds.dispatcher.serving.activate_round_artifact("s", serving[1], None)
+    rounds.accept(recorded_call("i4", "t"))
+    assert rounds.notes(judged("success"), extracted("D"))["dropped"] == ["z"]
+    assert [item["slug"] for item in rounds.bank()] == ["a", "d"]
+
+
+@pytest.mark.integration
 def test_a_model_call_follows_no_redirect(start: Any, model: ScriptedModel) -> None:
     outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
     config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
