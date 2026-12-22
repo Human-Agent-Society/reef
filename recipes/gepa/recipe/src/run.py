@@ -350,6 +350,8 @@ def compare(search: Search, serving: str) -> bool:
         if archive.candidates[archive.served].runs is not None:
             # A pass without a score runs again, for its price. That of a seed's first pass is counted since ``plan``.
             archive.metric_calls += len(search.validation) * search.settings.validation_rollouts
+            # Before the scores: an attempt that finds them must also find their price.
+            search.save()
     print(f"{summary}, so candidate {candidate} goes to validation")
     return True
 
