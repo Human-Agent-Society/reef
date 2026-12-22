@@ -130,6 +130,12 @@ class PipelineStores:
 
 
 type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeDecision, ...]]
+"""Deliver one free slot or explicit training request to the pipeline's recipe.
+
+Finish pending task writes and refresh queries before handling the event. Apply the recipe's
+decisions in order, leaving each StartJob for PipelineJobData to validate and reserve.
+Return the complete ordered decision tuple. Propagate failures without returning a partial plan.
+"""
 
 
 class PipelineJobData:
