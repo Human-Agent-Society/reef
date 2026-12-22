@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import ssl
 import tarfile
 from dataclasses import replace
 from pathlib import Path
 
+import certifi
+import httpx
 import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
@@ -37,6 +40,7 @@ from reef.storage.scenario.data_service import (
     DataServiceReads,
     ServiceTaskReads,
     StaticDataServiceCredentials,
+    read_json,
 )
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -773,3 +777,29 @@ def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, err
 )
 def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
     assert DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).url == kept
+
+
+def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certificates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token goes to the data service, not to a proxy of the environment. A private certificate authority in
+    ``SSL_CERT_FILE`` still signs the service's certificate."""
+    bundle = Path(certifi.where()).read_text()
+    first = bundle[bundle.index("-----BEGIN CERTIFICATE-----") : bundle.index("-----END CERTIFICATE-----") + 25]
+    authority = tmp_path / "authority.pem"
+    authority.write_text(first + "\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority))
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    requests = []
+
+    def get(url: str, **options: object) -> httpx.Response:
+        requests.append(options)
+        return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
+    [options] = requests
+    assert options["trust_env"] is False
+    certificates = options["verify"]
+    assert isinstance(certificates, ssl.SSLContext)
+    assert len(certificates.get_ca_certs()) == 1

@@ -77,9 +77,17 @@ def read_json(
     ``TaskStoreError`` for a request that fails or an answer other than 200."""
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     params = httpx.QueryParams(dict(query) if isinstance(query, Mapping) else list(query))
+    # The request ignores proxy variables, so the token goes only to ``url``. It still trusts the certificate
+    # authorities of ``SSL_CERT_FILE`` or ``SSL_CERT_DIR``, as a request with ``trust_env`` does.
+    certificates = httpx.create_ssl_context(trust_env=True)
     try:
         response = httpx.get(
-            f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS, trust_env=False
+            f"{url}{path}",
+            params=params,
+            headers=headers,
+            timeout=READ_TIMEOUT_SECONDS,
+            trust_env=False,
+            verify=certificates,
         )
     except httpx.HTTPError as exc:
         raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
