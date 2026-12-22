@@ -28,9 +28,9 @@ dependencies = [
     # generator service play Harbor tasks with reef-eval.
     "harbor==0.30.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
-    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Earlier versions lose text
+    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Before 1.109.5 it loses text
     # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832).
-    "litellm>=1.109.5",
+    "litellm>=1.113.7",
     "pyyaml",
     "reef-client>=0.18",
     "reef-eval>=0.1.1",
