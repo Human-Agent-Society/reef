@@ -200,7 +200,7 @@ Make a component's evaluation call
 
 The evaluation call of a scenario with several components. Reef does not read ``component``.
 
-**Request:** as for the evaluation call.
+**Request:** as for the evaluation call. A round token does not open this route (401).
 
 **Response:** as for the evaluation call.
 

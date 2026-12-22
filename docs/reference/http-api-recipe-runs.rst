@@ -147,8 +147,9 @@ takes the URL with ``/v1``, and an Anthropic client takes it as it is:
   `evaluation calls <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__. Reef makes no
   record of them, so a recipe never trains on its own calls. They do not stream: ``"stream": true`` returns 400.
 - ``model`` is ``active``, the artifact that serves, or the ID of another artifact that the scenario serves beside it.
-- The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). A
-  token of a round that ended, or of a run that stopped, gets 403 ``round_closed``. The tests' token opens no model call
+- The token opens no recorded call, no route that names an artifact or a component, and no other scenario (401). An
+  expired token gets 401 too. Before that, a token of a round that ended, or of a run that stopped, gets 403
+  ``round_closed``. The tests' token opens no model call
   (401), and the tests do not get the variable.
 - When the scenario serves no model, the variable is absent. While the model starts, a call returns 503.
 - The URL has the address of ``reef.recipe-api-url``. When the model routes have another address, set
