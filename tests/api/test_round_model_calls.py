@@ -64,7 +64,7 @@ def reef(tmp_path: Path, engine: StubOpenAI) -> Iterator[ServedReef]:
     """A Reef app whose scenario ``s`` serves the model of ``engine``."""
     served = ServedReef(tmp_path, model_url=f"http://127.0.0.1:{engine.server_port}")
     try:
-        served.dispatcher.registry.get_or_create("s")
+        served.dispatcher.lifecycle.registry.get_or_create("s")
         wait_for_serving(served.dispatcher, "s")
         yield served
     finally:
@@ -102,10 +102,10 @@ def test_a_round_script_asks_the_served_model_with_an_openai_client(
 
     run_id = run_round(tmp_path, reef, recipe, {})
 
-    with reef.dispatcher.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.registry.lock_for("s"):
         assert scenario_rounds(reef.dispatcher, "s", run_id).read_state("state", "answer") == "READY"
         # The call made no record, so the recipe cannot train on it.
-        assert reef.dispatcher.registry.require("s").records.count("s") == 0
+        assert reef.dispatcher.lifecycle.registry.require("s").records.count("s") == 0
     ((path, authorization, body),) = engine.requests
     assert path == "/v1/chat/completions" and json.loads(body)["messages"] == BODY["messages"]
     # The engine never sees the round token.
@@ -115,7 +115,7 @@ def test_a_round_script_asks_the_served_model_with_an_openai_client(
 @pytest.mark.integration
 def test_src_calls_its_scenarios_model_without_a_record(reef: ServedReef, engine: StubOpenAI) -> None:
     dispatcher = reef.dispatcher
-    with dispatcher.registry.lock_for("s"):
+    with dispatcher.lifecycle.registry.lock_for("s"):
         run = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {})
         scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
     src = src_headers(run.run_id)
@@ -135,7 +135,7 @@ def test_src_calls_its_scenarios_model_without_a_record(reef: ServedReef, engine
             assert (await client.post(CALL + "/attempt", headers=src, json=BODY)).status == 404
 
     asyncio.run(check())
-    assert dispatcher.registry.require("s").records.count("s") == 0
+    assert dispatcher.lifecycle.registry.require("s").records.count("s") == 0
 
 
 def next_stage(dispatcher: Dispatcher, run_id: str) -> None:
@@ -162,7 +162,7 @@ def test_a_src_token_of_a_closed_round_calls_no_model(
     reef: ServedReef, engine: StubOpenAI, close: Callable[[Dispatcher, str], None]
 ) -> None:
     dispatcher = reef.dispatcher
-    with dispatcher.registry.lock_for("s"):
+    with dispatcher.lifecycle.registry.lock_for("s"):
         run = scenario_runs(dispatcher, "s").start("0" * 64, "weights", {})
         scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
     src = src_headers(run.run_id)
@@ -170,7 +170,7 @@ def test_a_src_token_of_a_closed_round_calls_no_model(
     async def check() -> None:
         async with TestClient(TestServer(inference_service(reef, engine))) as client:
             assert (await client.post(CALL, headers=src, json=BODY)).status == 200
-            with dispatcher.registry.lock_for("s"):
+            with dispatcher.lifecycle.registry.lock_for("s"):
                 close(dispatcher, run.run_id)
             closed = await client.post(CALL, headers=src, json=BODY)
             assert closed.status == 403 and "round_closed" in await closed.text()
