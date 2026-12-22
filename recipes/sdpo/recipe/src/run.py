@@ -25,7 +25,7 @@ import math
 import re
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef, TrajectorySet
+from reef_client.recipe import Reef
 
 #: The teacher's final user message, from the SDPO reference (lasgroup/SDPO at 7c457fc1b1f6,
 #: verl/trainer/config/sdpo.yaml).
@@ -107,17 +107,6 @@ def attempt_of(report_id: str) -> dict | None:
         "artifact": called.get("artifact_id"),
         "call": call,
     }
-
-
-def registered_set(key: str) -> TrajectorySet | None:
-    """The set that an attempt before this one registered with ``key``, or None when it registered none."""
-    try:
-        made = reef.request("GET", f"/sets/{key}")
-    except ReefClientError as exc:
-        if exc.status == 404:
-            return None
-        raise
-    return TrajectorySet(made["set"], made["records"], made["trajectory_count"])
 
 
 def step_trains(attempts: dict) -> bool:
@@ -231,7 +220,7 @@ if plan["propose"] is not None:
 made = None
 if plan["train"] is not None:
     # An attempt that stopped after the registration left the set, also when retention removed a report since.
-    made = registered_set(f"round-{number}-step")
+    made = reef.registered_set(f"round-{number}-step")
 if plan["train"] is not None and made is None:
     attempts = {}
     for report_id in plan["train"]:
