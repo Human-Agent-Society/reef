@@ -538,7 +538,7 @@ scripts evaluate. The action is ``evaluate``. The fields are those of `Start an 
 - ``rollouts_per_task`` (1 to 64), ``max_concurrent_rollouts`` and ``max_failed_fraction``.
 
 ``src`` must not learn from held-out tasks. So it names a ``benchmark``, and no ``collection`` (else 400), and it must
-reach each task of that benchmark (`Download a task`_; else 404), also when ``task_names`` picks some of them. The tests
+reach each task of that benchmark (`Download a task`_; else 404, which names no task), also when ``task_names`` picks some of them. The tests
 evaluate the scenario's ``eval`` split, a collection, or a benchmark whose tasks they reach.
 
 The evaluation runs while the round goes on, and goes on when the round fails or ends. The next attempt, or a later

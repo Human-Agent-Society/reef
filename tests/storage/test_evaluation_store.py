@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy.schema import DropTable
 
 from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -165,6 +166,12 @@ def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_a
         assert [stored.recipe_call for stored in evaluations.read_for_list(["e1", "e2"])] == [call, None]
     with pytest.raises(ValueError, match="call_id is a non-empty string"):
         EvaluationRecipeCall("", "")
+    # A recipe chooses its call IDs: only the trainer says that a round made the call.
+    made = EvaluationRecipeCall.of_round("weights", "0" * 32, "src", "k")
+    assert made.from_round and not EvaluationRecipeCall("weights", made.call_id).from_round
+    assert EvaluationRecipeCall(made.trainer, made.call_id) == made
+    with pytest.raises(ValueError, match="plain directory name"):
+        validate_component_name(made.trainer)
 
 
 def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():

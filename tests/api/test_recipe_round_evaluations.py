@@ -87,6 +87,12 @@ class Round:
         made = await self.call("POST", "/tasks", json={"key": key, "archive": archive})
         return made["set"], made["tasks"]
 
+    async def mark(self, item_id: str, *benchmarks: str) -> None:
+        """Put the task ``item_id`` in ``benchmarks`` and in no other one, as a client does."""
+        patch = {"ids": [item_id], "patch": {"benchmarks": list(benchmarks)}}
+        answer = await self.client.post("/reef/namespaces/s/data/metadata", headers=AUTH, json=patch)
+        assert answer.status == 200, await answer.text()
+
     async def ended(self, key: str, phase: str = "src", **query: Any) -> dict[str, Any]:
         for _ in range(400):
             read = await self.call("GET", f"/evaluations/{key}", phase, params=query)
@@ -206,9 +212,7 @@ def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_
 def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         mixed, tasks = await opened.tasks("mixed", "a")
-        patch = {"ids": ["held"], "patch": {"benchmarks": [mixed, "exam"]}}
-        joined = await opened.client.post("/reef/namespaces/s/data/metadata", headers=AUTH, json=patch)
-        assert joined.status == 200, await joined.text()
+        await opened.mark("held", mixed, "exam")
         own, _ = await opened.tasks("own", "b")
 
         for fields in ({}, {"task_names": ["held"]}, {"collection": "c"}, {"benchmark": own, "collection": "c"}):
@@ -220,8 +224,13 @@ def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) ->
             {"benchmark": mixed, "task_names": list(tasks.values())},
             {"benchmark": "unknown"},
         ):
-            await opened.evaluate("k", status=404, **fields)
+            # The refusal names the benchmark alone, and none of its tasks.
+            refused = await opened.evaluate("k", status=404, **fields)
+            assert fields["benchmark"] in refused and "held" not in refused
+            assert "reaches no benchmark" in refused
         await opened.evaluate("k", status=400, benchmark=own, task_names=["held"])
+        for wrong in (False, 0, "", {}):
+            assert "task_names" in await opened.evaluate("k", status=400, benchmark=own, task_names=wrong)
 
         # A script chooses none of what the evaluation service would import, read or serve.
         for fields in (
@@ -238,6 +247,7 @@ def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) ->
         await opened.evaluate("k", benchmark=own)
         # The tests reach the held-out tasks, and no benchmark that the scenario does not use.
         await opened.evaluate("k", "tests", benchmark="exam")
+        assert "task_names" in await opened.evaluate("k3", "tests", status=400, task_names=False)
         await opened.evaluate("k2", "tests", status=404, benchmark="unknown")
 
         opened.start(("register_tasks",))
@@ -251,13 +261,26 @@ def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: P
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a", "b")
         fields = {"benchmark": benchmark, "max_concurrent_rollouts": 2}
-        # Control stops between the start and the note of the run: the repeat finds the same evaluation.
+        # Control stops between the start and the note of the evaluation, and the benchmark gets a task that src does
+        # not reach. The repeat finds the same evaluation, of the tasks that the benchmark had.
+        write = ScenarioRounds.write_filed_evaluation
+
+        def write_before_the_start(rounds, script, key, filed) -> None:
+            if filed.evaluation_id is not None:
+                raise OSError("the store is gone")
+            write(rounds, script, key, filed)
+
         with monkeypatch.context() as patch:
-            patch.setattr(ScenarioRounds, "write_filed_evaluation", lambda *args: 1 / 0)
+            patch.setattr(ScenarioRounds, "write_filed_evaluation", write_before_the_start)
             await opened.evaluate("e", status=500, **fields)
         with opened.dispatcher.lifecycle.access.locked("s") as scenario:
             (interrupted,) = scenario.store.evaluations.newest()
+        await opened.mark("held", benchmark)
+        await opened.evaluate("other", status=404, **fields)
+        assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
         assert await opened.evaluate("e", **fields) == interrupted.evaluation_id
+        assert sorted(interrupted.request.task_names) == sorted(tasks.values())
+        await opened.mark("held")
         assert "action_conflict" in await opened.evaluate("e", status=409, **{**fields, "rollouts_per_task": 2})
 
         waiting = await opened.call("GET", "/evaluations/e")
@@ -283,8 +306,8 @@ def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: P
         }
 
         # The benchmark and the queue items go: the key still answers, and the scores stay.
-        gone = {"ids": list(tasks.values()), "patch": {"benchmarks": []}}
-        assert (await opened.client.post("/reef/namespaces/s/data/metadata", headers=AUTH, json=gone)).status == 200
+        for task in tasks.values():
+            await opened.mark(task)
         opened.dispatcher.coordination.work_queue.maintenance.delete_final(finished_before=time.time() + 1)
         assert opened.dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
         assert await opened.evaluate("e", **fields) == interrupted.evaluation_id
@@ -331,5 +354,21 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
             assert scenario.store.evaluations.read(evaluation_id).state == "running"
         # Another run has keys of its own.
         await opened.call("GET", "/evaluations/e", status=404)
+
+    with_round(tmp_path, check)
+
+
+def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monkeypatch) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a", "b")
+        second = max(tasks.values())
+        # Reef refuses the start after it chose the tasks: the key takes another request, and checks the tasks again.
+        await opened.evaluate("e", status=404, benchmark=benchmark, artifact_id="missing")
+        await opened.mark("held", benchmark)
+        await opened.evaluate("e", status=404, benchmark=benchmark)
+        await opened.mark("held")
+        await opened.evaluate("e", benchmark=benchmark, task_names=[second])
+        waiting = await opened.call("GET", "/evaluations/e")
+        assert [task["task"] for task in waiting["tasks"]] == [second]
 
     with_round(tmp_path, check)

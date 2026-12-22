@@ -324,7 +324,8 @@ Reads one evaluation.
    ``recipe_call`` : object or null
        ``{trainer, call_id}`` when a recipe started the evaluation (``StartEvaluation``): ``trainer`` is the key of
        the trainer whose recipe asked for it (empty for the only trainer of a scenario), and ``call_id`` is the
-       decision's ``call_id``. Null for an evaluation that a client or the automatic evaluation started. A client
+       decision's ``call_id``. For an evaluation that a script of a recipe round started, ``trainer`` is
+       ``round/<component>``. Null for an evaluation that a client or the automatic evaluation started. A client
        cannot set it.
 
    ``progress`` : object or null

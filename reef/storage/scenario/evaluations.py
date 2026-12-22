@@ -33,8 +33,8 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost")
 
 
-#: The start of the ``call_id`` of an evaluation that a script of a recipe round started.
-ROUND_CALL_PREFIX = "round:"
+#: The start of the ``trainer`` of an evaluation that a script of a recipe round started.
+ROUND_TRAINER_PREFIX = "round/"
 
 
 class EvaluationStateConflictError(ResourceConflictError):
@@ -90,8 +90,9 @@ class EvaluationRecipeCall:
     Values: ``trainer`` is the key of the trainer whose recipe asked for the evaluation: a component name, or ``""``
     for the only trainer of a scenario. ``call_id`` is the non-empty ``call_id`` of the recipe's ``StartEvaluation``.
 
-    A script of a recipe round (RFC #2370) makes a call too (``of_round``). Its ``call_id`` starts with
-    ``ROUND_CALL_PREFIX``, and ``trainer`` is the component that the recipe trains.
+    A script of a recipe round (RFC #2370) makes a call too (``of_round``). Its ``trainer`` is ``ROUND_TRAINER_PREFIX``
+    and the component that the recipe trains. No component name has a ``/``, so no trainer's own call looks like it,
+    whatever ``call_id`` its recipe chose.
 
     Purpose: control gives it to the store when it starts an evaluation for a recipe, and the evaluation routes give it
     as ``recipe_call``, so a reader tells a recipe's evaluation from a client's.
@@ -104,13 +105,13 @@ class EvaluationRecipeCall:
     def of_round(cls, target: str, run_id: str, script: str, key: str) -> EvaluationRecipeCall:
         """The call of ``script``, ``src`` or ``tests``, with ``key`` in the recipe run ``run_id``, whose recipe trains
         ``target``. Another run, script or key gives another ``call_id``."""
-        return cls(target, f"{ROUND_CALL_PREFIX}{run_id}:evaluate:{script}:{key}")
+        return cls(f"{ROUND_TRAINER_PREFIX}{target}", f"round:{run_id}:evaluate:{script}:{key}")
 
     @property
     def from_round(self) -> bool:
         """Whether a script of a recipe round made the call. Only the round's decision activates an artifact, so
         control does not ask the scenario's activation rule about its evaluation."""
-        return self.call_id.startswith(ROUND_CALL_PREFIX)
+        return self.trainer.startswith(ROUND_TRAINER_PREFIX)
 
     def __post_init__(self) -> None:
         if not isinstance(self.trainer, str):

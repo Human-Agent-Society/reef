@@ -150,22 +150,47 @@ def fingerprint_of(request: Mapping[str, JsonValue]) -> str:
 
 @dataclass(frozen=True)
 class FiledEvaluation:
-    """The evaluation that a script of the run started with one key.
+    """The evaluation that a script of the run starts with one key.
 
-    Values: ``request`` is the fingerprint of the request (``fingerprint_of``), and ``evaluation_id`` the non-empty ID
-    of the evaluation. Purpose: ``evaluate`` stores it in the run after the start
-    (``ScenarioRounds.write_filed_evaluation``). A repeat of the key compares its fingerprint, and the reads and the
-    round loop find the evaluation by it.
+    Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``evaluation_id`` is the non-empty ID
+    of the evaluation, or None before the start. ``task_names`` holds the item IDs of the tasks that the request chose
+    from its benchmark, at least one, or None for a request without a benchmark. Purpose: ``evaluate`` stores it in the
+    run before the start, and with the ID after it (``ScenarioRounds.write_filed_evaluation``). A repeat of the key
+    compares its fingerprint and finds a start that a stopped call left by its tasks; the reads and the round loop find
+    the evaluation by its ID.
     """
 
     request: str
-    evaluation_id: str
+    evaluation_id: str | None = None
+    task_names: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[0-9a-f]{64}", self.request):
             raise RoundStoreError("a filed evaluation's request is a fingerprint of 64 lowercase hexadecimal digits")
-        if not isinstance(self.evaluation_id, str) or not self.evaluation_id:
-            raise RoundStoreError("a filed evaluation names its evaluation")
+        if self.evaluation_id is not None and (not isinstance(self.evaluation_id, str) or not self.evaluation_id):
+            raise RoundStoreError("a filed evaluation's ID is a non-empty string or None")
+        if self.task_names is not None and not (
+            self.task_names and all(isinstance(name, str) and name for name in self.task_names)
+        ):
+            raise RoundStoreError("a filed evaluation's tasks are non-empty item IDs, at least one")
+
+    def chosen(self, request: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        """``request`` with the tasks that this one chose."""
+        return {**request, **({} if self.task_names is None else {"task_names": [*self.task_names]})}
+
+    def document(self) -> dict[str, JsonValue]:
+        """The filing as the JSON object that the store keeps."""
+        return self.chosen({"request": self.request, "evaluation_id": self.evaluation_id})
+
+    @classmethod
+    def from_document(cls, document: dict[str, JsonValue]) -> FiledEvaluation:
+        """The filing of ``document``, an object that ``document`` made."""
+        names = document.get("task_names")
+        return cls(
+            str(document["request"]),
+            optional_text(document["evaluation_id"]),
+            tuple(str(name) for name in names) if isinstance(names, list) else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -554,16 +579,13 @@ class ScenarioRounds:
         self.store.write_state_document(key=f"{self.prefix}train/{key}", document=fingerprint)
 
     def filed_evaluation(self, script: RoundPhase, key: str) -> FiledEvaluation | None:
-        """The evaluation that ``script`` started with ``key`` in the run, or None when it started none."""
+        """What ``script`` filed under ``key`` in the run before and after its start, or None when it filed nothing."""
         document = self.store.state_document(f"{self.prefix}evaluation/{script}/{key}")
-        if document is None:
-            return None
-        stored = json.loads(document)
-        return FiledEvaluation(str(stored["request"]), str(stored["evaluation_id"]))
+        return None if document is None else FiledEvaluation.from_document(json.loads(document))
 
     def write_filed_evaluation(self, script: RoundPhase, key: str, filed: FiledEvaluation) -> None:
-        """Keep ``filed`` as the evaluation that ``script`` started with ``key``."""
-        document = json.dumps({"request": filed.request, "evaluation_id": filed.evaluation_id})
+        """Keep ``filed`` as the evaluation that ``script`` starts with ``key``."""
+        document = json.dumps(filed.document())
         self.store.write_state_document(key=f"{self.prefix}evaluation/{script}/{key}", document=document)
 
     def set_plan(self, key: str) -> SetPlan | None:
@@ -740,4 +762,6 @@ def round_evaluation(
     """The evaluation that ``script`` started with ``key`` in the run of ``rounds``, a run of ``current``. None when it
     started none, or when the scenario no longer keeps it. The caller holds the scenario's lock."""
     filed = rounds.filed_evaluation(script, key)
-    return None if filed is None else current.store.evaluations.read(filed.evaluation_id)
+    if filed is None or filed.evaluation_id is None:
+        return None
+    return current.store.evaluations.read(filed.evaluation_id)

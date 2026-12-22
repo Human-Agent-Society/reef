@@ -16,6 +16,7 @@ next attempt or round finds it by its key.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import cast
 
 from reef.control.dispatcher import Dispatcher
@@ -34,6 +35,7 @@ from reef.core.http.auth import RoundCredential, RoundPhase
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.protocol.base import JsonValue, require_text
+from reef.storage.data.items import ItemNotFoundError
 from reef.storage.data.sets import SetNotFoundError
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStartConflictError, StoredEvaluation
 
@@ -81,11 +83,12 @@ def evaluate(
     ``{"name": <one of ROUND_AGENTS>}``; ``src`` names a ``benchmark`` and no ``collection``; and the script reaches
     each task of the benchmark, also when ``task_names`` picks some of them.
 
-    The run keeps the fingerprint of the request of each key and the evaluation's ID (``FiledEvaluation``), written
-    after the start. A repeat with the same fingerprint answers at once, also when the benchmark changed since; one
-    with another fingerprint is refused (``ActionConflictError``). A call that stopped between the start and that
-    write is found by its start ID, which follows from the run, the script and the key. The check of the round, the
-    checks of the tasks and the start hold the scenario's lock once: a run that ended starts no evaluation.
+    The run keeps the fingerprint of the request of each key and the tasks that it chose, written before the start, and
+    the evaluation's ID, written after it (``FiledEvaluation``). A repeat with the same fingerprint finds the evaluation,
+    also when the first call stopped after the start and the benchmark changed since; one with another fingerprint is
+    refused (``ActionConflictError``). A request that started no evaluation uses no key: its repeat checks and chooses
+    the tasks again. The check of the round, the checks of the tasks and the start hold the scenario's lock once: a run
+    that ended starts no evaluation.
     """
     unknown = sorted(set(body) - PASSED_FIELDS - {"key"})
     if unknown:
@@ -105,22 +108,40 @@ def evaluate(
         run = permitted_run(dispatcher, credential, "evaluate", either_script=True)
         rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
         filed = rounds.filed_evaluation(credential.phase, key)
-        if filed is not None:
+        call = EvaluationRecipeCall.of_round(run.target, credential.run_id, credential.phase, key)
+        request["start_id"] = RECIPE_CALL_PREFIX + call.call_id
+        if filed is not None and (
+            filed.evaluation_id is not None or was_started(evaluations, credential.scenario, request, filed, call)
+        ):
             if filed.request != fingerprint:
                 raise ActionConflictError(conflict)
-            return {"evaluation_id": filed.evaluation_id}
-        if "benchmark" in request:
+            if filed.evaluation_id is not None:
+                return {"evaluation_id": filed.evaluation_id}
+        else:
             # The checked tasks run, and not one that joins the benchmark after the check.
-            request["task_names"] = [*benchmark_tasks_to_run(dispatcher, credential, request)]
-        call = EvaluationRecipeCall.of_round(run.target, credential.run_id, credential.phase, key)
-        try:
-            stored = evaluations.start(
-                credential.scenario, {**request, "start_id": RECIPE_CALL_PREFIX + call.call_id}, recipe_call=call
-            )
-        except EvaluationStartConflictError as exc:
-            raise ActionConflictError(conflict) from exc
-        rounds.write_filed_evaluation(credential.phase, key, FiledEvaluation(fingerprint, stored.evaluation_id))
+            names = benchmark_tasks_to_run(dispatcher, credential, request) if "benchmark" in request else None
+            filed = FiledEvaluation(fingerprint, task_names=names)
+            rounds.write_filed_evaluation(credential.phase, key, filed)
+        stored = evaluations.start(credential.scenario, filed.chosen(request), recipe_call=call)
+        rounds.write_filed_evaluation(credential.phase, key, replace(filed, evaluation_id=stored.evaluation_id))
     return {"evaluation_id": stored.evaluation_id}
+
+
+def was_started(
+    evaluations: ArtifactEvaluations,
+    scenario: str,
+    request: Mapping[str, JsonValue],
+    filed: FiledEvaluation,
+    call: EvaluationRecipeCall,
+) -> bool:
+    """Whether ``call`` started an evaluation, for a ``request`` with the tasks of ``filed`` or for another request."""
+    try:
+        evaluations.start(scenario, filed.chosen(request), recipe_call=call, existing_only=True)
+    except EvaluationStartConflictError:
+        return True
+    except ValueError:
+        return False
+    return True
 
 
 def benchmark_tasks_to_run(
@@ -129,17 +150,23 @@ def benchmark_tasks_to_run(
     """The item IDs of the tasks that an evaluation of ``request["benchmark"]`` runs: those of ``task_names``, or all
     of the benchmark, 1 to ``MAX_EVALUATED_TASKS``.
 
-    ``SetNotFoundError`` for a benchmark without a task, ``ItemNotFoundError`` when the script does not reach one of
-    its tasks (``reachable_tasks``), and ``ValueError`` for a task outside it or for more tasks."""
+    ``SetNotFoundError`` when the script does not reach one of its tasks (``reachable_tasks``), which names no task, and
+    the same for a benchmark without a task: the script learns nothing of a benchmark that it does not reach.
+    ``ValueError`` for a task outside it or for more tasks."""
     benchmark = require_text(request["benchmark"], "benchmark")
     data, owner = owner_data(dispatcher, credential.scenario)
     members = tuple(item.item_id for item in benchmark_task_items(data.require_store(), owner, benchmark))
+    unreached = f"{credential.phase} reaches no benchmark {benchmark!r} with each of its tasks"
     if not members:
-        raise SetNotFoundError(f"{credential.phase} reaches no task of a benchmark {benchmark!r}")
-    reachable_tasks(data, credential, owner, members)
-    named = request.get("task_names") or list(members)
+        raise SetNotFoundError(unreached)
+    try:
+        reachable_tasks(data, credential, owner, members)
+    except ItemNotFoundError as exc:
+        raise SetNotFoundError(unreached) from exc
+    named = request.get("task_names", [])
     if not isinstance(named, list) or not all(isinstance(name, str) for name in named):
         raise ValueError("task_names lists item IDs of tasks of the benchmark")
+    named = named or list(members)
     outside = sorted({str(name) for name in named} - set(members))
     if outside:
         raise ValueError(f"the benchmark {benchmark!r} holds no tasks {outside}")
