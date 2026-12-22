@@ -29,7 +29,7 @@ dependencies = [
     "harbor==0.30.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     "pyyaml",
-    "reef-client>=0.15",
+    "reef-client>=0.16",
     "reef-eval>=0.1.1",
     "sqlalchemy>=2.0,<3",
     "tenacity>=9.1.2",  # Harbor's retry policy in the E2B environment subclass.

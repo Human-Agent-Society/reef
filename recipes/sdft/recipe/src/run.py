@@ -20,7 +20,7 @@ with the same keys, and Reef answers each repeat with what the first call did.
 """
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef, TrajectorySet
+from reef_client.recipe import Reef
 
 #: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
 #: d77573212fa0, main.py).
@@ -47,17 +47,6 @@ def kept_record(record_id: str) -> dict | None:
         if exc.status == 404:
             return None
         raise
-
-
-def registered_set(key: str) -> TrajectorySet | None:
-    """The set that an attempt before this one registered with ``key``, or None when it registered none."""
-    try:
-        made = reef.request("GET", f"/sets/{key}")
-    except ReefClientError as exc:
-        if exc.status == 404:
-            return None
-        raise
-    return TrajectorySet(made["set"], made["records"], made["trajectory_count"])
 
 
 def teacher_messages(messages: list[dict], demonstration: str) -> list[dict]:
@@ -147,7 +136,7 @@ if plan["train"] is not None and "sets" not in plan:
     sets = []
     # register_set takes at most SET_RECORDS records: a larger job registers several sets.
     for index, start in enumerate(range(0, len(plan["train"]), SET_RECORDS)):
-        made = registered_set(keys[index]) if index < len(keys) else None
+        made = reef.registered_set(keys[index]) if index < len(keys) else None
         if made is None:
             records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
             # A key names one request. An attempt that finds fewer reports than the one before makes another request.
