@@ -31,15 +31,12 @@ def settings(tmp_path: Path) -> ServiceSettings:
 
 
 @pytest.mark.unit
-def test_a_scenario_reads_its_owner_and_its_stored_evaluations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -> None:
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest("artifact-1", "weights", {"name": "native"}, task_names=("task",))
     with scenario_session(deployment, "math", owner="acme") as session:
         session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
         session.evaluations.fail("e1", error="failed", finished_at=2)
-        store_type = type(session.evaluations)
     reads = ScenarioReads.open(deployment)
     try:
         assert reads.scenario_owner("math") == "acme"
@@ -48,22 +45,21 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(
         stored = reads.evaluation("math", "e1")
         assert stored is not None and (stored.state, stored.request.artifact_id) == ("failed", "artifact-1")
         assert reads.evaluation("math", "missing") is None
-        # Older terminal rows have no saved progress. Backfill it using a live session.
+        # A status query leaves older terminal rows unchanged.
         with closing(
             open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
         ) as coordination:
             reader = EvaluationReads(reads, coordination.work_queue, reads.data)
 
-            def unavailable(*args):
-                raise ConnectionError("progress unavailable")
-
-            with monkeypatch.context() as interrupted:
-                interrupted.setattr(store_type, "keep_ended_progress", unavailable)
-                with pytest.raises(ConnectionError, match="progress unavailable"):
-                    reader.status_json("math", [stored])
             assert reader.status_json("math", [stored])[0]["progress"] is None
-        with reads.evaluation_store("math") as evaluations:
-            assert evaluations.ended_progress(["e1"]) == {"e1": (2, None)}
+            assert reader.summaries_json("math")[0]["progress"] is None
+            with reads.evaluation_store("math") as evaluations:
+                assert evaluations.ended_progress(["e1"]) == {}
+            # A later settlement must take precedence over the earlier queue fallback.
+            with scenario_session(deployment, "math", owner="acme") as session:
+                assert session.evaluations.keep_ended_progress("e1", 2, {"total": 1, "scored": 0, "benchmarks": []})
+            assert reader.status_json("math", [stored])[0]["progress"]["total"] == 1
+            assert reader.summaries_json("math")[0]["progress"]["total"] == 1
         # The data store keeps the items of the owner; the scenario has none yet.
         assert list(reads.data.query("acme", kind="record", scenario="math")) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
