@@ -49,13 +49,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
+class OutOfTimeError(Exception):
+    """A call took its whole time (``deadline``). It is no ``OSError``: ``socket.create_connection`` catches those, and
+    goes on with the next address of the host."""
+
+
 @contextmanager
 def deadline(seconds: float) -> Iterator[None]:
-    """Raises ``TimeoutError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    """Raises ``OutOfTimeError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
     piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
 
     def _out_of_time(*_: object) -> None:
-        raise TimeoutError(f"no whole reply in {seconds:g} seconds")
+        raise OutOfTimeError(f"no whole reply in {seconds:g} seconds")
 
     signal.signal(signal.SIGALRM, _out_of_time)
     signal.setitimer(signal.ITIMER_REAL, seconds)
@@ -106,7 +111,7 @@ class Model:
                 return reply_text(self.post(prompt))
             except ModelUnavailableError as exc:
                 # A call that ran into the time limit is not repeated at once: each one can take the whole limit.
-                if wait is None or isinstance(exc.__cause__, TimeoutError):
+                if wait is None or isinstance(exc.__cause__, OutOfTimeError | TimeoutError):
                     raise
                 time.sleep(wait)
         raise AssertionError("the last attempt returns or raises")
@@ -139,7 +144,7 @@ class Model:
             if exc.code in UNAVAILABLE:
                 raise ModelUnavailableError(f"the model answered with status {exc.code}") from exc
             raise
-        except (OSError, http.client.HTTPException) as exc:
+        except (OutOfTimeError, OSError, http.client.HTTPException) as exc:
             # An error of the connection has its cause in ``reason``.
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             raise ModelUnavailableError(f"no model answered: {cause}") from (

@@ -179,12 +179,12 @@ def model() -> Iterator[SearchModel]:
 class SearchLab(TaskLab):
     """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the answer. ``scores`` maps
     rules to the score of each train task and that of each validation task; other rules get ``score_of`` the answer.
-    ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open`` holds back every
-    run while it is not set."""
+    ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and one of rules and a task
+    in it, as a pair. ``open`` holds back every run while it is not set."""
 
     def __init__(self) -> None:
         self.runs: list[tuple[str, str]] = []
-        self.broken: set[str] = set()
+        self.broken: set[str | tuple[str, str]] = set()
         self.scores: dict[str, tuple[float, float]] = {}
         self.open = threading.Event()
         self.open.set()
@@ -193,7 +193,7 @@ class SearchLab(TaskLab):
         rules = (Path(agent["kwargs"]["tree_dir"]) / "rules.md").read_text()
         await asyncio.to_thread(self.open.wait)
         self.runs.append((rules, task_path.name))
-        if rules in self.broken:
+        if rules in self.broken or (rules, task_path.name) in self.broken:
             return RolloutRow(rewards={}, error="the harness does not start")
         messages = [
             {"role": "system", "content": rules},
@@ -351,9 +351,15 @@ class GepaRounds:
         self.dispatcher.serving.activate("s", imported.artifact_id)
         return imported.artifact_id
 
-    def round(self, *replies: str | int, environ: Mapping[str, str] | None = None) -> RoundRecord | None:
+    def round(
+        self,
+        *replies: str | int,
+        environ: Mapping[str, str] | None = None,
+        meanwhile: Callable[[], object] = lambda: None,
+    ) -> RoundRecord | None:
         """Wait for the next round, run it to its decision with the model's ``replies``, and return its record; None
-        when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt."""
+        when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt.
+        ``meanwhile`` runs once the script ended, before the next attempt opens."""
         self.endpoint.replies = list(replies)
         for _ in range(3000):
             self.loop.step_scenario("s")
@@ -388,6 +394,7 @@ class GepaRounds:
         self.rounds += 1
         error = None if self.output.returncode == 0 else "src failed"
         self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
+        meanwhile()
         self.loop.step_scenario("s")
         with self.dispatcher.lifecycle.access.locked("s"):
             return scenario_recipe_rounds(self.current, self.run.run_id).current()
@@ -614,6 +621,73 @@ def test_a_child_whose_runs_fail_loses_and_a_failed_run_of_a_parent_explains_its
     assert "the harness does not start" in model.prompts[-1] and "This response" not in model.prompts[-1]
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("seed", "child", "broken", "serves"),
+    [
+        # The child is better where it ran, and failed on half of the tasks.
+        (0.5, 0.75, "better", False),
+        # A failed run does not beat a score below 0.
+        (-1.0, -2.0, "better", False),
+        # The harness that serves failed there: these tasks say nothing.
+        (0.5, 0.75, SEED_TEXT, True),
+    ],
+)
+def test_a_failed_validation_run_never_helps_the_child(
+    rounds, seed: float, child: float, broken: str, serves: bool
+) -> None:
+    run = rounds()
+    run.script((0.25, seed), better=(0.5, child))
+    run.lab.broken = {(broken, "aime-validation-000"), (broken, "aime-validation-001")}
+    for _ in range(5):
+        run.passed()
+    assert [row["accepted"] for row in run.proposals()] == [True]
+    assert run.rules() == ("better" if serves else SEED_TEXT)
+
+
+#: Ends the script after it proposed, as a lost sandbox does.
+CRASH_AT_PROPOSAL = """
+import os
+
+from reef_client.recipe import Reef
+
+asked = Reef.propose
+
+
+def propose(self, artifact_id):
+    asked(self, artifact_id)
+    os._exit(9)
+
+
+Reef.propose = propose
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("activated", [False, True])
+def test_a_repeated_attempt_proposes_only_against_the_harness_that_the_child_beat(
+    rounds, tmp_path: Path, activated: bool
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH_AT_PROPOSAL)
+    environ = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    for _ in range(4):
+        run.passed()
+    lost = run.round(
+        environ=environ,
+        meanwhile=lambda: run.activate({"rules.md": "of a person"}) if activated else None,
+    )
+    assert run.output.returncode == 9 and lost is not None and lost.attempt == 2
+    again = run.passed()
+    assert again.attempt == 2 and (again.candidates == ()) == activated
+    assert run.rules() == ("of a person" if activated else "better")
+    if activated:
+        assert "the new version is not proposed" in run.output.stdout
+        # The search goes on from the harness of the person.
+        assert run.state()["proposed"] is None and len(run.candidates()) == 3
+
+
 def cancel(run: GepaRounds) -> str:
     """Cancel the newest evaluation, which ``run.lab.open`` holds back, as a person does, and return its ID."""
     evaluation_id = run.evaluation()
@@ -762,10 +836,7 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()
     run.passed()
-    module = run.recipe / "src" / "model.py"
-    text = module.read_text()
-    assert "TIMEOUT_SECONDS = 600.0" in text
-    module.write_text(text.replace("TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0"))
+    allow_two_seconds(run)
     waits = run.passed(trickling)
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
@@ -775,6 +846,55 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
         scenario_recipe_rounds(run.current, run.run.run_id).write(replace(waits, resume=None))
     run.passed()
     assert run.state()["step"]["phase"] != "reflect" and len(model.prompts) == 2
+
+
+def allow_two_seconds(run: GepaRounds) -> None:
+    """Give each model call of the script 2 seconds."""
+    module = run.recipe / "src" / "model.py"
+    text = module.read_text()
+    assert "TIMEOUT_SECONDS = 600.0" in text
+    module.write_text(text.replace("TIMEOUT_SECONDS = 600.0", "TIMEOUT_SECONDS = 2.0"))
+
+
+#: Gives the host ``two.test`` two addresses, as a ``sitecustomize`` module. A connection to each takes 5 seconds and
+#: then fails.
+TWO_ADDRESSES = """\
+import socket, time
+
+look_up = socket.getaddrinfo
+
+
+def getaddrinfo(host, port, *arguments, **named):
+    if host != "two.test":
+        return look_up(host, port, *arguments, **named)
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in ("192.0.2.1", "192.0.2.2")]
+
+
+class Socket(socket.socket):
+    def connect(self, address):
+        if address[0].startswith("192.0.2."):
+            time.sleep(5)
+            raise OSError("no route to the host")
+        return super().connect(address)
+
+
+socket.getaddrinfo, socket.socket = getaddrinfo, Socket
+"""
+
+
+@pytest.mark.integration
+def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: Path) -> None:
+    (tmp_path / "sitecustomize.py").write_text(TWO_ADDRESSES)
+    environ = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    run = rounds(model_url="http://two.test")
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    allow_two_seconds(run)
+    waits = run.round(environ=environ)
+    # A call that went on to the second address would say that there is no route.
+    assert run.output.returncode == 0 and "no whole reply in 2 seconds" in run.output.stdout, run.output.stderr
+    assert waits is not None and waits.resume is not None and run.state()["waited"] == [2]
 
 
 @pytest.mark.integration

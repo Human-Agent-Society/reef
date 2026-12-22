@@ -21,6 +21,14 @@ export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEP
 reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 
+On Linux, Docker does not know `host.docker.internal`, and a container does not reach a Reef that listens on
+`127.0.0.1`. Before you start Reef, change two keys in a copy of `serve.yaml`, as
+[the minimal recipe](../../../../minimal/README.md#run-the-example) describes:
+
+- `reef.host: 0.0.0.0`, so that Reef listens on every address of the host. Keep the token: other machines may reach it.
+- `reef.recipe-api-url`: an address of the host that a container reaches, such as Docker's bridge,
+  `http://172.17.0.1:8900`.
+
 In a second terminal, with the same variables, create the scenario and give it the two benchmarks for training:
 
 ```bash

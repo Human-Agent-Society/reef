@@ -69,8 +69,8 @@ class Search:
 
     Values: ``archive`` holds the candidates. ``train`` and ``validation`` list ``[task ID, name]`` of the tasks of each
     benchmark, as they were when the run started. ``step`` is the open iteration, or None: its ``phase``, the function
-    that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact}`` that a
-    round proposed, ``waited`` the numbers of the rounds in which the iteration got no answer of the model, and ``adds_base_rules`` whether the
+    that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact, head}``
+    that a round proposed, where ``head`` is the harness that the artifact was compared with, ``waited`` the numbers of the rounds in which the iteration got no answer of the model, and ``adds_base_rules`` whether the
     harness may still get ``base_rules``.
     """
 
@@ -176,7 +176,11 @@ def plan(search: Search, serving: str) -> bool:
             )
         files = {**tree.files, RULES_FILE: settings.base_rules}
         artifact = reef.import_artifact(files, key="base-rules", parent_artifact_id=serving)
-        search.adds_base_rules, search.proposed = False, {"round": reef.round.round, "artifact": artifact}
+        search.adds_base_rules, search.proposed = False, {
+            "round": reef.round.round,
+            "artifact": artifact,
+            "head": serving,
+        }
         search.save()
         return propose(search)
     if archive.served is None or archive.candidates[archive.served].artifact != serving:
@@ -349,7 +353,7 @@ def validate(search: Search, serving: str) -> bool:
         return False
     archive.metric_calls += len(order) * settings.validation_rollouts
     means = paired_means(archive.candidates[step["candidate"]].runs, archive.candidates[step["served"]].runs)
-    summary = f"no validation run has a score of candidate {step['candidate']} and of the harness that serves"
+    summary = "no validation run has a score of the harness that serves"
     better = False
     if means is not None:
         better = means[0] - means[1] > 0
@@ -358,17 +362,19 @@ def validate(search: Search, serving: str) -> bool:
     search.end_step(summary, **step["row"])
     if better and serving == head:
         artifact = archive.candidates[step["candidate"]].artifact
-        search.proposed = {"round": reef.round.round, "artifact": artifact}
+        search.proposed = {"round": reef.round.round, "artifact": artifact, "head": head}
         search.save()
         return propose(search)
     return True
 
 
 def paired_means(child: list, served: list) -> tuple[float, float] | None:
-    """The mean scores of both versions over the rollouts that have a score on both sides, None when there is none. A
-    run that failed for a cause outside the harness then favours neither."""
+    """The mean scores of both versions over the rollouts that have a score of the harness that serves, None when there
+    is none. A failed run of the child counts as 0, or as the other score when that is lower, so it never helps the
+    child: the child itself can cause the failure, such as with an agent whose work keeps the verifier busy until its
+    time is over, and Reef does not tell such a failure from one outside the harness."""
     pairs = [pair for mine, theirs in zip(child, served, strict=True) for pair in zip(mine, theirs, strict=True)]
-    scored = [(mine, theirs) for mine, theirs in pairs if mine is not None and theirs is not None]
+    scored = [(min(0.0, theirs) if mine is None else mine, theirs) for mine, theirs in pairs if theirs is not None]
     if not scored:
         return None
     return sum(mine for mine, _ in scored) / len(scored), sum(theirs for _, theirs in scored) / len(scored)
@@ -398,9 +404,14 @@ def main() -> None:
         raise SettingsError("the scenario serves no harness")
     Model.of_config(reef, config)
     search = Search(settings)
-    if search.proposed is not None and search.proposed["round"] == reef.round.round and not propose(search):
-        # An attempt that runs again after it wrote the state proposes the same version again.
-        return
+    if search.proposed is not None and search.proposed["round"] == reef.round.round:
+        # An attempt that runs again after it wrote the state proposes the same version again, unless a person activated
+        # another harness since: the version was not compared with that one.
+        if search.proposed["head"] != serving:
+            print("the new version is not proposed: another harness serves than the one that it was compared with")
+            search.proposed = None
+        elif not propose(search):
+            return
     goes_on = True
     while goes_on:
         goes_on = plan(search, serving) if search.step is None else PHASES[search.step["phase"]](search, serving)

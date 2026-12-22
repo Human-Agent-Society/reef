@@ -130,7 +130,7 @@ held-out gain of 16.00 points against 12.67 for upstream; the order changes betw
 ## Differences of the recipe directory
 
 The recipe directory draws the same parents, components and minibatches as the built-in method, sends the same prompts,
-and accepts, archives and serves by the same rules. It differs in these points:
+and accepts and archives by the same rules. It differs in these points:
 
 - The tasks are Harbor tasks, and their verifier gives the score. The built-in method takes prompts and a scorer.
 - Reef runs the parent on the minibatch also when the parent serves. The built-in method reads the reported traffic of
@@ -139,6 +139,10 @@ and accepts, archives and serves by the same rules. It differs in these points:
 - The minibatches always follow GEPA's epoch order over the training benchmark, whose tasks are sorted by name.
 - A new version that a person serves is a new seed also when only a config or code file changed. A version of the
   archive that a person serves again keeps its scores, and is no new seed.
+- The child serves when its mean is higher over the validation runs that have a score of the harness that serves. A
+  failed run of the child counts there as 0, or as the other score when that is lower. The child itself can cause such
+  a failure, for example with work that keeps the verifier busy until its time is over. The built-in method leaves out
+  every pair with a failed run, so a child can win there on the runs that are left.
 - An evaluation that failed or was cancelled runs again, up to three times. Then a child loses; for the harness that
   serves or a parent, the run ends.
 - A model that does not answer loses no iteration: the next round asks again after five minutes. After 12 such rounds,

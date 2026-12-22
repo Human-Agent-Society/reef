@@ -10,7 +10,7 @@ reef:
     module: reef.plugins.recipe_host:DirectorySources
     config:
       path: recipes/gepa/work/recipe-sources
-  # The Docker container of each round reaches Reef here.
+  # The Docker container of each round reaches Reef here. On Linux, change this and host: see README.md.
   recipe-api-url: http://host.docker.internal:8900
 
 harness:
