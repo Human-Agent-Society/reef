@@ -105,13 +105,15 @@ class SlimeJobParameters:
     Harbor rollouts of a task job's tasks, or is None. It reads nothing of ``objective``, which says only how the
     samples train. ``load_optimizer_state`` says whether the workers load the optimizer state of the checkpoint that
     the job continues: True loads it (the checkpoint must hold it), False starts Adam again, and None loads it when
-    the checkpoint holds it (``check_start_checkpoint``). ``options`` maps each Slime flag of ``SLIME_JOB_OPTIONS``,
-    without its leading ``--``, to a string, a number or a boolean: the job's training hyperparameters, which the
-    job's driver adds to the deployment's flags (``job_arguments``). ``algorithm_options`` maps each option name of the
-    objective's algorithm, without the loss family's prefix, to a string, a number or a boolean; the job's driver
-    gives each one to the workers as the flag ``--<loss_family>-<name>`` (``job_slime_arguments``). Purpose:
-    ``from_parameters`` makes it from a job's parameters; ``SlimeJobs.job_parameters`` checks the objective, and
-    ``SlimeJobs.check_job``, ``start_slime_runner`` and ``SlimeJobRunner.run`` read it.
+    the checkpoint holds it (``check_start_checkpoint``). With True or None, a job that trains on the workers that
+    saved the checkpoint keeps their optimizer state (``SlimeTrainingComponent.continues_job``). ``options`` maps each
+    Slime flag of ``SLIME_JOB_OPTIONS``, without its leading ``--``, to a string, a number or a boolean: the job's
+    training hyperparameters, which the job's driver adds to the deployment's flags (``job_arguments``).
+    ``algorithm_options`` maps each option name of the objective's algorithm, without the loss family's prefix, to a
+    string, a number or a boolean; the job's driver gives each one to the workers as the flag
+    ``--<loss_family>-<name>`` (``job_slime_arguments``). Purpose: ``from_parameters`` makes it from a job's
+    parameters; ``SlimeJobs.job_parameters`` checks the objective, and ``SlimeJobs.check_job``,
+    ``start_slime_runner`` and ``SlimeJobRunner.run`` read it.
     """
 
     objective: str

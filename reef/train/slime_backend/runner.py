@@ -80,7 +80,9 @@ SERVING_DISPOSE_TIMEOUT_S = 120.0
 class SlimeJobRunner(SlimeJobs):
     """Train a job as Slime rollouts on the runner's workers, from Slime's latest checkpoint.
 
-    A job's driver makes one runner and calls ``run`` for its job; the CPU
+    A driver makes one runner and calls ``run`` for its job. For each further
+    job, which continues the last one on the same workers, it calls
+    ``prepare_next_job`` and then ``run``. The CPU
     tests run it as an in-process component. A job's parameters are
     ``SlimeJobParameters``. Each
     run of ``save_interval`` steps trains as one Slime rollout and saves one
@@ -111,8 +113,12 @@ class SlimeJobRunner(SlimeJobs):
     refuses a job of another family. ``storage`` bounds
     the paired checkpoints on disk, and has a critic root exactly when a
     critic group trains. ``rollout_group`` is Slime's rollout engines of a
-    dataset job or a task job, or None. ``resources`` is the job's Ray session
+    dataset job or a task job, or None. ``resources`` is the driver's Ray session
     and GPUs, which ``close`` releases.
+
+    The first job that trains recorded trajectories on workers that loaded a
+    saved rollout without its optimizer state reports the metric
+    ``optimizer_restarted`` as 1. Every other job omits it.
     """
 
     def __init__(
@@ -145,11 +151,9 @@ class SlimeJobRunner(SlimeJobs):
         self.resources = resources
         self.critic_steps_per_actor = args.critic_steps_per_actor
         self.critic_only_steps = args.num_critic_only_steps
-        self.algorithm = resolve_loss_family(loss_family).bind(
-            loss_family_config,
-            critic_steps_per_actor=self.critic_steps_per_actor,
-            critic_only_steps=self.critic_only_steps,
-        )
+        self.loss_family = loss_family
+        self.loss_family_config = loss_family_config
+        self.algorithm = self.bound_algorithm()
         # The learning-rate schedule state of the actor workers; None is Slime's configured scheduler.
         self.schedule_state: LearningRateScheduleState | None = None
         self.next_rollout_id = int(args.start_rollout_id or 0)
@@ -157,12 +161,33 @@ class SlimeJobRunner(SlimeJobs):
         # the rollout that they load, or the startup weights. A job that a restart stopped after Megatron saved that
         # rollout writes that rollout's start when it resumes.
         self.loaded_rollout_id: int | None = self.next_rollout_id - 1 if self.next_rollout_id > 0 else None
+        #: Whether the actor loaded that rollout without its optimizer state, until a job reports it in its metrics.
+        self.optimizer_restarted = self.loaded_rollout_id is not None and args.no_load_optim
         super().__init__(args, lora=lora)
         # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
         # two rollouts share an ID.
         latest = latest_megatron_iteration(storage.megatron_root)
         if latest is not None:
             self.next_rollout_id = max(self.next_rollout_id, latest + 1)
+
+    def bound_algorithm(self) -> SlimeAlgorithm:
+        """The algorithm that the workers train, with the state of a new run (``SlimeAlgorithm.bind``)."""
+        return resolve_loss_family(self.loss_family).bind(
+            self.loss_family_config,
+            critic_steps_per_actor=self.critic_steps_per_actor,
+            critic_only_steps=self.critic_only_steps,
+        )
+
+    def prepare_next_job(self) -> None:
+        """Prepare for a job that continues the last one on the same workers. Raise when a worker is unavailable.
+
+        The workers keep their weights and optimizer state. The algorithm gets the state of a new run, as in a new
+        driver.
+        """
+        for group in (self.group, self.critic_group):
+            if group is not None:
+                group.check_health()
+        self.algorithm = self.bound_algorithm()
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """A task job rolls its tasks out on this runner's rollout engines, as the ``harbor`` parameter says."""
@@ -179,20 +204,21 @@ class SlimeJobRunner(SlimeJobs):
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The workers' own arguments, for a job of their loss family; ``ValueError`` for another family.
 
-        The driver started the workers for its one job, with that job's ``options`` and ``algorithm_options``.
+        The driver started the workers for its first job, with that job's ``options`` and ``algorithm_options``. Its
+        further jobs have the same ones (``SlimeTrainingComponent.continues_job``).
         """
         if family.loss_family != self.algorithm.loss_family:
             raise ValueError(
                 f"these Slime workers train the loss family {self.algorithm.loss_family!r}, not "
-                f"{family.loss_family!r}: the driver of each job starts workers of the job's family"
+                f"{family.loss_family!r}: a job of another family needs a driver of its own"
             )
         return self.args
 
     def check_held_weights(self, rollout_id: int | None, start: str) -> None:
         """Raise ``ValueError`` unless the workers hold the weights of ``rollout_id``, which ``start`` names.
 
-        ``None`` names the startup weights. The driver of each job loads the job's start
-        (``load_start_checkpoint``), so only a second job on the same workers can fail.
+        ``None`` names the startup weights. A driver loads the start of its first job
+        (``load_start_checkpoint``), so only a further job on the same workers can fail.
         """
         if rollout_id != self.loaded_rollout_id:
             held = "the startup weights" if self.loaded_rollout_id is None else f"rollout {self.loaded_rollout_id}"
@@ -338,6 +364,9 @@ class SlimeJobRunner(SlimeJobs):
                 write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout.rollout_id, "step": last})
                 schedule_state = self.train_and_save(job, directory, rollout, steps)
                 metrics["rollout_id"] = rollout.rollout_id
+                if self.optimizer_restarted:
+                    metrics["optimizer_restarted"] = 1
+                    self.optimizer_restarted = False
         return metrics
 
     def recovered_schedule(self, rollout: SlimeRound, owned: bool) -> LearningRateScheduleState | None:

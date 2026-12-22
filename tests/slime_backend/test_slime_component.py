@@ -606,6 +606,45 @@ def test_restarted_workers_continue_from_the_checkpoint_they_loaded_and_refuse_t
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start_rollout_id", "no_load_optim", "reported"),
+    # Slime sets --no-load-optim also for the startup weights, which have no optimizer state to lose.
+    [(3, True, 1), (3, False, None), (0, True, None)],
+)
+def test_the_first_job_after_a_load_without_the_optimizer_state_reports_that_adam_restarted(
+    tmp_path, stacks, start_rollout_id, no_load_optim, reported
+) -> None:
+    stack = stacks(tmp_path, start_rollout_id=start_rollout_id, no_load_optim=no_load_optim)
+    SlimeStart(2, None, {}, None).write(tmp_path / "reef-starts" / "rollout_2")
+
+    first, second = stack.run("sft", step=0), stack.run("sft", step=1)
+
+    assert first.state == "finished" and first.metrics.get("optimizer_restarted") == reported
+    # The next job on the same workers continues the first one's optimizer state.
+    assert second.state == "finished" and "optimizer_restarted" not in second.metrics
+
+
+@pytest.mark.unit
+def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the_algorithm(tmp_path, stacks) -> None:
+    stack = stacks(tmp_path, critic=True, loss_family="sao")
+    stack.group.check_health = stack.critic.check_health = lambda: None
+    bound = stack.component.algorithm
+
+    stack.component.prepare_next_job()
+
+    assert type(stack.component.algorithm) is type(bound) and stack.component.algorithm is not bound
+
+    def lost_worker() -> None:
+        raise RuntimeError("a worker died")
+
+    for group in (stack.group, stack.critic):
+        group.check_health = lost_worker
+        with pytest.raises(RuntimeError, match="a worker died"):
+            stack.component.prepare_next_job()
+        group.check_health = lambda: None
+
+
+@pytest.mark.unit
 def test_a_queued_job_whose_start_the_workers_left_fails_when_it_runs(tmp_path, stacks) -> None:
     stack = stacks(tmp_path)
     # Both jobs named the startup weights when they were submitted; the first one moved the workers on.

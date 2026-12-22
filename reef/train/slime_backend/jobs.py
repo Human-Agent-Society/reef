@@ -36,8 +36,10 @@ from reef.train.task_rollouts import task_name
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
-#: The metrics of a job whose driver finished, in the job's directory.
+#: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
+#: The output of a job's drivers, in the job's directory.
+DRIVER_LOG = "driver.log"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 

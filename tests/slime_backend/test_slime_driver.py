@@ -1,11 +1,13 @@
-"""The Slime component runs each job in a driver process of its own, and the driver trains the job."""
+"""The Slime component runs its jobs in driver processes, and one driver trains the jobs that continue each other."""
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import time
 import types
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -15,14 +17,16 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.job_data import job_data_ref
+from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
+from reef.core.training_jobs import JobStatus
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.train.local_jobs import JOB_FILE
+from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
@@ -41,7 +45,7 @@ from reef.train.slime_backend.component import (
     SlimeTrainingComponent,
     scenario_save_root,
 )
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE
+from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLLOUT_FILE
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 
@@ -68,10 +72,10 @@ start.mkdir(parents=True)
 megatron = Path(paths["save"])
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+# The component reads both files while the driver runs, so the driver replaces them whole, as LocalJobComponent.save_checkpoint does.
 write_json(directory / "checkpoints.json", {"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
-(directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
+write_json(directory / "driver-result.json", {"metrics": {"arguments": settings["arguments"]}})
 """
 
 
@@ -185,10 +189,10 @@ start.mkdir(parents=True)
 megatron = Path(paths["save"]).resolve()
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
-# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
+# The component reads both files while the driver runs, so the driver replaces them whole, as LocalJobComponent.save_checkpoint does.
 write_json(directory / "checkpoints.json", {"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]})
-(directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
+write_json(directory / "driver-result.json", {"metrics": {}})
 """
 
 
@@ -459,6 +463,275 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
         component.close()
 
 
+#: ``driver.main`` over a runner that trains nothing. The runner saves one checkpoint for each job, as
+#: ``SlimeJobRunner`` does, and adds a line ``<process ID> <event>`` to ``driver-events`` in the component's save root
+#: when it starts, trains and closes. An empty file in the job's directory, the driver's working directory, changes a
+#: job: ``lost-worker`` fails the check of the workers, ``skipping`` saves no checkpoint, and ``failing`` and
+#: ``hanging`` stop the job after its training started.
+REUSABLE_DRIVER = """
+import os, sys, time, types
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.checkpoints import SlimeStart
+from reef.train.slime_backend.dataset import save_root
+
+class Runner:
+    def __init__(self, settings, job, directory):
+        paths = dict(a[2:].split("=", 1) for a in settings.arguments if a.startswith("--save"))
+        self.starts, self.megatron = save_root(paths["save-hf"]) / "reef-starts", Path(paths["save"])
+        self.events = directory.parent.parent / "driver-events"
+        held = SlimeStart.read(Path(job.start)).rollout_id
+        self.next_rollout_id = 0 if held is None else held + 1
+        self.record("start")
+
+    def record(self, event):
+        with open(self.events, "a") as events:
+            events.write(f"{os.getpid()} {event}\\n")
+
+    def prepare_next_job(self):
+        if Path("lost-worker").exists():
+            raise RuntimeError("a training worker died")
+
+    def run(self, job, directory):
+        print("training", job.job_id)
+        if Path("skipping").exists():
+            return {"skipped": 1}
+        rollout_id = self.next_rollout_id
+        write_json(directory / "rollout.json", {"rollout_id": rollout_id, "step": 2})
+        self.record(f"train {job.job_id}")
+        if Path("failing").exists():
+            raise RuntimeError("the training step failed")
+        if Path("hanging").exists():
+            time.sleep(600)
+        start = self.starts / f"rollout_{rollout_id}"
+        SlimeStart(rollout_id, None, {}, None).write(start)
+        (self.megatron / f"iter_{rollout_id:07d}").mkdir(parents=True)
+        (self.megatron / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
+        write_json(directory / "checkpoints.json", {"checkpoints": [
+            {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}}]})
+        self.next_rollout_id += 1
+        return {"rollout_id": rollout_id}
+
+    def close(self):
+        self.record("close")
+
+runner = types.ModuleType("reef.train.slime_backend.runner")
+runner.start_slime_runner = lambda settings, job, directory, *, serving: Runner(settings, job, directory)
+runner.dispose_component_serving = None
+sys.modules[runner.__name__] = runner
+from reef.train.slime_backend import driver
+driver.main()
+"""
+
+
+@pytest.fixture
+def reusing(tmp_path, parsed):
+    """A running component whose drivers run ``REUSABLE_DRIVER``."""
+    component = Component(SETTINGS)
+    component.script = REUSABLE_DRIVER
+    component.start_jobs()
+    yield component
+    component.close()
+
+
+def wait_until(condition: Callable[[], bool]) -> None:
+    """Wait until ``condition`` holds. A driver that starts imports Ray, which takes seconds on a busy host."""
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
+    """Submit ``job`` and return its status once it ended."""
+    component.submit(job)
+    wait_until(lambda: component.status(job.job_id).state != "running")
+    return component.status(job.job_id)
+
+
+def continuing_job(component: SlimeTrainingComponent, previous: str, job_id: str) -> TrainingJob:
+    """The job that continues the last checkpoint of the job ``previous``, as Reef submits it."""
+    start = component.status(previous).checkpoints[-1].path
+    return replace(sft_job(component, job_id, start), previous_job_id=previous)
+
+
+def driver_events(component: SlimeTrainingComponent) -> list[tuple[str, str]]:
+    """What the drivers did so far, in order: each event with the ID of its process."""
+    lines = (component.root / "driver-events").read_text().splitlines()
+    return [(process_id, event) for process_id, _, event in (line.partition(" ") for line in lines)]
+
+
+@pytest.mark.unit
+def test_a_continuing_job_trains_in_the_idle_driver_and_another_scenarios_job_replaces_it(reusing):
+    first = ended(reusing, sft_job(reusing))
+    # The pipe must preserve the complete job ID, including whitespace.
+    second = ended(reusing, continuing_job(reusing, "job-0", " job-1"))
+
+    # One process trained both jobs, and each job has its own metrics, checkpoint and log.
+    process_id = driver_events(reusing)[0][0]
+    assert driver_events(reusing) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "train  job-1")]
+    for number, status in enumerate((first, second)):
+        assert (status.state, status.metrics) == ("finished", {"rollout_id": number}), status.error
+        assert Path(status.checkpoints[-1].path).name == f"rollout_{number}"
+        log = (reusing.job_directory(status.job_id) / DRIVER_LOG).read_text()
+        assert f"training {status.job_id}" in log and f"job-{1 - number}" not in log
+
+    # Another scenario's job needs other workers: the idle driver releases its own before the next driver starts.
+    assert ended(reusing, replace(sft_job(reusing, "job-2"), scenario="other")).state == "finished"
+    events = driver_events(reusing)[3:]
+    other_id = events[-1][0]
+    assert events == [(process_id, "close"), (other_id, "start"), (other_id, "train job-2")] and other_id != process_id
+
+    # The deletion of a scenario stops the driver that trained it, and no other.
+    reusing.archive_scenario("s")
+    assert reusing.idle_driver is not None and reusing.idle_driver.job.job_id == "job-2"
+    reusing.archive_scenario("other")
+    assert reusing.idle_driver is None and driver_events(reusing)[-1] == (other_id, "close")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cause", ["killed before the request", "killed after the request", "lost worker"])
+def test_a_new_driver_trains_the_job_when_the_idle_one_ended_before_it_trained(reusing, tmp_path, cause):
+    ended(reusing, sft_job(reusing))
+    job = continuing_job(reusing, "job-0", "job-1")
+    if cause == "lost worker":
+        reusing.job_directory("job-1").mkdir()
+        (reusing.job_directory("job-1") / "lost-worker").touch()
+    else:
+        reusing.idle_driver.process.kill()
+        reusing.idle_driver.process.wait()
+    # A pipe takes a request that its reader never reads; a file does so also after the reader ended.
+    with open(tmp_path / "unread-request", "wb") as unread:
+        if cause == "killed after the request":
+            reusing.idle_driver = replace(reusing.idle_driver, requests=unread)
+        status = ended(reusing, job)
+
+    assert (status.state, status.metrics) == ("finished", {"rollout_id": 1}), status.error
+    trained = [(process_id, event) for process_id, event in driver_events(reusing) if event != "close"]
+    assert [event for _, event in trained] == ["start", "train job-0", "start", "train job-1"]
+    assert trained[0][0] != trained[2][0] and reusing.idle_driver.job.job_id == "job-1"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("marker", "trainings", "state", "error"),
+    [
+        ("failing", ["train job-0", "train job-1"], "failed", "the training step failed"),
+        ("hanging", ["train job-0", "train job-1"], "failed", "cancelled"),
+        ("skipping", ["train job-0"], "finished", ""),
+    ],
+)
+def test_a_continuing_job_that_ends_without_its_checkpoint_ends_its_driver_and_trains_once(
+    reusing, marker, trainings, state, error
+):
+    ended(reusing, sft_job(reusing))
+    job = continuing_job(reusing, "job-0", "job-1")
+    reusing.job_directory("job-1").mkdir()
+    (reusing.job_directory("job-1") / marker).touch()
+    reusing.submit(job)
+    if marker == "hanging":
+        wait_until(lambda: driver_events(reusing)[-1][1] == "train job-1")
+        reusing.cancel("job-1")
+    wait_until(lambda: reusing.status("job-1").state != "running" and driver_events(reusing)[-1][1] == "close")
+
+    status = reusing.status("job-1")
+    assert status.state == state and error in (status.error or "") and not status.checkpoints
+    events = driver_events(reusing)
+    # The driver of both jobs closed, and no other one started.
+    assert [event for _, event in events] == ["start", *trainings, "close"]
+    assert len({process_id for process_id, _ in events}) == 1 and reusing.idle_driver is None
+
+
+def finished_and_continuing_jobs(component: SlimeTrainingComponent) -> tuple[TrainingJob, TrainingJob]:
+    """A finished job with one checkpoint, ``job-0``, and the job that directly continues it, ``job-1``, with the files
+    of both that the component reads. No driver ran."""
+    previous = sft_job(component)
+    component.submit(previous)
+    start = str(scenario_save_root(component.root, "s") / "reef-starts" / "rollout_0")
+    checkpoint = {"step": 2, "path": start, "artifact_path": start, "metrics": {}}
+    write_json(component.job_directory("job-0") / CHECKPOINTS_FILE, {"checkpoints": [checkpoint]})
+    write_json(component.job_directory("job-0") / RESULT_FILE, {"state": "finished", "metrics": {}})
+    for job_id in ("job-0", "job-1"):
+        write_json(component.job_directory(job_id) / DRIVER_FILE, settings_to_json(SETTINGS))
+    return previous, continuing_job(component, "job-0", "job-1")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"previous_job_id": None},
+        {"previous_job_id": "job-9"},
+        # The rollout of another save root has the same number.
+        {"start": "/elsewhere/reef-starts/rollout_0"},
+        {"scenario": "other"},
+        {"component": "other"},
+        {"parameters": {"objective": "sft", "options": {"lr": 1e-5}}},
+    ],
+)
+def test_a_job_that_does_not_directly_continue_the_last_one_needs_new_workers(tmp_path, parsed, changes):
+    component = Component(SETTINGS)
+    previous, following = finished_and_continuing_jobs(component)
+    assert component.continues_job(previous, following)
+    assert not component.continues_job(previous, replace(following, **changes))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("job_id", "file", "value"),
+    [
+        ("job-0", RESULT_FILE, {"state": "failed", "metrics": {}, "error": "cancelled"}),
+        # The driver of the last job trained another model.
+        ("job-0", DRIVER_FILE, settings_to_json(replace(SETTINGS, arguments=("--hf-checkpoint=/models/other",)))),
+        # The next job already started a rollout, before a restart.
+        ("job-1", ROLLOUT_FILE, {"rollout_id": 1, "step": 2}),
+    ],
+)
+def test_a_failed_job_other_settings_and_a_started_job_need_new_workers(tmp_path, parsed, job_id, file, value):
+    component = Component(SETTINGS)
+    previous, following = finished_and_continuing_jobs(component)
+    write_json(component.job_directory(job_id) / file, value)
+    assert not component.continues_job(previous, following)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("load_optimizer_state", "continues"), [(None, True), (True, True), (False, False)])
+def test_a_job_that_starts_adam_again_needs_new_workers(tmp_path, parsed, load_optimizer_state, continues):
+    component = Component(SETTINGS)
+    chosen = {**parameters("sft"), "load_optimizer_state": load_optimizer_state}
+    previous, following = (replace(job, parameters=chosen) for job in finished_and_continuing_jobs(component))
+    assert component.continues_job(previous, following) is continues
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("objective", "keeps"),
+    # The workers of the distillation families keep a teacher, or a copy of the weights that they started with.
+    [("sft", True), ("pg", True), ("sao", True), ("opd", False), ("sdft", False), ("openclawrl", False)],
+)
+def test_workers_that_keep_weights_of_their_first_job_train_no_further_job(tmp_path, parsed, objective, keeps):
+    component = Component(SETTINGS)
+    job = replace(sft_job(component), parameters=parameters(SLIME_ALGORITHMS[objective]))
+    assert component.can_keep_workers(job) is keeps
+
+
+@pytest.mark.unit
+def test_a_driver_with_slimes_old_actor_or_rollout_engines_trains_one_job(tmp_path, parsed):
+    component = Component(SETTINGS)
+    job = sft_job(component)
+    assert component.can_keep_workers(job)
+    # A task job and a dataset job, which has no samples, run on the serving session that their driver starts.
+    (tmp_path / "add").mkdir()
+    for data in (JobData("tasks", (TaskSample(tmp_path / "add"),)), JobData("dataset")):
+        rollout_job = replace(job, data=job_data_ref(data), parameters=parameters("slime_dataset"))
+        assert not component.can_keep_workers(rollout_job)
+    component.args.keep_old_actor = True
+    assert not component.can_keep_workers(job)
+    component.args.keep_old_actor = False
+    write_json(component.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
+    assert not component.can_keep_workers(job)
+
+
 @pytest.mark.unit
 def test_closing_the_component_disposes_the_serving_session_that_a_driver_left(tmp_path, parsed):
     component = Component(SETTINGS)
@@ -534,6 +807,8 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     directory = job_directory(tmp_path, data, task_job)
     if session:
         write_json(tmp_path / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
+    # The input is at its end, as after the component's process ended: the driver closes after the job.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
 
     driver.main([str(directory)])
 

@@ -65,7 +65,9 @@ class SlimeArguments(Namespace):
     disable_grad_buffers_cpu_backup: bool
     disable_param_buffers_cpu_backup: bool
     override_opt_param_scheduler: bool
-    no_load_optim: bool
+    no_load_optim: bool = False
+    # Slime's --keep-old-actor: the workers keep a copy of the checkpoint that they loaded when they started.
+    keep_old_actor: bool = False
     no_load_rng: bool
     finetune: bool
     ckpt_step: int | None

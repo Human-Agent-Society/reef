@@ -424,7 +424,7 @@ storage with a retention cap.
 `save-interval`: it saves and publishes the actor after every job. The large `critic-save-interval` keeps the critic
 from saving. The weight-update path in this configuration has not been hardened.
 
-Both 30B configurations keep `no-save-optim`. Each job's driver then rebuilds the fp32 master weights from the saved bf16 weights and starts Adam again. With one optimizer step per job at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)). These configurations train as intended only when the optimizer state carries from job to job ([#1663](https://github.com/Human-Agent-Society/reef/issues/1663)).
+Both 30B configurations use `no-save-optim`. Continuing on the same workers preserves Adam state. A new driver rebuilds the fp32 master weights from bf16 and restarts Adam. If this happens every step at lr 1e-6, most actor weights do not change ([#1624](https://github.com/Human-Agent-Society/reef/issues/1624)).
 
 ### Attempts that produced no result
 
