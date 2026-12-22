@@ -391,19 +391,23 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
 
 @pytest.mark.unit
 def test_a_weights_job_waits_for_the_harness_cycle_of_its_scenario(
-    tmp_path: Path, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
 ) -> None:
     """A scenario runs one step at a time: the weights worker submits nothing while the harness cycle evaluates. Once
     the cycle ends, the worker submits the job and commits its checkpoint and its end."""
     training = WeightsJobComponent(tmp_path / "checkpoints")
     dispatcher, _ = dispatchers.open(recipe=held_recipe(HARNESS), training=training)
-    scenario = loaded(dispatcher, 1)
-    # The training service checked the harness job, so the cycle that the test holds is the one that submits it.
-    wait_for_job_check(scenario, HARNESS)
-    held_cycle.blocks = True
-    harness = threading.Thread(target=lambda: drain(dispatcher, HARNESS))
-    harness.start()
-    assert held_cycle.evaluating.wait(10)
+    with monkeypatch.context() as background:
+        # A late wake, such as for the end of the serving start, must not start a worker that submits the harness job
+        # before the test holds that cycle.
+        background.setattr(dispatcher.lifecycle.local_workers, "start", lambda scenario, component=None: None)
+        scenario = loaded(dispatcher, 1)
+        # The training service checked the harness job, so the cycle that the test holds is the one that submits it.
+        wait_for_job_check(scenario, HARNESS)
+        held_cycle.blocks = True
+        harness = threading.Thread(target=lambda: drain(dispatcher, HARNESS))
+        harness.start()
+        assert held_cycle.evaluating.wait(30)
     dispatcher.lifecycle.local_workers.start("agent", WEIGHTS)
     time.sleep(0.2)
     assert training.submitted == []

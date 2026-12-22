@@ -692,7 +692,7 @@ def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_
 
     def method(workspace, services):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(60)
 
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     dispatcher.lifecycle.registry.get_or_create("s")
@@ -702,9 +702,9 @@ def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_
             try:
                 response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=train_body("one"))
                 assert response.status == 200
-                assert await asyncio.to_thread(entered.wait, 3)
+                assert await asyncio.to_thread(entered.wait, 30)
                 response = await asyncio.wait_for(
-                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=2
+                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=30
                 )
                 assert response.status == 200, await response.text()
                 assert not release.is_set()

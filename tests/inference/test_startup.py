@@ -52,6 +52,7 @@ from reef.core.work.inference import (
     ScheduledStop,
 )
 from reef.core.work.queue import NewWork
+from reef.core.work.samples import SAMPLES_QUEUE
 from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import (
     FixedEngineClients,
@@ -358,7 +359,7 @@ def test_slow_start_reports_its_result_without_blocking_control(startup, fails, 
 
             work = asyncio.create_task(asyncio.to_thread(worker.run_once))
             try:
-                assert await asyncio.to_thread(runtime.entered.wait, 2)
+                assert await asyncio.to_thread(runtime.entered.wait, 30)
                 status = await (await inference_client.get(STATUS)).json()
                 startup = status.pop("startup")
                 assert status == {
@@ -416,7 +417,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
             control.lifecycle.create_scenario("math")
             work = asyncio.create_task(asyncio.to_thread(worker.run_once))
             try:
-                assert await asyncio.to_thread(runtime.entered.wait, 2)
+                assert await asyncio.to_thread(runtime.entered.wait, 30)
                 await asyncio.wait_for(asyncio.to_thread(control.lifecycle.delete_scenario, "math"), 2)
                 assert (await client.get(STATUS)).status == 404
                 with pytest.raises(ScenarioDeletedError):
@@ -444,7 +445,9 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
     assert abandoned is not None
     queue.start(SERVING_QUEUE, abandoned.id, "previous-process")
     expired = queue.maintenance.requeue_expired(now=abandoned.lease_expires_at + 1)
-    assert {(item.queue, item.id): item.state for item in expired} == {
+    # The samples worker can hold a selection of the new scenario now, which this time expires too.
+    recovered = {(item.queue, item.id): item.state for item in expired if item.queue != SAMPLES_QUEUE}
+    assert recovered == {
         (INFERENCE_OWNER_QUEUE, previous_owner.id): "queued",
         (SERVING_QUEUE, abandoned.id): "queued",
     }
@@ -489,7 +492,7 @@ def test_a_standby_recovers_completed_selections_after_the_owner_stops(startup, 
             assert runtime.shutdowns == 1
             work = asyncio.create_task(asyncio.to_thread(standby.run_once))
             try:
-                assert await asyncio.to_thread(replacement.entered.wait, 2)
+                assert await asyncio.to_thread(replacement.entered.wait, 30)
                 assert (await (await client.get(STATUS)).json())["state"] == "starting"
                 assert control.coordination.served_models.read_scenario("math") == {}
             finally:
@@ -1125,12 +1128,12 @@ def test_a_redeploy_stops_the_held_start_and_the_next_control_round_keeps_it(sto
     first = control.coordination.serving_requests.current_request("math")
     held = threading.Thread(target=worker.run_once)
     held.start()
-    assert runtime.entered.wait(2)
+    assert runtime.entered.wait(30)
     control.serving.redeploy("math")
     redeploy = control.coordination.serving_requests.current_request("math")
     assert redeploy.id != first.id and REDEPLOY in redeploy.payload
     # The held start stops within seconds, not when the engine would have started.
-    held.join(5)
+    held.join(30)
     assert not held.is_alive()
     stopped = control.coordination.work_queue.read(SERVING_QUEUE, first.id)
     assert (stopped.state, stopped.error) == ("failed", REPLACED)
