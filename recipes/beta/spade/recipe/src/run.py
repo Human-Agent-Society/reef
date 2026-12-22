@@ -45,8 +45,13 @@ SKILL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 #: The most proposals of a generation, whose fates one state value holds, and the most rollouts of a task with its hint.
 MAX_COUNT = 64
 MAX_HINT_PLAYS = 64
-#: The options that Reef lets a round set of its terminus-2 agent.
-AGENT_OPTIONS = {"max_turns", "temperature", "enable_summarize"}
+#: The options that Reef lets a round set of its terminus-2 agent: the type of each one, and its lowest and highest
+#: value. Reef refuses another value only after the training, when the plays with the hint start.
+AGENT_OPTIONS: dict[str, tuple[type, float, float]] = {
+    "max_turns": (int, 1, 1000),
+    "temperature": (float, 0, 2),
+    "enable_summarize": (bool, False, True),
+}
 #: The seconds after which a round starts no Designer call, and the longest that one call may take: together they end
 #: before ``timeout_sec`` of ``recipe.yml``.
 PROPOSE_SECONDS = 3600.0
@@ -91,10 +96,21 @@ if not isinstance(skills, list) or not all(
     raise SystemExit(f"skills lists names that match {SKILL_PATTERN.pattern}")
 if difficulty not in DIFFICULTIES or turn_limit < 2:
     raise SystemExit(f"difficulty is one of {', '.join(DIFFICULTIES)}, and turn_limit at least 2")
+if generations < 1:
+    raise SystemExit("generations is at least 1")
 if not 1 <= count <= MAX_COUNT or not 0 <= hint_plays <= MAX_HINT_PLAYS:
     raise SystemExit(f"count is from 1 to {MAX_COUNT}, and hint_plays from 0 to {MAX_HINT_PLAYS}")
-if not isinstance(hint_agent_options, dict) or set(hint_agent_options) - AGENT_OPTIONS:
-    raise SystemExit(f"hint_agent_options is an object of {', '.join(sorted(AGENT_OPTIONS))} alone")
+if int(config["check_concurrency"]) < 1 or int(config["hint_concurrency"]) < 1:
+    raise SystemExit("check_concurrency and hint_concurrency are at least 1")
+if not isinstance(hint_agent_options, dict) or set(hint_agent_options) - set(AGENT_OPTIONS):
+    raise SystemExit(f"hint_agent_options is an object of {', '.join(AGENT_OPTIONS)} alone")
+for option, value in hint_agent_options.items():
+    kind, lowest, highest = AGENT_OPTIONS[option]
+    # JSON writes a whole temperature as an integer. A boolean is an integer in Python.
+    is_kind = isinstance(value, (int, float) if kind is float else kind) and isinstance(value, bool) == (kind is bool)
+    if not is_kind or not lowest <= value <= highest:
+        rule = "true or false" if kind is bool else f"{kind.__name__} from {lowest} to {highest}"
+        raise SystemExit(f"{option} of hint_agent_options is {rule}")
 if not 0 <= eval_fraction <= 1 or job_tasks < 1:
     raise SystemExit("eval_fraction is from 0 to 1, and job_tasks at least 1")
 if not 0 < float(config["model_timeout_seconds"]) <= MAX_CALL_SECONDS:

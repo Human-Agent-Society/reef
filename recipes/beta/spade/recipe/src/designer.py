@@ -7,6 +7,7 @@ which the recipe classes of SPADE use. The files of ``prompts/`` hold the task c
 import fnmatch
 import hashlib
 import json
+import posixpath
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -20,7 +21,11 @@ SYSTEM_PROMPT, RULES_TEXT, OUTPUT_TEXT = (
 )
 #: The characters of the grounding document that a prompt holds.
 GROUNDING_CHARS = 6000
-JSON_BLOCK = re.compile(r"^[ \t]*```[^\n{]*(?:\r?\n)?[ \t]*(\{.*?\})[ \t]*(?:\r?\n)?[ \t]*```", re.S | re.M)
+#: The opening fence of a block up to the brace of its object, and the last brace of the object with the closing fence.
+#: A reply can have 1,000,000 bytes, so no two repeats in a row may take the same characters: the time of such a search
+#: grows with the square of the text.
+BLOCK_START = re.compile(r"^[ \t]*```[^\n{]*(?:\n[ \t]*)?\{", re.M)
+BLOCK_END = re.compile(r"\}[ \t]*(?:\r?\n[ \t]*)?```")
 FILE_PATTERN = re.compile(r"^\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(/\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,3}$")
 MIN_INSTRUCTION_CHARS = 80
 REWARD_PATHS = ("/logs/verifier/reward.txt", "/logs/verifier/reward.json")
@@ -41,6 +46,11 @@ DOCKER_INSTRUCTIONS = SETUP_INSTRUCTIONS | {
     "HEALTHCHECK",
     "SHELL",
 }
+COPY_FLAGS = re.compile(r"(?:--\S*\s+)*")
+#: The most COPY and ADD sources with a wildcard that a Dockerfile may have, and the most characters of one, as of a path
+#: on Linux. Each one is compared with every file.
+MAX_WILDCARD_SOURCES = 100
+MAX_WILDCARD_CHARS = 4096
 HEREDOC_PATTERN = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
 SCAFFOLD_LINES = {
     "Dockerfile": "Install or copy over any environment dependencies here",
@@ -107,14 +117,16 @@ def designer_prompt(
 def task_files(reply: str) -> dict[str, str]:
     """The files of the task in ``reply``, by path, without ``task.toml``. ``ReplyRefusedError`` says why the reply
     holds no task: its form, or a check that a task of substance passes."""
-    match = JSON_BLOCK.search(reply)
-    if match is None:
+    # Without a closing fence after the first block's brace, no later block has one either.
+    start = BLOCK_START.search(reply)
+    end = None if start is None else BLOCK_END.search(reply, start.end())
+    if start is None or end is None:
         raise ReplyRefusedError(
             "the reply holds no ```json block with an object" if reply.strip() else "the reply is empty"
         )
     try:
         # strict=False: a model writes real line breaks inside the file strings as often as escaped ones.
-        document = json.loads(match.group(1), strict=False)
+        document = json.loads(reply[start.end() - 1 : end.start() + 1], strict=False)
     except (ValueError, RecursionError) as exc:
         raise ReplyRefusedError(f"the ```json block is not valid JSON: {exc}") from exc
     unknown = sorted(set(document) - {"instruction", "environment", "tests", "solution", "hint"})
@@ -210,7 +222,7 @@ def task_errors(files: Mapping[str, str]) -> list[str]:
 
 def dockerfile_lines(text: str) -> list[str]:
     """The Dockerfile as the classic parser reads it: continuations joined, comments and blank lines dropped."""
-    lines: list[str] = []
+    lines: list[list[str]] = []
     is_continued = False
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -219,11 +231,11 @@ def dockerfile_lines(text: str) -> list[str]:
         continues = stripped.endswith("\\")
         body = stripped[:-1].rstrip() if continues else stripped
         if is_continued and lines:
-            lines[-1] = f"{lines[-1]} {body}".rstrip()
+            lines[-1].append(body)
         else:
-            lines.append(body)
+            lines.append([body])
         is_continued = continues
-    return lines
+    return [" ".join(filter(None, parts)) for parts in lines]
 
 
 def dockerfile_errors(text: str) -> list[str]:
@@ -243,11 +255,10 @@ def copy_sources(line: str) -> list[str]:
         return []
     rest = rest.strip()
     # The flags, such as --chown, come before both forms of the sources.
-    while rest.startswith("--"):
-        flag, _, rest = rest.partition(" ")
-        rest = rest.lstrip()
-        if flag.startswith("--from="):
-            return []
+    flags = COPY_FLAGS.match(rest).group()
+    if any(flag.startswith("--from=") for flag in flags.split()):
+        return []
+    rest = rest.removeprefix(flags)
     words = rest.split()
     if rest.startswith("["):
         try:
@@ -260,17 +271,25 @@ def copy_sources(line: str) -> list[str]:
 
 
 def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
-    """The COPY and ADD sources that name nothing in ``context``, the paths of the build context."""
+    """The COPY and ADD sources that name nothing in ``context``, the paths of the files of the build context. A source
+    outside the context names nothing. ``ReplyRefusedError`` for more than ``MAX_WILDCARD_SOURCES``."""
+    # Docker reads each source from the root of the context, with or without a slash before it.
+    known = {"."}
+    for name in context:
+        parts = name.split("/")
+        known.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
     missing = []
+    wildcard_count = 0
     for line in dockerfile_lines(dockerfile):
         for source in copy_sources(line):
-            path = source.removeprefix("./").rstrip("/")
-            if path in ("", "."):
-                continue
+            path = posixpath.normpath(source).lstrip("/") or "."
             if any(character in path for character in "*?["):
-                is_present = any(fnmatch.fnmatchcase(name, path) for name in context)
+                wildcard_count += 1
+                if wildcard_count > MAX_WILDCARD_SOURCES:
+                    raise ReplyRefusedError(f"the Dockerfile copies more than {MAX_WILDCARD_SOURCES} wildcards")
+                is_present = len(path) <= MAX_WILDCARD_CHARS and any(fnmatch.fnmatchcase(name, path) for name in known)
             else:
-                is_present = any(name == path or name.startswith(path + "/") for name in context)
+                is_present = path in known
             if not is_present:
                 missing.append(source)
     return missing

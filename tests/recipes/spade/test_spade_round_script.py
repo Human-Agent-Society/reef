@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import json
 import os
+import random
 import re
 import time
 import tomllib
@@ -36,6 +37,7 @@ from reef.samples.generated_tasks.generation import (
     rollout_results,
 )
 from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generator import designer as reef_designer
 from reef.samples.generator import harbor
 from reef.samples.generator.client import ProposedTask
 from reef.samples.generator.designer import Designer, DesignerAnswer
@@ -366,6 +368,65 @@ def test_a_copy_with_flags_before_a_json_list_names_its_files(designer_module: M
     environment = {"Dockerfile": f"{TMUX}{line}\n", "a.conf": "x"}
     with pytest.raises(designer_module.ReplyRefusedError, match=r"b c\.conf"):
         designer_module.task_files(reply(1, environment=environment))
+
+
+@pytest.mark.unit
+def test_a_copy_source_names_its_file_in_each_spelling_that_docker_takes(designer_module: ModuleType) -> None:
+    context = ["Dockerfile", "a.conf", "conf/app/b.conf"]
+    present = "././a.conf /a.conf conf conf/ conf/. ./conf//app/ conf/./app/b.conf conf/../a.conf . / *.conf co?f"
+    missing = ["../a.conf", "conf/../../a.conf", "..", "../*.conf", "b.conf", "conf/a.conf", "app", "*.txt"]
+    dockerfile = f"FROM x\nCOPY {present} /x/\nADD {' '.join(missing)} /y/\n"
+    assert designer_module.missing_copy_sources(dockerfile, context) == missing
+
+
+@pytest.mark.unit
+def test_the_block_of_a_reply_is_the_one_that_reefs_generator_finds(designer_module: ModuleType) -> None:
+    # Reef's pattern finds the block in one search, whose time grows with the square of the reply.
+    pieces = ("```", "```json", "{", "}", "\n", "\r\n", " ", "\t", "a", "`")
+    draw = random.Random(7)
+    found = 0
+    for _ in range(20_000):
+        text = "".join(draw.choices(pieces, k=draw.randrange(4, 16)))
+        expected = reef_designer.JSON_BLOCK.search(text)
+        start = designer_module.BLOCK_START.search(text)
+        end = None if start is None else designer_module.BLOCK_END.search(text, start.end())
+        assert (None if end is None else text[start.end() - 1 : end.start() + 1]) == (
+            None if expected is None else expected.group(1)
+        ), repr(text)
+        found += expected is not None
+    assert found > 400
+
+
+#: Texts of about 1,000,000 characters, the longest reply that the state keeps.
+HOSTILE_REPLIES = {
+    "fences": "```json\n{\n" * 90_000,
+    "fences and spaces": "```" + " " * 1_000_000,
+    "a brace and spaces": "```json\n{}" + " " * 1_000_000,
+    "braces": "```json\n{" + "}\n" * 500_000,
+    "flags": with_dockerfile(TMUX + "COPY " + "--a " * 240_000 + "a /b"),
+    "continued lines": with_dockerfile(TMUX + "RUN a \\\n" + "b\\\n" * 190_000 + "c"),
+    "sources and files": reply(
+        1,
+        environment={"Dockerfile": TMUX + "COPY " + "x " * 200_000 + "/x\n", **{f"f{n}": "" for n in range(40_000)}},
+    ),
+    "wildcards": with_dockerfile(TMUX + "COPY " + "*x " * 300_000 + "/x\n"),
+    "wildcards and files": reply(
+        1,
+        environment={"Dockerfile": TMUX + "COPY " + "*a*b* " * 100 + "/x\n", **{f"a{n}": "" for n in range(70_000)}},
+    ),
+    "one wildcard": with_dockerfile(TMUX + "COPY " + "*x" * 450_000 + " /x\n"),
+    "heredocs": with_dockerfile(TMUX + "RUN a " + "<<" * 450_000),
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", HOSTILE_REPLIES.values(), ids=HOSTILE_REPLIES)
+def test_the_parse_of_a_long_reply_takes_little_time(text: str, designer_module: ModuleType) -> None:
+    began = time.monotonic()
+    with contextlib.suppress(designer_module.ReplyRefusedError):
+        designer_module.task_files(text)
+    # Each takes less than a second or two. A parse in the square of the length takes minutes.
+    assert time.monotonic() - began < 20
 
 
 @pytest.mark.unit
@@ -842,7 +903,14 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"skills": "inspection"}, "skills lists names"),
         ({"skills": ["Repair"]}, "skills lists names"),
         ({"difficulty": "extreme"}, "difficulty is one of"),
+        ({"generations": 0}, "generations is at least 1"),
         ({"count": 65}, "count is from 1 to 64"),
+        ({"hint_concurrency": 0}, "hint_concurrency are at least 1"),
+        ({"hint_agent_options": {"max_turns": 0}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+        ({"hint_agent_options": {"max_turns": True}}, "max_turns of hint_agent_options is int from 1 to 1000"),
+        ({"hint_agent_options": {"temperature": 2.5}}, "temperature of hint_agent_options is float from 0 to 2"),
+        ({"hint_agent_options": {"enable_summarize": 0}}, "enable_summarize of hint_agent_options is true or false"),
+        ({"hint_agent_options": {"enable_thinking": False}}, "hint_agent_options is an object of"),
         ({"hint_agent_options": {"llm_kwargs": {}}}, "hint_agent_options is an object of"),
         ({"eval_fraction": 1.5}, "eval_fraction is from 0 to 1"),
         ({"model_timeout_seconds": 7200}, "at most 3000"),

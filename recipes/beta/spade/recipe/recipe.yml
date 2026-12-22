@@ -18,7 +18,8 @@ src:
 config:
   # What the tasks are about; every Designer call carries it. Required.
   description: ""
-  # The generations of the run, and the Designer's proposals of each one (1 to 64), which cycle through the skills.
+  # The generations of the run (at least 1), and the Designer's proposals of each one (1 to 64), which cycle through
+  # the skills.
   generations: 20
   count: 8
   skills: []
