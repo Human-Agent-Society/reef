@@ -23,7 +23,7 @@ from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import train_action_progress
+from reef.control.recipe.round_training import round_request_id, train_action_progress
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -240,11 +240,17 @@ class Rounds:
                 stored = current.store.evaluations.newest()
             job = self.progress().get("job")
             if all(entry.finished_at is not None for entry in stored) and (
-                job is None or not job["filed"] or len(self.component.submitted) == job["number"] + 1
+                job is None
+                or not job["filed"]
+                or any(submitted.request_id == self.request_id(job) for submitted in self.component.submitted)
             ):
                 return
             assert time.monotonic() < deadline, "the evaluations or the job did not settle"
             time.sleep(0.05)
+
+    def request_id(self, job: Mapping[str, Any]) -> str:
+        """The ID of the training request of ``job``, a job of the script's state."""
+        return round_request_id(self.run.run_id, f"job-{job['number']}")
 
     def end_job(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
         """End the job that runs (``HeldComponent.end``), and wait until control committed its end."""

@@ -82,20 +82,28 @@ reef:
 ```
 
 The rounds and the checks of the seeds run in the sandbox provider of `sandbox.tasks.provider`, which is `e2b` in the
-example. An E2B sandbox needs a public address of Reef. With `docker`, use `http://host.docker.internal:8900`.
+example. An E2B sandbox needs a public address of Reef, such as a proxy in front of it. Everyone reaches that address, and
+the service token opens the whole API: use a long random token, and never the `reef-local` of the other examples.
 
-Start Reef. Create the scenario with the model, upload the converted seeds as the benchmark `tmax-seeds`, at most 1000 in
-one request, and hold the benchmark in the split `train`. Nothing trains on it until a round does:
+With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.internal:8900`. Linux needs two other
+settings, which the [minimal recipe](../../minimal/README.md#run-the-example) gives: an address that Reef binds to and
+one that the containers reach.
+
+Start Reef with the token in `REEF_TOKEN`, such as one from `openssl rand -hex 32`. Create the scenario with the model,
+upload the converted seeds as the benchmark `tmax-seeds`, at most 1000 in one request, and hold the benchmark in the split
+`train`. Nothing trains on it until a round does:
 
 ```bash
-export REEF_TOKEN=reef-local REEF_URL=http://127.0.0.1:8900
+: "${REEF_TOKEN:?the service token of this Reef}"
+export REEF_URL=http://127.0.0.1:8900
 reef_api() { curl -sS --fail-with-body -H "Authorization: Bearer $REEF_TOKEN" "$@"; }
 reef_api -H "Content-Type: application/json" -d '{"name": "autoenvscaling", "model": "Qwen/Qwen3.5-9B"}' \
   "$REEF_URL/reef/scenarios"
 data="$REEF_URL/reef/namespaces/autoenvscaling"
 metadata='%7B%22kind%22%3A%22task%22%2C%22benchmarks%22%3A%5B%22tmax-seeds%22%5D%7D'
-(cd /data/tmax-seeds && printf '%s\n' */ | split -l 1000 - /tmp/tmax-seeds-part-)
-for part in /tmp/tmax-seeds-part-*; do
+parts=$(mktemp -d)
+(cd /data/tmax-seeds && printf '%s\n' */ | split -l 1000 - "$parts/")
+for part in "$parts"/*; do
   COPYFILE_DISABLE=1 tar -czf - -C /data/tmax-seeds -T "$part" |
     reef_api -H "Content-Type: application/gzip" --data-binary @- "$data/data/tasks?metadata=$metadata"
 done
@@ -268,6 +276,8 @@ difference clears zero, nor does any difference between the run with variants an
 
 ## Limits
 
+- In the recipe directory, hold a seed out for evaluation before the run, not during it. The script leaves out a seed
+  that is held out before it registers the seed's job. After that, the job trains on the seed, and its artifact serves.
 - The recipe directory runs no Designer: it makes no variants, reads no sessions, and has no test review and no
   calibration. The one-reply `prompt` Designer exists only in the recipe classes.
 - Task names do not hold the scenario. Give each scenario, and each Designer that you compare, its own deployment.
@@ -304,6 +314,7 @@ autoenvscaling/
     src/run.py             one round: the ended job, the next seeds, their checks, the next job
     src/pool.py            the band, the tasks that train, and their reviews
     src/contamination.py   the contamination check
+    src/limits.py          the bound of the script's state
   examples/
     recorded_sessions/serve-tinker.yaml  pi rebuilds recorded sessions, on Tinker; its recipe is recipe-tinker.yaml
     tmax_seeds/serve-tinker.yaml         TMax seeds and Claude Code's variants, on Tinker; recipe-tinker.yaml

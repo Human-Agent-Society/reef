@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,8 @@ from recipes.beta.autoenvscaling import (
 )
 from recipes.beta.autoenvscaling.checks import PassRateBand
 from recipes.beta.autoenvscaling.generator import seed_tasks
+from recipes.beta.autoenvscaling.recipe.src import limits
+from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.protocol.samples.generator import OracleResult
@@ -397,6 +400,46 @@ def test_a_seed_that_is_deleted_or_held_out_leaves_the_others_to_train(start: Ca
     rounds.end_job({"b": (1.0,), "c": (0.0,)})
     rounds.step()
     assert rounds.job() == ["e", "g"] and rounds.progress()["results"]["lost"] == 2
+    # The lost registration used a job's number. The job that replaced it ends as any other.
+    assert (rounds.progress()["job"]["number"], len(rounds.component.submitted)) == (2, 1)
+    rounds.end_job({"e": (1.0,), "g": (0.0,)})
+    rounds.step()
+    assert rounds.run_state()[0] == "finished"
+
+
+@pytest.mark.integration
+def test_a_job_whose_tasks_are_all_deleted_before_its_training_gives_way_to_the_next(
+    start: Callable[..., Rounds],
+) -> None:
+    rounds = start([seed(name) for name in "abcd"], refill_tasks=4)
+    # The registrations: a batch, then its job, whose attempt stops before it trains.
+    rounds.stop_after("POST", "/tasks", 2)
+    drain(rounds, lambda: rounds.stops == 1)
+    assert rounds.job() == ["a", "b"] and not rounds.progress()["job"]["filed"]
+    for name in "ab":
+        assert rounds.store.delete("s", name)
+    drain(rounds, lambda: has_job(rounds))
+    rounds.settle()
+    assert rounds.job() == ["c", "d"] and rounds.component.tasks == [["c", "d"]]
+    assert rounds.progress()["results"] == {"lost": 2}
+
+
+@pytest.mark.integration
+def test_a_job_that_reef_accepted_stays_when_its_tasks_are_deleted(start: Callable[..., Rounds]) -> None:
+    rounds = start([seed(name) for name in "ab"])
+    rounds.stop_after("POST", "/train")
+    drain(rounds, lambda: rounds.stops == 1)
+    deadline = time.monotonic() + 30
+    while not rounds.component.submitted:
+        assert time.monotonic() < deadline, "the job did not start"
+        time.sleep(0.05)
+    for name in "ab":
+        assert rounds.store.delete("s", name)
+    rounds.step()
+    assert rounds.job() == ["a", "b"] and rounds.progress()["job"] == {"number": 0, "tasks": ["a", "b"], "filed": True}
+    rounds.end_job({"a": (1.0, 0.0), "b": (1.0, 0.0)})
+    rounds.step()
+    assert rounds.progress()["results"] == {"inside": 2} and len(rounds.component.submitted) == 1
 
 
 @pytest.mark.integration
@@ -477,25 +520,31 @@ def test_a_config_that_cannot_run_is_refused(start: Callable[..., Rounds], confi
 
 
 @pytest.mark.integration
-def test_the_largest_state_that_the_config_allows_fits_in_one_value(start: Callable[..., Rounds]) -> None:
-    # The bound of the script: 256 parents, and three times the ID of each task of the pool and of the batch.
+def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(start: Callable[..., Rounds]) -> None:
     config = {"pool_capacity": 700, "review_window": 14, "count": 100}
     rounds = start([seed("a"), seed("b")], **config)
     rounds.step()
-    task, reward = "i" * 190, -1.2345678901234567e-100
-    tasks = {f"{index:06d}{task}"[:196]: {"jobs": 10**6, "rewards": [reward] * 14} for index in range(799)}
-    names = list(tasks)
-    parent = {"task": names[0], "pass_rate": 0.12345678901234567, "rollouts": 1024, "direction": "simpler"}
-    batch = {**rounds.progress()["batch"], "seeds": dict.fromkeys(names[:100], False)}
-    batch.update(checking=names[:100], solved=names[:100])
-    progress = {
-        **rounds.progress(),
-        "pool": {"tasks": tasks, "queue": names, "jobs": 10**6, "reviews": 10**6},
-        "job": {"number": 10**6, "tasks": names, "filed": True},
-        "parents": [parent] * 256,
-        "batch": batch,
-    }
-    assert len(json.dumps({"value": progress})) < 1 << 20
+    # The longest IDs, and a number whose text is as long as one gets.
+    names = [f"{index:06d}{'i' * limits.ID_BYTES}"[: limits.ID_BYTES - 2] for index in range(700 - 1 + 100)]
+    number = -1.2345678901234567e-100
+    parent = {"task": names[0], "pass_rate": -number, "rollouts": 1024, "direction": "simpler"}
+    progress = rounds.progress()
+    progress.update(
+        cursor=[names[0], names[0]],
+        batch={**progress["batch"], "seeds": dict.fromkeys(names[:100], False), "checking": names[:100]},
+        pool={
+            "tasks": {name: {"jobs": 10**6, "rewards": [number] * 14} for name in names},
+            "queue": names,
+            "jobs": 10**6,
+            "reviews": 10**6,
+        },
+        job={"number": 10**6, "tasks": names, "filed": True},
+        job_error="\u4e00" * 500,
+        parents=[parent] * limits.MAX_PARENTS,
+    )
+    progress["batch"]["solved"] = names[:100]
+    bound = limits.most_state_bytes(active_tasks=len(names), count=100, rewards=14)
+    assert len(json.dumps(progress)) <= bound <= limits.STATE_BYTES < MAX_STATE_VALUE_BYTES
 
 
 @pytest.mark.unit

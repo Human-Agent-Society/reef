@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from contamination import ReferenceTasks, reference_instructions
+from limits import ID_BYTES, MAX_PARENTS, STATE_BYTES, most_state_bytes
 from pool import Band, Pool, ReviewRule, finite_rewards
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
@@ -41,12 +42,6 @@ OUTAGE_ATTEMPTS = 9
 OUTAGE_SECONDS = 300
 #: The jobs that fail in a row before the run ends: each one takes its seeds.
 FAILED_JOBS = 3
-#: The most parents that the script keeps. The oldest go first.
-MAX_PARENTS = 256
-#: The most bytes of a seed's item ID, as JSON, and of one reward. They bound the state value, at most 1 MiB in Reef.
-ID_BYTES = 200
-REWARD_BYTES = 27
-STATE_BYTES = 1_000_000
 #: The most characters of an error that the state and the end of the run name.
 ERROR_CHARACTERS = 500
 
@@ -81,15 +76,9 @@ if contamination != "off" and (not config["contamination_tasks"] or int(config["
     )
 #: Without a pool, a batch starts while fewer tasks than this wait: a job needs min_job_tasks of them.
 room = max(refill_tasks, min_job_tasks)
-# The state names a seed at most three times in its batch, a task three times in the pool and the job, and a parent
-# once.
-most_tasks = (capacity or room + job_tasks) + count
-state_bytes = (
-    ID_BYTES * 3 * (count + most_tasks)
-    + (REWARD_BYTES * rule.window * most_tasks if capacity else 0)
-    + 2 * ID_BYTES * MAX_PARENTS
-)
-if state_bytes > STATE_BYTES:
+# A batch joins a pool that had room for one more task.
+active_tasks = (capacity or room + job_tasks) - 1 + count
+if most_state_bytes(active_tasks=active_tasks, count=count, rewards=rule.window if capacity else 0) > STATE_BYTES:
     raise SystemExit("the state cannot hold a pool of this size: lower pool_capacity, review_window or count")
 
 progress: dict[str, Any] = {
@@ -177,8 +166,13 @@ def place_seed(task: str, rewards: Sequence[float]) -> None:
 
 
 def usable_seeds() -> list[tuple[str, str]]:
-    """The name and the ID of each seed that the scenario uses in ``train`` alone, in the order of the names."""
-    return sorted((row["name"], row["id"]) for row in reef.tasks(seeds_name) if row["splits"] == ["train"])
+    """The name and the ID of each seed that the scenario uses in ``train`` alone, in the order of the names, without
+    those whose ID is too long for the state."""
+    found = [(row["name"], row["id"]) for row in reef.tasks(seeds_name) if row["splits"] == ["train"]]
+    usable = sorted(seed for seed in found if len(json.dumps(seed[1])) <= ID_BYTES)
+    if len(usable) < len(found):
+        print(f"{len(found) - len(usable)} seeds are left out: their item IDs have more than {ID_BYTES} bytes")
+    return usable
 
 
 def has_room() -> bool:
@@ -197,9 +191,7 @@ def take_batch() -> bool:
         return False
     passed = []
     for _, seed in left[:count]:
-        if len(json.dumps(seed)) > ID_BYTES:
-            add_result("refused", seed, f"its item ID has more than {ID_BYTES} bytes")
-        elif is_clean(seed):
+        if is_clean(seed):
             passed.append(seed)
     progress["cursor"] = list(left[:count][-1])
     if passed:
@@ -332,7 +324,8 @@ def take_check(batch: dict[str, Any], rollouts: dict[str, dict[str, Any]]) -> No
 
 def start_job() -> None:
     """Take the tasks of the next job when none runs, and file the job. The state names the tasks of the job first, so an
-    attempt after a stop files the same job."""
+    attempt after a stop files the same job. A job whose tasks are lost before Reef accepts it gives the others back, and
+    the next job takes them. Reef answers a repeat of a job that it accepted, whatever became of its tasks."""
     while progress["job"] is None or not progress["job"]["filed"]:
         if progress["job"] is None:
             tasks = pool.take(min_job_tasks, job_tasks)
@@ -345,12 +338,14 @@ def start_job() -> None:
         key = f"job-{job['number']}"
         try:
             benchmark = reef.register_tasks(key=f"{key}-tasks", tasks=job["tasks"], split="train")
+            reef.train(
+                key=key, sets=[benchmark], objective=str(config["objective"]), parameters=config["job_parameters"]
+            )
         except ReefClientError as exc:
             pool.give_back(job["tasks"], lost_seeds(exc, job["tasks"]))
             progress["job"] = None
             save()
             continue
-        reef.train(key=key, sets=[benchmark], objective=str(config["objective"]), parameters=config["job_parameters"])
         job["filed"] = True
         save()
 
