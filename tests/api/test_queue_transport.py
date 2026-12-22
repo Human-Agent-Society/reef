@@ -24,6 +24,7 @@ from reef.core.work.training import FAILED_METRICS_KEY, JOB_KIND_CONTRACT, Exper
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 KIND = "training_job:tinker"
 
@@ -379,18 +380,25 @@ def test_job_experiment_metadata_uses_the_same_parser_for_workers_and_producers(
     asyncio.run(run())
 
 
+def expire_lease(local: SQLWorkQueue, item: WorkItem) -> WorkItem:
+    """``item`` as the queue keeps it once its lease ended a second ago. So the test needs no short lease, which a
+    slow machine loses before the test means it to."""
+    extended_at = time.time() - local.lease_seconds - 1
+    return local.extend_lease(item.queue, item.id, item.worker_id, claim=item, now=extended_at)
+
+
 def test_expired_claim_cannot_renew_or_overwrite_a_new_attempt_with_the_same_worker_id(tmp_path):
     async def run() -> None:
-        async with queue_server(tmp_path / "coordination", lease_seconds=2) as (server, local):
+        async with queue_server(tmp_path / "coordination") as (server, local):
             with (
                 closing(remote(server, "control")) as control,
-                closing(remote(server, "training", lease_seconds=2)) as old_worker,
-                closing(remote(server, "training", lease_seconds=2)) as new_worker,
+                closing(remote(server, "training")) as old_worker,
+                closing(remote(server, "training")) as new_worker,
             ):
                 queued = await asyncio.to_thread(control.append, job())
                 old = await asyncio.to_thread(old_worker.take, "jobs", "same-worker", [KIND])
                 assert old is not None and old.lease_expires_at is not None
-                await asyncio.sleep(max(0, old.lease_expires_at - time.time()) + 0.03)
+                expire_lease(local, local.read("jobs", old.id))
                 with pytest.raises(WorkLeaseLostError):
                     await asyncio.to_thread(old_worker.extend_lease, "jobs", old.id, "same-worker", claim=old)
                 await asyncio.to_thread(new_worker.maintenance.requeue_expired)
@@ -514,7 +522,7 @@ def test_claim_receipt_and_credentials_survive_data_service_and_database_restart
 def test_expired_claim_receipt_cannot_allocate_another_task(tmp_path):
     async def run() -> None:
         async with (
-            queue_server(tmp_path / "coordination", lease_seconds=1) as (server, local),
+            queue_server(tmp_path / "coordination") as (server, local),
             TestClient(server) as client,
         ):
             for index, item in enumerate((job("first"), replace(job("second"), serial_key="training:other"))):
@@ -522,14 +530,12 @@ def test_expired_claim_receipt_cannot_allocate_another_task(tmp_path):
                     "/internal/v1/training/jobs", headers=headers(key=f"submit-{index}"), json=submission(item)
                 )
                 assert response.status == 202, await response.text()
-            claim = {"worker_id": "worker-1", "backends": ["tinker"], "limit": 1, "lease_seconds": 1}
+            claim = {"worker_id": "worker-1", "backends": ["tinker"], "limit": 1, "lease_seconds": 60}
             response = await client.post(
                 "/internal/v1/training/jobs/claim", headers=headers("training", "expired-claim"), json=claim
             )
             assert response.status == 200, await response.text()
-            assigned = local.read("jobs", "first")
-            assert assigned is not None and assigned.lease_expires_at is not None
-            await asyncio.sleep(max(0, assigned.lease_expires_at - time.time()) + 0.03)
+            assigned = expire_lease(local, local.read("jobs", "first"))
             response = await client.post(
                 "/internal/v1/training/jobs/claim", headers=headers("training", "expired-claim"), json=claim
             )
