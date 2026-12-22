@@ -57,8 +57,8 @@ Starts an evaluation.
        Without an artifact, it goes beside ``harness``. The stored request holds the name of that model.
 
    ``harness`` : object
-       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``, with optional ``kwargs`` of
-       ``max_turns``, ``temperature`` and ``enable_summarize`` alone (as in ``agent.json`` below); a whole Harbor agent
+       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``, with optional ``kwargs``
+       (`Options of terminus-2`_); a whole Harbor agent
        configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
@@ -81,8 +81,8 @@ Starts an evaluation.
        For a profile with ``metadata.adapter`` set to ``harbor``, supply ``agent.json`` (up to 16 KiB).
        The only other file allowed is ``reef-deps.json``.
        Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
-       The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` accept ``max_turns``
-       (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
+       The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` are the
+       `Options of terminus-2`_. Reef supplies the
        model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
        Alternatively, mark a Harbor item with ``metadata.harbor_package`` (an object). Submit the same
        ``{"harness":{"item":"..."}}`` request. The source is a directory or one ZIP with an optional
@@ -253,6 +253,42 @@ present only when the request named one.
       {"evaluation_id": "e1a2...", "state": "running", "request": {"artifact_id": "8f3c...", "...": "..."},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
        "benchmark_scores": [], "error": null}
+
+Options of terminus-2
+~~~~~~~~~~~~~~~~~~~~~
+
+The ``kwargs`` of ``{"name": "terminus-2"}``, of an ``agent.json`` profile and of the ``evaluate`` action of a recipe
+round take these keys and no others:
+
+.. container:: config
+
+   ``max_turns`` : integer
+       The most turns of the agent, 1 to 1000.
+
+   ``temperature`` : number
+       The sampling temperature, 0 to 2. The runtime's own without it.
+
+   ``max_reply_tokens`` : integer
+       The most tokens of the reply to one model call, 1 to 131072: ``max_tokens`` of the call. The runtime's limit
+       without it.
+
+   ``enable_thinking`` : boolean
+       Whether the model thinks before it replies. Each call then has ``chat_template_kwargs`` with
+       ``enable_thinking``, also when the deployment sets another value. It works on Tinker, SGLang and vLLM for a model
+       whose chat template has this switch. Another provider can refuse or ignore the field. Without this key, the
+       deployment and the model decide.
+
+   ``enable_summarize`` : boolean : true
+       Whether the agent writes a summary of its history when its context is full, and goes on.
+
+   ``score_full_context`` : boolean : false
+       What happens when the context is full and ``enable_summarize`` is false. By default the run fails, and the rollout
+       has no score. With true, the run ends, and the verifier scores what the agent left. It needs ``enable_summarize``
+       false (else 400).
+
+An evaluation measures the policy of a training job only with the agent of the job. A Slime task job without an agent of
+its own runs ``{"enable_summarize": false, "score_full_context": true}``. When the job also sets the thinking or the
+length of a reply, set ``enable_thinking`` and ``max_reply_tokens`` to the same values.
 
 Read evaluation capabilities
 ----------------------------

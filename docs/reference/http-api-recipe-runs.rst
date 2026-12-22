@@ -538,8 +538,9 @@ scripts evaluate. The action is ``evaluate``. The fields are those of `Start an 
 - ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation runs ``terminus-2`` on
   the model that the scenario serves (``"model": "active"``), or checks the tasks with ``oracle`` or ``nop``.
 - ``harness``: the agent, ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``. ``terminus-2``
-  also takes ``kwargs``, an object of these keys alone: ``max_turns`` (integer 1–1000), ``temperature`` (number 0–2)
-  and ``enable_summarize`` (boolean). A script sets no other option of the agent.
+  also takes ``kwargs``, an object of the `Options of terminus-2
+  <http-api-evaluation.rst#options-of-terminus-2>`__: ``max_turns``, ``temperature``, ``max_reply_tokens``,
+  ``enable_thinking``, ``enable_summarize`` and ``score_full_context``. A script sets no other option of the agent.
 - ``model``: ``active``, the model that the scenario serves now. It goes beside ``terminus-2`` without an artifact, or
   in place of ``harness`` for a harness artifact. When the scenario stops serving that model, each rollout that has
   not started fails.
