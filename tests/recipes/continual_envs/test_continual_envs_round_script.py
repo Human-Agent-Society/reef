@@ -836,3 +836,11 @@ def test_the_config_of_the_example_holds_what_its_recipe_file_sets() -> None:
         assert used[name] == samples[name.replace("_", "-")]
     for name in ("max_score", "params", "stall_seconds"):
         assert used[name] == generator[name]
+
+
+@pytest.mark.integration
+def test_the_token_of_the_round_does_not_go_to_the_generation_service(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one",))
+    with pytest.raises(AssertionError, match="a name that starts with REEF_ is Reef's"):
+        start(service, token_env="REEF_RECIPE_TOKEN").step()
+    assert service.started == []

@@ -70,6 +70,12 @@ if missing:
     raise SystemExit(f"config needs {', '.join(missing)}: the generation service, its spec and its generator")
 if not str(config["service_url"]).startswith(("http://", "https://")):
     raise SystemExit("service_url is an http or https URL")
+if str(config["token_env"]).startswith("REEF_"):
+    # The token of the round, which opens this run, is in such a variable.
+    raise SystemExit(
+        f"token_env names {config['token_env']}: a name that starts with REEF_ is Reef's, and its value never goes to the "
+        "generation service. Give the token another name in src.secrets"
+    )
 if not os.environ.get(str(config["token_env"])):
     raise SystemExit(f"{config['token_env']}, the access token of the generation service, is not set: see src.secrets")
 if len(source_tag) != 2 or not all(source_tag):
