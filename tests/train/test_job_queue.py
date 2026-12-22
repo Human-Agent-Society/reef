@@ -20,7 +20,7 @@ from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact.artifact import Artifact, ArtifactError
+from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationError
 from reef.artifact.backend import ArtifactBackend, StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
@@ -849,7 +849,12 @@ def test_the_sweep_discards_the_stored_checkpoints_of_an_ended_job_that_no_commi
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "deleted",
-    ["before the worker takes the job", "while the worker stores", "while a different scenario reuses the ID"],
+    [
+        "before the worker takes the job",
+        "while the worker stores",
+        "and its clone went under the store",
+        "while a different scenario reuses the ID",
+    ],
 )
 def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
     deleted: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -876,6 +881,14 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
 
     class DeletedWhileStoringContents(GitLFSContents):
         def store(self, name: str, directory: Path) -> None:
+            if deleted == "and its clone went under the store":
+                control.archive_registration("s")
+                queue.cancel(JOBS_QUEUE, "j1", SCENARIO_DELETED_ERROR)
+                # The check worker of this process forgets the scenario. The push that still runs fails, and its Git
+                # LFS program made a directory again.
+                backends.forget_scenario("s")
+                (self.workspace.clone_dir / ".git" / "lfs" / "tmp").mkdir(parents=True)
+                raise ArtifactPublicationError("command failed: git push")
             super().store(name, directory)
             if control.has_registration("s"):
                 control.archive_registration("s")
@@ -910,6 +923,8 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
         "/contents/"
         not in subprocess.run(["git", "--git-dir", str(remote), "show-ref"], capture_output=True, text=True).stdout
     )
+    if deleted != "while a different scenario reuses the ID":
+        assert backends.local_scenarios() == ()
     if deleted.startswith("before"):
         # The component never got the job.
         with pytest.raises(KeyError):

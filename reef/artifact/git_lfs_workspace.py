@@ -51,28 +51,25 @@ CLONE_DIRECTORY = "repository"
 UNFINISHED_PREFIX = ".unfinished-"
 
 
-def workspace_lock(work_dir: Path) -> RLock:
-    """The lock of this process for the scenario work directory ``work_dir``. Every Git command that changes the clone
-    runs under it, and so does the removal of the directory. The holder asks for no other lock of Reef but the lock of
-    the LFS objects (``LocalLFSObjects``), so a caller may hold any lock, such as a scenario's, when it asks for it."""
-    with WORKSPACE_LOCKS_LOCK:
-        return WORKSPACE_LOCKS.setdefault(Path(work_dir).resolve(), RLock())
-
-
 def remove_workspace(work_dir: Path) -> bool:
     """Remove the scenario work directory ``work_dir`` and its clone; return whether it was there.
 
-    The removal waits for the Git command that runs in the clone (``workspace_lock``). A command that comes later finds
-    no directory and fails: Git does not start, so it makes nothing again. The clone leaves its name in one step, so a
-    process that stops in between leaves no half clone under that name."""
-    with workspace_lock(work_dir):
-        if not work_dir.exists():
-            return False
-        # Without the rename, the removal still follows.
-        with suppress(OSError):
-            (work_dir / CLONE_DIRECTORY).rename(work_dir / f"{UNFINISHED_PREFIX}{uuid.uuid4().hex}")
-        shutil.rmtree(work_dir, ignore_errors=True)
-        return True
+    The removal does not wait for an operation that runs in the clone, such as the push of a checkpoint: the clone
+    leaves its name in one step, and what is left of it goes. The next Git command of that operation finds no
+    directory and fails. A Git command that runs now writes to the directory under its other name.
+
+    Some of it can stay: what that command writes during the removal, and the directory ``.git/lfs`` that a running
+    Git LFS program makes again under the first name, which Git reads as no repository (``GitWorkspace.has_clone``).
+    So a caller removes the directory again once the operation ended: the cleanup of a delete, which opens the
+    scenario first and so waits for the operation (``DeletedScenarioCleanup``), and the training worker whose store
+    failed. Only a deleted scenario may go: a push whose clone goes may leave out its LFS objects."""
+    if not work_dir.exists():
+        return False
+    # Without the rename, the removal still follows.
+    with suppress(OSError):
+        (work_dir / CLONE_DIRECTORY).rename(work_dir / f"{UNFINISHED_PREFIX}{uuid.uuid4().hex}")
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return True
 
 
 def local_directory(repository: str) -> Path | None:
@@ -282,7 +279,8 @@ class GitWorkspace:
         self.local_repository = local_directory(self.repository)
         #: The LFS object directory of a local repository, else None.
         self.local_objects = None if self.local_repository is None else self.local_repository / "lfs" / "objects"
-        self.lock = workspace_lock(self.work_dir)
+        with WORKSPACE_LOCKS_LOCK:
+            self.lock = WORKSPACE_LOCKS.setdefault(self.work_dir, RLock())
 
     def open_repository(self) -> None:
         """Clone if needed and configure the commit author, LFS hooks and file attributes. The caller holds

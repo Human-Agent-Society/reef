@@ -82,6 +82,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
 from reef.core.errors import InternalError
@@ -338,6 +339,11 @@ class TrainingJobWorker(QueueWorker):
                 self.check_job_claim(item, self.queue.read(JOBS_QUEUE, item.id))
         except WorkLeaseLostError:
             self.check_lost_runs(item)
+            raise
+        except (ArtifactError, OSError):
+            # The delete of the scenario can remove the clone under a store, and the store then leaves files. A
+            # scenario that exists keeps everything.
+            self.backends.forget_scenario(job.scenario)
             raise
 
     def check_job_claim(self, item: WorkItem, current: WorkItem | None) -> None:

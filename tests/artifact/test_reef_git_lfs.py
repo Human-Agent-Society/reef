@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -16,11 +17,12 @@ from threading import Event
 from typing import Any
 
 import pytest
+from tests.support.polling import became_true
 
-from reef.artifact import git_lfs_workspace
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
+    ArtifactError,
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
@@ -559,72 +561,79 @@ def test_archiving_a_scenario_renames_its_ref_and_drops_its_work_clone(
     assert again.parent_revision is None and again.revision != doomed_ref.revision
 
 
-class WatchedLock:
-    """A workspace lock that sets ``asked`` when the thread named ``delete`` asks for it."""
-
-    def __init__(self, asked: threading.Event) -> None:
-        self.lock = threading.RLock()
-        self.asked = asked
-
-    def __enter__(self) -> None:
-        if threading.current_thread().name == "delete":
-            self.asked.set()
-        self.lock.acquire()
-
-    def __exit__(self, *raised: object) -> None:
-        self.lock.release()
+#: A Git service program that waits for the file ``go`` beside it, once it wrote the file ``held``.
+HELD_SERVICE = """\
+#!/bin/sh
+touch "{directory}/held"
+while [ ! -e "{directory}/go" ]; do sleep 0.02; done
+exec git {service} "$@"
+"""
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("delete", ["archive_registration", "forget_local_state"])
-def test_a_delete_waits_for_the_fetch_that_runs_in_the_clone(
-    tmp_path: Path, fake_git_lfs: None, monkeypatch: pytest.MonkeyPatch, delete: str
+@pytest.mark.parametrize("command", ["fetch", "push"])
+def test_a_delete_ends_while_git_runs_in_the_clone(
+    tmp_path: Path, fake_git_lfs: None, command: str, delete: str
 ) -> None:
-    work = tmp_path / "work" / encoded_scenario("demo")
-    # Set when the delete asks for the lock of the clone, or begins to remove files.
-    reached, fetching, resume = threading.Event(), threading.Event(), threading.Event()
-    removed_early: list[str] = []
-    monkeypatch.setitem(git_lfs_workspace.WORKSPACE_LOCKS, work.resolve(), WatchedLock(reached))
     factory = GitLFSRepositoryBackend.factory(
         tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
     )
     backend = factory("demo")
-    head = backend.register(root_tree(tmp_path / "root"), metadata={"kept": "yes"})
-    run, rmtree = GitClient.run, shutil.rmtree
+    head = backend.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
+    trained = root_tree(tmp_path / "trained", {"rules.md": "new\n"})
+    clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
+    setting, service = ("uploadpack", "upload-pack") if command == "fetch" else ("receivepack", "receive-pack")
+    program = tmp_path / "held-service"
+    program.write_text(HELD_SERVICE.format(directory=tmp_path, service=service))
+    program.chmod(0o755)
+    run_git("config", f"remote.origin.{setting}", str(program), cwd=clone)
 
-    def held_fetch(client: GitClient, command: Sequence[str], **options: Any) -> str:
-        if threading.current_thread().name == "publisher" and command[1] == "fetch":
-            fetching.set()
-            assert resume.wait(60)
-        return run(client, command, **options)
+    def operation() -> None:
+        with contextlib.suppress(ArtifactError):
+            if command == "fetch":
+                backend.snapshot_metadata(head)
+            else:
+                backend.publish(trained, expected_parent=head)
 
-    def watched_rmtree(path: Any, **options: Any) -> None:
-        if threading.current_thread().name == "delete" and not resume.is_set():
-            removed_early.append(str(path))
-            reached.set()
-        rmtree(path, **options)
-
-    monkeypatch.setattr(GitClient, "run", held_fetch)
-    monkeypatch.setattr(shutil, "rmtree", watched_rmtree)
-    read: list[Mapping[str, object]] = []
-    # Control's publisher reads the active selection of each scenario once a second.
-    publisher = threading.Thread(target=lambda: read.append(backend.snapshot_metadata(head)), name="publisher")
-    deleter = threading.Thread(target=lambda: getattr(factory, delete)("demo"), name="delete")
-    publisher.start()
-    assert fetching.wait(60)
-    deleter.start()
+    running = threading.Thread(target=operation)
+    deleter = threading.Thread(target=lambda: getattr(factory, delete)("demo"), daemon=True)
+    running.start()
     try:
-        assert reached.wait(60)
-        assert removed_early == []
-    finally:
-        resume.set()
-        publisher.join(60)
+        assert became_true(lambda: (tmp_path / "held").exists(), timeout_seconds=60)
+        deleter.start()
         deleter.join(60)
-    assert read[0]["kept"] == "yes"
-    # A fetch that comes after the delete fails, and makes no directory again.
+        assert not deleter.is_alive() and running.is_alive()
+        # The clone left its name, also while Git still runs in it.
+        assert not clone.exists()
+    finally:
+        (tmp_path / "go").touch()
+        running.join(60)
+    # An operation that comes later fails, and makes no clone again.
     with pytest.raises(ArtifactPublicationError, match="git fetch"):
         backend.snapshot_metadata(head)
-    assert not work.exists()
+    assert not clone.exists()
+    # A cleanup opens the scenario, and leaves nothing of it.
+    factory.build_backend("demo").contents.discard_all()
+    factory.forget_local_state("demo")
+    assert not clone.parent.exists()
+    if delete == "archive_registration":
+        assert factory.list_registrations() == ()
+
+
+@pytest.mark.integration
+def test_an_operation_on_a_half_clone_uses_no_repository_above_it(tmp_path: Path, fake_git_lfs: None) -> None:
+    """The Git LFS program of a push makes the directory of its files again after a delete removed the clone. The
+    work directory is in a repository of a person here."""
+    run_git("init", "--quiet", str(tmp_path / "checkout"))
+    work = tmp_path / "checkout" / "work"
+    factory = GitLFSRepositoryBackend.factory(tmp_path / "artifacts.git", work_dir=work, cache_dir=tmp_path / "cache")
+    backend = factory("demo")
+    backend.register(root_tree(tmp_path / "root"), metadata={})
+    factory.archive_registration("demo")
+    (work / encoded_scenario("demo") / "repository" / ".git" / "lfs" / "tmp").mkdir(parents=True)
+    with pytest.raises(ArtifactPublicationError, match="not a git repository"):
+        backend._workspace.client.git("rev-parse", "--git-dir")
 
 
 @pytest.mark.integration
