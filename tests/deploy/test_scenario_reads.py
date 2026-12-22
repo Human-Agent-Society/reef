@@ -45,6 +45,14 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
         stored = reads.evaluation("math", "e1")
         assert stored is not None and (stored.state, stored.request.artifact_id) == ("failed", "artifact-1")
         assert reads.evaluation("math", "missing") is None
+        # Older terminal rows have no saved progress. Backfill it using a live session.
+        with closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination:
+            reader = EvaluationReads(reads, coordination.work_queue, reads.data)
+            assert reader.status_json("math", [stored])[0]["progress"] is None
+        with reads.evaluation_store("math") as evaluations:
+            assert evaluations.ended_progress(["e1"]) == {"e1": None}
         # The data store keeps the items of the owner; the scenario has none yet.
         assert list(reads.data.query("acme", kind="record", scenario="math")) == []
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []

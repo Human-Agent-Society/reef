@@ -512,6 +512,7 @@ class EvaluationReads(EvaluationCallReads):
         if unread:
             with self.source.evaluation_store(scenario) as store:
                 stored_progress = store.ended_progress(unread)
+        backfill: list[tuple[str, float, dict[str, JsonValue] | None]] = []
         for stored in evaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
             if not kept and stored.evaluation_id in stored_progress:
@@ -558,7 +559,7 @@ class EvaluationReads(EvaluationCallReads):
                 progress = self.progress(stored, items, now)
                 self.ended_progress.add(scenario, stored, items, progress)
                 if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
-                    store.keep_ended_progress(stored.evaluation_id, stored.finished_at, progress)
+                    backfill.append((stored.evaluation_id, stored.finished_at, progress))
             if progress is not None and not score_levels:
                 benchmarks = cast(list[dict[str, JsonValue]], progress["benchmarks"])
                 progress = {key: value for key, value in progress.items() if key != "score_levels"}
@@ -567,6 +568,11 @@ class EvaluationReads(EvaluationCallReads):
                     for benchmark in benchmarks
                 ]
             views.append({**stored.to_json(include_task_digests=include_task_digests), "progress": progress})
+        if backfill:
+            # Keep queue reads outside the scenario lock and use one live session for all missing rows.
+            with self.source.evaluation_store(scenario) as store:
+                for evaluation_id, finished_at, progress in backfill:
+                    store.keep_ended_progress(evaluation_id, finished_at, progress)
         return views
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:
