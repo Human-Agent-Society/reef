@@ -10,9 +10,9 @@ For each loaded scenario with a running recipe run, one step of the loop does th
 - The trial ended with an error, or its item failed: run the round again as its next attempt, up to
   ``MAX_ATTEMPTS``; then the run fails.
 - The trial ended: decide the round. The candidate that the tests activate serves, when ``src`` proposed it; a recipe
-  without tests serves the last candidate of the round. A choice that changes a reviewed part of what serves now
-  waits for a person's review, so the round keeps what serves. The round's summary and carried files go to the next
-  round.
+  without tests serves the last candidate of the round. The round keeps what serves when that is neither
+  its choice nor the artifact that served when its attempt opened, or when its choice waits for a person's review. The
+  round's summary and carried files go to the next round.
 
 A run also ends when its budget's deadline passes, or when a person stops it; the next step then closes its open
 round: it cancels the round's trial and decides the round as failed. The loop keeps nothing in memory but the
@@ -77,12 +77,12 @@ class RoundChoiceError(ReefError):
     """
 
 
-class RoundReviewError(ReefError):
-    """The artifact that a round chose waits for a person's review: compared with the artifact that is active now, it
-    changes a part that a round may not change. The message names the parts.
+class RoundKeepsActiveError(ReefError):
+    """The artifact that a round chose does not serve, and the active artifact stays. Either the active one
+    is neither the choice nor the artifact that it may replace, or the choice changes a part of the active artifact that
+    waits for a person's review. The message says which.
 
-    Purpose: ``RoundActivation`` raises it when what serves changed after ``src`` proposed the artifact; the loop then
-    decides the round and keeps what serves.
+    Purpose: ``RoundActivation`` raises it; the loop then decides the round and keeps what serves.
     """
 
 
@@ -93,12 +93,17 @@ class RoundActivation(ABC):
     """
 
     @abstractmethod
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
         """Make ``artifact_id`` the active artifact of ``component`` of ``scenario``, and publish what the scenario
-        serves. A second call with the same arguments changes nothing more. Raise ``RoundChoiceError`` when the
-        artifact cannot serve, and ``RoundReviewError`` when it waits for a person's review, both before anything
-        changes. Any other error, such as a commit that waits or a lost control lease, says nothing of the choice: the
-        loop decides the round again at its next step."""
+        serves. ``component`` may be None when the scenario has one component.
+
+        ``replaces`` is the artifact that the choice may replace, or None when none was active. A choice that is
+        active already changes nothing, and is only published again. Raise ``RoundKeepsActiveError`` when a third
+        artifact is active or the choice waits for a person's review, and ``RoundChoiceError`` when the choice cannot
+        serve, both before anything changes. Any other error, such as a commit that waits or a lost control lease, says
+        nothing of the choice: the loop decides the round again at its next step."""
 
 
 class RoundLoop(IntervalWorker):
@@ -347,12 +352,17 @@ class RoundLoop(IntervalWorker):
         result: RoundTrialResult,
     ) -> None:
         """Decide ``record`` from the trial's ``result``: serve its choice, and keep its summary and carried files. A
-        choice that cannot serve fails the attempt (``retry``). A choice that waits for a person's review
-        (``RoundReviewError``) decides the round as ``kept``. It fails no attempt: the scripts did their work, and
-        ``propose`` would refuse the same artifact in each new attempt, so a person's activation would end the run.
+        choice that cannot serve fails the attempt (``retry``).
+
+        The scripts made the choice from what served when the attempt opened. So the choice replaces only that
+        artifact: when another one is active at the decision, that one stays and the round is ``kept``
+        (``RoundKeepsActiveError``), as when the choice waits for a person's review. No attempt fails then: the scripts
+        did their work, and the next round starts from what is active.
 
         Another error of the activation leaves the round open, and the next step decides it again; so does a step that
-        stops between the writes: each write and the activation give the same result twice."""
+        stops between the writes. The record keeps where the activation began, so the repeated decision knows whether
+        the choice went live. If it did, the round is ``served``, and the choice replaces nothing that was activated
+        after it."""
         check = result.check
         served: str | None
         if check is None:
@@ -368,16 +378,26 @@ class RoundLoop(IntervalWorker):
                 reason = f"{reason} (the tests chose {check.activate}, which src did not propose)"
         if served is not None:
             component = manifest.target if len(current.artifact_status()) > 1 else None
+            began = record.activation_commit
+            if began is None:
+                began = current.commit_number
+                record = rounds.begin_activation(record, began)
+            # True when an earlier decision of the round activated the choice, or when it is active already.
+            went_live = current.was_active(served, manifest.target, began)
+            replaces = served if went_live else record.serving_artifact
             try:
-                self.activation.activate_round_artifact(current.name, served, component)
+                self.activation.activate_round_artifact(current.name, served, component, replaces)
             except RoundChoiceError as exc:
                 self.retry(
                     current, run, manifest, runs, rounds, record, f"the round's choice {served} cannot serve: {exc}"
                 )
                 return
-            except RoundReviewError as exc:
-                reason = f"{reason} (the round's choice {served} does not serve: {exc})"
-                served = None
+            except RoundKeepsActiveError as exc:
+                if went_live:
+                    reason = f"{reason} (the round's choice {served} served, and does not serve now: {exc})"
+                else:
+                    reason = f"{reason} (the round's choice {served} does not serve: {exc})"
+                    served = None
         summary = RoundSummary(
             record.round,
             "served" if served is not None else "kept",
@@ -392,4 +412,4 @@ class RoundLoop(IntervalWorker):
         rounds.advance(record, "decided")
 
 
-__all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundLoop", "RoundReviewError"]
+__all__ = ["MAX_ATTEMPTS", "RoundActivation", "RoundChoiceError", "RoundKeepsActiveError", "RoundLoop"]

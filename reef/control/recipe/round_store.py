@@ -317,6 +317,10 @@ class RoundRecord:
     attempt that fails keeps neither: the next attempt's record starts without them. Purpose: ``ScenarioRounds``
     writes and reads it; the routes check tokens against it, and the round loop reads ``resume`` and
     ``finish_reason``.
+
+    ``activation_commit`` is the scenario's commit number, an integer from 0, when control first began to activate the
+    round's choice, or None before it did. Purpose: a decision that runs again, since control stopped
+    before the round was decided, reads from it whether the choice went live (``Scenario.was_active``).
     """
 
     round: int
@@ -327,6 +331,7 @@ class RoundRecord:
     candidates: tuple[str, ...] = ()
     resume: RoundResume | None = None
     finish_reason: str | None = None
+    activation_commit: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.round, bool) or not isinstance(self.round, int) or self.round < 0:
@@ -341,10 +346,13 @@ class RoundRecord:
             raise RoundStoreError("a round's candidates are distinct artifact IDs")
         if self.finish_reason is not None:
             check_reason(self.finish_reason)
+        if self.activation_commit is not None and self.activation_commit < 0:
+            raise RoundStoreError("a round's activation commit is an integer from 0")
 
     def document(self) -> dict[str, JsonValue]:
-        """The record as the JSON object that the store keeps and the routes answer."""
-        return {
+        """The record as the JSON object that the store keeps and the routes answer. ``activation_commit`` is left
+        out while it is None, so the scripts of a round, which end before control decides it, never see it."""
+        document: dict[str, JsonValue] = {
             "round": self.round,
             "attempt": self.attempt,
             "stage": self.stage,
@@ -354,11 +362,15 @@ class RoundRecord:
             "resume": None if self.resume is None else self.resume.document(),
             "finish_reason": self.finish_reason,
         }
+        if self.activation_commit is not None:
+            document["activation_commit"] = self.activation_commit
+        return document
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> RoundRecord:
         """The record of ``document``, an object that ``document`` made."""
         candidates = document["candidates"]
+        activation_commit = document.get("activation_commit")
         if not isinstance(candidates, list) or not all(isinstance(item, str) for item in candidates):
             raise RoundStoreError("a stored round's candidates are a list of artifact IDs")
         return cls(
@@ -371,6 +383,7 @@ class RoundRecord:
             # A record of a release before the actions has neither key.
             resume=None if document.get("resume") is None else RoundResume.from_document(document["resume"]),
             finish_reason=optional_text(document.get("finish_reason")),
+            activation_commit=None if activation_commit is None else require_int(activation_commit),
         )
 
 
@@ -571,6 +584,11 @@ class ScenarioRounds:
         if artifact_id in record.candidates:
             return record
         return self.write(replace(record, candidates=(*record.candidates, artifact_id)))
+
+    def begin_activation(self, record: RoundRecord, commit_number: int) -> RoundRecord:
+        """Keep ``commit_number``, the scenario's present one, in ``record``, the current record: control now begins to
+        activate the round's choice."""
+        return self.write(replace(record, activation_commit=commit_number))
 
     def resume_when(self, record: RoundRecord, resume: RoundResume) -> RoundRecord:
         """Set ``resume`` as the condition of the round after ``record``, the current record; a later call replaces
