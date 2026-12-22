@@ -49,11 +49,8 @@ MESSAGES_CONVERTED = frozenset(
     }
 )
 #: The fields of the Messages API that ask a provider for a service, such as caching or billing, and do not change
-#: what the model reads. ``thinking`` is one: a self-hosted model takes its reasoning settings from the deployment, or
-#: from ``output_config.effort``.
-MESSAGES_SERVICE_FIELDS = frozenset(
-    {"betas", "cache_control", "context_management", "metadata", "service_tier", "thinking"}
-)
+#: what the model reads.
+MESSAGES_SERVICE_FIELDS = frozenset({"betas", "cache_control", "context_management", "metadata", "service_tier"})
 #: The fields of the Messages API that need the provider's own service.
 MESSAGES_REFUSED = frozenset({"container", "mcp_servers"})
 MESSAGES_BLOCKS = {
@@ -595,14 +592,17 @@ class MessagesCall(ConvertedCall):
                 raise refused(f"it cannot run the provider's tool {tool['type']!r}")
 
     def extensions(self) -> dict[str, Any]:
-        known = MESSAGES_CONVERTED | MESSAGES_SERVICE_FIELDS | {"model", "output_config", "stream"}
+        known = MESSAGES_CONVERTED | MESSAGES_SERVICE_FIELDS | {"model", "output_config", "stream", "thinking"}
         fields = {key: value for key, value in self.payload.items() if key not in known}
-        output = self.payload.get("output_config")
-        if output is None:
-            return fields
-        if not isinstance(output, Mapping):
-            raise refused("output_config must be an object")
-        if output.get("effort") is not None:
+        output = self.payload.get("output_config") or {}
+        thinking = self.payload.get("thinking") or {}
+        if not isinstance(output, Mapping) or not isinstance(thinking, Mapping):
+            raise refused("output_config and thinking must be objects")
+        if thinking.get("type") in ("disabled", "between_tools"):
+            # A call without thinking can have few tokens for its answer: Claude Code checks each command with 64.
+            fields["reasoning_effort"] = "none"
+        elif output.get("effort") is not None:
+            # Thinking that is on has no other field in Chat Completions: the deployment's own default applies.
             fields["reasoning_effort"] = output["effort"]
         shape = output.get("format")
         if shape is not None:
