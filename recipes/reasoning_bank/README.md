@@ -56,9 +56,10 @@ harness, the items of the job do not enter the bank. A job that is not finished 
 bank of the harness that serves then. A new run also learns again from the runs that the scenario still keeps. A model
 that is busy or starts delays the round by five minutes, and the next round goes on with the runs that it did not learn
 from. After 12 rounds in a row without an answer, the job goes on without the run, and the round's notes say so. Each
-round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A job that takes longer than half an hour
-goes on in the next round. When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses
-each proposal, since a round cannot ask for a review.
+round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A run is left out at once when a model refuses
+it, or when a reply is empty or not the asked JSON. A job that takes longer than half an hour goes on in the next round.
+When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since a round
+cannot ask for a review.
 
 On Linux, Docker does not know the name `host.docker.internal`: [Minimal recipe](../minimal/README.md#run-the-example)
 says what to set.

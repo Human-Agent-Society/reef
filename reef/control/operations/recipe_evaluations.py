@@ -15,14 +15,15 @@ next attempt or round finds it by its key.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import cast
+from typing import Any, cast
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluation_reads_calls import rollout_call_metadata
-from reef.control.evaluation_trajectories import call_record
+from reef.control.evaluation_trajectories import call_record, is_title_generation_call
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.collections import benchmark_task_items
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, call_view, permitted_run
@@ -30,6 +31,7 @@ from reef.control.operations.recipe_rounds import RoundPermissionError, open_rou
 from reef.control.operations.recipe_tasks import owner_data, reachable_tasks
 from reef.control.recipe.round_store import FiledEvaluation, fingerprint_of, round_evaluation, scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
+from reef.core.evaluation.calls import EvaluationCall
 from reef.core.evaluation.requests import MODEL_FREE_AGENTS
 from reef.core.http.auth import RoundCredential, RoundPhase
 from reef.core.http.records import RECIPE_CALL_PREFIX
@@ -69,6 +71,10 @@ MAX_TASK_PAGE = 100
 #: The most characters of an error, and of a reply, that a read answers: the last ones of a longer text.
 MAX_ERROR_CHARACTERS = 2000
 MAX_REPLY_CHARACTERS = 32_768
+#: The most characters of one text of a message that the read of a rollout answers, the last ones of a longer text, and
+#: of all its messages as JSON.
+MAX_MESSAGE_TEXT_CHARACTERS = 8192
+MAX_MESSAGES_CHARACTERS = 262_144
 #: The most calls of the verifier that the read of a rollout answers.
 MAX_VERIFIER_CALLS = 16
 
@@ -313,13 +319,21 @@ def rollout(
     key: str,
     task_index: int,
     repeat: int,
+    *,
+    messages: bool = False,
 ) -> dict[str, JsonValue]:
     """What rollout ``repeat`` of the task at ``task_index`` of the evaluation ``key`` of ``script`` left.
 
     The fields of ``rollout_result``, ``task`` and ``task_index``, and the texts that Reef keeps of the rollout's last
     attempt that called a model: ``reply``, the agent's last reply with text, or None, and ``verifier_calls``, the first
     ``MAX_VERIFIER_CALLS`` model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each
-    ``{label, reply}``. ``MissingResourceError`` for a rollout that the evaluation does not have."""
+    ``{label, reply}``.
+
+    With ``messages``, also ``messages``, the conversation of the agent's last answered call in that attempt: the
+    messages of its request and then its reply (``call_view``), or None without such a call, and ``messages_left_out``,
+    the number of its oldest messages that ``newest_messages`` left out. A call that a harness makes to title the
+    session (``is_title_generation_call``) is no call of the agent here. ``MissingResourceError`` for a rollout that
+    the evaluation does not have."""
     stored = filed_evaluation(dispatcher, credential, script, key)
     request, scenario = stored.request, credential.scenario
     if not (0 <= task_index < len(request.task_names) and 0 <= repeat < request.rollouts_per_task):
@@ -334,33 +348,78 @@ def rollout(
     )
     # The calls come in attempt order, so the last call names the last attempt that made one.
     attempt = max((made[-1][1].attempt for made in (calls, verifier) if made), default=0)
-    replies = (
-        reply_text(place, scenario, stored.evaluation_id, item)
-        for item, summary in reversed(calls)
-        if summary.attempt == attempt and summary.status == 200
-    )
-    judged: list[JsonValue] = [
-        {"label": summary.label, "reply": reply_text(place, scenario, stored.evaluation_id, item)}
-        for item, summary in [made for made in verifier if made[1].attempt == attempt][:MAX_VERIFIER_CALLS]
-    ]
-    return {
+    reply: str | None = None
+    conversation: list[dict[str, Any]] | None = None
+    # The newest call first. Each call holds its whole conversation, so no other one is read than these fields need.
+    for item, summary in reversed(calls):
+        if summary.attempt != attempt or (reply and (conversation is not None or not messages)):
+            break
+        call = kept_call(place, item) if summary.status == 200 else None
+        view = None if call is None else answered_view(scenario, stored.evaluation_id, call)
+        if call is None or view is None or is_title_generation_call(call):
+            continue
+        reply = reply or str(view["reply"])[-MAX_REPLY_CHARACTERS:]
+        if conversation is None:
+            conversation = [*view["messages"], view["reply_message"]]
+    judged: list[JsonValue] = []
+    for item, summary in [made for made in verifier if made[1].attempt == attempt][:MAX_VERIFIER_CALLS]:
+        call = kept_call(place, item)
+        view = None if call is None else answered_view(scenario, stored.evaluation_id, call)
+        text = None if view is None else str(view["reply"])[-MAX_REPLY_CHARACTERS:]
+        judged.append({"label": summary.label, "reply": text})
+    left: dict[str, JsonValue] = {
         "task": request.task_names[task_index],
         "task_index": task_index,
         **results[0],
-        "reply": next((reply for reply in replies if reply), None),
+        "reply": reply or None,
         "verifier_calls": judged,
     }
+    if messages:
+        newest = None if conversation is None else newest_messages(conversation)
+        left["messages"] = newest
+        left["messages_left_out"] = 0 if newest is None else len(conversation or []) - len(newest)
+    return left
 
 
-def reply_text(place: tuple[DataStore, str] | None, scenario: str, evaluation_id: str, item: StoredItem) -> str | None:
-    """The text of the reply to the kept call of ``item`` (``call_view``), its last ``MAX_REPLY_CHARACTERS``. None for a
-    call without a reply, or one that was removed since ``place``, the data store and the owner, listed it."""
+def kept_call(place: tuple[DataStore, str] | None, item: StoredItem) -> EvaluationCall | None:
+    """The call of ``item`` with its bodies, or None for one that was removed since ``place``, the data store and the
+    owner, listed it."""
     stored = None if place is None else place[0].read(place[1], item.item_id)
-    if stored is None:
-        return None
-    call = stored_evaluation_call(stored)
-    view = call_view(call_record(scenario, evaluation_id, call)) if call.summary.status == 200 else None
-    return None if view is None else str(view["reply"])[-MAX_REPLY_CHARACTERS:]
+    return None if stored is None else stored_evaluation_call(stored)
+
+
+def answered_view(scenario: str, evaluation_id: str, call: EvaluationCall) -> dict[str, Any] | None:
+    """``call_view`` of ``call``; None for a call without a reply."""
+    return call_view(call_record(scenario, evaluation_id, call)) if call.summary.status == 200 else None
+
+
+def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
+    """The newest of ``messages``, in their order: as many as ``MAX_MESSAGES_CHARACTERS`` of JSON hold without a gap.
+
+    Each text in a message, also in the arguments of its tool calls, has at most its last
+    ``MAX_MESSAGE_TEXT_CHARACTERS`` first, so that one long file or tool result does not push out the other messages.
+    """
+    newest: list[JsonValue] = []
+    size = 0
+    for message in reversed(messages):
+        short = short_texts(message)
+        # Two characters separate two messages of the answer.
+        size += len(json.dumps(short)) + 2
+        if size > MAX_MESSAGES_CHARACTERS:
+            break
+        newest.append(short)
+    return newest[::-1]
+
+
+def short_texts(value: Any) -> Any:
+    """The JSON value ``value`` with the last ``MAX_MESSAGE_TEXT_CHARACTERS`` of each text in it, at any depth."""
+    if isinstance(value, str):
+        return value[-MAX_MESSAGE_TEXT_CHARACTERS:]
+    if isinstance(value, Mapping):
+        return {name: short_texts(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [short_texts(item) for item in value]
+    return value
 
 
 __all__ = ["evaluate", "evaluation", "rollout"]
