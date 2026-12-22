@@ -169,7 +169,7 @@ class RecordingComponent(StubTrainingComponent):
         self.batches: list[RecordedJob] = [] if batches is None else batches
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        data = job.read_data()
+        data = job.data.read()
         self.batches.append(RecordedJob(data.data_id, data.samples, job.request_id))
         return ()
 

@@ -351,7 +351,7 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     assert [component_trainer.component for component_trainer in scenario.trainers] == [WEIGHTS, HARNESS]
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     [job] = wait_for_jobs(dispatcher, training, 1)
-    assert [item.source_agent_record_ids for item in job.read_data().samples] == [("i1", "r1")]
+    assert [item.source_agent_record_ids for item in job.data.read().samples] == [("i1", "r1")]
     assert append_commit(scenario, HARNESS) == [("i1", "r1")]
     for _ in range(2):
         wait_for_serving(dispatcher, "agent")
@@ -1751,7 +1751,7 @@ def test_a_manual_weights_trainer_submits_the_samples_of_the_requested_set(
     )
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     [job] = submitted_jobs(training, 1)
-    assert job.data_id == "agent:request:t1"
+    assert job.data.data_id == "agent:request:t1"
     assert job.request_id == "t1"
     assert {"t1", "i1", "r1"} <= scenario.store.history()[-1].consumed_ids
     settle_weights_job(scenario)
@@ -1790,7 +1790,7 @@ def test_a_restart_polls_the_running_weights_job_and_commits_its_checkpoint(
     served = scenario.snapshot_queries.served_history(scenario.commit_number, component, scenario.components.names)
     assert len(served) == 2 and served[-1] == scenario.serving_artifact_id()
     assert became_true(lambda: len(training.submitted) == 2)
-    assert [item.source_agent_record_ids for item in training.submitted[1].read_data().samples] == [("i2", "r2")]
+    assert [item.source_agent_record_ids for item in training.submitted[1].data.read().samples] == [("i2", "r2")]
     assert training.submitted[1].start == str(tmp_path / "checkpoints" / "1")
 
 

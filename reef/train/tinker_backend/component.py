@@ -254,8 +254,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     def check_job(self, job: TrainingJob) -> None:
         parameters = self.job_parameters(job.parameters)
         self.job_start(job)
-        if job.kind == "task":
-            tasks = [item for item in job.read_data().samples if isinstance(item, TaskSample)]
+        if job.data.kind == "task":
+            tasks = [item for item in job.data.read().samples if isinstance(item, TaskSample)]
             self.check_task_jobs(job.parameters)
             names = [task_name(task) for task in tasks]
             if len(set(names)) != len(names):
@@ -286,7 +286,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         if kept is not None:
             samples = JobData.from_dict(kept["samples"]).samples
             return TaskJobRollouts(
-                trajectories(JobData(job.data_id, samples)),
+                trajectories(JobData(job.data.data_id, samples)),
                 RolloutScores.from_json(kept["scores"]),
                 tuple(RolloutTokens(**item) for item in kept["tokens"]),
                 kept["left_out"],
@@ -295,7 +295,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         sampler = self.clients.sampler(model)
         if sampler is None:
             raise RuntimeError("this Tinker component has no sampler, so it cannot roll tasks out")
-        tasks = tuple(item for item in job.read_data().samples if isinstance(item, TaskSample))
+        tasks = tuple(item for item in job.data.read().samples if isinstance(item, TaskSample))
         self.warm_sampler(model, start.sampler_path)
         chat = SamplerChat(
             sampler,
@@ -318,7 +318,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         write_json(
             record,
             {
-                "samples": JobData(job.data_id, rollouts.samples).to_dict(),
+                "samples": JobData(job.data.data_id, rollouts.samples).to_dict(),
                 "scores": rollouts.scores.to_json(),
                 "tokens": [asdict(item) for item in rollouts.tokens],
                 "left_out": rollouts.left_out,
@@ -350,7 +350,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         parameters = self.job_parameters(job.parameters)
         start = self.training_start(self.job_start(job))
         client = self.clients.client(start.base_model)
-        data = job.read_data()
+        data = job.data.read()
         rollout_metrics: dict[str, Any] = {}
         if parameters.rollout is not None:
             rollouts = self.task_rollouts(job, directory, start, parameters.rollout)

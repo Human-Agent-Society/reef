@@ -1,7 +1,7 @@
 """Job data directories: the data of a training job as read-only files that its training component reads.
 
 Reef selects the samples of a job, writes them as a job data directory, and gives the training component the
-directory (``TrainingJob.data_dir``) and its URI (``TrainingJob.data_uri``). A component that runs the job elsewhere,
+directory (``TrainingJob.data.path``) and its URI (``TrainingJob.data.uri``). A component that runs the job elsewhere,
 such as in a container, mounts or copies the URI there. The directory holds no training request: Reef keeps the
 request for its own accounting, and a component reads only the data and the job's parameters.
 

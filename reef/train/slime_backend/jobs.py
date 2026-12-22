@@ -160,12 +160,12 @@ class SlimeJobs(LocalJobComponent):
         if parameters.dataset is not None:
             if not dataset_family:
                 raise ValueError(f"a dataset job needs the {SLIME_NATIVE_FAMILY!r} loss family, which Slime trains")
-            if job.sample_count:
+            if job.data.sample_count:
                 raise ValueError("a dataset job has no samples: Slime rolls out the dataset's prompts")
-        elif dataset_family and job.kind != "task":
+        elif dataset_family and job.data.kind != "task":
             raise ValueError(f"the {SLIME_NATIVE_FAMILY!r} loss family trains only dataset jobs and task jobs")
-        if job.kind == "task":
-            tasks = [item for item in job.read_data().samples if isinstance(item, TaskSample)]
+        if job.data.kind == "task":
+            tasks = [item for item in job.data.read().samples if isinstance(item, TaskSample)]
             self.check_task_jobs(job.parameters)
             names = [task_name(task) for task in tasks]
             if len(set(names)) != len(names):

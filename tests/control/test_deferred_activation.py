@@ -118,7 +118,7 @@ def test_training_waits_for_the_selected_artifact_then_excludes_old_samples(defe
         assert result is not None
         scenario.committer.commit(result)
         (job,) = scenario.training_component.submitted
-        assert [sample.source_agent_record_ids for sample in job.read_data().samples] == [("math-i2", "math-r2")]
+        assert [sample.source_agent_record_ids for sample in job.data.read().samples] == [("math-i2", "math-r2")]
 
 
 def test_a_request_trains_while_the_selected_artifact_does_not_serve(deferred_factory) -> None:

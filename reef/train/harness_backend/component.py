@@ -555,7 +555,7 @@ class HarnessTrainingComponent(LocalJobComponent):
         raised, which counts as a job and keeps the state."""
         parameters = job.parameters
         request = request_from_parameters(parameters)
-        data = replace(job.read_data(), request=request)
+        data = replace(job.data.read(), request=request)
         # The row of a request's job names the request, so its request page settles on that row.
         named = {} if request is None else {"training_request": {"id": request.id, **request.to_json()}}
         component = job_component(job)

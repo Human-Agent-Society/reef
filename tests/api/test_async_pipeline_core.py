@@ -397,7 +397,7 @@ def test_two_jobs_form_one_deterministic_snapshot_chain(start_dispatcher) -> Non
     _submit_pair(dispatcher, "2")
     _wait_for_jobs(dispatcher, 2)
 
-    assert [source_record_id(job.read_data().samples[0]) for job in component.calls] == [
+    assert [source_record_id(job.data.read().samples[0]) for job in component.calls] == [
         "inference-1",
         "inference-2",
     ]

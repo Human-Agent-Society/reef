@@ -42,7 +42,7 @@ class HeldJobs(StubTrainingComponent):
 
     def submit(self, job: TrainingJob) -> None:
         if job.job_id not in self.statuses:
-            self.records.append([source_record_id(sample) for sample in job.read_data().samples])
+            self.records.append([source_record_id(sample) for sample in job.data.read().samples])
             self.statuses[job.job_id] = JobStatus(job.job_id, "running")
             self.submitted.append(job)
 
