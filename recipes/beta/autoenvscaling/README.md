@@ -207,8 +207,9 @@ the same sandbox as the commands of the agent, which also have network. The reci
 This is no guarantee: treat the token as one that the agent can read and send away. A parent task is data that a stranger
 can have written, so use a token that you can revoke, and revoke it after the run.
 
-A task that holds the token, in the name or the text of a file, is neither checked nor used, and the log says
-`variant_held_token`. Make a new token then. This finds the token as it is. It finds no token that the agent encoded, split
+A task that holds the token, in the name or the text of a file, is neither checked nor used, and the log says `make a
+new token`. When the agent asked for a check of it, it may remove the token and go on. A finished task with the token ends
+the variant with the result `variant_held_token`. This finds the token as it is. It finds no token that the agent encoded, split
 or sent over the network.
 
 The key of E2B and the round's token never enter the sandbox, and the log and the state have neither key.

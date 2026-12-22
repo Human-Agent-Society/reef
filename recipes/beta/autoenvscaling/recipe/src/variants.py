@@ -27,6 +27,8 @@ TOKEN_REFUSAL = (
     "the check refused the task: a file in ./task/ holds this run's credential. Remove it from the task; a task "
     "that holds it is never checked or admitted."
 )
+#: What the log says of a task that holds the token, whether the agent asks for a check of it or finished it.
+TOKEN_WARNING = "its task holds the token of Claude Code, which may have left the sandbox: make a new token"
 #: The seconds between two looks at a run: the first after a change, and the most.
 FIRST_PAUSE = 60
 LONGEST_PAUSE = 300
@@ -130,8 +132,7 @@ class Variants:
         except OutageError as exc:
             self.end(slot, "variant_outage", str(exc))
         except TokenHeldError:
-            reason = "its task holds the token of Claude Code, which may have left the sandbox: make a new token"
-            self.end(slot, "variant_held_token", reason)
+            self.end(slot, "variant_held_token", TOKEN_WARNING)
         except (AdmissionError, RunRefusedError) as exc:
             self.end(slot, "variant_refused", str(exc))
         except NoAnswerError as exc:
@@ -202,6 +203,7 @@ class Variants:
         try:
             self.register(slot, self.admitted(slot, json.loads(request)))
         except TokenHeldError:
+            print(f"{self.name(slot)}: {TOKEN_WARNING}")
             return {"ran": False, "passed": False, "error": TOKEN_REFUSAL}
         except (ValueError, RecursionError) as exc:
             # The document is no JSON, or no task.

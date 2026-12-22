@@ -348,6 +348,7 @@ def test_the_keys_are_in_no_log_and_no_state(start: Callable[..., Rounds]) -> No
     seen.append(rounds.progress())
     printed = designers.printed()
     assert "a file in ./task/ holds this run's credential" in printed and 'checks_left": 6' in printed
+    assert "make a new token" in rounds.output
     assert rounds.lab.checks == [] and seen[-1]["results"] == {"variant_outage": 2}
     assert "(error_during_execution): API Error: 401 for [redacted]" in rounds.output
     # The third run ends with the token in its task: the task is refused, and the log says what to do.
@@ -413,6 +414,13 @@ def test_a_task_does_not_link_out_of_the_workspace(tmp_path: Path) -> None:
     with pytest.raises(admission.AdmissionError, match=r"links to a file outside of the workspace: 'tests/data\.txt'"):
         admission.task_files(document)
     assert CLAUDE_TOKEN not in json.dumps(document)
+    # The directory of the task is a link to the workspace, whose own files stay in it.
+    alias = tmp_path / "workspace" / "alias"
+    alias.symlink_to(".")
+    (tmp_path / "workspace" / "instruction.md").write_text("In the workspace.")
+    assert task_check.task_document(alias)["instruction"] == "In the workspace."
+    (tmp_path / "workspace" / "hint.txt").symlink_to(tmp_path / "environ")
+    assert "outside of the workspace: 'hint.txt'" in str(task_check.task_document(alias))
 
 
 @pytest.mark.unit

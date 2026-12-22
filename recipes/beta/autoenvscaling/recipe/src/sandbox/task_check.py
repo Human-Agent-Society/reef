@@ -39,7 +39,8 @@ def task_document(task: Path) -> dict[str, object]:
         if path.is_file()
     }
     try:
-        workspace = task.resolve().parent
+        # The task itself can be a link, so its parent as named is the workspace.
+        workspace = task.absolute().parent.resolve()
         outside = [name for path, name in files.items() if not path.resolve().is_relative_to(workspace)]
         if outside:
             return {"error": f"the task links to a file outside of the workspace: {outside[0]!r}"}
