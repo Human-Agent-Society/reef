@@ -589,17 +589,31 @@ Read a rollout of an evaluation
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** No body. ``key`` and ``script`` as in `Read an evaluation`_.
+**Request:** No body. ``key`` and ``script`` as in `Read an evaluation`_. Query: ``messages``, ``true`` for the
+conversation of the agent too (default ``false``).
 
 **Response:** 200 with the fields of the rollout, ``task``, ``task_index``, and the texts that Reef keeps of the last
 attempt that called a model. A script writes feedback from them:
 
-- ``reply``: the agent's last reply with text, or null.
+- ``reply``: the agent's last reply with text, or null. The call with which a harness titles its session is no reply of
+  the agent.
 - ``verifier_calls``: the first 16 model calls that the task's verifier wrote to
   ``/logs/verifier/judge/calls.jsonl``, each ``{"label": "...", "reply": "..."}``.
 
 Each reply has at most its last 32,768 characters, and can arrive some seconds after the rollout ended. Reef does not
 keep the output that a verifier prints. A verifier that explains its reward writes a line to that file.
+
+With ``messages=true``, a script also reads what the agent did:
+
+- ``messages``: the conversation of the agent's last answered call in that attempt, oldest message first, or null
+  without such a call. These are the messages of its request, with text content and chat roles, and then its reply, each
+  with its tool calls. A harness that starts a new conversation, such as after it compacted a long one, shows the
+  last one alone.
+- ``messages_left_out``: how many of its oldest messages the answer leaves out.
+
+The answer has the newest messages that fit in 262,144 characters of JSON. Before that, Reef cuts each text of a message,
+and each text argument of a tool call, to its last 8,192 characters. When retention or a person removed the last call,
+the answer has the newest one that Reef still keeps.
 
 Read the files of an artifact
 -----------------------------
