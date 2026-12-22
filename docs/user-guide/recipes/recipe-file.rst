@@ -352,6 +352,9 @@ Without this section:
   (`Recipe classes <recipe-classes.rst#evaluation>`__). Its default is ``always``.
 - Every other recipe activates each new artifact at once.
 
+The rule does not apply to an artifact that a recipe directory trained: it serves when its `round
+<../../reference/http-api-recipe-runs.rst#how-a-run-runs>`__ is decided for it.
+
 An activation rule (``ActivationRule``) subclasses ``Evaluation`` and gets its config from this section. The section
 replaces the weight recipe's ``evaluation`` class. Control asks a rule with other methods than a plain
 ``Evaluation`` (`When control asks <recipe-classes.rst#when-control-asks>`__).

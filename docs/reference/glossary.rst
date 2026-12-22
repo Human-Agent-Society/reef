@@ -7,8 +7,9 @@ The terms of the Reef docs, in alphabetical order. Each term links to the page t
 Activation rule
 ---------------
 
-The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. See `The
-activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
+The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. It does not
+apply to a version that a recipe directory trained: the round decides. See
+`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
 
 Agent
 -----

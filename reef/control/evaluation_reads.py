@@ -69,9 +69,9 @@ class EndedProgress:
     that they gave, not null.
 
     Operations: ``read(scenario, stored)`` is ``(True, entry)`` for the entry of ``stored``'s key, or
-    ``(False, None)`` when ``stored`` runs or has no entry. ``add(scenario, stored, items, progress)`` keeps
-    ``progress``, None for an evaluation without rollouts, under ``stored``'s key when ``stored`` ended
-    and every one of ``items``, its rollouts, ended; else it keeps nothing. Above ``ENDED_PROGRESS_ENTRIES``, the
+    ``(False, None)`` when ``stored`` runs or has no entry. Records enter the cache only after a successful store read or
+    backfill session. The caller checks that every rollout has ended before computing a final entry.
+    Above ``ENDED_PROGRESS_ENTRIES``, the
     least recently used key goes.
 
     Purpose: ``EvaluationReads.status_json`` reads an entry before it reads an evaluation's rollouts, and adds
@@ -93,13 +93,11 @@ class EndedProgress:
             return True, self.entries[key]
 
     def add(
-        self, scenario: str, stored: StoredEvaluation, items: Sequence[WorkItem], progress: dict[str, JsonValue] | None
+        self, scenario: str, evaluation_id: str, finished_at: float, progress: dict[str, JsonValue] | None
     ) -> None:
-        # A cancel stores the ended evaluation before it ends the rollouts: a reader in between keeps nothing.
-        if stored.finished_at is None or not all(rollout_ended(item) for item in items):
-            return
+        """Keep the final progress of this evaluation attempt, including None for no rollouts."""
         with self.lock:
-            self.entries[(scenario, stored.evaluation_id, stored.finished_at)] = progress
+            self.entries[(scenario, evaluation_id, finished_at)] = progress
             if len(self.entries) > ENDED_PROGRESS_ENTRIES:
                 self.entries.popitem(last=False)
 
@@ -553,12 +551,13 @@ class EvaluationReads(EvaluationCallReads):
                             cast(float | None, row["mean_score"]) for row in benchmarks
                         ),
                     }
-                self.ended_progress.add(scenario, stored, (), progress)
+                if stored.finished_at is not None:
+                    self.ended_progress.add(scenario, stored.evaluation_id, stored.finished_at, progress)
             elif not kept:
                 items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)
-                self.ended_progress.add(scenario, stored, items, progress)
-                if stored.finished_at is not None and self.ended_progress.read(scenario, stored)[0]:
+                # Cancellation can end an evaluation before its rollouts finish.
+                if stored.finished_at is not None and all(rollout_ended(item) for item in items):
                     backfill.append((stored.evaluation_id, stored.finished_at, progress))
             if progress is not None and not score_levels:
                 benchmarks = cast(list[dict[str, JsonValue]], progress["benchmarks"])
@@ -573,6 +572,9 @@ class EvaluationReads(EvaluationCallReads):
             with self.source.evaluation_store(scenario) as store:
                 for evaluation_id, finished_at, progress in backfill:
                     store.keep_ended_progress(evaluation_id, finished_at, progress)
+            # A failed write or session exit must leave the missing rows eligible for another attempt.
+            for evaluation_id, finished_at, progress in backfill:
+                self.ended_progress.add(scenario, evaluation_id, finished_at, progress)
         return views
 
     def summaries_json(self, scenario: str, *, limit: int = 50) -> list[dict[str, object]]:

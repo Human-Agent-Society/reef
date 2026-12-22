@@ -1,0 +1,276 @@
+"""An artifact that a recipe round trained serves only when the round is decided for it (RFC #2370): the scenario's
+activation rule activates it neither at its commit nor after an evaluation of it."""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from tests.support.polling import became_true
+from tests.support.recipe_sources import tar_gz
+from tests.support.records import inference
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+
+from reef.artifact.backend import DefaultStart
+from reef.control.operations import recipe_actions
+from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_training import round_request_id
+from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
+from reef.control.trainers.trainer_types import CommittedJob, committed_jobs
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.http.auth import RoundCredential
+from reef.core.plugins import PluginReference
+from reef.core.recipe_rounds.round_values import RoundCheckResult
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.evaluation.activation import activation_reference
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.storage.data.training_job import TrainingJob
+
+SRC_ONLY = b"""\
+schema: reef.recipe/1
+name: demo
+version: "1"
+src: {entry: src/run.sh, timeout_sec: 600}
+permissions: {actions: [register_set, train]}
+"""
+WITH_TESTS = SRC_ONLY + b"tests: {entry: tests/test.sh, timeout_sec: 300}\n"
+REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
+
+
+class HeldComponent(UploadComponent):
+    """An upload component whose jobs each save one checkpoint once ``released`` is set."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        super().__init__([], DefaultStart())
+        self.checkpoint_root = tmp_path / "checkpoints"
+        self.released = threading.Event()
+        self.released.set()
+
+    def train(self, job: TrainingJob):
+        super().train(job)
+        assert self.released.wait(30)
+        return StubTrainingComponent.train(self, job)
+
+
+class RoundRun:
+    """The scenario ``s`` of a dispatcher with a stub trainer, and a started run of a recipe that the round loop
+    ``loop`` runs; round 0 is open. ``root`` is the artifact that the scenario started with."""
+
+    def __init__(self, tmp_path: Path, manifest: bytes, activation: PluginReference | None = None) -> None:
+        self.component = HeldComponent(tmp_path)
+        runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+        self.dispatcher = dispatcher_for(
+            tmp_path, Recipe(activation=activation), live=live_objects(self.component, runtime)
+        )
+        self.dispatcher.lifecycle.round_loop.stop()
+        self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
+        self.root = self.active()
+        files = {
+            "recipe.yml": manifest,
+            "environment/Dockerfile": b"FROM python:3.12-slim\n",
+            "src/run.sh": b"#!/bin/bash\n",
+        }
+        if manifest is WITH_TESTS:
+            files["tests/test.sh"] = b"#!/bin/bash\n"
+        data = tar_gz(files)
+        sources = DirectorySources(tmp_path / "sources")
+        sources.put(source_digest(data), data)
+        self.loop = RoundLoop(
+            self.dispatcher.lifecycle.registry,
+            self.dispatcher.coordination.work_queue,
+            sources,
+            self.dispatcher.serving,
+        )
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
+            self.run: RecipeRun = scenario_recipe_runs(self.current).start(
+                source_digest(data), "weights", {}, actions=("register_set", "train")
+            )
+        self.step()
+
+    def close(self) -> None:
+        self.component.released.set()
+        self.dispatcher.close()
+
+    def step(self) -> None:
+        self.loop.step_scenario("s")
+
+    def active(self) -> str | None:
+        return self.current.artifact_status()["weights"]["active"]
+
+    def credential(self) -> RoundCredential:
+        return RoundCredential("s", self.run.run_id, 0, 1, "src", int(time.time()) + 600)
+
+    def register(self, key: str) -> str:
+        """The trajectory set of one new call of the served model."""
+        self.dispatcher.records.accept_record(
+            inference(f"i-{key}", scenario="s", messages=[{"role": "user", "content": key}], response=REPLY)
+        )
+        body = {"key": key, "records": [f"i-{key}"]}
+        return str(recipe_actions.register_set(self.dispatcher, self.credential(), body)["set"])
+
+    def file_training(self, key: str) -> None:
+        body = {"key": key, "sets": [{"name": self.register(key)}]}
+        recipe_actions.train(self.dispatcher, self.credential(), body)
+
+    def ended_job(self, request_id: str) -> str:
+        """The artifact of the job of the training request ``request_id``, once control committed the job's end."""
+        found: list[CommittedJob] = []
+
+        def ended() -> bool:
+            jobs = committed_jobs(self.current.store.history()).values()
+            found[:] = [job for job in jobs if job.request_id == request_id and job.outcome is not None]
+            return bool(found)
+
+        assert became_true(ended, timeout_seconds=30)
+        assert found[0].outcome == "finished" and found[0].artifact_id is not None, found[0]
+        return found[0].artifact_id
+
+    def trained(self, key: str) -> str:
+        """The artifact that the ``train`` action ``key`` of round 0 made."""
+        self.file_training(key)
+        return self.ended_job(round_request_id(self.run.run_id, key))
+
+    def propose(self, artifact_id: str) -> None:
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
+            rounds = scenario_recipe_rounds(self.current, self.run.run_id)
+            rounds.propose(rounds.current(), artifact_id)
+
+    def end_trial(self, check: RoundCheckResult | None) -> None:
+        """End the trial of round 0 with the result ``check`` of the tests, and decide the round."""
+        item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+        assert item is not None
+        result = RoundTrialResult(None, check).to_json()
+        self.dispatcher.coordination.work_queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", result, claim=item)
+        self.step()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("chosen", [True, False])
+def test_a_trained_artifact_serves_once_the_tests_choose_it_and_never_when_they_refuse(
+    tmp_path: Path, chosen: bool
+) -> None:
+    run = RoundRun(tmp_path, WITH_TESTS)
+    try:
+        artifact_id = run.trained("job")
+        row = next(row for row in run.current.artifact_catalog.artifacts() if row["artifact_id"] == artifact_id)
+        assert (row["operation"], row["active"], row["activated"]) == ("training", False, False)
+        # The next job still continues from it.
+        assert run.current.artifact_status()["weights"] == {"active": run.root, "training_start": artifact_id}
+        run.propose(artifact_id)
+        run.step()
+        assert run.active() == run.root
+        run.end_trial(RoundCheckResult(artifact_id if chosen else None, "the result of the tests"))
+        assert run.active() == (artifact_id if chosen else run.root)
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_the_last_candidate_of_a_round_without_tests_serves(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY)
+    try:
+        first, last = run.trained("first"), run.trained("last")
+        run.propose(first)
+        run.propose(last)
+        assert run.active() == run.root
+        run.end_trial(None)
+        assert run.active() == last
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY)
+    try:
+        run.component.released.clear()
+        run.file_training("job")
+        assert became_true(lambda: len(run.component.submitted) == 1, timeout_seconds=30)
+        with run.dispatcher.lifecycle.registry.lock_for("s"):
+            scenario_recipe_runs(run.current).end(run.run, "stopped", "a person stopped the run")
+        run.component.released.set()
+        run.ended_job(round_request_id(run.run.run_id, "job"))
+        run.step()
+        assert run.active() == run.root
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_an_ordinary_training_request_of_the_scenario_follows_the_activation_rule(tmp_path: Path) -> None:
+    run = RoundRun(tmp_path, SRC_ONLY)
+    try:
+        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
+        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
+        assert run.ended_job("ordinary") == run.active()
+    finally:
+        run.close()
+
+
+@pytest.mark.integration
+def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
+    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
+    run = RoundRun(tmp_path, SRC_ONLY, rule)
+    try:
+        of_round = run.trained("job")
+        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
+        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
+        ordinary = run.ended_job("ordinary")
+        results = EvaluationResults(
+            run.dispatcher.lifecycle.access, run.dispatcher.evaluation_reads, run.dispatcher.serving, 3600
+        )
+        passed = PolicyEvaluation(
+            harness=PolicyHarness("terminus-2"),
+            model=PolicyModel("served"),
+            scores=RolloutScores.by_task(["task-1"], [RolloutScore(1.0)]),
+        )
+        activates = {}
+        for artifact_id in (of_round, ordinary):
+            request = ArtifactEvaluationRequest(artifact_id, "weights", harness={"name": "terminus-2"})
+            with run.dispatcher.lifecycle.registry.lock_for("s"):
+                run.current.store.evaluations.create(
+                    evaluation_id=f"evaluation-{artifact_id}", owner="test", request=request, created_at=time.time()
+                )
+                activates[artifact_id] = results.end(run.current, f"evaluation-{artifact_id}", request, passed)
+        assert activates == {of_round: False, ordinary: True}
+    finally:
+        run.close()
+
+
+@pytest.mark.unit
+def test_the_first_commit_that_bound_an_artifact_made_it() -> None:
+    def checkpoint(number: int, *, isolated: bool = False, **artifact_ids: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            commit_number=number, artifact_ids=artifact_ids, isolated=isolated, training_job_id=None
+        )
+
+    history = (
+        checkpoint(1, weights="w1", harness="h0", isolated=True),
+        checkpoint(2, weights="w1", harness="h1"),
+        checkpoint(3, weights="w3", harness="h1", isolated=True),
+    )
+    catalog = ScenarioArtifactCatalog(
+        store=SimpleNamespace(history=lambda: history),
+        components=None,
+        artifacts=SimpleNamespace(commits=SimpleNamespace(commit_number=3)),
+        snapshot_queries=SimpleNamespace(creation_components=lambda number: {"weights": "w0", "harness": "h0"}),
+    )
+    # The isolated jobs made w1 and w3. Their snapshots only carry the harness of the creation and of commit 2.
+    made = {artifact_id: catalog.making_record(artifact_id) for artifact_id in ("h0", "w1", "h1", "w3", "unknown")}
+    assert {artifact_id: record and record.commit_number for artifact_id, record in made.items()} == {
+        "h0": None,
+        "w1": 1,
+        "h1": 2,
+        "w3": 3,
+        "unknown": None,
+    }
+    assert [each for each in made if catalog.isolated_artifact(each)] == ["w1", "w3"]

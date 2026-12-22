@@ -1115,11 +1115,10 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(dispatcher_s
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND])
-            running = evaluations.reads.rollouts(accepted["evaluation_id"], "s")
             stored = replace(
                 evaluation_reads.get("s", accepted["evaluation_id"]), state="failed", error="x", finished_at=1e10
             )
-            evaluation_reads.ended_progress.add("s", stored, running, {"ended": 0})
+            evaluation_reads.status_json("s", [stored])
             assert evaluation_reads.ended_progress.read("s", stored) == (False, None)
 
     asyncio.run(run())

@@ -36,8 +36,9 @@ the receipt and your feedback: a score, a correction or a demonstration. The rec
 
 **5. Versions and activation.** When a recipe has enough reports, Reef trains a new **version** of the model weights
 or of the agent's harness. Reef keeps every version (an **artifact**). The **activation rule** decides when a new
-version serves: at once, after an evaluation, or when you choose it. Each response names the version that answered,
-in the header ``x-reef-artifact-id``.
+version serves: at once, after an evaluation, or when you choose it. A version that a recipe directory trained
+serves when its round is decided for it. Each response names the version that answered, in the header
+``x-reef-artifact-id``.
 
 Reef writes each change of a scenario's versions as a **commit**: one numbered entry in the scenario's history, such
 as a training step or an activation. The commit of a training step names the version that the step made, and says

@@ -123,12 +123,16 @@ class FakeScenario:
         self.activation = SimpleNamespace(handle=lambda event: Activate(event.artifact_id))
         self.artifact_catalog = SimpleNamespace(
             isolated_artifact=self.isolated_artifact,
+            training_request_id=self.training_request_id,
             artifact_commit_number=self.artifact_commit_number,
             active_commit_number=self.active_commit_number,
         )
 
     def isolated_artifact(self, artifact_id: str) -> bool:
         return False
+
+    def training_request_id(self, artifact_id: str) -> str | None:
+        return None
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
         return self.commit_by_artifact.get((artifact_id, component))

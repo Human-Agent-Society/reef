@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -535,10 +536,16 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
             by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
             assert by_name["r0.0"]["teacher"] == {**teacher, "tools": None, "max_prompt_tokens": 0}
-            assert (by_name["r0.0"]["training"]["distill_sample_weight"], by_name["r1.0"]["training"]) == (
-                1.0,
-                {"distill_sample_weight": 0.0},
-            )
+            # Each trajectory has the time of its last call.
+            created = {
+                number: dispatcher.lifecycle.registry.require("s").records.read("s", f"i{number}")
+                for number in range(2)
+            }
+            for number, weight in ((0, 1.0), (1, 0.0)):
+                assert by_name[f"r{number}.0"]["training"] == {
+                    "distill_sample_weight": weight,
+                    "rollout_created_at": created[number].created_at,
+                }
             assert "teacher" not in by_name["r1.0"]
             # A record's reward replaces its report's score; the others keep theirs.
             assert (by_name["r0.0"]["reward"], by_name["r1.0"]["reward"]) == (1.0, -1.0)
@@ -549,6 +556,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 [{"record": "r0", "weight": True}],
                 [{"record": "r0", "teacher": {"tools": []}}],
                 [{"record": "r0", "teacher": {"messages": ["text"]}}],
+                [{"record": "r0", "teacher": {"messages": "text"}}],
                 [{"record": "r0", "teacher": {"messages": [], "max_tokens": -1}}],
                 [{"record": "r0", "teacher": {"messages": [], "other": 1}}],
                 [{"record": "r0", "weight": 10**400}],
@@ -576,6 +584,18 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 steps = dict(item.content)["steps"]
                 replies = [step for step in steps if step["source"] == "agent" and not step.get("is_copied_context")]
                 assert len(replies) == (2 if key == "whole" else 1), key
+
+            # Without messages, the teacher reads the student's own sequence.
+            own = [{"record": "i0", "teacher": {"messages": None, "max_tokens": 64}, "reward": 0}]
+            made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "own", "records": own})
+            assert made.status == 200, await made.text()
+            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            assert dict(item.content)["extra"]["reef"]["teacher"] == {
+                "messages": None,
+                "tools": None,
+                "max_prompt_tokens": 0,
+                "max_tokens": 64,
+            }
 
             # Teacher candidates: each a hint and its request; an anchor reads the student's own sequence.
             hinted = {"hint": "Add the units.", "messages": [{"role": "user", "content": "2+2? Add the units."}]}
@@ -732,6 +752,124 @@ def test_a_set_of_skipped_reports_is_finished_without_its_records(tmp_path: Path
             assert finished.status == 200, await finished.text()
             result = await finished.json()
             assert (result["trajectory_count"], result["skipped"]) == (0, ["r1"])
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+def trained_replies(trajectory) -> list[str]:
+    """The replies of ``trajectory`` that train: those that no later call copied as context."""
+    return [
+        step["message"]
+        for step in trajectory["steps"]
+        if step["source"] == "agent" and not step.get("is_copied_context")
+    ]
+
+
+@pytest.mark.integration
+def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: Path, monkeypatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe())
+    dispatcher.lifecycle.round_loop.stop()
+
+    def answered(record_id: str, text: str, *messages: dict):
+        reply = {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+        return inference(record_id, scenario="s", messages=list(messages), response=reply)
+
+    question, answer = {"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "first"}
+    tooled = answered("t1", "with a tool", {"role": "user", "content": "4+4?"})
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})).status in (200, 201)
+            for record in (
+                answered("a1", "first", question),
+                answered("a2", "second", question, answer, {"role": "user", "content": "Sure?"}),
+                answered("b1", "other", {"role": "user", "content": "3+3?"}),
+                replace(
+                    tooled, payload={**tooled.payload, "tools": [{"type": "function", "function": {"name": "f"}}]}
+                ),
+                # A report of two conversations: a1 then a2, and b1.
+                report("r", "a2", "b1", scenario="s", score=0.5, feedback="close", metadata={"task": {"name": "t"}}),
+                report("last", "a2", scenario="s", score=1.0),
+                report("unscored", "a2", scenario="s", score=None),
+            ):
+                dispatcher.records.accept_record(record)
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start("0" * 64, "weights", {}, actions=("register_set",))
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
+            src = bearer(started.run_id, "src")
+
+            async def register(key: str, **body) -> tuple[dict, list]:
+                made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, **body})
+                assert made.status == 200, await made.text()
+                result = await made.json()
+                return result, list(dispatcher.data.store.query("s", trajectory_set=result["set"], kind="trajectory"))
+
+            # The samples class of a scored rollout makes the same sample of the same calls.
+            scored = {"class": "reef.plugins.samples:ScoredRolloutSamples"}
+            multi_turn = {**scored, "config": {"accept_multi_turn_policy_samples": True}}
+            _, (expected,) = await register("class", records=["r"], samples=multi_turn)
+            _, (item,) = await register("all", records=[{"record": "r", "calls": ["a1", "a2", "b1"]}])
+            assert dict(item.content) == dict(expected.content)
+            assert trained_replies(item.content) == ["first", "second", "other"]
+            _, (expected,) = await register("class-last", records=["last"], samples=scored)
+            _, (item,) = await register("one", records=[{"record": "last", "calls": ["a2"]}])
+            made, wanted = (dict(sample.content["extra"]["reef"]) for sample in (item, expected))
+            # The class lists each call of the conversation; the record lists the calls that it names.
+            assert (made.pop("references"), wanted.pop("references")) == (["a2"], ["a1", "a2"])
+            assert (made, item.content["steps"]) == (wanted, expected.content["steps"])
+            assert trained_replies(item.content) == ["second"]
+
+            # One call of a conversation trains its reply alone, with a reward, a group and a weight of the script.
+            entry = {"record": "unscored", "calls": ["a2"], "reward": -1, "group": "g", "weight": 0.5}
+            result, (item,) = await register("last", records=[entry])
+            assert (result["records"], result["trajectory_count"], result["skipped"]) == (1, 1, [])
+            assert trained_replies(item.content) == ["second"]
+            reef = item.content["extra"]["reef"]
+            assert (reef["reward"], reef["training"]["distill_sample_weight"]) == (-1.0, 0.5)
+            assert item.metadata["group_id"] == "g"
+            # A teacher describes one call: calls picks it among those of the report.
+            teacher = {"messages": None}
+            _, (item,) = await register("teacher", records=[{"record": "r", "calls": ["b1"], "teacher": teacher}])
+            assert trained_replies(item.content) == ["other"]
+            assert item.content["extra"]["reef"]["teacher"]["messages"] is None
+
+            # Other calls are another request.
+            other = {"key": "all", "records": [{"record": "r", "calls": ["a1", "a2"]}]}
+            assert (await client.post(f"{ROUND}/sets", headers=src, json=other)).status == 409
+            for records, extra in (
+                ([{"record": "r", "calls": []}], {}),
+                ([{"record": "r", "calls": "a1"}], {}),
+                ([{"record": "r", "calls": ["a1", "a1"]}], {}),
+                ([{"record": "r", "calls": ["a1", 2]}], {}),
+                # Only a report names calls, and each is a call.
+                ([{"record": "a2", "calls": ["a1"]}], {}),
+                ([{"record": "r", "calls": ["a1", "unscored"]}], {}),
+                # One sample has one list of tools.
+                ([{"record": "r", "calls": ["a1", "t1"]}], {}),
+                ([{"record": "r", "calls": ["a1", "a2"], "teacher": teacher}], {}),
+                ([{"record": "r", "calls": ["a1", "a2"], "teachers": [{"hint": "", "messages": None}]}], {}),
+                ([{"record": "r", "calls": ["a1"]}], {"samples": scored}),
+                ([{"record": "r", "calls": [f"c{number}" for number in range(10_001)]}], {}),
+            ):
+                refused = await client.post(
+                    f"{ROUND}/sets", headers=src, json={"key": "bad", "records": records, **extra}
+                )
+                assert refused.status == 400, (records, await refused.text())
+            assert nothing_written(dispatcher, started.run_id, "bad")
+
+            # Retention removed a call: the record gives nothing, rather than a part of its sample.
+            records = dispatcher.lifecycle.registry.require("s").records
+            read = records.read_many
+            monkeypatch.setattr(
+                records, "read_many", lambda s, ids: {key: item for key, item in read(s, ids).items() if key != "a1"}
+            )
+            entries = [{"record": "r", "calls": ["a1", "a2"]}, {"record": "unscored", "calls": ["a2"]}]
+            result, (item,) = await register("gone", records=entries)
+            assert (result["trajectory_count"], result["skipped"]) == (1, ["r"])
+            assert trained_replies(item.content) == ["second"]
 
     try:
         asyncio.run(run())

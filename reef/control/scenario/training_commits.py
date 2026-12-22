@@ -14,6 +14,7 @@ from reef.control.recipe.interface.events import ArtifactMade
 from reef.control.scenario.commit_artifacts import CommitArtifacts
 from reef.control.scenario.commit_sequence import ArtifactHeadSync
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.trainer_types import committed_jobs
 from reef.core.activation import MadeArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.observability.base import TrainingExperimentContext
@@ -100,18 +101,19 @@ class TrainingCommits:
         trainer, component = component_trainer.trainer, component_trainer.component
         next_commit_number = self.commits.commit_number + 1
         prepared = trainer.jobs.prepare_commit(result, correlation_metrics)
-        # The recipe's activation decides whether the step's artifact serves. The training record keeps the
-        # result. The artifact has no ID yet, so the event names the commit.
-        activated = (
-            not prepared.isolated
-            and not isinstance(result.publication, NoArtifactPublication)
-            and self.activates(
+        activated = False
+        if not prepared.isolated and not isinstance(result.publication, NoArtifactPublication):
+            # The recipe's activation decides whether the step's artifact serves. The training record keeps the
+            # result. The artifact has no ID yet, so the event names the commit. The commit of the job's submission
+            # named its training request.
+            job = committed_jobs(self.commits.store.history()).get(result.training_job_id or "")
+            activated = self.activates(
                 ArtifactMade(
                     f"{self.commits.name}:commit:{next_commit_number}",
                     MadeArtifact(component, result.changed_kinds),
+                    None if job is None else job.request_id,
                 )
             )
-        )
         recorded = self.recorded_retry(prepared, next_commit_number, activated=activated, component=component)
         if recorded is not None:
             self.finish_recorded_retry(recorded, prepared, trainer)
