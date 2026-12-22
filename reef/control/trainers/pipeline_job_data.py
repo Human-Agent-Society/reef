@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import batched
@@ -28,7 +29,9 @@ class PlanBatches(SampleBatches):
 
     Values: ``samples`` is the trainer's sample store, which holds the sample of each entry. ``batches`` is the
     plan's entries, in order, cut into tuples of at most ``REQUEST_BATCH_SAMPLES`` entries. ``data_id`` is the ID of
-    the job's data. Batch ``i`` is ``JobPlan(batches[i]).job_data`` of the stored samples of its entries.
+    the job's data. ``copies`` is as long as ``batches``: ``copies[i]`` is 0 for the first time that the job trains the
+    entries of batch ``i``, 1 for the second time, and so on. Batch ``i`` is ``JobPlan(batches[i]).job_data`` of the
+    stored samples of its entries, as ``repeated`` gives them for ``copies[i]``.
 
     Purpose: ``PipelineJobData.request_job_data`` makes it, and the data store writes the job data directory from it
     (``JobDirectories.write_batches``), several batches at once.
@@ -36,7 +39,28 @@ class PlanBatches(SampleBatches):
 
     samples: TrainerSamples
     batches: tuple[tuple[JobPlanEntry, ...], ...]
+    copies: tuple[int, ...]
     data_id: str
+
+    @classmethod
+    def of(cls, samples: TrainerSamples, plan: JobPlan, request: TrainingRequest, data_id: str) -> PlanBatches:
+        """The batches of ``plan``: all its entries, then the entries that ``request`` trains a second time, then those
+        it trains a third time, and so on, each time in the plan's order. ``ValueError`` when the recipe put samples
+        with different repeats in one comparison group: a later copy of the group would lack members."""
+        repeats = request.repeated_samples
+        group_repeats: dict[str, int] = {}
+        for entry in plan.entries if repeats else ():
+            repeat = repeats.get(entry.sample_id, 1)
+            if entry.group is not None and group_repeats.setdefault(entry.group, repeat) != repeat:
+                raise ValueError(f"the samples of comparison group {entry.group!r} need the same repeat")
+        batches: list[tuple[JobPlanEntry, ...]] = []
+        copies: list[int] = []
+        for copy in range(max((repeats.get(sample_id, 1) for sample_id in plan.sample_ids), default=1)):
+            entries = (entry for entry in plan.entries if repeats.get(entry.sample_id, 1) > copy)
+            for batch in batched(entries, REQUEST_BATCH_SAMPLES):
+                batches.append(batch)
+                copies.append(copy)
+        return cls(samples, tuple(batches), tuple(copies), data_id)
 
     @property
     def batch_count(self) -> int:
@@ -47,7 +71,29 @@ class PlanBatches(SampleBatches):
         stored = {sample.sample_id: sample for sample in self.samples.read([entry.sample_id for entry in entries])}
         samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
         groups = {sample_id: sample.group for sample_id, sample in stored.items()}
-        return JobPlan(entries).job_data(samples, groups, self.data_id).samples
+        return repeated(JobPlan(entries).job_data(samples, groups, self.data_id).samples, self.copies[index])
+
+
+def copied_group(group: str, copy: int) -> str:
+    """The name of the copy ``copy``, counted from 1, of the comparison group ``group``."""
+    digest = hashlib.sha256(f"{copy}\0{group}".encode()).hexdigest()
+    return f"{group}#{copy + 1}:{digest}"
+
+
+def repeated(samples: tuple[Sample, ...], copy: int) -> tuple[Sample, ...]:
+    """``samples`` as the job trains them for the time ``copy``, counted from 0. A later copy of a comparison group is
+    a group of its own, because the trajectories of one group are contiguous in a job (``trajectory_groups``). Its name
+    ends with a digest of the original name, so it is not the name of another group."""
+    if copy == 0:
+        return samples
+    return tuple(
+        (
+            replace(sample, group_id=copied_group(sample.group_id, copy))
+            if isinstance(sample, TrajectorySample) and sample.group_id is not None
+            else sample
+        )
+        for sample in samples
+    )
 
 
 @dataclass(frozen=True)
@@ -55,7 +101,8 @@ class JobReservation:
     """The job and sample IDs held until release or acknowledgement.
 
     The distinct nonempty IDs are the plan's entries in row order followed by all its left-out
-    IDs. Acknowledgement consumes both groups. A queued control request can reserve only IDs it names. The
+    IDs. Acknowledgement consumes both groups. A queued control request can reserve only IDs it names, and its data
+    can hold a sample several times (``TrainingRequest.repeated_samples``). The
     tuple can be empty when the job has no rows and leaves no samples out. Parameters are
     the recipe's job settings. A failed request has no rows, reserved IDs or parameters.
     Only stored data has a directory. Its job ID, sample count and kind match the data.
@@ -71,14 +118,14 @@ class JobReservation:
         if not isinstance(ids, tuple) or not all(isinstance(name, str) and name for name in ids):
             raise ValueError("reserved sample IDs must be a tuple of nonempty strings")
         unique = set(ids)
-        if len(ids) < self.data.sample_count or len(unique) != len(ids):
-            raise ValueError("reserve each sample once, including every job row")
         request = self.data.request
-        if request is not None:
-            if not isinstance(request, TrainingRequest):
-                raise TypeError("a reservation requires the queued control request")
-            if unique.difference(request.samples):
-                raise ValueError("reserved samples must belong to the request")
+        if request is not None and not isinstance(request, TrainingRequest):
+            raise TypeError("a reservation requires the queued control request")
+        repeats = {} if request is None else request.repeated_samples
+        if sum(repeats.get(name, 1) for name in ids) < self.data.sample_count or len(unique) != len(ids):
+            raise ValueError("reserve each sample once, including every job row")
+        if request is not None and unique.difference(request.samples):
+            raise ValueError("reserved samples must belong to the request")
         if isinstance(self.data, StoredJobData):
             directory = self.directory
             if (
@@ -290,7 +337,8 @@ class PipelineJobData:
         The pipeline plans and writes again only when the request or its samples change. A job that waits for its
         training component releases its data, and the worker polls every two seconds, so the pipeline would otherwise
         read every named sample again every two seconds, which is gigabytes for a request of many trajectories.
-        Another jobs class gets data that holds its samples.
+        Another jobs class gets data that holds its samples. The data holds a sample as often as the request trains it
+        (``PlanBatches.of``).
 
         The commit consumes every sample that the plan takes, including one that the recipe leaves out of the data.
         Raise ``ValueError`` when the recipe plans no job, and as ``start_job`` does.
@@ -311,16 +359,20 @@ class PipelineJobData:
         if start is None:
             raise ValueError(f"the recipe planned no job for training request {request.id!r}")
         plan = start.plan
+        plan_batches = PlanBatches.of(store, plan, request, data_id)
         # Reserve the samples only after the read: a failed read leaves them to later jobs.
         if not batches:
             stored = {sample.sample_id: sample for sample in store.read(plan.sample_ids)}
             samples = {sample_id: sample.sample for sample_id, sample in stored.items()}
             groups = {sample_id: sample.group for sample_id, sample in stored.items()}
-            return JobReservation(
-                plan.job_data(samples, groups, data_id, request), plan.taken_sample_ids, start.parameters
+            planned = dict(zip(plan.sample_ids, plan.job_data(samples, groups, data_id).samples, strict=True))
+            rows = tuple(
+                sample
+                for entries, copy in zip(plan_batches.batches, plan_batches.copies, strict=True)
+                for sample in repeated(tuple(planned[entry.sample_id] for entry in entries), copy)
             )
+            return JobReservation(JobData(data_id, rows, request=request), plan.taken_sample_ids, start.parameters)
 
-        plan_batches = PlanBatches(store, tuple(batched(plan.entries, REQUEST_BATCH_SAMPLES)), data_id)
         directory = store.data.job_directories.write_batches(data_id, plan_batches)
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         data = StoredJobData(data_id, (), request=request, written_samples=written_samples)

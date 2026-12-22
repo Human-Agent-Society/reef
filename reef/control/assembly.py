@@ -438,7 +438,6 @@ def assemble_dispatcher(
         scenarios=registry.directory,
         data=DataAccess(data_store, queue, settings, refuses_images(live)),
         evaluation_reads=EvaluationReads(settings, queue, data_store),
-        stage_environ=stage_environ,
         serving=serving,
         records=records,
         artifacts=artifacts,

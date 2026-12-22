@@ -10,8 +10,8 @@ version: "1"
 target: weights
 src:
   entry: src/run.py
-  # A round reads each report, and the calls of each complete group, one call each, and waits for its job only as
-  # long as Reef keeps no other round open; the job runs on after it.
+  # A round reads each report and each call that it references, one request each, and waits for its job only as long as
+  # Reef keeps no other round open; the job runs on after it.
   timeout_sec: 1200
 config:
   # The scored siblings of one parent commit that complete its group, at least two: relative rewards need contrast.

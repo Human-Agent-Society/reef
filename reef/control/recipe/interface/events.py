@@ -186,19 +186,22 @@ class ArtifactEvaluated(RecipeEvent):
     """An evaluation of an artifact finished: ``artifact_id`` is its non-empty ID, ``evaluation`` its scores, and
     ``mean_score`` the evaluation's mean score by its request's weighting (a collection weights its benchmarks), a
     finite number, or None when no rollout has a score. ``request_id`` is the non-empty ID of the training request whose
-    job made the artifact, or None for an artifact of an automatic job or of no job."""
+    job made the artifact, or None for an artifact of an automatic job or of no job. ``source_uri`` is the non-empty
+    URI from which the artifact was imported, or None for an artifact of no import."""
 
     kind: ClassVar[str] = "artifact_evaluated"
     artifact_id: str
     evaluation: PolicyEvaluation
     mean_score: float | None = None
     request_id: str | None = None
+    source_uri: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.artifact_id, str) or not self.artifact_id:
             raise ValueError("artifact_id is a non-empty string")
-        if self.request_id is not None and (not isinstance(self.request_id, str) or not self.request_id):
-            raise ValueError("request_id is a non-empty string or None")
+        for name, value in (("request_id", self.request_id), ("source_uri", self.source_uri)):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} is a non-empty string or None")
         score = self.mean_score
         if score is not None and (
             isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score)
@@ -211,6 +214,7 @@ class ArtifactEvaluated(RecipeEvent):
             "evaluation": self.evaluation.to_json(),
             "mean_score": self.mean_score,
             "request_id": self.request_id,
+            "source_uri": self.source_uri,
         }
 
 
@@ -398,6 +402,7 @@ def event_from_json(value: Mapping[str, Any]) -> RecipeEvent:
             PolicyEvaluation.from_json(value["evaluation"]),
             value.get("mean_score"),
             value.get("request_id"),
+            value.get("source_uri"),
         )
     if kind == TrainingRequested.kind:
         return TrainingRequested(TrainingRequest.from_json(value["request"], request_id=value["request_id"]))

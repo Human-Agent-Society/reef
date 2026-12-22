@@ -45,8 +45,7 @@ Samples classes, each with its stage:
   same module, keeps only the calls that end a run with a final reply.
 * ``DistillSamples`` (``distill.py``): one report into one distillation sample, the student's sample plus the
   teacher's request (``TeacherRequest``), which the training component renders with the chat template.
-  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request, and ``StudentSequenceSamples``
-  gives the teacher the student's own sequence.
+  ``DemonstrationSamples`` adds the report's demonstration to the teacher's request.
 * ``SFTSamples`` (``sft.py``): the samples class of supervised fine-tuning: one report into the recorded request with
   its target response.
 * ``ScoredRolloutSamples`` (``scored_rollout.py``): one scored rollout into one trajectory sample that trains by

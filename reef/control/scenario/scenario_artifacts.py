@@ -65,6 +65,13 @@ class ScenarioArtifactCatalog:
             return None
         return committed_jobs(self.store.history())[record.training_job_id].request_id
 
+    def source_uri(self, artifact_id: str) -> str | None:
+        """The URI from which ``artifact_id`` was imported, or None for an artifact of no import."""
+        record = self.making_record(artifact_id)
+        if record is None or record.operation != "import" or record.metrics is None:
+            return None
+        return str(record.metrics["source"]["uri"])
+
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:
         """Return the earliest commit number that bound ``artifact_id`` for ``component``, or ``None``.
 

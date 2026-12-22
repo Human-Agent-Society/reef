@@ -207,10 +207,11 @@ class SetPlan:
 
     Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``set_name`` is the non-empty name of
     its trajectory set, which each of its items names. ``records`` is the number of records of the request, from 1;
-    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct reports of which a samples
-    class made no sample. Purpose: the first call of a request stores it in the run
-    (``ScenarioRounds.write_set_plan``); a later call with the key compares its fingerprint, writes the items or the
-    set that a stopped call left unwritten, and answers ``result``.
+    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct records that gave
+    no trajectory. ``title`` is the set's title, or None in a plan of a release that did not keep it. Purpose: the
+    first call of a request stores it in the run (``ScenarioRounds.write_set_plan``); a later call with the key compares
+    its fingerprint, writes the items or the set that a stopped call left unwritten, and answers ``result``; and
+    ``registered_set`` finds the set by it.
     """
 
     request: str
@@ -218,6 +219,7 @@ class SetPlan:
     records: int
     trajectory_count: int
     skipped: tuple[str, ...]
+    title: str | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[0-9a-f]{64}", self.request):
@@ -230,6 +232,8 @@ class SetPlan:
             isinstance(name, str) and name for name in self.skipped
         ):
             raise RoundStoreError("a set plan's skipped are distinct record IDs")
+        if self.title is not None and (not isinstance(self.title, str) or not self.title):
+            raise RoundStoreError("a set plan's title is a non-empty text or None")
 
     def result(self) -> dict[str, JsonValue]:
         """What ``register_set`` answers: ``{set, records, trajectory_count, skipped}``."""
@@ -242,7 +246,7 @@ class SetPlan:
 
     def document(self) -> dict[str, JsonValue]:
         """The plan as the JSON object that the store keeps."""
-        return {"request": self.request, **self.result()}
+        return {"request": self.request, **self.result(), "title": self.title}
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> SetPlan:
@@ -253,6 +257,7 @@ class SetPlan:
             require_int(document["records"]),
             require_int(document["trajectory_count"]),
             text_tuple(document["skipped"]),
+            optional_text(document.get("title")),
         )
 
 
@@ -609,7 +614,7 @@ class ScenarioRounds:
         """Keep ``plan`` as the plan of the ``register_set`` action ``key``."""
         document = json.dumps(plan.document())
         if len(document.encode()) > MAX_STATE_VALUE_BYTES:
-            raise ValueError("the request skips more reports than one set plan holds: register fewer records")
+            raise ValueError("the request skips more records than one set plan holds: register fewer records")
         self.store.write_state_document(key=f"{self.prefix}set/{key}", document=document)
 
     def task_set_plan(self, key: str) -> TaskSetPlan | None:

@@ -7,9 +7,9 @@ Each round does two things, in this order:
    serves the last candidate of a round, so each new version serves.
 2. Read the reports after the cursor, the last report that a job took, with the place of each in its step's grid:
    its step, its group and its rollout. Once one step holds a rollout at each place, and one artifact sampled all of
-   them, train the built-in ``tttd`` objective on the step: each group is one comparison set, without the groups
-   whose rollouts all have the same score, as the reference leaves them out. Reef's built-in ``ScoredRolloutSamples``
-   makes each rollout one sample with its score as its reward. Move the cursor past the last report read. The
+   them, train the built-in ``tttd`` objective on the step: each rollout is one sample, the reply of its call with its
+   score as its reward, and each group is one comparison set, without the groups whose rollouts all have the same
+   score, as the reference leaves them out. Move the cursor past the last report read. The
    reports of a step that did not complete before it are left: they are of an older version. The next round opens
    when the job ends; without a job, it opens when a report came after the last one read for each place that the
    most complete step is missing, and reads again from the cursor.
@@ -25,8 +25,6 @@ import math
 from reef_client import ReefClientError
 from reef_client.recipe import Reef
 
-#: Reef's built-in samples class that makes each rollout one sample, with the report's score as its reward.
-SAMPLES = "reef.plugins.samples:ScoredRolloutSamples"
 #: The most records that one register_set takes: the largest grid.
 SET_RECORDS = 1000
 
@@ -130,7 +128,12 @@ def make_plan() -> dict:
             mixed.add(step)
             continue
         plan["train"] = [
-            {"agent_record_id": report["agent_record_id"], "group": f"step-{step}-group-{report_group}"}
+            {
+                "agent_record_id": report["agent_record_id"],
+                # The rollout's call alone: a conversation before it is context.
+                "calls": report["references"],
+                "group": f"step-{step}-group-{report_group}",
+            }
             for report_group, reports in enumerate(training_groups(places))
             for report in reports
         ]
@@ -154,14 +157,14 @@ if plan["propose"] is not None:
 made = None
 if plan["train"] is not None:
     # Each record names its comparison set: the training job compares the rewards within each.
-    made = reef.register_set(plan["train"], key=f"round-{number}-step", samples=SAMPLES)
+    made = reef.register_set(plan["train"], key=f"round-{number}-step")
 if made is None:
     reef.state.update(training=None, through=plan["through"])
     # The next round opens once a report came after the last one read for each place that the most complete step is
     # missing, and reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif made.trajectory_count != len(plan["train"]):
-    # Reef made no sample of some of the step's reports, such as of reports that retention removed (made.skipped):
+    # Some of the step's reports gave no trajectory, such as reports that retention removed (made.skipped):
     # a comparison set of a part of its rollouts does not train. The cursor moves past the step all the same.
     reef.state.update(training=None, through=plan["through"])
     reef.resume_when(

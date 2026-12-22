@@ -185,15 +185,15 @@ class PipelineReads:
         self.check_entries(untrainable, {stored.kind for stored, _ in entries}, len(entries))
         return tuple(entries)
 
-    def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], entry_count: int) -> None:
+    def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], row_count: int) -> None:
         """Raise ``ValueError`` as ``request_entries`` does for a request whose stored samples have ``untrainable``
-        IDs that this trainer cannot train, and ``entry_count`` others, of ``kinds``."""
+        IDs that this trainer cannot train, and others of ``kinds`` that give a job ``row_count`` rows."""
         if untrainable:
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
         limit = self.pipeline.facts.max_job_samples
-        if limit is not None and entry_count > limit:
+        if limit is not None and row_count > limit:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
     def count_request_entries(self, request: TrainingRequest, *, all_stored: bool) -> int:
@@ -206,6 +206,7 @@ class PipelineReads:
         upload that the samples class cannot render out of the request's job, as it does for an automatic job
         (``ClassicRecipe.job``).
         """
+        repeats = request.repeated_samples
         stored_ids: set[str] = set()
         untrainable: list[str] = []
         kinds: set[SampleKind] = set()
@@ -219,7 +220,8 @@ class PipelineReads:
         if all_stored and unknown:
             raise ValueError(f"the scenario holds no samples {unknown}")
         entry_count = len(stored_ids) - len(untrainable)
-        self.check_entries(untrainable, kinds, entry_count)
+        # The limit holds for the job's data, which has a row for each copy of a repeated sample.
+        self.check_entries(untrainable, kinds, entry_count + sum(count - 1 for count in repeats.values()))
         return entry_count
 
     def check_request(self, request: TrainingRequest) -> None:

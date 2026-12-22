@@ -67,10 +67,13 @@ Each round of `recipe/src/run.py` does two things:
 
 1. When the round before started a training job, and the job finished, it proposes the job's artifact. The recipe
    has no `tests/`, so the last candidate of a round serves.
-2. It takes the next `job_samples` reports since the last job, oldest first. It registers them as a trajectory set with Reef's built-in
-   samples class `DemonstrationSamples` and the report type `TeacherContextReport`. Each report becomes one sample:
-   the model's own answer, and a teacher request that is the student's request with the demonstration block. Then
-   it trains the built-in `sdft` algorithm on the set.
+2. It takes the next `job_samples` reports since the last job, oldest first. It writes a teacher request for each:
+   the student's request with the demonstration block. It registers the reports with these requests as a trajectory
+   set, in which each report is one sample, the model's own answer. Then it trains the built-in `sdft` algorithm on
+   the set.
+
+A report trains nothing when its `teacher_context` is no text, when it does not reference exactly one call, or when
+that call has no reply.
 
 The next round opens when the job ends. Without a job, it opens when a report came after the last report read for
 each report that is missing. A round that fails runs again, and repeats the same calls with the same
@@ -113,9 +116,10 @@ Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` c
   - `algorithm_options.importance-sampling-cap`: the importance weight compares the trainer with the sampler when
     every sample records the sampler's log-probabilities, and with the job's start weights otherwise.
 
-The demonstration block of the teacher prompt is the default `context_template` of
-[`DemonstrationSettings`](../../reef/samples/distill.py). The script gives the samples class only
-`max_teacher_tokens`; to change the block, add `context_template` to `samples_config` in `recipe/src/run.py`.
+The demonstration block of the teacher prompt is `DEMONSTRATION_TEMPLATE` in
+[`recipe/src/run.py`](recipe/src/run.py), the block of the reference implementation. A `register_set` request holds
+the teacher requests of up to 1000 reports and is at most 64 MiB: for a job of many long requests, lower `SET_RECORDS`
+in the script.
 
 `--model` names the model of a new scenario. The quickstart's `serve.yaml` names no model.
 
@@ -167,9 +171,8 @@ sdft/
     skill_stream/        Tool Use, then Science Q&A, against an SFT control (a recipe file)
 ```
 
-The classes that the rounds use ship with Reef, one file for each service that runs a part:
+The algorithm ships with Reef, one file for each service that runs a part:
 
-- [`reef/samples/distill.py`](../../reef/samples/distill.py): samples service, `DemonstrationSamples`.
 - [`reef/train/slime_backend/objectives/sdft/algorithm.py`](../../reef/train/slime_backend/objectives/sdft/algorithm.py):
   training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence.
 - [`reef/train/slime_backend/objectives/sdft/worker.py`](../../reef/train/slime_backend/objectives/sdft/worker.py):

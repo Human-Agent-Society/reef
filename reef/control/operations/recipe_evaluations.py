@@ -84,8 +84,9 @@ def evaluate(
     ``body`` is ``{key, artifact_id?, component?, harness?, model?, benchmark?, collection?, task_names?,
     rollouts_per_task?, max_concurrent_rollouts?, max_failed_fraction?}``: the fields of an evaluation request of the
     scenario, checked as such a request is (``ArtifactEvaluations.start``), and these rules: ``harness`` is
-    ``{"name": <one of ROUND_AGENTS>}``, for ``terminus-2`` also with ``kwargs`` (``terminus_agent``); ``src`` names a ``benchmark`` and no ``collection``; and the script reaches
-    each task of the benchmark, also when ``task_names`` picks some of them.
+    ``{"name": <one of ROUND_AGENTS>}``, for ``terminus-2`` also with ``kwargs`` (``terminus_agent``); ``src`` names a
+    ``benchmark`` and no ``collection``; and the script reaches each task of the benchmark, also when ``task_names``
+    picks some of them.
 
     The run keeps the fingerprint of the request of each key and the tasks that it chose, written before the start, and
     the evaluation's ID, written after it (``FiledEvaluation``). A repeat with the same fingerprint finds the evaluation,

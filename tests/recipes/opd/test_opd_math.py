@@ -14,9 +14,9 @@ from tests.support.config_helpers import offline_pipeline
 
 from recipes.opd.examples.math.prepare import OPENTHOUGHTS3_DUPLICATE_IDS, select_prompts
 from recipes.opd.examples.math.run import Campaign, boxed_answer
+from recipes.opd.samples import StudentSequenceSamples
 from reef.core.reports.teacher_context import TeacherContextReport
 from reef.deploy.scenario_cli import read_recipe_file
-from reef.samples.distill import StudentSequenceSamples
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.train.jobs.distill import DistillJobData
 

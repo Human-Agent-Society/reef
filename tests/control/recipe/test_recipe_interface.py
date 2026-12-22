@@ -108,6 +108,7 @@ EVENTS = [
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
     ArtifactMade("artifact-4", MadeArtifact("weights"), "request-1"),
     ArtifactEvaluated("artifact-4", EVALUATION, 0.5, "request-1"),
+    ArtifactEvaluated("artifact-5", EVALUATION, 0.5, source_uri="s3://bucket/tree"),
     TrainingRequested(TrainingRequest("make it shorter", "session-1", "artifact-1", id="request-1")),
     RecordsConsumed(("report-3", "call-4")),
     JobSlotFree("scenario:data:3", 8),

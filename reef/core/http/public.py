@@ -94,6 +94,7 @@ ROUTES = MappingProxyType(
         "recipe_rounds.get_records": Route("GET", ROUND + "/records"),
         "recipe_rounds.get_record": Route("GET", ROUND + "/records/{record_id}"),
         "recipe_rounds.post_set": Route("POST", ROUND + "/sets"),
+        "recipe_rounds.get_set": Route("GET", ROUND + "/sets/{key}"),
         "recipe_rounds.post_tasks": Route("POST", ROUND + "/tasks"),
         "recipe_rounds.get_tasks": Route("GET", ROUND + "/tasks"),
         "recipe_rounds.get_task_archive": Route("GET", ROUND + "/tasks/{item_id:.+}/archive"),

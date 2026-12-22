@@ -124,6 +124,7 @@ class FakeScenario:
         self.artifact_catalog = SimpleNamespace(
             isolated_artifact=self.isolated_artifact,
             training_request_id=self.training_request_id,
+            source_uri=self.source_uri,
             artifact_commit_number=self.artifact_commit_number,
             active_commit_number=self.active_commit_number,
         )
@@ -132,6 +133,9 @@ class FakeScenario:
         return False
 
     def training_request_id(self, artifact_id: str) -> str | None:
+        return None
+
+    def source_uri(self, artifact_id: str) -> str | None:
         return None
 
     def artifact_commit_number(self, artifact_id: str, component: str | None = None) -> int | None:

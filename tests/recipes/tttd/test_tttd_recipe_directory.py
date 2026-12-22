@@ -1,6 +1,6 @@
 """The TTT-Discover recipe directory: what a round trains of one step's grid of reports, without a GPU.
 
-The recipe's script chooses a step's comparison groups and registers them with Reef's generic ``ScoredRolloutSamples``.
+The recipe's script chooses a step's comparison groups and registers the reports of each group as a comparison set.
 These tests run the script as Reef runs a round, and check that its job holds the samples of the job that the recipe
 file of the example makes (``recipes/tttd/examples/tttd/recipe.yaml``, ``TTTDRecipe``), on the same records: the same
 rollouts, rewards and comparison sets. They also check that the recipe's grid is the example's.
@@ -97,7 +97,7 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_grid_is_the_example
     )
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("tttd",)
-    assert 'reef-client>=0.11"' in (RECIPE / "environment" / "Dockerfile").read_text()
+    assert 'reef-client>=0.15"' in (RECIPE / "environment" / "Dockerfile").read_text()
     recipe = example_recipe()["recipe"]
     config = manifest.config
     assert (config["groups_per_step"], config["rollouts_per_group"]) == (

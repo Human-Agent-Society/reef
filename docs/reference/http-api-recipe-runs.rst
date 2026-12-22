@@ -20,8 +20,9 @@ Control's round loop runs each running run, one round at a time:
    write ``decision.json``.
 #. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
    without tests serves the last candidate of the round. A choice that waits for a person's review does not serve
-   (`Propose a candidate`_). An artifact that a round trained (`Train`_) serves only in this way, or when a person
-   activates it: the scenario's activation rule does not apply to it.
+   (`Propose a candidate`_). An artifact that a round trained (`Train`_) or imported (`Import an
+   artifact`_) serves only in this way, or when a person activates it: the scenario's activation rule does not apply
+   to it.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
@@ -312,40 +313,24 @@ Register a trajectory set
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
-distinct records of the scenario, each its ID or ``{"record": "<ID>", "calls": [...], "group": "...", "teacher":
-{...}, "teachers": [...], "weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only
-``src`` registers a set.
+**Request:** ``{"key": "...", "records": [...], "title": "..."}``. ``records`` lists 1 to 1000 distinct records of the
+scenario, each its ID or ``{"record": "<ID>", "calls": [...], "group": "...", "teacher": {...}, "teachers": [...],
+"weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
 
-Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
-inference record that it references, with the report's ``score`` as the reward. The reply of each call of a
-trajectory trains, except one that ended abnormally, such as at the token limit: it is context only. Each trajectory
-also has the time of its last call (``extra.reef.training.rollout_created_at``), from which the training service can
-report how long a rollout waited.
+An inference record gives the trajectory that it ends, and a report gives the trajectory of each inference record that
+it references, with the report's ``score`` as the reward. The reply of each call of a trajectory trains, except one
+that ended abnormally, such as at the token limit: it is context only. Each trajectory also has the time of its last
+call (``extra.reef.training.rollout_created_at``), from which the training service can report how long a rollout
+waited.
 
-With ``samples``, every record is a report, and a built-in samples class makes the samples of each report, as it
-makes them for a recipe file that names it in ``pipeline.samples``: the report's set holds the calls of the
-trajectories that it references, in reference order, then the report. ``samples`` is ``{"class": ..., "config":
-{...}, "report": ...}``:
-
-- ``class``: one of ``reef.plugins.samples:ReportSamples``, ``SFTSamples``, ``DemonstrationSamples`` (SDFT: the
-  teacher reads the report's demonstration), ``StudentSequenceSamples`` (on-policy distillation: the teacher reads the
-  student's own sequence) and ``ScoredRolloutSamples``, each as ``reef.plugins.samples:<Name>``.
-- ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
-  ``{"max_teacher_tokens": 2048}``.
-- ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport`` or
-  ``ScoredRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and ``StudentSequenceSamples`` need
-  ``TeacherContextReport``: without it, the request returns 400.
-
-Control runs no other class. A record object names, for each trajectory that the record gives, what a script
-decides of it, in place of what a samples class gives:
+A record object names what the script decides of each trajectory that the record gives:
 
 - ``calls``: for a report, one or more distinct inference record IDs. The report then gives one trajectory of exactly
   these calls, in this order. Their replies train as above; the messages that a call read before its reply are
   context. A script names, for example, the last call of a conversation to train its reply alone, or the calls of
   several conversations as one sample. The record of a call lists the calls of its conversation (``trajectory``,
   `Read one record`_). The calls of one sample have the same tools, else 400. The records of a request name at
-  most 10000 calls together. ``calls`` goes without ``samples``.
+  most 10000 calls together.
 - ``group``: a text of 1 to 200 characters, the trajectory's group: the comparison set of a grouped algorithm, such as
   ``tttd``, which compares the rewards within a group.
 - ``teacher``: the request that a distillation teacher reads before the student's reply, ``{"messages": [...],
@@ -355,36 +340,47 @@ decides of it, in place of what a samples class gives:
   ``max_prompt_tokens``, and a teacher sequence longer than ``max_tokens`` does not train. A script writes it from
   the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
   call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
-  it, or of the one call in its ``calls``, and goes without ``samples``.
+  it, or of the one call in its ``calls``.
 - ``teachers``: 1 to 16 teacher candidates, for a teacher that reads one of several prompts, such as OpenClaw-RL's
   hints: each ``{"hint": "...", "messages": [...], ...}``, a ``teacher`` request with the text that it adds. A
-  record names ``teacher`` or ``teachers``, not both; ``teachers`` too gives each call alone, and goes without
-  ``samples``.
+  record names ``teacher`` or ``teachers``, not both; ``teachers`` too gives each call alone.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 - ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
-  scores, such as a call that the script judged itself. It goes without ``samples``: a samples class takes each
-  reward from its report.
+  scores, such as a call that the script judged itself.
 
 Each trajectory is in the scenario's train split, with its group when it has one. The calls, groups, teachers, weights
 and rewards are part of the request: another one with the key returns 409.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give
-no trajectory:
-
-- a record that the scenario no longer keeps, or a record one of whose calls, also of those in ``calls``, it no
-  longer keeps. Retention removes the oldest records, so a record that a script read may be gone when it registers
-  the set. A record gives a whole trajectory or none.
-- with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
-  an OPD report whose ``teacher_context`` is not empty.
+no trajectory: a record that the scenario no longer keeps, or one of whose calls, also of those in ``calls``, it no
+longer keeps. Retention removes the oldest records, so a record that a script read may be gone when it registers the
+set. A record gives its whole trajectories or none.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
-leaves no half-written set: the same request then finishes it, also when retention removed its records since. When
-the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
-then, and answers with what it wrote. A record that is no report when ``samples`` or its ``calls`` is given, a
-record of ``calls`` that is no inference record, a record object of another key or value, and a class or config that
-is not one of the above, return 400.
+leaves no half-written set: the same request then finishes it, also when retention removed its records since. When the
+call stopped before any item was written, the request makes the set again of the records that the scenario keeps then,
+and answers with what it wrote. A record with ``calls`` that is no report, a record of ``calls`` that is no inference
+record, and a record object of another key or value return 400.
+
+Read a trajectory set
+---------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/sets/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. Only ``src`` reads a set.
+
+An attempt that stopped during or after `Register a trajectory set`_ finds its set here, also when retention removed
+the records that the same request would need again. When the trajectories were written and the call stopped before it
+made the set, this makes the set.
+
+**Response:** 200 with the answer that the registration with ``key`` gave. A key with which the run wrote no
+set returns 404.
 
 Register tasks
 --------------
@@ -650,8 +646,9 @@ not in the new artifact. The paths and the texts hold at most 16 MiB of UTF-8 in
 The artifacts of the other components stay.
 
 An import changes neither what serves nor the training start. ``src`` proposes the artifact (`Propose a candidate`_),
-and it serves when the round is decided for it. An imported artifact stays in the
-artifact list when the round keeps another one, when its attempt fails and when the run ends.
+and it serves when the round is decided for it. The scenario's activation rule does not apply to it, also after an
+evaluation of it. An imported artifact stays in the artifact list when the round keeps another one, when its attempt
+fails and when the run ends.
 
 An import may change a part that waits for a review, which ``src`` cannot propose: a person reads the artifact and
 activates it with ``served`` of `Update settings <http-api-scenarios.rst#update-settings>`__.
