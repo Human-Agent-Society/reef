@@ -1,5 +1,6 @@
 """The variants: tasks that the Designer writes from a parent, harder or simpler than it, each in one slot of a batch."""
 
+import hashlib
 import json
 import tempfile
 import time
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from admission import AdmissionError, content_of, digest_of, files_of, task_files, task_toml
+from calibration import CalibrationRule
 from claude import TOTAL_SECONDS, Designer, NoAnswerError, OutageError, RunRefusedError
 from contamination import ReferenceTasks
 from reef_client import ReefClientError
@@ -37,6 +39,8 @@ CHECK_ATTEMPTS = 3
 OUTAGE_SECONDS = 300
 #: The seconds after which a run that did not end counts as lost: a little more than a run can take.
 LOST_SECONDS = TOTAL_SECONDS + 1800
+#: The looks at a model that does not serve its new version yet, before the variant counts as not measured.
+MODEL_WAITS = 24
 #: The most characters of an error that the agent reads, and of the reason of an end in the log.
 ERROR_CHARACTERS = 3000
 REASON_CHARACTERS = 500
@@ -45,13 +49,15 @@ REASON_CHARACTERS = 500
 def new_slot(number: int, parent: Mapping[str, Any]) -> dict[str, Any]:
     """The slot ``number`` of the run of the recipe, for a variant of ``parent``, as the state keeps it.
 
-    ``stage`` is ``waits``, ``runs`` while the Designer writes, ``last`` while the finished task is checked, and
-    ``ended``, with ``result`` (``variant``, ``variant_refused``, ``variant_outage`` or ``variant_held_token``),
-    ``reason``, which the state does not keep, and ``task`` and ``benchmark``, the item ID of an accepted variant and its
-    benchmark, else None. ``is_open`` says that its sandbox may run. ``after`` is the time of the next look, and ``until``
-    the one after which the run counts as lost. ``answered`` counts the checks that the agent got an answer for, and
-    ``used`` those that ran. ``candidate`` is the task in check: ``{digest, benchmark, task, evaluation, agent, attempt,
-    oracle}``. ``passed`` is the last one that passed: ``{digest, task, benchmark}``."""
+    ``stage`` is ``waits``, ``runs`` while the Designer writes, ``last`` while the finished task is checked,
+    ``calibrates`` while the policy runs it, and ``ended``, with ``result`` (``variant``, ``variant_refused``,
+    ``variant_outage`` or ``variant_held_token``), ``reason``, which the state does not keep, and ``task`` and
+    ``benchmark``, the item ID of an accepted variant and its benchmark, else None. ``is_open`` says that its sandbox may
+    run. ``after`` is the time of the next look, and ``until`` the one after which the run counts as lost. ``answered``
+    counts the checks that the agent got an answer for, and ``used`` those that ran. ``candidate`` is the task in check:
+    ``{digest, benchmark, task, evaluation, agent, attempt, oracle}``. ``passed`` is the last one that passed:
+    ``{digest, task, benchmark}``. ``calibration`` is None before the first rollout of the policy
+    (``CalibrationRule.new``)."""
     return {
         "number": number,
         "parent": dict(parent),
@@ -65,6 +71,7 @@ def new_slot(number: int, parent: Mapping[str, Any]) -> dict[str, Any]:
         "evaluations": 0,
         "candidate": None,
         "passed": None,
+        "calibration": None,
         "result": None,
         "reason": "",
         "task": None,
@@ -80,7 +87,8 @@ class Variants:
     """Takes the slots of a batch through their stages.
 
     Values: ``run`` is a name that no other run of a recipe has. ``max_checks``, at least 1, is the checks of one run.
-    ``references`` is None without a contamination check, which refuses a variant when ``is_refusing``.
+    ``references`` is None without a contamination check, which refuses a variant when ``is_refusing``. ``calibration``
+    is None without one.
     ``step`` does what a slot can do now, and changes the slot. It can run again on the slot as the state had it: the
     names of its sandbox, its tasks and its evaluations follow from the slot and from the files of the task.
     """
@@ -94,6 +102,7 @@ class Variants:
         max_checks: int,
         references: ReferenceTasks | None,
         is_refusing: bool,
+        calibration: CalibrationRule | None,
     ) -> None:
         self.reef = reef
         self.designer = designer
@@ -101,6 +110,7 @@ class Variants:
         self.max_checks = max_checks
         self.references = references
         self.is_refusing = is_refusing
+        self.calibration = calibration
         self.parents: dict[str, tuple[str, dict[str, bytes]]] = {}
 
     def name(self, slot: Mapping[str, Any]) -> str:
@@ -120,8 +130,8 @@ class Variants:
                 self.parents[task] = (found.name, files_of(found))
         return self.parents[task]
 
-    def step(self, slot: dict[str, Any]) -> None:
-        """Do what ``slot`` can do now."""
+    def step(self, slot: dict[str, Any], *, may_calibrate: bool) -> None:
+        """Do what ``slot`` can do now. Without ``may_calibrate``, no calibration starts."""
         try:
             if slot["stage"] == "waits":
                 self.start(slot)
@@ -129,6 +139,12 @@ class Variants:
                 self.look(slot)
             elif slot["stage"] == "last" and slot["after"] <= time.time():
                 self.check_last(slot)
+            # Also right after the checks passed.
+            if slot["stage"] == "calibrates" and slot["after"] <= time.time():
+                if slot["calibration"] is None and not may_calibrate:
+                    self.wait(slot, is_change=True)
+                else:
+                    self.calibrate(slot)
         except OutageError as exc:
             self.end(slot, "variant_outage", str(exc))
         except TokenHeldError:
@@ -144,7 +160,66 @@ class Variants:
 
     def end(self, slot: dict[str, Any], result: str, reason: str = "") -> None:
         reason = self.designer.redacted(reason)[:REASON_CHARACTERS]
-        slot.update(stage="ended", result=result, reason=reason, candidate=None, passed=None)
+        slot.update(stage="ended", result=result, reason=reason, candidate=None, passed=None, calibration=None)
+
+    def pass_checks(self, slot: dict[str, Any]) -> None:
+        """Take the task that passed last on to its calibration, or accept it without one."""
+        if self.calibration is None:
+            self.accept(slot)
+        else:
+            slot.update(stage="calibrates", candidate=None, after=time.time(), pause=FIRST_PAUSE)
+
+    def calibrate(self, slot: dict[str, Any]) -> None:
+        """Run the task with the policy that serves, as far as it goes now, and accept or refuse it."""
+        serving = self.reef.round.serving_artifact
+        if slot["calibration"] is None or slot["calibration"]["artifact"] != serving:
+            # The rewards of two versions are no pass rate of either.
+            slot["calibration"] = self.calibration.new(serving)
+            slot["evaluations"] += 1
+        calibration, passed = slot["calibration"], slot["passed"]
+        # The key names the version too: another one can serve before an attempt after a stop.
+        version = hashlib.sha256(str(serving).encode()).hexdigest()[:12]
+        while True:
+            try:
+                evaluation = self.reef.evaluate(
+                    key=f"variant-{slot['number']}-calibration-{slot['evaluations']}-{version}-{calibration['number']}",
+                    harness="terminus-2",
+                    harness_kwargs=self.calibration.agent,
+                    model="active",
+                    benchmark=passed["benchmark"],
+                    task_names=[passed["task"]],
+                    rollouts_per_task=calibration["count"],
+                )
+            except ReefClientError as exc:
+                if is_model_not_ready(exc) and calibration["waits"] < MODEL_WAITS:
+                    calibration["waits"] += 1
+                    print(f"{self.name(slot)} waits for the model: {exc}")
+                    self.wait_for_calibration(slot)
+                    return
+                if exc.status not in (400, 404) and not is_model_not_ready(exc):
+                    raise
+                raise AdmissionError(f"the policy cannot run it: {exc}") from None
+            if not evaluation.ended:
+                self.wait_for_calibration(slot)
+                return
+            rows = evaluation.tasks
+            rollouts = rows[0]["rollouts"] if rows else [{"score": None, "error": evaluation.error}]
+            if not self.calibration.take(calibration, rollouts):
+                break
+        rewards = ", ".join(f"{reward:.2f}" for reward in calibration["rewards"])
+        print(f"the rewards of the calibration of {self.name(slot)}: {rewards or 'none'}")
+        defect = self.calibration.defect(calibration)
+        if defect is not None:
+            if self.calibration.is_refusing:
+                raise AdmissionError(defect)
+            print(self.designer.redacted(f"{self.name(slot)} trains, and its calibration found: {defect}"))
+        self.accept(slot)
+
+    def wait_for_calibration(self, slot: dict[str, Any]) -> None:
+        """Set the next look at a calibration, whose time must not be up: the artifact of a job can wait for it."""
+        if time.time() >= slot["calibration"]["until"]:
+            raise AdmissionError("the policy's rollouts did not end in time, so its pass rate is not known")
+        self.wait(slot, is_change=False)
 
     def accept(self, slot: dict[str, Any]) -> None:
         """End ``slot`` with the task that passed last."""
@@ -311,7 +386,7 @@ class Variants:
                 raise AdmissionError(defect)
             print(f"the contamination check found in {self.name(slot)}: {defect}")
         if slot["passed"] is not None and slot["passed"]["digest"] == digest_of(files):
-            self.accept(slot)
+            self.pass_checks(slot)
             return
         # The check of the same task can still run, as when the time of the agent was up.
         if slot["candidate"] is None or slot["candidate"]["digest"] != digest_of(files):
@@ -327,10 +402,15 @@ class Variants:
         if result is None:
             self.wait(slot, is_change=False)
         elif result.get("passed"):
-            self.accept(slot)
+            self.pass_checks(slot)
         elif result.get(f"{candidate['agent']}_reward") is None and candidate["attempt"] < CHECK_ATTEMPTS:
             candidate["attempt"] += 1
             self.new_evaluation(slot)
             slot["after"] = time.time() + OUTAGE_SECONDS
         else:
             self.end(slot, "variant_refused", result.get("reason") or result["error"])
+
+
+def is_model_not_ready(refusal: ReefClientError) -> bool:
+    """Whether Reef refuses an evaluation of the model that serves, because its active version has not loaded yet."""
+    return refusal.status == 409 and refusal.body.startswith("model_not_ready:")

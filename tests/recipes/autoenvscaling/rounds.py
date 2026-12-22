@@ -228,7 +228,8 @@ class Rounds:
         self.stop_call: list[str] = []
         self.stops = 0
         self.component = HeldComponent(tmp_path / "checkpoints")
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
+        self.runtime = ArtifactRuntime()
+        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(
