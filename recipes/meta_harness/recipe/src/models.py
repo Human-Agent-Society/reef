@@ -37,6 +37,11 @@ class ModelUnavailableError(Exception):
     """The proposer does not answer now: a later call may succeed."""
 
 
+class OutOfTimeError(Exception):
+    """The time of a call is over. It is no ``OSError``: ``socket.create_connection`` catches those, and would go on with
+    the next address of the host, without a deadline."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     """Follows no redirect. The default handler sends the key on to the address that the redirect names."""
 
@@ -46,18 +51,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 @contextmanager
 def deadline(seconds: float) -> Iterator[None]:
-    """Raises ``TimeoutError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
-    piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
+    """Raises ``OutOfTimeError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    address of the host and each piece of a reply, so it never ends a call whose reply trickles. Only the main thread
+    can use it."""
 
     def _out_of_time(*_: object) -> None:
-        raise TimeoutError("the time of the call is over")
+        raise OutOfTimeError
 
-    signal.signal(signal.SIGALRM, _out_of_time)
+    before = signal.signal(signal.SIGALRM, _out_of_time)
     signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
     try:
         yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 class Model:
@@ -105,7 +112,7 @@ class Model:
             try:
                 with deadline(ends - time.monotonic()):
                     answer = self.post(system, prompt)
-            except TimeoutError as exc:
+            except OutOfTimeError as exc:
                 raise ModelUnavailableError(
                     f"the model {self.name} gave no whole reply in {self.timeout_s:g} seconds"
                 ) from exc
@@ -118,7 +125,7 @@ class Model:
         raise AssertionError("the last attempt returns or raises")
 
     def post(self, system: str, prompt: str) -> bytes:
-        """The body of the answer to one request. ``TimeoutError`` when the time ran out."""
+        """The body of the answer to one request."""
         messages = [{"role": "user", "content": prompt}]
         body: dict[str, Any] = {"model": self.name}
         if self.api == "anthropic":
@@ -153,11 +160,7 @@ class Model:
                 ) from exc
             raise ModelUnavailableError(f"the model {self.name} answered HTTP {exc.code}") from exc
         except (OSError, http.client.HTTPException) as exc:
-            # urllib wraps an error of the connection, also the one of ``deadline``.
-            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if isinstance(cause, TimeoutError):
-                raise cause from None
-            raise ModelUnavailableError(f"the model {self.name} is not reachable: {cause}") from exc
+            raise ModelUnavailableError(f"the model {self.name} is not reachable: {exc}") from exc
 
     def reply_text(self, body: bytes) -> str:
         """The assistant's text in the answer ``body``; ``NoReplyError`` for an answer without one."""

@@ -15,6 +15,8 @@ import io
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from urllib.parse import urlencode
 
@@ -841,6 +844,42 @@ def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
     assert run.lab.runs == [] and endpoint.followed == 0
 
 
+def models_module() -> ModuleType:
+    """``src/models.py`` of the recipe, which no other import finds."""
+    specification = importlib.util.spec_from_file_location("meta_harness_models", RECIPE / "src" / "models.py")
+    assert specification is not None and specification.loader is not None
+    models = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(models)
+    return models
+
+
+def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpoint, monkeypatch) -> None:
+    connected = []
+
+    class FirstAddressHangs(socket.socket):
+        def connect(self, address: Any) -> None:
+            connected.append(address[0])
+            if address[0] == "192.0.2.1":
+                time.sleep(30)
+            super().connect(address)
+
+    # The second address of the host answers. The call has no time left to ask it.
+    port = endpoint.server_port
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port)) for host in ("192.0.2.1", "127.0.0.1")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: found)
+    monkeypatch.setattr(socket, "socket", FirstAddressHangs)
+    endpoint.replies = ["{}"]
+    before = signal.getsignal(signal.SIGALRM)
+    models = models_module()
+    model = models.Model(f"http://model.test:{port}/proposer", "proposer", KEY, "openai", 1.0)
+    with pytest.raises(models.ModelUnavailableError, match="no whole reply in 1 seconds"):
+        model.chat("Be brief.", "Propose.")
+    assert connected == ["192.0.2.1"] and endpoint.requests == []
+    assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    found.pop(0)
+    assert model.chat("Be brief.", "Propose.") == "{}"
+
+
 @pytest.mark.parametrize(
     ("api", "field", "answer"),
     [
@@ -852,12 +891,8 @@ def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
         ("anthropic", "messages", {"content": [{"type": "thinking"}, {"type": "text", "text": "{}"}]}),
     ],
 )
-def test_the_proposer_speaks_each_api(monkeypatch, api: str, field: str, answer: dict[str, Any]) -> None:
-    monkeypatch.syspath_prepend(str(RECIPE / "src"))
-    specification = importlib.util.spec_from_file_location("meta_harness_models", RECIPE / "src" / "models.py")
-    assert specification is not None and specification.loader is not None
-    models = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(models)
+def test_the_proposer_speaks_each_api(api: str, field: str, answer: dict[str, Any]) -> None:
+    models = models_module()
     model = models.Model("http://proposer/", "big", KEY, api, 10.0)
     sent = []
 
