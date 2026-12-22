@@ -80,7 +80,7 @@ class Round:
 
     def __init__(self, client: TestClient, dispatcher: Dispatcher, actions: tuple[str, ...]) -> None:
         self.client, self.dispatcher = client, dispatcher
-        with dispatcher.registry.lock_for("s"):
+        with dispatcher.lifecycle.registry.lock_for("s"):
             runs = scenario_runs(dispatcher, "s")
             running = runs.running()
             if running is not None:
@@ -114,7 +114,7 @@ class Round:
         return directory
 
     def plan(self, key: str):
-        with self.dispatcher.registry.lock_for("s"):
+        with self.dispatcher.lifecycle.registry.lock_for("s"):
             return scenario_rounds(self.dispatcher, "s", self.run_id).task_set_plan(key)
 
 
@@ -138,18 +138,18 @@ def with_round(
 
 def selected(dispatcher: Dispatcher, benchmark: str) -> tuple[str, ...]:
     """The tasks that ``train(sets=[{"benchmark": benchmark}])`` of the scenario selects."""
-    samples = dispatcher.registry.storage.sample_store("s", dispatcher.registry.require("s").store)
+    samples = dispatcher.lifecycle.registry.storage.sample_store("s", dispatcher.lifecycle.registry.require("s").store)
     request = TrainingRequest("fit", "", "", id="fit")
     return resolve_selection(request, request_sets([{"benchmark": benchmark}]), samples).samples
 
 
 def tasks_of(dispatcher: Dispatcher) -> dict[str, Mapping[str, object]]:
-    return {item.item_id: item.metadata for item in dispatcher.data_store.query("s", kind="task", content=False)}
+    return {item.item_id: item.metadata for item in dispatcher.data.store.query("s", kind="task", content=False)}
 
 
 def test_candidates_are_stored_unused_and_the_accepted_ones_get_a_split(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
-        store = opened.dispatcher.data_store
+        store = opened.dispatcher.data.store
         made = await opened.register(key="made", title="Candidates", archive=packed(tmp_path, "one", "two"))
         assert sorted(made["tasks"]) == ["one", "two"]
         # The scenario uses no candidate, and finds the set by its name in the owner's data.
@@ -202,7 +202,7 @@ def test_candidates_are_stored_unused_and_the_accepted_ones_get_a_split(tmp_path
 
 def test_a_key_names_one_request_and_a_repeat_answers_the_same(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
-        store = opened.dispatcher.data_store
+        store = opened.dispatcher.data.store
         body = {"key": "k", "split": "train"}
         made = await opened.register(**body, archive=packed(tmp_path, "one"))
         # The same files, packed at another time, are the same request.
@@ -247,7 +247,7 @@ def test_the_same_request_finishes_a_call_that_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str, stop: str
 ) -> None:
     async def check(opened: Round) -> None:
-        store = opened.dispatcher.data_store
+        store = opened.dispatcher.data.store
         archive = packed(tmp_path, "one", "two")
         body: dict[str, object] = {"key": "k", "split": "train", "archive": archive}
         if given == "tasks":
@@ -283,7 +283,7 @@ def test_the_same_request_finishes_a_call_that_stopped(
 
 def test_src_reaches_no_held_out_task_and_the_tests_reach_each_used_one(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
-        store = opened.dispatcher.data_store
+        store = opened.dispatcher.data.store
         for item_id, splits in (("seed", ["train"]), ("held-out", ["eval"]), ("both", ["train", "eval"])):
             directory = write_harbor_task(task_for(item_id, "record-1", 9000), tmp_path / "stored")
             store.create("s", [NewItem(item_id, directory, {"kind": "task", "benchmarks": [f"{item_id}-set"]})])
@@ -379,7 +379,7 @@ def test_a_refused_request_writes_nothing(tmp_path: Path, monkeypatch: pytest.Mo
         assert "at most 16 bytes" in await opened.register(413, key="k", archive=good)
         assert opened.plan("k") is None
         assert tasks_of(opened.dispatcher) == {}
-        assert opened.dispatcher.data_store.stored_sets.read("s", "benchmark") == ()
+        assert opened.dispatcher.data.store.stored_sets.read("s", "benchmark") == ()
 
     with_round(tmp_path, check)
 
@@ -410,7 +410,7 @@ def test_a_recipe_without_the_permission_and_a_train_split_that_nothing_trains_a
 
 def test_a_script_reaches_the_tasks_of_its_scenario_and_run_alone(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
-        store = opened.dispatcher.data_store
+        store = opened.dispatcher.data.store
         for item_id, benchmark in (("seed", "seeds"), ("foreign", "others")):
             directory = write_harbor_task(task_for(item_id, "record-1", 9000), tmp_path / "stored")
             store.create("s", [NewItem(item_id, directory, {"kind": "task", "benchmarks": [benchmark]})])
