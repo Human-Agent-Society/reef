@@ -36,6 +36,8 @@ MAX_RECORD_IMPORT_BYTES = 10 * 1024 * 1024
 #: Client-supplied training request IDs cannot use the namespace of calls from control.
 RECIPE_CALL_PREFIX = "recipe:"
 TRAINING_PREFIX = "training:"
+#: The IDs of the training requests that the rounds of a recipe run file start with it.
+ROUND_REQUEST_PREFIX = f"{RECIPE_CALL_PREFIX}round:"
 
 
 def reserved_request_id(request_id: str) -> bool:

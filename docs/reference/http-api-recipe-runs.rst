@@ -19,7 +19,8 @@ Control's round loop runs each running run, one round at a time:
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
 #. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
-   without tests serves the last candidate of the round.
+   without tests serves the last candidate of the round. An artifact that a round trained (`Train`_) serves only in
+   this way, or when a person activates it: the scenario's activation rule does not apply to it.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
@@ -464,7 +465,10 @@ names a built-in objective of the training backend, such as ``sft``, and goes in
 
 The action files a training request of the scenario, as ``POST /reef/train`` does, and returns at once. The job
 runs while the round goes on: ``src`` can wait for it (`Read a training`_) and propose its artifact in the same round,
-or end the round and let a later round read its result. ``objective`` must be one of ``permissions.objectives`` of
+or end the round and let a later round read its result. Its artifact serves only once a round that proposed it is
+decided for it. So an artifact that no round proposed never serves on its own, such as one of a job that ends after
+the run stopped. The artifact becomes the training start in any case: the next job without ``train_from``
+continues from it, also when the tests refused it. ``objective`` must be one of ``permissions.objectives`` of
 ``recipe.yml`` (else 403 ``round_forbidden``).
 
 **Response:** 200 with ``{"request_id": ...}``. A request that ``POST /reef/train`` refuses, such as a set that holds

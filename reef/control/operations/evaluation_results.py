@@ -457,7 +457,12 @@ class EvaluationResults:
                         if score_request.collection is None
                         else score_request.collection.mean_score(result.scores)
                     )
-                    evaluated = ArtifactEvaluated(request.artifact_id, result, mean_score)
+                    evaluated = ArtifactEvaluated(
+                        request.artifact_id,
+                        result,
+                        mean_score,
+                        current.artifact_catalog.training_request_id(request.artifact_id),
+                    )
                     try:
                         activates = isinstance(current.activation.handle(evaluated), Activate)
                     except Exception:
