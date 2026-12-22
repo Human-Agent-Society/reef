@@ -355,6 +355,20 @@ def test_a_model_may_repeat_a_token(path, monkeypatch):
     assert events[-1]["type"] in ("message_stop", "response.completed")
 
 
+@BOTH
+def test_a_model_may_write_the_end_marker_of_a_stream(path, monkeypatch):
+    monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
+    parts = ['print("', "[DONE]", '") data: ', "[DONE]", " end"]
+    frames = [*[chunk({"content": part}) for part in parts], chunk({}, "stop"), b"data: [DONE]\n\n"]
+    events = stream(ChatBackend(frames=frames), path)
+    if path == MESSAGES_PATH:
+        texts = [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"]
+    else:
+        texts = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
+    assert "".join(texts) == "".join(parts)
+    assert events[-1]["type"] in ("message_stop", "response.completed")
+
+
 def test_a_reply_cut_by_the_token_limit_says_so():
     frames = answer_chunks("length")
     messages, responses = (stream(ChatBackend(frames=frames), path) for path in (MESSAGES_PATH, RESPONSES_PATH))
