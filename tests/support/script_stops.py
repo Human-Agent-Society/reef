@@ -2,8 +2,8 @@
 
 A run can stop after several calls in turn: the attempt after a stop goes on, and the next stop waits for its own call. So
 one run covers many places where a script can stop, and takes no longer than a run with one stop. Reef gives a round three
-attempts, so at most two stops fall into one round. An evaluation that a stopped attempt started ends before the next
-attempt, which then goes on in the same round.
+attempts, so the last one never stops: a stop then comes at such a call of the next round. An evaluation that a stopped attempt started
+ends before the next attempt, which then goes on in the same round.
 """
 
 from __future__ import annotations
@@ -12,21 +12,23 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from reef.control.recipe.round_loop import MAX_ATTEMPTS
+
 #: Runs the script ``argv[1]``. It counts down in the file ``argv[5]`` the calls ``argv[2]`` of a round route that starts
 #: with ``argv[3]`` and whose ``key`` starts with ``argv[4]``, over the attempts of a run: the script stops with an error
-#: right after the call that brings the number to 0.
+#: right after the call that brings the number to 0. ``argv[6]`` is the lowest number that this attempt may bring it to.
 STOPPED_SCRIPT = """\
 import runpy, sys
 from pathlib import Path
 from reef_client.recipe import Reef
 
-script, method, prefix, key, counter = *sys.argv[1:5], Path(sys.argv[5])
+script, method, prefix, key, counter, lowest = *sys.argv[1:5], Path(sys.argv[5]), int(sys.argv[6])
 send = Reef.request
 
 def request(self, called, path, body=None):
     answer = send(self, called, path, body)
     if called == method and path.startswith(prefix) and str((body or {}).get("key", "")).startswith(key):
-        left = int(counter.read_text()) - 1
+        left = max(int(counter.read_text()) - 1, lowest)
         counter.write_text(str(left))
         if left == 0:
             raise SystemExit("stopped after " + path)
@@ -69,12 +71,13 @@ class ScriptStops:
         if self.waiting:
             self.counter.write_text(str(self.waiting[0].count))
 
-    def arguments(self, script: Path) -> list[str]:
-        """What ``python`` gets to run ``script`` up to the next stop."""
+    def arguments(self, script: Path, attempt: int) -> list[str]:
+        """What ``python`` gets to run ``script``, up to the next stop or, in the last ``attempt`` of a round, to its
+        end."""
         if not self.waiting:
             return [str(script)]
-        stop = self.waiting[0]
-        return ["-c", STOPPED_SCRIPT, str(script), stop.method, stop.prefix, stop.key, str(self.counter)]
+        stop, lowest = self.waiting[0], str(int(attempt == MAX_ATTEMPTS))
+        return ["-c", STOPPED_SCRIPT, str(script), stop.method, stop.prefix, stop.key, str(self.counter), lowest]
 
     def took(self, finished: subprocess.CompletedProcess[str]) -> bool:
         """Whether the script of ``finished`` stopped, also at a stop of a service that a test runs. Then the next stop

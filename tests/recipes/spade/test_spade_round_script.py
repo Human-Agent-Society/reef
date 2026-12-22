@@ -1074,7 +1074,6 @@ RUNS_WITH_STOPS = (
         Stop("POST", "/train"),
         Stop("PUT", PROGRESS),
         Stop("PUT", PROGRESS, 2),
-        Stop("PUT", PROGRESS),
         Stop("POST", "/finish"),
     ),
     (

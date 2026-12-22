@@ -250,7 +250,7 @@ class Rounds:
         script = RECIPE / "src" / "run.py"
         self.lab.is_open.clear()
         try:
-            finished = run_script(self.script_stops.arguments(script), env=environ, timeout=120)
+            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
         finally:
             self.lab.is_open.set()
         failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
