@@ -54,6 +54,7 @@ class ScriptServer:
     """One interpreter that forks a child for each script. ``run`` runs one script at a time."""
 
     def __init__(self, hash_seed: int) -> None:
+        self.hash_seed = hash_seed
         # macOS stops a forked child that reads its proxy settings, unless this is set.
         environ = {**FIRST_ENVIRON, "PYTHONHASHSEED": str(hash_seed), "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES"}
         self.process = subprocess.Popen(
@@ -69,12 +70,18 @@ class ScriptServer:
             raise RuntimeError("the script server ended")
         return int(line)
 
+    def start(self, request: Mapping[str, object]) -> int:
+        """Send ``request``, and return the ID of the child that runs it."""
+        assert self.process.stdin is not None
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+        return self.answer()
+
     def run(
         self, arguments: Sequence[str], env: Mapping[str, str], timeout: float, first_paths: Sequence[str] = ()
     ) -> subprocess.CompletedProcess[str]:
         """Run the script of ``arguments``. ``first_paths`` come before the import path; the ``sitecustomize`` module of
-        one runs before the script."""
-        assert self.process.stdin is not None
+        one runs before the script. An error of the call itself ends the server."""
         with self.lock, tempfile.TemporaryDirectory(prefix="script-output-") as directory:
             outputs = [Path(directory) / name for name in ("stdout", "stderr")]
             request = {
@@ -84,9 +91,11 @@ class ScriptServer:
                 "outputs": list(map(str, outputs)),
                 "first_paths": list(first_paths),
             }
-            self.process.stdin.write(json.dumps(request) + "\n")
-            self.process.stdin.flush()
-            child = self.answer()
+            try:
+                child = self.start(request)
+            except BaseException:
+                self.close()
+                raise
             is_late = threading.Event()
 
             def kill() -> None:
@@ -98,6 +107,11 @@ class ScriptServer:
             timer.start()
             try:
                 code = self.answer()
+            except BaseException:
+                # Nobody would read the answer of this script: the next call would take it for its own.
+                kill()
+                self.close()
+                raise
             finally:
                 timer.cancel()
             stdout, stderr = (path.read_text() for path in outputs)
@@ -127,6 +141,9 @@ def run_script(
         for server in servers:
             atexit.register(server.close)
     servers.reverse()
+    if servers[0].process.poll() is not None:
+        servers[0] = ScriptServer(servers[0].hash_seed)
+        atexit.register(servers[0].close)
     # A test can put directories before the path, such as one with a ``sitecustomize`` module.
     first = [entry for entry in path.removesuffix(server_path).split(os.pathsep) if entry]
     return servers[0].run(arguments, env, timeout, first)
@@ -193,8 +210,11 @@ def serve() -> None:
             requests.close()
             answers.close()
             code = 1
+            # The imports of the server registered functions for its own end.
+            atexit._clear()
             try:
                 code = run_child(json.loads(line))
+                atexit._run_exitfuncs()
             finally:
                 sys.stdout.flush()
                 sys.stderr.flush()

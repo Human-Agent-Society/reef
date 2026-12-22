@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.support import script_process
 from tests.support.script_process import run_script
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,7 @@ PROGRAMS = {
     "text": "raise SystemExit('the reason')",
     "error": "def run():\n    raise ValueError('wrong')\nrun()",
     "end": "import os; os._exit(9)",
+    "exit function": "import atexit; atexit.register(print, 'done'); print('first')",
     "signal": "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
     "name": "import sys; print(__name__, sys.argv, sys.path[0], 'pytest' in sys.modules)",
     "environment": "import os; print(os.environ.get('GIVEN'), 'HOME' in os.environ, os.getcwd())",
@@ -80,6 +82,17 @@ def test_a_script_that_does_not_end_is_killed() -> None:
         run_script(["-c", program], env=dict(os.environ), timeout=1)
     assert late.value.stdout == "began\n"
     assert run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout == "1\n"
+
+
+@pytest.mark.unit
+def test_a_server_that_ended_is_replaced() -> None:
+    def scripts() -> list[str]:
+        return [run_script(["-c", "print(1)"], env=dict(os.environ), timeout=30).stdout for _ in range(2)]
+
+    assert scripts() == ["1\n", "1\n"]
+    for server in script_process.servers:
+        server.close()
+    assert scripts() == ["1\n", "1\n"]
 
 
 @pytest.mark.unit
