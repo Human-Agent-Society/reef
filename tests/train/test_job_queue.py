@@ -7,7 +7,8 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +39,7 @@ from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import NewWork, WorkItem
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
 from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
 from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
@@ -742,10 +743,11 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
 
 
 @pytest.mark.unit
-def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fails_the_job(tmp_path):
+def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fails_the_job(tmp_path, monkeypatch):
     """The training service runs the scenario's check on the checkpoint's own directory, so no other process
     fetches a checkpoint to check it. A refused checkpoint is not stored, and its job fails for good with the
-    check's message; the job's earlier checkpoint stays recorded, and so do the job's record files."""
+    check's message; the job's earlier checkpoint stays recorded, and so do the job's record files. The component
+    releases the cancelled job while the worker holds no lock of the queue."""
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
     queue.append(
@@ -763,7 +765,24 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
         worker_id="training-1",
         poll_seconds=0.02,
     )
+    locked_item = queue.locked_item
+    locked: list[str] = []
+    released: list[tuple[str, str | None, bool]] = []
+
+    @contextmanager
+    def noted_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
+        with locked_item(queue_name, item_id) as current:
+            locked.append(item_id)
+            yield current
+        locked.remove(item_id)
+
+    def release_job_resources(job_id: str) -> None:
+        released.append((job_id, component.status(job_id).error, bool(locked)))
+
+    monkeypatch.setattr(queue, "locked_item", noted_lock)
+    monkeypatch.setattr(component, "release_job_resources", release_job_resources)
     assert worker.run_once()
+    assert released == [("j1", "cancelled", False)]
     item = queue.read(JOBS_QUEUE, "j1")
     assert item.state == "failed"
     assert item.error == "the scenario's check refused checkpoint 2 of job j1: the weights of step 2 are refused"

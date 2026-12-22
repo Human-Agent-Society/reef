@@ -232,9 +232,9 @@ class TrainingJobWorker(QueueWorker):
         The component gets the job with its own start (``resolved_job``). For each checkpoint that the item does
         not hold yet, the worker first runs the admission check of the job's component on the checkpoint's
         ``artifact_path`` (``ComponentChecks.validate``). A refusal (``ValueError`` or ``ReefError``) cancels the
-        component's run, the worker stores the job's record files, and the job fails for good with the refusal's
-        message. Earlier checkpoints stay recorded. The worker tracks each content name in metadata before
-        storing the files. Each attempt uses its own name. The worker then appends the checkpoint reference and
+        component's run and releases its retained resources. The worker stores the job's record files and fails the job
+        with the refusal's message. Earlier checkpoints stay recorded. The worker tracks each content name in metadata
+        before storing the files. Each attempt uses its own name. The worker then appends the checkpoint reference and
         changed parts under the same lease. If it loses the lease, it discards only the content it staged. A
         worker that stops between the store and the append leaves the name for the sweep. The worker also copies
         the component's ``job_progress`` into the item's metadata when it changed, and it stores the job's record files
@@ -283,6 +283,8 @@ class TrainingJobWorker(QueueWorker):
                         with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
                             self.check_job_claim(item, current)
                             self.component.cancel(job.job_id)
+                        # A finished job can still hold resources. Wait for cleanup outside the queue lock.
+                        self.component.release_job_resources(job.job_id)
                         # A person reads the records of a refused job first.
                         self.store_records(item, job)
                         raise ItemFailedError(

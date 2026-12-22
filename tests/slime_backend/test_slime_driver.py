@@ -21,12 +21,22 @@ from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
+from reef.artifact.artifact import Artifact
+from reef.artifact.components import ComponentChecks
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.core.training_jobs import JobStatus
+from reef.core.work.jobs import JobPayload
+from reef.core.work.queue import NewWork
+from reef.core.work.training import JOBS_QUEUE, job_kind
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE
+from reef.train.service.worker import TrainingJobWorker
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import driver
@@ -738,6 +748,91 @@ def test_cancellation_releases_the_driver_only_if_it_wins_completion(stepped, mo
     new_id = events[0][0]
     assert events == [(new_id, "start"), (new_id, "train job-1"), (new_id, "train job-3")]
     assert new_id != driver_events(stepped)[0][0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("archived", [False, True])
+def test_a_job_that_fails_before_it_has_a_driver_stops_the_idle_one(stepped, tmp_path, monkeypatch, archived):
+    # Reef derives no layout of this model type, so a job of the model fails while the component prepares its driver.
+    unknown = tmp_path / "unknown"
+    unknown.mkdir()
+    (unknown / "config.json").write_text('{"model_type": "gpt_oss"}')
+    start = str(stepped.model_base_start(str(unknown)))
+    model_directory = slime_component.model_directory
+
+    def archive_then_find(model):
+        stepped.archive_scenario("other")
+        return model_directory(model)
+
+    if archived:
+        # The failing job's own scenario is deleted while the component prepares its driver.
+        monkeypatch.setattr(slime_component, "model_directory", archive_then_find)
+
+    assert ran(stepped, sft_job(stepped)).state == "finished"
+    # A cancelled job never starts, so the driver stays idle.
+    stepped.submit(replace(sft_job(stepped, "job-1", start), scenario="other"))
+    stepped.cancel("job-1")
+    stepped.run_job("job-1")
+    assert stepped.idle_driver.job.job_id == "job-0"
+
+    failed = ran(stepped, replace(sft_job(stepped, "job-2", start), scenario="other"))
+    assert failed.state == "failed" and "of the type 'gpt_oss'" in failed.error
+    assert stepped.idle_driver is None and stepped.status("job-0").state == "finished"
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
+
+
+class RefusingChecks(ComponentChecks):
+    """Refuse every checkpoint."""
+
+    def validate(self, scenario: str, component: str | None, directory: Path) -> None:
+        raise ValueError("the checkpoint is refused")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("moment", "state", "idle_job", "events"),
+    [
+        ("before the job's result", "failed", None, ["start", "train job-0", "close"]),
+        ("after the job finished", "finished", None, ["start", "train job-0", "close"]),
+        ("after the next job took the driver", "finished", "job-1", ["start", "train job-0", "train job-1"]),
+    ],
+)
+def test_a_refused_checkpoint_stops_only_the_driver_that_its_job_left(
+    stepped, tmp_path, monkeypatch, moment, state, idle_job, events
+):
+    queue = memory_coordination(lease_seconds=300).work_queue
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    (tmp_path / "root-snapshot").mkdir()
+    # The worker runs only jobs of a registered scenario.
+    backends("s").register(Artifact.local(tmp_path / "root-snapshot"), metadata={})
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    worker = TrainingJobWorker(stepped, queue, data_store, backends, checks=RefusingChecks(), worker_id="training")
+    refused = sft_job(stepped)
+    queue.append(NewWork(JOBS_QUEUE, "job-0", "s", job_kind("slime"), JobPayload.of(refused).to_json()))
+    driver_metrics = stepped.driver_metrics
+
+    def keep_then_refuse(process, job, directory):
+        metrics = driver_metrics(process, job, directory)
+        # The driver is idle, and run_job has not written the job's result yet.
+        worker.run_once()
+        return metrics
+
+    # The worker finds the job that the component already has, so the test chooses when the worker reads it.
+    if moment == "before the job's result":
+        monkeypatch.setattr(stepped, "driver_metrics", keep_then_refuse)
+        ran(stepped, refused)
+    else:
+        ran(stepped, refused)
+        if moment == "after the next job took the driver":
+            ran(stepped, continuing_job(stepped, "job-0", "job-1"))
+        worker.run_once()
+
+    item = queue.read(JOBS_QUEUE, "job-0")
+    assert item.state == "failed" and "refused checkpoint 2 of job job-0" in item.error
+    # The component keeps the result of a job that finished before the refusal.
+    assert stepped.status("job-0").state == state
+    assert (None if stepped.idle_driver is None else stepped.idle_driver.job.job_id) == idle_job
+    assert [event for _, event in driver_events(stepped)] == events
 
 
 def finished_and_continuing_jobs(component: SlimeTrainingComponent) -> tuple[TrainingJob, TrainingJob]:

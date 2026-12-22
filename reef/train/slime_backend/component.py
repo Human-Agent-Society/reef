@@ -157,8 +157,9 @@ class SlimeTrainingComponent(SlimeJobs):
     restart.
 
     A compatible continuation (``continues_job``) keeps the live fp32 master weights and Adam state even with
-    weights-only checkpoints. The idle driver holds its GPUs until an incompatible job arrives, the scenario is
-    archived or the component closes. If the driver dies, a new driver can take the job only before training starts.
+    weights-only checkpoints. The idle driver releases its GPUs if the next job is incompatible or fails during
+    setup, its last job's checkpoint fails validation, the scenario is archived or the component closes.
+    If the driver dies, a new driver can take the job only before training starts.
     Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
 
     The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
@@ -469,6 +470,12 @@ class SlimeTrainingComponent(SlimeJobs):
                 stop_driver(self.idle_driver.process)
                 self.idle_driver = None
 
+    def release_job_resources(self, job_id: str) -> None:
+        """Stop the idle driver only if ``job_id`` is still the last job it trained."""
+        with self.idle_driver_lock:
+            if self.idle_driver is not None and self.idle_driver.job.job_id == job_id:
+                self.stop_idle_driver()
+
     def close_resources(self) -> None:
         """Stop the idle driver, and dispose the serving session that a task job's driver left: its engines, router
         and GPUs."""
@@ -487,9 +494,8 @@ class SlimeTrainingComponent(SlimeJobs):
             if idle is not None and idle.job.job_id == job_id and self.status(job_id).state != "finished":
                 self.stop_idle_driver()
 
-    def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-        with self.idle_driver_lock:
-            self.reusable_job = job
+    def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
+        """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
         root = self.save_root_of(job)
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
@@ -513,7 +519,17 @@ class SlimeTrainingComponent(SlimeJobs):
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()
-        continued = self.continued_driver(job)
+
+    def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        with self.idle_driver_lock:
+            self.reusable_job = job
+        try:
+            self.write_driver_files(job, directory)
+            continued = self.continued_driver(job)
+        except Exception:
+            # Setup failed before the new job could take over the previous driver's GPUs.
+            self.stop_idle_driver()
+            raise
         if continued is not None:
             try:
                 return self.driver_metrics(continued, job, directory)

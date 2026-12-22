@@ -546,6 +546,14 @@ class TrainingComponent(ABC):
     def cancel(self, job_id: str) -> None:
         """Stop the job, which then reports ``failed``; nothing for an unknown or ended job."""
 
+    def release_job_resources(self, job_id: str) -> None:
+        """Release resources retained for a continuation of ``job_id``. The default does nothing.
+
+        After a checkpoint fails validation, the worker calls this after ``cancel``, even if the job already finished.
+        Preserve the job's status and files and any resources another job has taken over.
+        """
+        return
+
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """Where the running job ``job_id`` stands now: a JSON object whose keys the component defines, or None
         for a job that does not run or a component that reports none, the default.
