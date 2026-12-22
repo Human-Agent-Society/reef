@@ -90,6 +90,8 @@ class ArtifactChanges:
                 if previous is not None and previous.selection is not None
                 else self.commits.repository.selection(ref, self.artifacts.component_names())
             )
+            if self.commits.snapshot_queries.binds_empty_weights(selection.components):
+                raise ValueError("there are no weights to restore at this commit")
             current_ref = self.commits.repository.require_current_artifact()
             if (
                 self.commits.repository.selection(current_ref, self.artifacts.component_names()).artifact_ids

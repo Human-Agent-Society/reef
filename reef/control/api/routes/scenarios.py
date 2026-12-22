@@ -187,7 +187,7 @@ def register_scenario_changes(
             if "recipe" in payload:
                 mounted = dispatcher.settings.set_recipe(name, payload["recipe"])
                 scenario = dispatcher.lifecycle.registry.require(name)
-            components = dict(scenario.artifact_selection().artifact_ids)
+            components = scenario.active_artifact_ids()
             return scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components, mounted), (
                 201 if created else 200
             )
