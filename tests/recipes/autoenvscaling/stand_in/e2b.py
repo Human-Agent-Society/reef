@@ -3,7 +3,8 @@
 
 ``events.txt`` lists the calls that change something. ``failures.json`` maps a call to the errors that it raises next,
 each a class of this module and its text. ``stops.json`` lists calls after which the process that made them ends, as a
-container that is killed does.
+container that is killed does. ``start_looks.json`` is the number of looks, one each 0.2 seconds, at whether a run
+started.
 """
 
 from __future__ import annotations
@@ -144,8 +145,8 @@ class Commands:
         fail("run")
         (self.root.parent / "envs.json").write_text(json.dumps(dict(envs)))
         environ = {"PATH": f"{HOME}/bin:{SYSTEM_PATH}", **envs}
-        # A start that fails waits three seconds for its sign here, and not twenty.
-        command = command.replace(ROOT, str(self.root)).replace("seq 100", "seq 15")
+        looks = json.loads((HOME / "start_looks.json").read_text())
+        command = command.replace(ROOT, str(self.root)).replace("seq 100", f"seq {looks}")
         subprocess.run(["/bin/bash", "-c", command], env=environ, check=True)
         done("run")
 

@@ -299,7 +299,7 @@ def test_an_attempt_after_a_stop_goes_on_with_the_variant(start: Callable[..., R
             if rounds.stops == before + count - 1:
                 rounds.stop_after("PUT", "/state/src/progress", count)
                 rounds.step()
-        rounds.stop_call = []
+        rounds.script_stops.waiting.clear()
         if rounds.stops == before + 2 and not has_job(rounds):
             rounds.step()
         stops += 1
@@ -321,7 +321,7 @@ def test_an_attempt_after_a_stop_repeats_no_call(start: Callable[..., Rounds]) -
     for call in ("/tasks", "/evaluations"):
         rounds.stop_after("POST", call)
         rounds.step()
-    rounds.stop_call = []
+    rounds.script_stops.waiting.clear()
     drain(rounds, lambda: has_job(rounds))
     assert rounds.output.count("stopped after") == 6
     check_one_variant(rounds, designers)
@@ -681,7 +681,7 @@ def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
 
     monkeypatch.setattr(rounds, "step_loop", activate_then_step)
     rounds.step()
-    rounds.stop_call = []
+    rounds.script_stops.waiting.clear()
     rounds.step()
     assert "is not proposed: a person activated another one since" in rounds.output
     assert rounds.serving() == first
@@ -1172,6 +1172,7 @@ def test_a_sandbox_in_which_nothing_starts_is_an_outage_at_once(start: Callable[
     rounds = start(GOOD_AGENT)
     designers = designers_of(rounds)
     (designers.programs / "python3").write_text("#!/bin/sh\nexit 1\n")
+    designers.set(start_looks=1)
     rounds.step()
     assert rounds.progress()["results"] == {"variant_outage": 1} and designers.events() == ["create", "kill"]
     assert [parent["task"] for parent in rounds.progress()["parents"]] == ["a"]
