@@ -1,5 +1,6 @@
 """The calls to the model that reflects: the model that the scenario serves, or one outside Reef."""
 
+import http.client
 import json
 import os
 import signal
@@ -34,7 +35,18 @@ class ModelRefusedError(Exception):
 
 
 class ModelUnavailableError(Exception):
-    """No model answered: the address does not answer, or it gave one of ``UNAVAILABLE``."""
+    """No model answered: the address does not answer or breaks its reply off, or it gave one of ``UNAVAILABLE``."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect. The default handler sends the key on to the address that the redirect names."""
+
+    def redirect_request(self, *_: object) -> None:
+        return None
+
+
+#: Opens the model's address, and no other one.
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 @contextmanager
@@ -87,7 +99,7 @@ class Model:
 
         ``ModelRefusedError`` and ``ModelUnavailableError`` say why no reply came; a call that found no model was
         repeated after each of ``RETRY_WAITS`` first. ``urllib.error.HTTPError`` for another status, such as a wrong
-        key, which only a person can correct.
+        key, which only a person can correct, and ``SettingsError`` for a redirect.
         """
         for wait in (*RETRY_WAITS, None):
             try:
@@ -114,15 +126,20 @@ class Model:
             method="POST",
         )
         try:
-            with deadline(TIMEOUT_SECONDS), urllib.request.urlopen(request) as response:
+            with deadline(TIMEOUT_SECONDS), OPENER.open(request) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
+            if exc.code < 400:
+                raise SettingsError(
+                    f"the model answered with a redirect (HTTP {exc.code}), which a model call does not follow: set "
+                    "model_url to its last address"
+                ) from exc
             if exc.code in REFUSED:
                 raise ModelRefusedError(f"the model refused the request with status {exc.code}") from exc
             if exc.code in UNAVAILABLE:
                 raise ModelUnavailableError(f"the model answered with status {exc.code}") from exc
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             # An error of the connection has its cause in ``reason``.
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             raise ModelUnavailableError(f"no model answered: {cause}") from (

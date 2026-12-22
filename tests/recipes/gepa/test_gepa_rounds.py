@@ -85,11 +85,14 @@ def loaded(name: str, path: Path) -> ModuleType:
 
 #: The replies of a ``SearchModel`` that never end (``SearchHandler.trickle``).
 TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+#: The reply of a ``SearchModel`` that ends before the length that it gave.
+BROKEN_OFF = "broken off"
 
 
 class SearchModel(ThreadingHTTPServer):
     """The one model of the scenario. It answers an agent, whose call has a system prompt, with ``output_for``. It
-    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``; without one, a new prompt with the next of
+    answers a reflection with the next of ``replies``, a text, a status, ``TRICKLING_HEADERS``, ``TRICKLING_BODY`` or
+    ``BROKEN_OFF``; without one, a new prompt with the next of
     ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
     each reflection."""
 
@@ -99,6 +102,9 @@ class SearchModel(ThreadingHTTPServer):
         self.texts: list[str] = []
         self.known: dict[str, str] = {}
         self.prompts: list[str] = []
+        #: The address that an answer with a redirect status names, and the number of the GET requests.
+        self.redirects_to = ""
+        self.get_count = 0
 
 
 class SearchHandler(BaseHTTPRequestHandler):
@@ -125,6 +131,10 @@ class SearchHandler(BaseHTTPRequestHandler):
             # The client left.
             pass
 
+    def do_GET(self) -> None:
+        self.server.get_count += 1
+        self.send_error(404)
+
     def do_POST(self) -> None:
         messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
         reply: str | int
@@ -145,7 +155,10 @@ class SearchHandler(BaseHTTPRequestHandler):
         answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
         self.send_response(reply if isinstance(reply, int) else 200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(answer)))
+        if isinstance(reply, int) and reply < 400:
+            self.send_header("Location", self.server.redirects_to)
+        self.send_header("Content-Length", str(len(answer) + (reply == BROKEN_OFF)))
+        self.close_connection = reply == BROKEN_OFF
         self.end_headers()
         self.wfile.write(answer)
 
@@ -508,7 +521,7 @@ def small_search(run: GepaRounds) -> None:
     run.script((0.25, 0.25), better=(0.5, 0.5), worse=(0.0, 0.0), special=(0.75, 0.375))
 
 
-#: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.
+#: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1; 0 ends none.
 CRASH = """
 import os
 
@@ -533,11 +546,13 @@ Reef.request = request
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("evaluations_end", [False, True])
 @pytest.mark.parametrize("after", [1, 3, 5, 7])
 def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
-    rounds, model: SearchModel, tmp_path: Path, after: int
+    rounds, model: SearchModel, tmp_path: Path, after: int, evaluations_end: bool
 ) -> None:
-    clean = rounds()
+    # The budget ends the search after its third iteration.
+    clean = rounds(max_metric_calls=30)
     small_search(clean)
     served = []
     for _ in range(11):
@@ -552,7 +567,7 @@ def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_no
         (1, False, None),
         (1, True, 2),
     ]
-    clean.idle()
+    assert "the budget of 30 metric calls is spent" in clean.finished()
     expected, asked = result_of(clean), len(model.prompts)
     assert asked == 3
 
@@ -560,20 +575,18 @@ def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_no
     environ = {
         "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
     }
-    run = rounds()
+    run = rounds(max_metric_calls=30)
     small_search(run)
-    crashes = 0
-    for _ in range(11):
-        # The first attempt ends after one write and the second after the next one; no round makes more than eight.
-        for write in (after, after + 1, 9):
-            lost = run.round(environ={**environ, "CRASH_AFTER": str(write)})
-            assert lost is not None
-            if not run.output.returncode:
-                break
-            assert run.output.returncode == 9, run.output.stderr
-            crashes += 1
-        assert run.output.returncode == 0
-    run.idle()
+    crashes = attempt = 0
+    # In each round, the first attempt ends after one write, the second after the next one, and the third runs through.
+    # When an evaluation of a lost attempt ended before the next attempt, that round goes on with its scores. So the
+    # search can take fewer rounds, and only its end is compared.
+    while run.round(environ={**environ, "CRASH_AFTER": str((after, after + 1, 0)[attempt])}) is not None:
+        assert run.output.returncode in (0, 9), run.output.stderr
+        attempt = attempt + 1 if run.output.returncode else 0
+        crashes += run.output.returncode == 9
+        if evaluations_end:
+            run.idle()
     # No evaluation ran twice, and the search is the same.
     assert result_of(run) == expected
     assert crashes
@@ -727,7 +740,7 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
     run.passed()
     run.passed()
     waits = run.passed(503, 503, 503)
-    assert waits.resume is not None and waits.resume.at is not None and run.state()["waited"] == 1
+    assert waits.resume is not None and waits.resume.at is not None and run.state()["waited"] == [2]
     spent, cursor = run.state()["archive"]["metric_calls"], run.state()["archive"]["cursors"]
     assert (spent, cursor) == (4, [0])
     with run.dispatcher.lifecycle.access.locked("s"):
@@ -737,7 +750,7 @@ def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model:
     [row] = run.proposals()
     assert row["child_scores"] is None and run.state()["archive"]["metric_calls"] == 7
     run.passed()
-    assert run.state()["waited"] == 0 and run.state()["step"]["phase"] == "compare"
+    assert run.state()["waited"] == [] and run.state()["step"]["phase"] == "compare"
 
 
 @pytest.mark.integration
@@ -757,11 +770,79 @@ def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_it
     # The script asks once: a call that took its whole time is not repeated in the same round.
     assert "no whole reply in 2 seconds" in run.output.stdout and len(model.prompts) == 1
     assert waits.resume is not None and waits.resume.at is not None
-    assert (run.state()["waited"], run.state()["step"]["phase"]) == (1, "reflect")
+    assert (run.state()["waited"], run.state()["step"]["phase"]) == ([2], "reflect")
     with run.dispatcher.lifecycle.access.locked("s"):
         scenario_recipe_rounds(run.current, run.run.run_id).write(replace(waits, resume=None))
     run.passed()
     assert run.state()["step"]["phase"] != "reflect" and len(model.prompts) == 2
+
+
+@pytest.mark.integration
+def test_a_reply_that_breaks_off_is_asked_again(rounds, model: SearchModel) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    # The script repeats the call in the same round, then in the next one.
+    waits = run.passed(BROKEN_OFF, BROKEN_OFF, BROKEN_OFF)
+    assert "no model answered" in run.output.stdout and len(model.prompts) == 3
+    assert waits.resume is not None and waits.resume.at is not None and run.state()["waited"] == [2]
+    open_next_round(run, waits)
+    run.round(BROKEN_OFF)
+    assert run.output.returncode == 0 and len(model.prompts) == 5
+    assert run.state()["step"]["phase"] == "compare"
+
+
+def open_next_round(run: GepaRounds, waits: RoundRecord) -> None:
+    """Drop the time that the round ``waits`` set for the next one."""
+    with run.dispatcher.lifecycle.access.locked("s"):
+        scenario_recipe_rounds(run.current, run.run.run_id).write(replace(waits, resume=None))
+
+
+@pytest.mark.integration
+def test_an_iteration_ends_after_12_rounds_without_an_answer(rounds, tmp_path: Path) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    module = run.recipe / "src" / "model.py"
+    text = module.read_text()
+    assert "RETRY_WAITS = (2.0, 10.0)" in text
+    module.write_text(text.replace("RETRY_WAITS = (2.0, 10.0)", "RETRY_WAITS = ()"))
+    for number in range(2, 13):
+        if number == 7:
+            # An attempt that stops after it saved the wait does not count its round twice.
+            lost = run.round(503, environ={"PYTHONPATH": path, "CRASH_AFTER": "1"})
+            assert run.output.returncode == 9 and lost is not None and (lost.round, lost.attempt) == (7, 2)
+        waits = run.passed(503)
+        assert (waits.round, run.state()["waited"]) == (number, [*range(2, number + 1)])
+        open_next_round(run, waits)
+    run.passed(503)
+    assert "no child of candidate 0: no answer in 12 rounds: the model answered with status 503" in run.output.stdout
+    assert [row["child_scores"] for row in run.proposals()] == [None] and run.state()["waited"] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_model_call_follows_no_redirect(rounds, model: SearchModel, status: int) -> None:
+    elsewhere = SearchModel()
+    thread = threading.Thread(target=elsewhere.serve_forever, daemon=True)
+    thread.start()
+    model.redirects_to = f"http://localhost:{elsewhere.server_port}/v1/chat/completions"
+    try:
+        run = rounds()
+        run.script((0.25, 0.25), better=(0.5, 0.5))
+        run.passed()
+        run.passed()
+        record = run.passed(status)
+        assert record.finish_reason is not None and f"a redirect (HTTP {status})" in record.finish_reason
+        assert (elsewhere.get_count, elsewhere.prompts) == (0, [])
+    finally:
+        elsewhere.shutdown()
+        elsewhere.server_close()
+        thread.join()
 
 
 @pytest.mark.integration

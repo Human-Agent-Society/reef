@@ -70,7 +70,7 @@ class Search:
     Values: ``archive`` holds the candidates. ``train`` and ``validation`` list ``[task ID, name]`` of the tasks of each
     benchmark, as they were when the run started. ``step`` is the open iteration, or None: its ``phase``, the function
     that goes on with it, and what the phases before it found. ``proposed`` is the last ``{round, artifact}`` that a
-    round proposed, ``waited`` the rounds that the iteration waited for the model, and ``adds_base_rules`` whether the
+    round proposed, ``waited`` the numbers of the rounds in which the iteration got no answer of the model, and ``adds_base_rules`` whether the
     harness may still get ``base_rules``.
     """
 
@@ -81,7 +81,7 @@ class Search:
             self.archive = Archive(seed=int(config.get("seed", 0)))
             self.step: dict | None = None
             self.proposed: dict | None = None
-            self.waited, self.adds_base_rules = 0, bool(settings.base_rules)
+            self.waited, self.adds_base_rules = [], bool(settings.base_rules)
             reef.state.set(
                 TASKS,
                 {
@@ -140,7 +140,7 @@ class Search:
             self.archive.proposals += 1
         notes = {"iteration": self.step["iteration"], "metric_calls": self.archive.metric_calls}
         print(json.dumps({**notes, "summary": summary}, ensure_ascii=False))
-        self.step, self.waited = None, 0
+        self.step, self.waited = None, []
 
 
 def train_tasks(benchmark: str, most: int | None = None) -> list[list[str]]:
@@ -234,13 +234,15 @@ def reflect(search: Search, serving: str) -> bool:
     try:
         reply = reflection(search, evaluation, runs, files[component])
     except ModelUnavailableError as exc:
-        search.waited += 1
-        if search.waited < MODEL_WAITS:
+        # An attempt that runs again does not count its round twice.
+        if reef.round.round not in search.waited:
+            search.waited.append(reef.round.round)
+        if len(search.waited) < MODEL_WAITS:
             search.save()
             print(f"{exc}; the next round asks again")
             reef.resume_when(at=time.time() + MODEL_WAIT_SECONDS)
             return False
-        reply, problem = "", str(exc)
+        reply, problem = "", f"no answer in {MODEL_WAITS} rounds: {exc}"
     except ModelRefusedError as exc:
         reply, problem = "", str(exc)
     else:
