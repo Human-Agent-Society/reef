@@ -34,7 +34,14 @@ from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, It
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
-from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
+from reef.storage.data.metadata import (
+    ListChange,
+    changed_lists,
+    check_item_id,
+    check_scenarios,
+    created_metadata,
+    patched_metadata,
+)
 from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
@@ -595,6 +602,36 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
 
 
+def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply ``{"ids": [...], "lists": {key: {add, remove}}}``: add values to the list under each key of each item's
+    metadata, and remove values from it, in one transaction (``DataStore.update_lists``, RFC #1843); return the items.
+
+    Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Each
+    scenario that uses an item before or after the change, also by the hold of a set, syncs, as after
+    ``update_items``. Raise ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body, for a key
+    whose value is not a list, or for a list that ``patched_metadata`` refuses.
+    """
+    check_owner(owner)
+    ids, lists = body.get("ids"), body.get("lists")
+    if body.keys() != {"ids", "lists"} or not isinstance(ids, list) or not isinstance(lists, Mapping) or not lists:
+        raise ValueError(
+            "the body holds only 'ids', an array of item IDs, and 'lists', an object from metadata key to {add, remove}"
+        )
+    if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
+        raise ValueError(f"an update names 1 to {MAX_QUERY_LIMIT} items")
+    changes = {key: ListChange.from_json(change) for key, change in lists.items()}
+    store = data.require_store()
+    current = touched_items(store, owner, ids)
+    changed: list[Mapping[str, Any]] = []
+    for item in current:
+        changed += [item.metadata, patched_metadata(item.metadata, changed_lists(item.metadata, changes))]
+    # The holds are read before the write: a task that leaves a benchmark leaves the scenarios that hold it.
+    touched = using_scenarios(store, owner, changed)
+    updated = store.update_lists(owner, ids, changes)
+    synced = sync_touched(data, owner, touched)
+    return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+
+
 def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     """Delete one item of ``owner``; the scenarios that used it lose its upload. ``ItemNotFoundError`` if unknown.
 
@@ -741,6 +778,7 @@ __all__ = [
     "restore_items",
     "set_listing",
     "store_items",
+    "update_item_lists",
     "update_items",
     "update_stored_set",
 ]

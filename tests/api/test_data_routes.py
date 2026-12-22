@@ -355,6 +355,46 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
     served(dispatcher, check)
 
 
+def test_a_list_change_moves_trajectories_in_and_out_of_a_held_set(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
+        await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        await upload_trajectories(client, AUTH, "t1", "t2", scenario=None, base=base)
+        held = await client.put("/reef/namespaces/acme/scenarios/math/trajectory-sets/day-1", headers=AUTH, json={})
+        assert held.status == 200, await held.text()
+
+        async def trajectories() -> list[tuple[str, str | None]]:
+            page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
+            return [(s["sample_id"], s["held_set"]) for s in page["samples"] if s["kind"] == "trajectory"]
+
+        joined = {"ids": ["t1", "t2"], "lists": {"trajectory_sets": {"add": ["day-1"]}, "tags": {"add": ["new"]}}}
+        response = await client.post(lists, headers=AUTH, json=joined)
+        assert response.status == 200, await response.text()
+        receipt = await response.json()
+        assert receipt["synced"] is True
+        assert [item["metadata"]["tags"] for item in receipt["items"]] == [["new"], ["new"]]
+        assert await trajectories() == [("t1", "day-1"), ("t2", "day-1")]
+        # A removal from the held set ends the use of t1 and keeps its other lists.
+        left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}}
+        (item,) = (await (await client.post(lists, headers=AUTH, json=left)).json())["items"]
+        assert (item["metadata"]["trajectory_sets"], item["metadata"]["tags"]) == ([], ["new"])
+        assert await trajectories() == [("t2", "day-1")]
+        for body, status in (
+            ({"ids": ["t1"], "lists": {"scenarios": {"add": ["math"]}}}, 400),
+            ({"ids": ["t1"], "lists": {"tags": {"add": ["a"], "remove": ["a"]}}}, 400),
+            ({"ids": ["t1"], "lists": {"tags": {}}}, 400),
+            ({"ids": ["t1"], "lists": {}}, 400),
+            ({"ids": ["t1"], "patch": {}}, 400),
+            ({"ids": ["t1", "missing"], "lists": {"tags": {"add": ["a"]}}}, 404),
+        ):
+            assert (await client.post(lists, headers=AUTH, json=body)).status == status, body
+        assert (await (await client.get(f"{base}/t1", headers=AUTH)).json())["metadata"]["tags"] == ["new"]
+
+    served(dispatcher, check)
+
+
 def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 

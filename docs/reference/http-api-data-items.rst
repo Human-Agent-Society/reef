@@ -133,7 +133,8 @@ Changes the metadata of items with a JSON merge patch (RFC 7386), all or none.
 
 **Request:** JSON body ``{"ids": [...], "patch": {...}}`` with 1 to 1000 IDs. null removes a key:
 ``{"scenarios": {"my-agent": null}}`` removes an assignment, ``{"scenarios": {"my-agent": "eval"}}`` moves a task to
-evaluation.
+evaluation. A list in the patch replaces the whole list. To add or remove single values of a list, use
+`Add and remove list values`_.
 
 **Response:** 200 with ``{owner, items, synced}``, without content.
 
@@ -144,6 +145,40 @@ evaluation.
    400
        A change of ``kind``, ``owner``, ``origin``, ``evaluation_id`` or a set ``artifact_id``, removal of the origin
        scenario, or an assignment that the recipe refuses.
+   404
+       An unknown ID.
+
+Add and remove list values
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/metadata/lists``
+
+   **Served by:** `data <services.rst#data>`__
+
+Adds values to lists of item metadata and removes values from them, all or none. Use it in place of a merge patch
+to change a list such as ``benchmarks``, ``trajectory_sets`` or your own ``tags``. The store reads and writes each
+list in one transaction, so two clients that change the same list at the same time keep both changes.
+
+**Request:** JSON body ``{"ids": [...], "lists": {key: {"add": [...], "remove": [...]}}}`` with 1 to 1000 IDs.
+``add`` and ``remove`` are arrays of distinct non-empty strings, and a value is not in both. Each of them can be
+absent, but not both. For each key, the store removes each value of ``remove`` from the list, then appends each
+value of ``add`` that the list does not have. A missing key is an empty list. Other keys of the metadata do not
+change. The same request a second time changes nothing.
+
+For example, ``{"ids": ["sum-391"], "lists": {"benchmarks": {"add": ["math-hard"]}}}`` puts a task in the benchmark
+``math-hard`` and keeps its other benchmarks. Each scenario that holds a changed set syncs, as after a metadata change.
+
+**Response:** 200 with ``{owner, items, synced}``, without content.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A key whose value is not a list, such as ``scenarios``, a value in ``add`` and ``remove``, or a result that
+       a metadata change may not give, such as ``benchmarks`` on an item that is not a task.
    404
        An unknown ID.
 
