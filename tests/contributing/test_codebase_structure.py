@@ -226,7 +226,7 @@ QUEUE_CONTRACT_MODULES = {
     "evaluation": "reef/core/work/evaluation.py",
 }
 #: The module of each role that every serving engine under ``reef/inference/engines/`` has.
-ENGINE_ROLES = {"backend", "chat", "config", "control", "engine", "launch", "process", "service", "worker"}
+ENGINE_ROLES = {"chat", "config", "engine", "launch", "process", "service", "worker"}
 
 #: The modules that every weight-training backend has, each with the same name (RFC #1867).
 WEIGHT_BACKEND_ROLES = {

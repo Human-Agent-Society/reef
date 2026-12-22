@@ -1093,6 +1093,11 @@ def test_a_lesson_with_a_credential_across_two_lines_keeps_the_others(rounds: Ca
             "list it in src.secrets",
         ),
         (
+            {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "api_key_env": "REEF_RECIPE_TOKEN"}}},
+            {},
+            "a name that starts with REEF_ is Reef's",
+        ),
+        (
             {"model": "big", "models": {"big": {"url": "http://x", "model": "m", "timeout_s": 751}}},
             {},
             "timeout_s of the model is at most 750",

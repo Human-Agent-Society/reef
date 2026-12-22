@@ -194,11 +194,4 @@ class DispatcherRecords:
 
     def process_accepted_records(self, current: Scenario) -> None:
         """Start consumption only after the accepted records are durable."""
-        # Every component's trainer sees the record. A record selection makes the samples of a trainer that
-        # trains, and its worker builds jobs from them. A trainer that trains nothing only advances its record
-        # cursor, here.
-        self.work.records_added(current)
-        self.work.local_workers.wake(current)
-        for component_trainer in current.trainers:
-            if not component_trainer.trainer.trains:
-                component_trainer.trainer.data.read_new_records()
+        self.work.consume_new_records(current, "records")

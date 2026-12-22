@@ -2,6 +2,13 @@
   "seeds": "tmax-seeds",
   "jobs_per_batch": 1,
   "designer_concurrency": 4,
+  "calibration": "refuse",
+  "calibration_agent": {
+    "enable_thinking": false,
+    "max_reply_tokens": 16384,
+    "enable_summarize": false,
+    "score_full_context": true
+  },
   "job_parameters": {
     "rollout": {
       "rollouts_per_task": 8,
