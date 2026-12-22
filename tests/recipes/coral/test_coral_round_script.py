@@ -1,8 +1,7 @@
 """The round script of the CORAL recipe directory, run as Reef runs it, against a Reef app with a stub trainer.
 
 The script groups the graded attempts by their parent commit and registers complete groups, each attempt with all its
-calls. The first test checks that its job holds the comparison sets of the job that the example's
-recipe file makes (``recipes/beta/coral/examples/coral_demo/recipe.yaml``, ``CoralRecipe``) on the same records.
+calls.
 """
 
 from __future__ import annotations
@@ -12,8 +11,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import yaml
-from tests.support.config_helpers import offline_pipeline
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
 
@@ -21,9 +18,7 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-CORAL = REPO_ROOT / "recipes" / "beta" / "coral"
-RECIPE = CORAL / "recipe"
-EXAMPLE = CORAL / "examples" / "coral_demo"
+RECIPE = REPO_ROOT / "recipes" / "beta" / "coral" / "recipe"
 
 
 @pytest.fixture
@@ -35,14 +30,17 @@ def reef(tmp_path: Path):
         served.close()
 
 
-def comparison_sets(samples) -> set[frozenset[tuple[str, float]]]:
-    """The comparison sets of ``samples``: each the last replies and rewards of the samples of one group. Each reply
-    names its attempt."""
-    groups: dict[str | None, set[tuple[str, float]]] = {}
-    for sample in samples:
-        reply = sample.trajectory["steps"][-1]["message"]
-        groups.setdefault(sample.group_id, set()).add((reply, trajectory_reward(sample)))
-    return {frozenset(members) for members in groups.values()}
+def trained(samples) -> list[tuple[str | None, float | None, list[str], str]]:
+    """What a job trains, in its order: the group, the reward, the calls and the last reply of each of ``samples``."""
+    return [
+        (
+            sample.group_id,
+            trajectory_reward(sample),
+            [record["agent_record_id"] for record in sample.metadata["records"]],
+            sample.trajectory["steps"][-1]["message"],
+        )
+        for sample in samples
+    ]
 
 
 def accept_attempt(reef: ServedReef, commit: str, parent: str | None, score: float, version: str = "v1") -> None:
@@ -57,13 +55,20 @@ def accept_attempt(reef: ServedReef, commit: str, parent: str | None, score: flo
     )
 
 
+def accept_graded_call(reef: ServedReef, name: str, score: float, coral: dict[str, str] | None) -> None:
+    """The call ``i-<name>``, which ``v1`` answered with ``Done <name>.``, and its report ``r-<name>`` with ``coral``
+    as ``metadata.coral``, or without metadata."""
+    messages = [{"role": "user", "content": f"Work on {name}."}]
+    message = {"role": "assistant", "content": f"Done {name}."}
+    response = {"choices": [{"message": message, "finish_reason": "stop"}]}
+    called = inference(f"i-{name}", scenario="s", messages=messages, response=response)
+    reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+    metadata = {} if coral is None else {"metadata": {"coral": coral}}
+    reef.dispatcher.records.accept_record(report(f"r-{name}", f"i-{name}", scenario="s", score=score, **metadata))
+
+
 @pytest.mark.integration
-def test_a_round_trains_the_comparison_sets_that_the_recipe_file_of_the_example_trains(
-    reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CORAL_TTT_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("REEF_TOKEN", "test-token")
-    reference = offline_pipeline(EXAMPLE / "serve.yaml", EXAMPLE / "recipe.yaml")
+def test_a_round_trains_the_complete_sibling_groups_in_their_order(reef: ServedReef, tmp_path: Path) -> None:
     # Two root attempts, then two attempts from the first; one attempt of another parent stays alone.
     for commit, parent, score in (
         ("a", None, 0.2),
@@ -72,20 +77,42 @@ def test_a_round_trains_the_comparison_sets_that_the_recipe_file_of_the_example_
         ("x", "q", 0.1),
         ("d", "a", 0.6),
     ):
-        receipt = reference.call(
-            [{"role": "user", "content": f"Work on {commit}."}], f"Done {commit}.", artifact_id="v1"
+        accept_graded_call(
+            reef, commit, score, {"commit_hash": commit, **({} if parent is None else {"parent_hash": parent})}
         )
-        coral = {"commit_hash": commit, **({} if parent is None else {"parent_hash": parent})}
-        reference.report([receipt], score=score, metadata={"coral": coral})
-    job = reference.next_job()
-    assert job is not None
-
-    for record in reference.records.values():
-        reef.dispatcher.records.accept_record(replace(record, scenario="s"))
     run_round(tmp_path, reef, "beta/coral", {"group_size": 2, "job_samples": 4})
-    made = reef.wait_for_job()
-    assert comparison_sets(made.samples) == comparison_sets(job.data.samples)
-    assert len(comparison_sets(made.samples)) == 2
+
+    assert trained(reef.wait_for_job().samples) == [
+        ("__coral_root__#0", 0.2, ["i-a"], "Done a."),
+        ("__coral_root__#0", 0.8, ["i-b"], "Done b."),
+        ("a#0", 0.5, ["i-c"], "Done c."),
+        ("a#0", 0.6, ["i-d"], "Done d."),
+    ]
+
+
+@pytest.mark.integration
+def test_the_first_report_of_a_commit_counts_and_later_siblings_form_a_new_group(
+    reef: ServedReef, tmp_path: Path
+) -> None:
+    # The grader ran again on commit a, a client reported a run that is no CORAL attempt, and the parent p has four
+    # scored attempts.
+    for name, commit, score in (
+        ("a", "a", 0.3),
+        ("a-again", "a", 0.1),
+        ("other", None, 1.0),
+        ("b", "b", 0.9),
+        ("c", "c", 0.5),
+        ("d", "d", 0.6),
+    ):
+        accept_graded_call(reef, name, score, None if commit is None else {"commit_hash": commit, "parent_hash": "p"})
+    run_round(tmp_path, reef, "beta/coral", {"group_size": 2, "job_samples": 4})
+
+    assert trained(reef.wait_for_job().samples) == [
+        ("p#0", 0.3, ["i-a"], "Done a."),
+        ("p#0", 0.9, ["i-b"], "Done b."),
+        ("p#1", 0.5, ["i-c"], "Done c."),
+        ("p#1", 0.6, ["i-d"], "Done d."),
+    ]
 
 
 @pytest.mark.integration
@@ -139,9 +166,18 @@ def test_a_group_whose_earlier_call_ran_on_another_version_never_trains(reef: Se
 
 
 @pytest.mark.integration
-def test_sizes_that_one_set_cannot_hold_fail_before_a_report_is_read(reef: ServedReef, tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="at most 1000"):
-        run_round(tmp_path, reef, "beta/coral", {"group_size": 3, "job_samples": 999})
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"group_size": 3, "job_samples": 999}, "at most 1000"),
+        ({"group_size": 1}, "group_size is at least 2"),
+    ],
+)
+def test_sizes_that_no_job_can_have_fail_before_a_report_is_read(
+    reef: ServedReef, tmp_path: Path, config: dict[str, int], message: str
+) -> None:
+    with pytest.raises(RuntimeError, match=message):
+        run_round(tmp_path, reef, "beta/coral", config)
 
 
 @pytest.mark.integration
@@ -247,7 +283,7 @@ def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes
 
 
 @pytest.mark.unit
-def test_the_recipe_directory_reads_as_reef_reads_it_and_its_sizes_are_the_example_s() -> None:
+def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
     manifest = read_recipe_manifest(RECIPE)
     assert (manifest.name, manifest.target, str(manifest.src.entry), manifest.tests) == (
         "coral",
@@ -257,6 +293,4 @@ def test_the_recipe_directory_reads_as_reef_reads_it_and_its_sizes_are_the_examp
     )
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("tttd",)
-    recipe = yaml.safe_load((EXAMPLE / "recipe.yaml").read_text())["recipe"]
-    assert manifest.config["group_size"] == recipe["samples"]["group-size"]
-    assert manifest.config["job_samples"] == recipe["jobs"]["job-samples"]
+    assert (manifest.config["group_size"], manifest.config["job_samples"]) == (2, 4)

@@ -30,10 +30,9 @@ class TttdAlgorithm(SlimeAlgorithm):
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``tttd``. A job's ``objective`` parameter selects
     the class by its built-in name. A job trains its data once. An optimizer step can hold a part of a comparison
     set (``rollout_unit`` is ``sample``).
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` and
-    ``CoralRecipe.algorithm`` give. The training service calls ``prepare_job`` once for each job. Each worker
-    imports the two functions that the class names: the KL penalty on the advantages (``token_advantages``), and
-    the loss (``loss``).
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``tttd``, the name that ``TTTDRecipe.algorithm`` gives. The training
+    service calls ``prepare_job`` once for each job. Each worker imports the two functions that the class names: the
+    KL penalty on the advantages (``token_advantages``), and the loss (``loss``).
 
     The algorithm needs a positive ``--kl-coef`` (the paper's value is 0.1). The KL penalty reads the
     log-probabilities of the frozen base model, and Slime makes that reference model only when ``--kl-coef`` is

@@ -260,7 +260,7 @@ runs. ``recipe.algorithm`` of the recipe file sets its options, which each job c
   score is ``success-reward-threshold`` or more, and has no target below it. The algorithm writes no hint: the
   samples come with it.
 - ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
-  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
+  to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ names it).
 - ``group_mean_baseline`` on Tinker: each trajectory's advantage is its reward minus the mean reward of its group, on
   Tinker's importance-sampling loss. In a task job, the rollouts of one task form one group. The advantage is not
   divided by the group's standard deviation, so rewards that differ a little give small advantages. A job whose
