@@ -3,9 +3,11 @@
 import http.client
 import json
 import os
+import signal
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from reef_client.provider_protocol import provider_headers
@@ -36,6 +38,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Raises ``TimeoutError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
+
+    def _out_of_time(*_: Any) -> None:
+        raise TimeoutError(f"no whole reply in {seconds:g} seconds")
+
+    signal.signal(signal.SIGALRM, _out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 class Model:
     """One model endpoint.
 
@@ -47,6 +65,8 @@ class Model:
     def __init__(self, url: str, model: str, api_key: str | None, api: str = "openai", timeout_s: float = 600.0):
         if api not in ROUTES:
             raise SystemExit(f"the api of a model is one of {', '.join(ROUTES)}, not {api!r}")
+        if not timeout_s > 0:
+            raise SystemExit("the timeout_s of a model is above 0")
         self.url = url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -74,7 +94,7 @@ class Model:
             method="POST",
         )
         try:
-            with self.opener.open(request, timeout=self.timeout_s) as response:
+            with deadline(self.timeout_s), self.opener.open(request) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
             if exc.code in REFUSED:

@@ -52,7 +52,8 @@ The bank belongs to the harness that serves it. When a person goes back to an ea
 next round goes on from the skills of the harness that serves then. A new run also learns again from the runs that the
 scenario still keeps. A model that is busy or starts delays the round by five minutes, and the next round goes on with
 the runs that it did not learn from. After 12 rounds in a row without an answer, the job goes on without the run, and
-the round's notes say so. Each round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A job that
+the round's notes say so. Each round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A run is
+left out at once when a model refuses it, or when a reply is empty or not the asked JSON. A job that
 takes longer than half an hour goes on in the next round. When a change of a skill waits for a person's review
 (`review_kinds: [skill]`), Reef refuses each proposal, since a round cannot ask for a review.
 

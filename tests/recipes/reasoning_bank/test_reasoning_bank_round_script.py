@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -59,9 +60,13 @@ PI = get_adapter("pi")
 SEED = PI_SEED.apply(TreePatch({"skills/review/SKILL.md": "Review the diff before you commit.\n"}))
 
 
+#: The replies of a ``ScriptedModel`` that never end (``ScriptedHandler.trickle``).
+TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+
+
 class ScriptedModel(ThreadingHTTPServer):
-    """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text or an
-    HTTP status to refuse with, and keeps the prompt of each request in ``prompts``. With ``redirect``, it sends each
+    """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text, an
+    HTTP status to refuse with, or ``TRICKLING_HEADERS`` or ``TRICKLING_BODY``, and keeps the prompt of each request in ``prompts``. With ``redirect``, it sends each
     request on to that address instead. ``get_count`` counts the GET requests."""
 
     def __init__(self) -> None:
@@ -82,6 +87,24 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         """Keep the requests out of the test output."""
 
+    def trickle(self, part: str) -> None:
+        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+        self.send_response(200)
+        piece = b"X-Piece: 1\r\n"
+        if part == "body":
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            piece = b" "
+        self.close_connection = True
+        try:
+            self.flush_headers()
+            for _ in range(80):
+                self.wfile.write(piece)
+                time.sleep(0.25)
+        except OSError:
+            # The client left.
+            pass
+
     def do_GET(self) -> None:
         self.server.get_count += 1
         self.send_error(404)
@@ -96,6 +119,9 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             return
         self.server.prompts.append(body["messages"][-1]["content"])
         reply = self.server.replies.pop(0) if self.server.replies else 418
+        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
+            self.trickle(reply.split()[-1])
+            return
         status = reply if isinstance(reply, int) else 200
         message = {"role": "assistant", "content": reply}
         answer = {"error": "refused"} if status != 200 else {"choices": [{"index": 0, "message": message}]}
@@ -555,6 +581,24 @@ def test_a_long_job_goes_on_in_the_next_round_and_loses_no_attempt(start: Any, t
         assert rounds.files() == dict(SEED.files)
     notes = rounds.notes(judged("success"), extracted("Five"))
     assert (notes["runs"], notes["added"]) == (5, ["one", "two", "three", "four", "five"])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
+def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
+    start: Any, model: ScriptedModel, trickling: str
+) -> None:
+    outside = {"url": model.url, "model": "big-model", "timeout_s": 2}
+    rounds = start({"job_samples": 2, "judge_model": "big", "extract_model": "big", "models": {"big": outside}})
+    rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
+    began = time.monotonic()
+    finished = rounds.step(judged("success"), extracted("One"), judged("success"), trickling)
+    # The reply sends for 20 seconds, with a piece every quarter of a second.
+    assert 2 <= time.monotonic() - began < 12
+    assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
+    assert rounds.record()["resume"]["at"] > 0 and len(rounds.state()["progress"]["job"]["learned"]) == 1
+    open_now(rounds)
+    assert rounds.notes(judged("success"), extracted("Two"))["added"] == ["one", "two"]
 
 
 @pytest.mark.unit
