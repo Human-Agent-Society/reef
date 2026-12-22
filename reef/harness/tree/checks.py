@@ -67,7 +67,7 @@ SECRET_TEXT = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----"
     r"|(?:(?:\\[nr]|\s)+(?:(?:Proc-Type|DEK-Info):[^\\\r\n]*|[A-Za-z0-9+/=]{40,})"
-    r"|(?:\\[nr]|[\r\n])+[ \t]*[A-Za-z0-9+/=]+(?=[ \t]*(?:\\[nr]|[\r\n\"']|\Z)))*))"
+    r"|(?:\\[nr]|[\r\n])+[ \t]*[A-Za-z0-9+/=]+[ \t]*(?=\\[nr]|[\r\n\"'`]|\Z))*))"
 )
 #: Instruction-override shapes in recorded traffic: the phrasings that tell a
 #: reader to drop its instructions, a forged system message, and chat-template

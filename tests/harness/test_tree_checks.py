@@ -155,6 +155,7 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
         ),
         ("\n" + "A1b/" * 8 + "\n" + "A1b/" * 8 + "\nThe next line.", "\nThe next line."),
         ("\\n" + "A1b/" * 8 + "\\n" + "A1b/" * 8, ""),
+        ("\n" + "A1b/" * 8 + " \n" + "A1b/" * 8 + "` and more", "` and more"),
         ("\n" + "A1b/" * 16 + "\nThe next line.", "\nThe next line."),
         ("\nis the first line of /usr/share/keys/example.", "\nis the first line of /usr/share/keys/example."),
         (" is the first line of the file.", " is the first line of the file."),

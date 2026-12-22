@@ -428,7 +428,12 @@ def short_texts(value: Any) -> Any:
     if isinstance(value, str):
         return shown_end(value, MAX_MESSAGE_TEXT_CHARACTERS)
     if isinstance(value, Mapping):
-        return {short_texts(name): short_texts(item) for name, item in value.items()}
+        shown: dict[str, Any] = {}
+        for position, (name, item) in enumerate(value.items()):
+            name = short_texts(name)
+            # Two names can become the same text.
+            shown[f"{name} ({position})" if name in shown else name] = short_texts(item)
+        return shown
     if isinstance(value, list):
         return [short_texts(item) for item in value]
     return value
