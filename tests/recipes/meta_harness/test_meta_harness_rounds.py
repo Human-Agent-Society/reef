@@ -181,7 +181,7 @@ class SearchLab(TaskLab):
     """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the rules with
     ``score_of``. ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open``
     holds back every run while it is not set. The verifier of each run
-    is the one of the README, and the agent's trajectory holds a credential."""
+    is the one of the README. The agent leaves a trajectory of the first task alone, which holds a credential."""
 
     def __init__(self, trials: Path) -> None:
         self.trials = trials
@@ -208,7 +208,8 @@ class SearchLab(TaskLab):
         await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=30).read())
         logs = self.trials / key
         (logs / "agent").mkdir(parents=True)
-        (logs / "agent" / "trajectory.json").write_text(f"the agent ran ls with sk-{'a' * 24}")
+        if task == TASKS[0]:
+            (logs / "agent" / "trajectory.json").write_text(f"the agent ran ls with sk-{'a' * 24}")
         exec(README_VERIFIER.replace("/logs", str(logs)), {})
         return RolloutRow(rewards={"reward": score_of(rules, task)}, trial_uri=(self.trials / key).as_uri())
 
@@ -342,9 +343,15 @@ class MetaHarnessRounds:
         self.dispatcher.serving.activate("s", imported.artifact_id)
         return imported.artifact_id
 
-    def round(self, *replies: str | int, environ: Mapping[str, str] | None = None) -> RoundRecord | None:
+    def round(
+        self,
+        *replies: str | int,
+        environ: Mapping[str, str] | None = None,
+        then_activate: HarnessTree | None = None,
+    ) -> RoundRecord | None:
         """Wait for the next round, run it to its decision with the proposer's ``replies``, and return its record; None
         when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt.
+        A person activates ``then_activate`` after the script ended and before the round is decided.
         Tasks run only between the rounds, so that the number of rounds does not follow from the speed of the host; when
         a test cleared ``lab.open``, they do not run at all."""
         self.endpoint.replies += replies
@@ -387,6 +394,8 @@ class MetaHarnessRounds:
         if not held:
             self.lab.open.set()
         error = None if self.output.returncode == 0 else "src failed"
+        if then_activate is not None:
+            self.activate(then_activate)
         self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
         self.loop.step_scenario("s")
         assert self.endpoint.unexpected == 0
@@ -664,7 +673,9 @@ def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: 
     assert [each["candidate_id"] for each in state["runs"]] == [SEED.checksum(), tree(1).checksum(), SEED.checksum()]
     assert (failed["score"], failed["record"]) == ("failed", "") and "does not start" in failed["failure"]
     record = "--- reply ---\nI did it under these rules: Work.\n\n--- verifier: trajectory ---\nthe agent ran ls with "
-    assert served["record"] == record + "[redacted credential]" and other["task"] == "t2"
+    assert served["record"] == record + "[redacted credential]"
+    # The agent left no trajectory of the second task.
+    assert other["task"] == "t2" and "verifier" not in other["record"]
 
 
 @pytest.mark.integration
@@ -746,6 +757,20 @@ def test_a_harness_that_a_person_serves_is_shown_only_while_it_serves(rounds, en
     assert run.serving() == tree(3)
     run.passed(proposal_reply(tree(3), tree(4)))
     assert [each["origin"] for each in endpoint.states()[2]["population"]] == ["seed", "method", "method"]
+
+
+@pytest.mark.integration
+def test_a_harness_that_a_person_serves_before_the_decision_stays(rounds, endpoint: Endpoint) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    mine = tree(2, **EXTENSION)
+    record = run.round(then_activate=mine)
+    assert record is not None and len(record.candidates) == 1 and run.serving() == mine
+    # The next proposal is compared with the harness of the person.
+    run.passed(proposal_reply(mine, tree(1, **EXTENSION)))
+    assert [each["outcome"] for each in endpoint.states()[1]["population"]] == ["undecided", "selected", "served"]
+    record = run.passed(proposal_reply(mine, tree(3)))
+    assert record.candidates == () and run.serving() == mine
 
 
 @pytest.mark.integration
@@ -910,5 +935,6 @@ def test_the_proposer_speaks_each_api(api: str, field: str, answer: dict[str, An
         assert body["system"] == "Be brief." and sent[0].headers["X-api-key"] == KEY and body["max_tokens"] > 0
     else:
         assert body["input"][0] == {"role": "system", "content": "Be brief."}
-    with pytest.raises(models.NoReplyError):
-        model.reply_text(b'{"content": [], "output": []}')
+    for body in (b'{"content": [], "output": []}', b"not JSON", b"[" * 100_000):
+        with pytest.raises(models.NoReplyError):
+            model.reply_text(body)

@@ -178,7 +178,7 @@ class Model:
                     for part in item["content"]
                     if part.get("type") == "output_text"
                 )
-        except (ValueError, LookupError, TypeError, AttributeError) as exc:
+        except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as exc:
             raise NoReplyError("the reply holds no text") from exc
         if not isinstance(text, str) or not text:
             raise NoReplyError("the reply holds no text")

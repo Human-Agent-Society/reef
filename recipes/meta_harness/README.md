@@ -118,7 +118,8 @@ key):
   each one. One tree runs at most 10,000 rollouts.
 - `iterations` (4): the run ends after this many proposals, also counting the refused ones. 0 sets no limit.
 - `model_url`, `model`, `model_api` (`openai`, `responses` or `anthropic`), `model_api_key_env` and `model_timeout_s`
-  (1800, at most 3000): the proposer. The served model never proposes.
+  (1800, at most 3000): the proposer. The served model never proposes. An `http` address sends the key and the search
+  unencrypted: use one only in a network that you trust.
 - `mode`, `components`, `max_files`, `max_runs` and `run_chars`: as for the built-in method.
 - `instruction`: what you ask of the search, which each prompt shows.
 
@@ -155,8 +156,13 @@ the same rule as the built-in method. It differs in these points:
 - A run without a score does not run again. The comparison leaves out its pair, as the built-in method's does.
 - An evaluation that failed or was cancelled runs again, up to three times. Then the tree loses; for the harness that
   serves, the run ends.
-- When a person activates another harness while a tree runs, that tree does not serve. The next iteration goes on from
-  the harness of the person, and the search keeps the tree.
+- Each tree runs once, on the model that the scenario serves then, and a round does not learn which model that was. So
+  keep that model, its serving settings and the endpoint behind it the same for the whole run. When one of them
+  changes, start a new run: it scores the harness that serves again, and its search starts without the earlier trees.
+  The built-in method runs the harness that serves again when the name of the served model changes.
+- A tree replaces only the harness that it was compared with. When a person activates another harness before the round
+  that proposes the tree is decided, that harness stays. The next iteration goes on from it, and the search keeps the
+  tree.
 - When a change of the tree waits for a person's review, such as with `review_kinds: [extension]`, the tree does not
   serve. It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
@@ -165,25 +171,28 @@ the same rule as the built-in method. It differs in these points:
 
 ### Show the proposer more of a run
 
-The proposer learns most from what the agent did. When you can change the verifier of your tasks, let it add the
-agent's trajectory to its texts, for example with these lines in its Python code:
+The proposer learns most from what the agent did. When you can change the verifier of your tasks, and it runs in the
+agent's container, let it add the agent's trajectory to its texts, for example with these lines in its Python code. An
+agent whose sessions Reef cannot read leaves no trajectory:
 
 ```python
 import json
 from pathlib import Path
 
-message = {"role": "assistant", "content": Path("/logs/agent/trajectory.json").read_text()}
-line = {
-    "label": "trajectory",
-    "request": {},
-    "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
-    "started_at": 0,
-    "duration_s": 0,
-}
-calls = Path("/logs/verifier/judge/calls.jsonl")
-calls.parent.mkdir(parents=True, exist_ok=True)
-with calls.open("a") as file:
-    file.write(json.dumps(line) + "\n")
+trajectory = Path("/logs/agent/trajectory.json")
+if trajectory.is_file():
+    message = {"role": "assistant", "content": trajectory.read_text()}
+    line = {
+        "label": "trajectory",
+        "request": {},
+        "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
+        "started_at": 0,
+        "duration_s": 0,
+    }
+    calls = Path("/logs/verifier/judge/calls.jsonl")
+    calls.parent.mkdir(parents=True, exist_ok=True)
+    with calls.open("a") as file:
+        file.write(json.dumps(line) + "\n")
 ```
 
 A round reads the last 32,768 characters of each text, and a prompt shows `run_chars` characters of a run: its first and
