@@ -257,6 +257,9 @@ def register_set(
                     for name, trajectory, group_id in trajectories
                 ],
             )
+    if plan.title is None:
+        # A plan of a release that did not keep the title: the request gives it.
+        plan = replace(plan, title=title)
     # Another call may have made the set first: it must be of the same request.
     request_of(publish_set(data, owner, plan, scenario, run_id, key))
     return plan.result()
