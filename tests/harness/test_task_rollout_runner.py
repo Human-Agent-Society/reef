@@ -830,6 +830,23 @@ def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_an
     assert silent.error == ""
 
 
+def test_a_runner_without_a_model_gives_the_agent_as_it_is_and_needs_no_model_call(tmp_path: Path) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    fields = {"reef_url": None, "model": None, "scenario": "guess", "work_dir": tmp_path / "work"}
+    oracle = {"name": "oracle", "kwargs": {}}
+    for error in ("", "the sandbox did not start"):
+        lab = StandInLab({} if error else {"reward": 1.0}, error=error, turns=0)
+        tasks = TaskRolloutRunner(**fields, agent=oracle, is_reporting=False, is_unrecorded=True, lab=lab)
+        [rollout] = tasks.run_rollouts([RolloutRequest(PolicyHarness("oracle"), None, str(task_path))])
+        assert lab.calls[0]["agent"] == oracle
+        assert (rollout.reward, rollout.error, rollout.failed_calls) == (None if error else 1.0, error, 0)
+        assert rollout.is_infrastructure_failure is bool(error)
+    with pytest.raises(TaskRolloutError, match="without a model is unrecorded"):
+        TaskRolloutRunner(**fields, agent=oracle)
+    with pytest.raises(TaskRolloutError, match="model must be a non-empty string"):
+        TaskRolloutRunner(**{**fields, "reef_url": "http://127.0.0.1:9"}, agent=oracle)
+
+
 class ObservedCalls(CaptureObserver):
     def __init__(self) -> None:
         self.turns: list[CapturedTurn] = []

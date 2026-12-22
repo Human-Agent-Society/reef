@@ -1731,12 +1731,26 @@
           "minLength": 1
         },
         "artifact_id": {
-          "type": "string",
-          "minLength": 1
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "component": {
-          "type": "string",
-          "minLength": 1
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "task_index": {
           "type": "integer",
@@ -1751,7 +1765,14 @@
           "minimum": 0
         },
         "model": {
-          "$ref": "#/$defs/PolicyModel"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "agent": {
           "anyOf": [

@@ -6,6 +6,10 @@ serves does not change. Each rollout runs one task once in a sandbox and stores 
 items of the owner that never train and outlive record retention. The runtime needs ``serves_any_artifact`` (Tinker
 has it); a harness artifact or a scenario with a harness returns 400. Reads send ``Cache-Control: no-store``.
 
+An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
+task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
+every scenario, whatever its runtime.
+
 Start an evaluation
 -------------------
 
@@ -21,8 +25,10 @@ Starts an evaluation.
 
 .. container:: config
 
-   ``artifact_id`` : string : required
-       An artifact of the scenario.
+   ``artifact_id`` : string
+       An artifact of the scenario. Required, except with the harness ``{"name": "oracle"}`` or ``{"name": "nop"}``,
+       which takes none. Such an evaluation refuses ``component``, ``serving_config``, ``log_probs`` and
+       ``stop_when_decided``.
 
    ``component`` : string
        Its component, when more than one component has an artifact kind.
@@ -164,6 +170,12 @@ Starts an evaluation.
        Distinct eval tasks; or ``collection``, a `collection <http-api-data-items.rst#collections>`__ of the owner, in
        which a shared task runs once.
 
+   ``benchmark`` : string
+       A benchmark of the scenario's owner. The evaluation runs its tasks, or those of them in ``task_names``, in place
+       of the eval tasks: also tasks that the scenario trains on or does not use. It never activates the artifact, and
+       it always pins the task files that it accepted. Not with ``collection``, and not in the scenario's
+       ``artifact_evaluation`` setting.
+
    ``num_samples``, ``sample_seed`` : integer or null
        At most ``num_samples`` tasks, ranked by the SHA-256 of ``<name>`` or ``<sample_seed>:<name>``. ``benchmark``
        averaging first covers every benchmark. The stored ``task_names`` keep the selection.
@@ -191,15 +203,17 @@ Starts an evaluation.
        restart.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
-benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state.
+benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state. Without an artifact,
+``request.artifact_id``, ``request.component`` and ``policy_evaluation.model`` are null. ``request.benchmark`` is
+present only when the request named one.
 
 **Errors:**
 
 .. container:: errors
 
    400
-       An invalid field, an unknown or empty task selection or collection, a harness that does not fit, or a runtime
-       that cannot serve the artifact.
+       An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, or
+       a runtime that cannot serve the artifact.
    409
        A known ``start_id`` with another body.
    501

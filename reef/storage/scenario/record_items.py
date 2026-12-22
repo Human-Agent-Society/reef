@@ -95,9 +95,9 @@ def record_item(record: AgentRecord) -> NewItem:
     )
 
 
-def evaluation_call_item(scenario: str, artifact_id: str, evaluation_id: str, call: EvaluationCall) -> NewItem:
+def evaluation_call_item(scenario: str, artifact_id: str | None, evaluation_id: str, call: EvaluationCall) -> NewItem:
     """The record item of ``call``, a call of evaluation ``evaluation_id`` of ``scenario`` to the candidate
-    ``artifact_id``.
+    ``artifact_id``, or None for a verifier's call of an evaluation without a candidate.
 
     It is the ``run_call_item`` of the evaluation: the run is ``evaluation_id``, and the session the rollout, the
     attempt and the caller of the call, ``<task_index>:<repeat>:<attempt>`` with ``:verifier`` for a verifier call.

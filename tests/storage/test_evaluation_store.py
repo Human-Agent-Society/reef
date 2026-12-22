@@ -394,3 +394,21 @@ def test_a_request_configures_exactly_one_side_of_the_policy():
         if key not in ("max_concurrent_rollouts", "max_failed_fraction", "log_probs")
     }
     assert ArtifactEvaluationRequest.from_json(stored_earlier) == REQUEST
+
+
+def test_a_request_without_an_artifact_runs_a_harness_that_calls_no_model():
+    tasks = ArtifactEvaluationRequest(None, None, {"name": "nop"}, task_names=("add",), benchmark="practice")
+    assert ArtifactEvaluationRequest.from_json(tasks.to_json()) == tasks
+    assert "benchmark" not in REQUEST.to_json()
+    with pytest.raises(ValueError, match="not an artifact"):
+        tasks.evaluated_artifact()
+    for artifact, fields, message in (
+        ((None, None), {"harness": {"name": "terminus-2"}}, "calls no model"),
+        ((None, None), {"model": "served"}, "calls no model"),
+        ((None, "weights"), {"harness": {"name": "nop"}}, "artifact_id"),
+        (("r1", None), {"harness": {"name": "nop"}}, "component"),
+        ((None, None), {"harness": {"name": "nop"}, "log_probs": True}, "log_probs"),
+        ((None, None), {"harness": {"name": "nop"}, "benchmark": ""}, "benchmark"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            ArtifactEvaluationRequest(*artifact, **fields)

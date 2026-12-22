@@ -15,7 +15,7 @@ from reef.control.candidates import ScenarioCandidates
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.evaluation_progress import rollout_work, template_work
 from reef.control.operations import evaluation_scheduling
-from reef.control.operations.collections import collection_tasks
+from reef.control.operations.collections import benchmark_task_items, collection_tasks
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.collection import EvaluationCollection
@@ -23,6 +23,7 @@ from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import (
     ArtifactEvaluationRequest,
     ArtifactEvaluationSettings,
+    calls_no_model,
     harness_item,
     harness_item_config,
     harness_item_env,
@@ -67,7 +68,9 @@ class EvaluationAdmission:
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
-    If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
+    If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation. It always stores
+    those of an evaluation of a named benchmark, because its workers can find a task that the scenario does not use
+    only by its digest.
     """
 
     def __init__(
@@ -123,6 +126,11 @@ class EvaluationAdmission:
             raise ReefError(refusal or f"scenario {current.name!r} has no runtime")
         if request.harness is None:
             raise ValueError(f"component {component!r} is a {kind}: configure the harness that runs it")
+        if calls_no_model(request.harness):
+            raise ValueError(
+                f"the harness {request.harness['name']!r} calls no model, so it evaluates no artifact: leave out "
+                "artifact_id"
+            )
         # The evaluated component alone is made local: the snapshot's other components stay in the store.
         selected, snapshot = current.resolve_artifact(artifact_id, component)
         artifact = current.components.component_artifact(snapshot, selected.component).materialize()
@@ -133,6 +141,22 @@ class EvaluationAdmission:
         serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
         model = runtime.evaluation_model(artifact, serving_config=serving_config)
         return request, model, runtime.api, serving_config
+
+    def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
+        """The files digest of each task of ``benchmark`` of the owner of ``scenario``, by task name, in the order
+        stored. Raise ``ValueError`` when the scenario has no owner, or when the owner stores no task of the
+        benchmark."""
+        owner = self.results.data.scenarios.scenario_owner(scenario)
+        if owner is None:
+            raise ValueError(f"scenario {scenario!r} has no owner, so it can use no benchmark")
+        try:
+            store = self.results.data.require_store()
+        except DataStoreUnavailableError as exc:
+            raise ValueError(str(exc)) from exc
+        digests = {item.item_id: item.digest for item in benchmark_task_items(store, owner, benchmark)}
+        if not digests:
+            raise ValueError(f"{owner!r} stores no task of the benchmark {benchmark!r}")
+        return digests
 
     def held_collection(self, scenario: str, name: str, held: frozenset[str]) -> EvaluationCollection:
         """The collection ``name`` of the owner of ``scenario``, with the tasks of each benchmark that are in
@@ -251,7 +275,7 @@ class EvaluationAdmission:
     def accept(
         self,
         scenario: str,
-        artifact_id: str,
+        artifact_id: str | None,
         settings: ArtifactEvaluationSettings,
         *,
         state: Literal["queued", "running"],
@@ -260,20 +284,38 @@ class EvaluationAdmission:
         override: Mapping[str, JsonValue] | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
-        (None), and add its rollouts to the queue.
+        (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the tasks alone,
+        with a harness that calls no model, so it works whatever the scenario's runtime and artifacts are.
 
         A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
+        # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
+        held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.access.locked(scenario) as current:
-            request, model, api, serving_config = self.checked(current, artifact_id, settings, override)
+            model: PolicyModel | None = None
+            serving_config: dict[str, JsonValue] | None = None
+            selection: dict[str, JsonValue] = {}
+            api = "openai"
+            if artifact_id is None:
+                if override:
+                    raise ValueError("an evaluation without an artifact takes no serving_config")
+                request = settings.request(None, settings.component, task_sandbox_provider=self.task_sandbox_provider)
+            else:
+                request, model, api, serving_config = self.checked(current, artifact_id, settings, override)
+                evaluated_id, component = request.evaluated_artifact()
+                selection = cast(
+                    dict[str, JsonValue], {**current.artifact_selection().to_dict(), component: evaluated_id}
+                )
             owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
-            selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
-            samples = self.access.registry.storage.sample_store(scenario, current.store)
+            samples = (
+                None
+                if settings.benchmark is not None
+                else self.access.registry.storage.sample_store(scenario, current.store)
+            )
             # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
             # A scenario can use a task more than once (RFC #1420): an evaluation runs it once.
-            held: dict[str, str] = {}
             for listed in () if samples is None else samples.listed_imported_tasks():
                 if listed.split == "eval":
                     held.setdefault(listed.sample_id, listed.digest)
@@ -303,7 +345,9 @@ class EvaluationAdmission:
             request,
             task_names=names,
             collection=collection,
-            task_digests=tuple(held[name] for name in names) if self.pin_task_files else None,
+            task_digests=(
+                tuple(held[name] for name in names) if self.pin_task_files or settings.benchmark is not None else None
+            ),
         )
         planned_rollouts = (
             EvaluationRollout(
@@ -317,7 +361,7 @@ class EvaluationAdmission:
                 model,
                 agent,
                 request.sandbox,
-                cast(dict[str, JsonValue], selection),
+                selection,
                 tree,
                 request.log_probs,
                 owner=owner,
@@ -330,7 +374,7 @@ class EvaluationAdmission:
         )
 
         # Store the evaluation and queue its first work.
-        dedicated = serving_config.get("dedicated_evaluation") is True
+        dedicated = serving_config is not None and serving_config.get("dedicated_evaluation") is True
         if start is not None or dedicated:
             return self.store_before_first_work(
                 scenario,
@@ -356,16 +400,21 @@ class EvaluationAdmission:
         """The names of the tasks that an evaluation of ``scenario`` runs, in run order, and its collection.
 
         ``requested`` are the task names of the request (empty: all), ``held`` maps the name of each task of the
-        eval split to its digest, in listing order. With ``settings.collection``, the tasks are those of the
+        eval split, or of ``settings.benchmark``, to its digest, in listing order. With ``settings.collection``, the tasks are those of the
         collection in ``held`` (``held_collection``). Else they are ``requested``, or all of ``held``. Then
         ``settings.sampled_task_names`` samples them, and the returned collection keeps only the sampled tasks.
 
         Raise ``ValueError`` when ``held`` lacks a requested task, when the collection fails, or when no task is
         left to evaluate on.
         """
+        source = (
+            "the eval split of the imported tasks"
+            if settings.benchmark is None
+            else f"the benchmark {settings.benchmark!r}"
+        )
         unknown = sorted(set(requested) - held.keys())
         if unknown:
-            raise ValueError(f"the eval split of the imported tasks holds no tasks {unknown}")
+            raise ValueError(f"{source} holds no tasks {unknown}")
         if settings.collection is None:
             collection = None
             names = requested or tuple(held)
@@ -374,7 +423,7 @@ class EvaluationAdmission:
             collection_names = collection.task_names()
             names = tuple(name for name in held if name in collection_names)
         if not names:
-            raise ValueError("the eval split of the imported tasks holds no task to evaluate on")
+            raise ValueError(f"{source} holds no task to evaluate on")
         sampled = settings.sampled_task_names(names, collection)
         if collection is not None and len(sampled) < len(names):
             # A stored benchmark contains only the tasks that run.

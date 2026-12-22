@@ -122,7 +122,8 @@ class AutomaticEvaluations:
         accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
         if accepted is None:
             return None
-        key = (new.scenario, accepted.request.component)
+        _, component = accepted.request.evaluated_artifact()
+        key = (new.scenario, component)
         with self.automatic_lock:
             self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
         if settings.supersede_older:
@@ -132,8 +133,8 @@ class AutomaticEvaluations:
                 logger.exception("could not supersede older automatic evaluations of %s", new.scenario)
         else:
             try:
-                self.retry_pending_cancel_cleanup(new.scenario, accepted.request.component)
-                self.prune_automatic_evaluations(new.scenario, accepted.request.component)
+                self.retry_pending_cancel_cleanup(new.scenario, component)
+                self.prune_automatic_evaluations(new.scenario, component)
             except Exception:
                 logger.exception("could not prune tracked automatic evaluations of %s", new.scenario)
         return accepted
@@ -240,10 +241,11 @@ class AutomaticEvaluations:
 
     def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
-        key = (scenario, accepted.request.component)
+        _, component = accepted.request.evaluated_artifact()
+        key = (scenario, component)
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
-        pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, accepted.request.component)
+        pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, component)
         with self.access.locked(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
@@ -258,7 +260,7 @@ class AutomaticEvaluations:
                 active_tracked.add(other.evaluation_id)
             if other.recipe_call is not None:
                 continue
-            if other.request.component != accepted.request.component:
+            if other.request.component != component:
                 continue
             if other.created_at > accepted.created_at:
                 continue
@@ -279,7 +281,7 @@ class AutomaticEvaluations:
                     candidate = current.store.evaluations.read(evaluation_id)
                     if candidate is None or candidate.state not in ("queued", "running"):
                         continue
-                    if candidate.recipe_call is not None or candidate.request.component != accepted.request.component:
+                    if candidate.recipe_call is not None or candidate.request.component != component:
                         continue
                     if candidate.created_at > accepted.created_at:
                         continue

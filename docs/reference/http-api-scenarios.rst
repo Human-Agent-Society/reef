@@ -179,7 +179,7 @@ Changes one or more settings.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
-       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id``. Reef checks them
+       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id`` and ``benchmark``. Reef checks them
        against the active artifact; eval tasks may come later. null turns it off.
 
    ``activation`` : object or null

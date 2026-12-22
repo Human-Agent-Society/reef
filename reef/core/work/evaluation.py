@@ -17,7 +17,7 @@ from typing import Self, cast
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
-from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
+from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY, calls_no_model
 from reef.core.messages import (
     EmptyMessage,
     Message,
@@ -149,20 +149,23 @@ class EvaluationRollout(Message):
     """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
     rollout of an evaluation.
 
-    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. An item that an older Reef
+    Exactly one of ``agent`` and ``tree`` is not null, and both keys are always present. A rollout of an evaluation of
+    tasks alone has no candidate: ``artifact_id``, ``component`` and ``model`` are null together, ``selection`` is empty,
+    and ``agent`` calls no model (``calls_no_model``). An item that an older Reef
     queued has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
 
     JSON keys:
 
     - ``scenario`` (string): the non-empty name of the scenario of the evaluation.
     - ``evaluation_id`` (string): the non-empty ID of the evaluation.
-    - ``artifact_id`` (string): the non-empty ID of the candidate artifact that the rollout evaluates.
-    - ``component`` (string): the non-empty name of the component of the scenario's artifacts that the candidate is.
+    - ``artifact_id`` (string or null): the non-empty ID of the candidate artifact that the rollout evaluates.
+    - ``component`` (string or null): the non-empty name of the component of the scenario's artifacts that the
+      candidate is.
     - ``task_index`` (integer): the position of the task in the evaluation's task list, from 0.
     - ``task_name`` (string): the non-empty name of the task.
     - ``repeat`` (integer): the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-    - ``model`` (object): the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty
-      string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
+    - ``model`` (object or null): the model that inference serves for the candidate (``PolicyModel``): ``name``
+      (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
     - ``agent`` (object or null): the Harbor agent configuration; null when ``tree`` is the harness.
     - ``sandbox`` (string): the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or
       ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
@@ -187,12 +190,12 @@ class EvaluationRollout(Message):
 
     scenario: str
     evaluation_id: str
-    artifact_id: str
-    component: str
+    artifact_id: str | None
+    component: str | None
     task_index: int
     task_name: str
     repeat: int
-    model: PolicyModel
+    model: PolicyModel | None
     agent: Mapping[str, object] | None
     sandbox: str
     selection: Mapping[str, JsonValue]
@@ -209,8 +212,6 @@ class EvaluationRollout(Message):
         for value, name in (
             (self.scenario, "scenario"),
             (self.evaluation_id, "evaluation_id"),
-            (self.artifact_id, "artifact_id"),
-            (self.component, "component"),
             (self.task_name, "task_name"),
             (self.sandbox, "sandbox"),
         ):
@@ -218,8 +219,16 @@ class EvaluationRollout(Message):
         for number, name in ((self.task_index, "task_index"), (self.repeat, "repeat")):
             if isinstance(number, bool) or not isinstance(number, int) or number < 0:
                 raise ValueError(f"{name} is a non-negative integer")
-        if not isinstance(self.model, PolicyModel):
-            raise TypeError("model is a PolicyModel")
+        if self.model is None:
+            if self.artifact_id is not None or self.component is not None or self.selection:
+                raise ValueError("a rollout without a model has no candidate artifact")
+            if not calls_no_model(self.agent):
+                raise ValueError("a rollout without a model runs an agent that calls no model")
+        else:
+            if not isinstance(self.model, PolicyModel):
+                raise TypeError("model is a PolicyModel")
+            require_text(self.artifact_id, "artifact_id")
+            require_text(self.component, "component")
         if (self.agent is None) == (self.tree is None):
             raise ValueError("a rollout's harness is exactly one of agent and tree")
         if self.tree is not None:
@@ -265,7 +274,7 @@ class EvaluationRollout(Message):
                 "task_index": self.task_index,
                 "task_name": self.task_name,
                 "repeat": self.repeat,
-                "model": self.model.to_json(),
+                "model": None if self.model is None else self.model.to_json(),
                 "agent": None if self.agent is None else dict(self.agent),
                 "sandbox": self.sandbox,
                 "selection": dict(self.selection),
@@ -280,21 +289,28 @@ class EvaluationRollout(Message):
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        for key in ("agent", "tree"):
-            # Both keys are always written, null too.
+        for key, kind in (
+            ("agent", "a JSON object"),
+            ("tree", "a JSON object"),
+            ("model", "a JSON object"),
+            ("artifact_id", "a string"),
+            ("component", "a string"),
+        ):
+            # These keys are always written, null too.
             if key not in value:
-                raise MessageError(f"{key} must be a JSON object or null")
+                raise MessageError(f"{key} must be {kind} or null")
         tree = read_optional_object(value, "tree")
+        model = read_optional_object(value, "model")
         try:
             return cls(
                 read_text(value, "scenario"),
                 read_text(value, "evaluation_id"),
-                read_text(value, "artifact_id"),
-                read_text(value, "component"),
+                read_optional_text(value, "artifact_id"),
+                read_optional_text(value, "component"),
                 read_int(value, "task_index"),
                 read_text(value, "task_name"),
                 read_int(value, "repeat"),
-                PolicyModel.from_json(read_object(value, "model")),
+                None if model is None else PolicyModel.from_json(model),
                 read_optional_object(value, "agent"),
                 # A rollout that an older Reef queued names its sandbox ``environment``.
                 read_text(value, "sandbox" if "sandbox" in value else LEGACY_SANDBOX_KEY),
@@ -331,6 +347,8 @@ def candidate_work(rollout: EvaluationRollout, attempt: int | None = None) -> Ne
     """Prepare a dedicated evaluation once, or serve one rollout attempt for shared and legacy evaluations."""
     if attempt is None and not rollout.dedicated:
         raise ValueError("only a dedicated evaluation can prepare its own server")
+    if rollout.component is None:
+        raise ValueError("a rollout without a model has no candidate to serve")
     item_id = (
         preparation_id(rollout.evaluation_id) if attempt is None else candidate_item_id(rollout.item_id(), attempt)
     )
