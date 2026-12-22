@@ -152,7 +152,9 @@ try:
 finally:
     manager.stop_all()
     stop.set()
-    reporting.join()  # the watcher reports once more what was graded while the run stopped
+    reporting.join(timeout=60)  # the watcher reports once more after the stop
+    if not reporting.is_alive():
+        watcher.poll_once()  # what an error in the thread left unreported
 ```
 
 Run it with the token of the deployment. `PYTHONPATH` names the Reef checkout, which holds `recipes/`:
