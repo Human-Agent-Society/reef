@@ -90,11 +90,12 @@ With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.int
 settings, which the [minimal recipe](../../minimal/README.md#run-the-example) gives: an address that Reef binds to and
 one that the containers reach.
 
-Write the token to a file that only you can read, then start Reef with it. The deployment file requires the token, so
-Reef does not start without one:
+Keep the token in a file that only you can read, then start Reef with it. A second start uses the same file. The
+deployment file requires the token, so Reef does not start without one:
 
 ```bash
-(umask 077 && openssl rand -hex 32 > ~/.reef-autoenvscaling-token)
+[ -s ~/.reef-autoenvscaling-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-autoenvscaling-token)
+chmod 600 ~/.reef-autoenvscaling-token
 export REEF_TOKEN=$(cat ~/.reef-autoenvscaling-token)
 reef serve -c my-serve.yaml
 ```
@@ -151,8 +152,8 @@ jobs in a row. A new run starts from the first seed again.
 `progress` of the script's state holds the counts of the results and the last 256 parents.
 
 `reef recipe stop autoenvscaling RUN_ID` stops a run, but not a training job that Reef accepted before. Find the
-request whose ID starts with `recipe:round:RUN_ID:`, with the ID of the stopped run, and cancel it. The list also holds
-the requests of other callers. This cancels a request that waits and a job that runs:
+last request whose ID starts with `recipe:round:RUN_ID:`, with the ID of the stopped run, and cancel it. The list is
+oldest first, and also holds the run's earlier jobs and the requests of other callers. This cancels a request that waits and a job that runs:
 
 ```bash
 reef_api "$REEF_URL/reef/scenarios/autoenvscaling/requests"
