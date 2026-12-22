@@ -193,15 +193,12 @@ def task_errors(files: Mapping[str, str]) -> list[str]:
         errors.append(f"the instruction has fewer than {MIN_INSTRUCTION_CHARS} characters")
     dockerfile, solution = files["environment/Dockerfile"], files["solution/solve.sh"]
     errors += [f"Dockerfile: {error}" for error in dockerfile_errors(dockerfile)]
-    instructions = {
-        line.strip().split(None, 1)[0].upper()
-        for line in dockerfile.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    }
+    lines = dockerfile_lines(dockerfile)
+    instructions = {line.split(None, 1)[0].upper() for line in lines if line}
     if "FROM" not in instructions or not instructions & SETUP_INSTRUCTIONS:
         errors.append("the Dockerfile needs FROM and one of RUN, COPY, ADD or ENV")
     # The agent's container has no network, so the image must carry what Terminus 2 needs to run in it.
-    if "tmux" not in dockerfile:
+    if not any("tmux" in line for line in lines):
         errors.append("the Dockerfile does not install tmux, which the agent needs inside the container")
     context = [path.removeprefix("environment/") for path in files if path.startswith("environment/")]
     errors += [
@@ -249,25 +246,29 @@ def dockerfile_errors(text: str) -> list[str]:
 
 
 def copy_sources(line: str) -> list[str]:
-    """The sources a COPY or ADD instruction reads from the build context; empty for another stage or a URL."""
-    keyword, _, rest = line.partition(" ")
-    if keyword.upper() not in ("COPY", "ADD"):
+    """The sources that a COPY or ADD instruction reads from the build context, as Docker splits them; empty for a COPY
+    from another stage."""
+    keyword, *rests = line.split(None, 1)
+    if keyword.upper() not in ("COPY", "ADD") or not rests:
         return []
-    rest = rest.strip()
+    rest = rests[0]
     # The flags, such as --chown, come before both forms of the sources.
     flags = COPY_FLAGS.match(rest).group()
-    if any(flag.startswith("--from=") for flag in flags.split()):
+    if keyword.upper() == "COPY" and any(flag.startswith("--from=") for flag in flags.split()):
         return []
     rest = rest.removeprefix(flags)
-    words = rest.split()
+    # A line that starts with "[" and is no JSON list of texts is a list of words, such as [abc].txt.
+    words = [word.replace('"', "").replace("'", "") for word in rest.split()]
     if rest.startswith("["):
         try:
-            words = json.loads(rest)
+            listed = json.loads(rest)
         except (ValueError, RecursionError):
-            return []
-        if not all(isinstance(word, str) for word in words):
-            return []
-    return [source for source in words[:-1] if not source.startswith(("http://", "https://"))]
+            pass
+        else:
+            words = listed if all(isinstance(word, str) for word in listed) else words
+    # Only ADD downloads a URL.
+    is_url = keyword.upper() == "ADD"
+    return [source for source in words[:-1] if not (is_url and source.startswith(("http://", "https://")))]
 
 
 def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
@@ -278,6 +279,7 @@ def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
     for name in context:
         parts = name.split("/")
         known.update("/".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+    split_names = [name.split("/") for name in known]
     missing = []
     wildcard_count = 0
     for line in dockerfile_lines(dockerfile):
@@ -287,7 +289,12 @@ def missing_copy_sources(dockerfile: str, context: Sequence[str]) -> list[str]:
                 wildcard_count += 1
                 if wildcard_count > MAX_WILDCARD_SOURCES:
                     raise ReplyRefusedError(f"the Dockerfile copies more than {MAX_WILDCARD_SOURCES} wildcards")
-                is_present = len(path) <= MAX_WILDCARD_CHARS and any(fnmatch.fnmatchcase(name, path) for name in known)
+                # A wildcard of Docker matches no slash, and negates a set with ^.
+                patterns = path.replace("[^", "[!").split("/")
+                is_present = len(path) <= MAX_WILDCARD_CHARS and any(
+                    len(parts) == len(patterns) and all(map(fnmatch.fnmatchcase, parts, patterns))
+                    for parts in split_names
+                )
             else:
                 is_present = path in known
             if not is_present:

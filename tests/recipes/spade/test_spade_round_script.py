@@ -10,6 +10,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -26,6 +27,8 @@ from tests.support.task_service_stubs import StandInGenerator, generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
 from reef.control.operations import recipe_evaluations, recipe_tasks
+from reef.control.scenario.scenario import Scenario
+from reef.core.errors import CommitPendingError
 from reef.core.tasks.harbor import write_harbor_task
 from reef.harness.harbor.rollouts import RolloutRow
 from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskGenerationRequest
@@ -364,7 +367,7 @@ def test_a_copy_with_flags_before_a_json_list_names_its_files(designer_module: M
     # Reef's generator reads the words of such a line, and refuses the task.
     line = 'COPY --chown=1:1 --chmod=755 ["a.conf", "b c.conf", "/etc/"]'
     assert designer_module.copy_sources(line) == ["a.conf", "b c.conf"]
-    assert designer_module.copy_sources('ADD --from=other ["a.conf", "/etc/"]') == []
+    assert designer_module.copy_sources('COPY --from=other ["a.conf", "/etc/"]') == []
     environment = {"Dockerfile": f"{TMUX}{line}\n", "a.conf": "x"}
     with pytest.raises(designer_module.ReplyRefusedError, match=r"b c\.conf"):
         designer_module.task_files(reply(1, environment=environment))
@@ -377,6 +380,47 @@ def test_a_copy_source_names_its_file_in_each_spelling_that_docker_takes(designe
     missing = ["../a.conf", "conf/../../a.conf", "..", "../*.conf", "b.conf", "conf/a.conf", "app", "*.txt"]
     dockerfile = f"FROM x\nCOPY {present} /x/\nADD {' '.join(missing)} /y/\n"
     assert designer_module.missing_copy_sources(dockerfile, context) == missing
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("line", "sources"),
+    [
+        ("COPY [abc].txt /app/", ["[abc].txt"]),
+        ('COPY ["a.conf", 1, "/app/"]', ["[a.conf,", "1,"]),
+        ("COPY\ta.conf\t/app/", ["a.conf"]),
+        ("copy \"a.conf\" 'b.conf' /app/", ["a.conf", "b.conf"]),
+        ("COPY https://x.test/a /app/", ["https://x.test/a"]),
+        ("ADD https://x.test/a b /app/", ["b"]),
+        ("ADD --from=other a /app/", ["a"]),
+        ("COPY", []),
+    ],
+)
+def test_no_form_of_a_copy_skips_the_check_of_its_sources(
+    line: str, sources: list[str], designer_module: ModuleType
+) -> None:
+    assert designer_module.copy_sources(line) == sources
+
+
+@pytest.mark.unit
+def test_a_wildcard_matches_as_docker_does(designer_module: ModuleType) -> None:
+    context = ["Dockerfile", "a.conf", "conf/b.txt"]
+    present = "COPY [abc].conf [^xyz].conf conf/*.txt */b.txt /x/\n"
+    assert designer_module.missing_copy_sources(present, context) == []
+    # A star matches no slash.
+    missing = "COPY [xyz].conf [^abc].conf *.txt */*/b.txt /x/\n"
+    assert designer_module.missing_copy_sources(missing, context) == missing.split()[1:-1]
+
+
+@pytest.mark.unit
+def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: ModuleType) -> None:
+    def errors(dockerfile: str) -> str:
+        with pytest.raises(designer_module.ReplyRefusedError) as refused:
+            designer_module.task_files(with_dockerfile(dockerfile))
+        return str(refused.value)
+
+    assert "does not install tmux" in errors("FROM ubuntu:24.04\n# tmux\nRUN true\n")
+    assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
 
 
 @pytest.mark.unit
@@ -484,6 +528,58 @@ def test_a_play_with_the_hint_runs_on_the_served_model_with_the_options_of_the_a
 
 
 @pytest.mark.integration
+def test_the_report_names_the_version_of_each_side_of_a_regret(start: Callable[..., Rounds]) -> None:
+    rounds = start(job_tasks=1)
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.end_job({FIRST: (0.0, 1.0)})
+    rounds.step()
+    second = rounds.serving()
+    # The second job ends without a version, so the first job's one serves on.
+    rounds.end_job({SECOND: (0.0, 1.0)}, saves_artifact=False)
+    assert "job 1 finished without an artifact" in rounds.step().stdout
+    rounds.play()
+    assert first != second == rounds.serving()
+    assert [entry["artifacts"] for entry in rounds.report(0)["proposals"]] == [[first, second], [second, second]]
+
+
+@pytest.mark.integration
+def test_a_version_serves_when_the_trainer_commits_the_next_job_slowly(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rounds = start(job_tasks=1)
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.end_job({FIRST: (0.0, 1.0)})
+    next_commit, step_scenario = Scenario.next_commit, rounds.loop.step_scenario
+    waits_for_commit, was_refused = threading.Event(), threading.Event()
+
+    def slow_commit(self, *arguments, **options):
+        result = next_commit(self, *arguments, **options)
+        if result is not None:
+            waits_for_commit.set()
+            was_refused.wait(10)
+        return result
+
+    def step(scenario):
+        if rounds.job() == [SECOND]:
+            # The round proposed the first version and started the second job, whose submission waits for its commit.
+            assert waits_for_commit.wait(30)
+        try:
+            step_scenario(scenario)
+        except CommitPendingError:
+            was_refused.set()
+            raise
+
+    monkeypatch.setattr(Scenario, "next_commit", slow_commit)
+    monkeypatch.setattr(rounds.loop, "step_scenario", step)
+    rounds.step()
+    assert was_refused.is_set() and rounds.serving() != first and rounds.job() == [SECOND]
+
+
+@pytest.mark.integration
 def test_the_tasks_of_a_failed_job_give_the_designer_no_score(start: Callable[..., Rounds]) -> None:
     rounds = start(count=2, job_tasks=1)
     while rounds.job() is None:
@@ -512,8 +608,9 @@ def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) 
 
 
 @pytest.mark.integration
-def test_a_task_whose_reply_has_no_hint_has_no_regret(start: Callable[..., Rounds]) -> None:
-    rounds = start([reply(1, hint=False), reply(2, hint=False)])
+@pytest.mark.parametrize("hint_plays", [0, 1])
+def test_a_task_whose_reply_has_no_hint_has_no_regret(start: Callable[..., Rounds], hint_plays: int) -> None:
+    rounds = start([reply(1, hint=False), reply(2, hint=False)], hint_plays=hint_plays)
     rounds.play()
     assert [(entry["score"], entry["regret"]) for entry in rounds.report(0)["proposals"]] == [(0.0, 0.0)] * 2
     assert rounds.lab.agents == []
@@ -569,6 +666,24 @@ def test_a_play_with_the_hint_that_gave_no_reward_runs_again(
     assert refused and [entry["score"] for entry in report["proposals"]] == [0.5, 0.5] and report["error"] == ""
     # The other task did not play again.
     assert rounds.lab.rollouts.count(("hint", SECOND)) == 1
+
+
+@pytest.mark.integration
+def test_a_task_with_its_hint_that_reef_does_not_take_is_not_measured(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register = recipe_tasks.register_tasks
+
+    def refusing(dispatcher, credential, body, *args, **options):
+        if body["key"] == "hint-00000-000":
+            raise ValueError("Harbor cannot load the task")
+        return register(dispatcher, credential, body, *args, **options)
+
+    monkeypatch.setattr(recipe_tasks, "register_tasks", refusing)
+    rounds = start()
+    rounds.play()
+    assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [None, 0.5]
+    assert "Harbor cannot load the task" in rounds.report(0)["error"]
 
 
 @pytest.mark.integration

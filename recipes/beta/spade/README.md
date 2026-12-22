@@ -41,8 +41,8 @@ A round goes on until it has to wait, and the next round goes on there. One gene
    the instruction. Nothing trains on these rollouts.
 5. **Close.** The script keeps a report in its state. The regret of a task is its mean reward with the hint minus its
    mean reward without it. The Designer's score of a proposal is the regret, at least 0, and 0 for a refused proposal.
-   A task that Reef could not play with its hint has no regret and no score: the report holds null for them, and the
-   next prompt says "not measured". The script also prints each report as JSON, but a round that stops can lose that
+   A task without a reward with its hint has no regret and no score: the report holds null for them, and the next
+   prompt says "not measured". A task whose reply has no hint has regret 0. The script also prints each report as JSON, but a round that stops can lose that
    line.
 
 After the last generation, the run is `finished`. A new run starts from generation 0, without the results of the run
@@ -52,10 +52,10 @@ A Designer outside Reef needs `model_url` in the config, its host in `src.egress
 `recipe/recipe.yml`, with the name of the key in `model_api_key_env`. Use an https URL when the model is outside your
 own network: with http, the key and the prompts travel as clear text.
 
-### One agent for both sides of the regret
+### What the regret compares
 
 The reward without the hint comes from the agent of the training job, and the reward with it from Reef's `terminus-2`.
-The regret measures the hint only when both are the same agent:
+The regret measures the hint only when both sides are alike. The agents can be the same:
 
 - Set `hint_agent_options` to the options of the training agent. The keys are the
   [options of terminus-2](../../../docs/reference/http-api-evaluation.rst#options-of-terminus-2). `config.json` turns
@@ -64,6 +64,12 @@ The regret measures the hint only when both are the same agent:
   full. Set `{"enable_summarize": false, "score_full_context": true}` there.
 - A training agent with other settings, or one that is not `terminus-2`, has no equal here. The regret then measures the
   difference of the agents too.
+
+The versions of the model differ, as with the recipe classes. The rewards without the hint come from the version that
+the job trains from, and the plays with it run on the version that serves after the last job of the generation. So the
+regret also holds what the training changed. With several jobs in a generation, or a version that Reef did not put in
+service, the two can be further apart. `artifacts` of each proposal in the report names both versions: the training start
+of the job, and the version that was active when the plays started.
 
 ## Run the example
 
@@ -142,7 +148,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `hint_plays` (2) and `hint_concurrency` (2): the rollouts of each trained task with its hint, 0 to 64, and the most
   of them at once. An evaluation plays them on the model that the scenario serves, with Reef's `terminus-2` agent.
 - `hint_agent_options` (none): the options of that agent
-  ([one agent for both sides](#one-agent-for-both-sides-of-the-regret)).
+  ([what the regret compares](#what-the-regret-compares)).
 
 The example: see [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and the
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).

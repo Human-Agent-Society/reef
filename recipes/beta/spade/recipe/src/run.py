@@ -131,13 +131,15 @@ def new_generation(generation: int) -> dict[str, Any]:
         "error": "",
         "failures": 0,
         # Each proposal: {index, skill, name, item, hash, refusal, split, could_not_run, without_hint, with_hint,
-        # rollouts}. item is the ID of its registered task, and rollouts the number of plain and of hint rollouts.
+        # rollouts, artifacts}. item is the ID of its registered task. rollouts has the number of plain and of hint
+        # rollouts, and artifacts the version that each of the two ran on.
         "proposals": [],
         # The check that runs: {agent, attempt, tasks}.
         "check": None,
-        # The tasks of the job that runs or is about to: {number, tasks}.
+        # The job that runs or is about to: {number, tasks, start}. start is the artifact that it trains from.
         "job": None,
-        # The plays with the hint that run: {attempt, tasks}, the item IDs of the tasks with their hint.
+        # The plays with the hint that run: {attempt, tasks, artifact}. tasks has the item IDs of the tasks with their
+        # hint, and artifact is the one that served when they started.
         "play": None,
     }
 
@@ -250,6 +252,7 @@ def proposal_of(index: int, skill: str | None, reply: Mapping[str, str]) -> dict
         "without_hint": None,
         "with_hint": None,
         "rollouts": [0, 0],
+        "artifacts": [None, None],
     }
     if proposal["refusal"]:
         return proposal
@@ -378,7 +381,11 @@ def train_tasks() -> dict[str, Any] | None:
             ]
             if not left:
                 return None
-            progress["job"] = {"number": progress["jobs"], "tasks": left[:job_tasks]}
+            progress["job"] = {
+                "number": progress["jobs"],
+                "tasks": left[:job_tasks],
+                "start": reef.round.start_artifact,
+            }
             progress["jobs"] += 1
             save()
         job = progress["job"]
@@ -398,13 +405,16 @@ def train_tasks() -> dict[str, Any] | None:
             own = rewards.get(proposal["item"]) or []
             if own:
                 proposal["without_hint"], proposal["rollouts"][0] = statistics.fmean(own), len(own)
+                proposal["artifacts"][0] = job["start"]
             else:
                 # The task could not run: this says nothing about the Designer.
                 proposal["could_not_run"] = True
                 proposal["refusal"] = cut(training.error or "no rollout of the task ran")
         if training.state == "failed":
             print(f"job {job['number']} failed: {training.error}")
-        if training.state == "finished" and training.artifact_id is not None:
+        elif training.artifact_id is None:
+            print(f"job {job['number']} finished without an artifact: the version before serves on")
+        else:
             progress["proposal"] = {"round": number, "artifact": training.artifact_id}
         progress["job"] = None
         save()
@@ -419,22 +429,28 @@ def play_with_hints() -> dict[str, Any] | None:
     """Run each trained task that has a hint with it, and take the rewards. A task whose reply has no hint keeps its
     reward without one, so its regret is 0. A task without a reward plays again, up to ``PLAY_ATTEMPTS`` times."""
     played = [proposal for proposal in progress["proposals"] if proposal["without_hint"] is not None]
-    if not hint_plays:
-        return None
     by_item: dict[str, dict[str, Any]] = {}
     for proposal in played:
         files = task_files(reef.state.get(key_of("reply", proposal["index"]))["text"])
-        if HINT_FILE in files:
-            files = {**files, EXTRA_INSTRUCTIONS_FILE: files[HINT_FILE]}
-            by_item[registered(proposal, files, key_of("hint", proposal["index"]))[1]] = proposal
-        else:
+        if HINT_FILE not in files:
             proposal["with_hint"] = proposal["without_hint"]
+        elif hint_plays:
+            files = {**files, EXTRA_INSTRUCTIONS_FILE: files[HINT_FILE]}
+            try:
+                item = registered(proposal, files, key_of("hint", proposal["index"]))[1]
+            except ReplyRefusedError as exc:
+                progress["error"] = progress["error"] or cut(f"no play of {proposal['name']} with its hint: {exc}")
+            else:
+                by_item[item] = proposal
     if progress["play"] is None:
-        progress["play"] = {"attempt": 1, "tasks": list(by_item)}
+        progress["play"] = {"attempt": 1, "tasks": list(by_item), "artifact": None}
     play = progress["play"]
     while play["tasks"]:
         key = f"{key_of('hint')}-{play['attempt']}"
         is_last = play["attempt"] == PLAY_ATTEMPTS
+        if play["artifact"] is None:
+            play["artifact"] = reef.round.serving_artifact
+            save()
         try:
             evaluation = reef.evaluate(
                 key=key,
@@ -454,25 +470,28 @@ def play_with_hints() -> dict[str, Any] | None:
             if is_last:
                 progress["error"] = progress["error"] or cut(f"no plays with the hint: {exc}")
                 return None
-            play["attempt"] += 1
+            play.update(attempt=play["attempt"] + 1, artifact=None)
             save()
             return {"at": time.time() + MODEL_RETRY_SECONDS}
         if not evaluation.ended:
             return {"done": key}
         unscored = []
-        for row in evaluation.tasks:
-            proposal = by_item[row["task"]]
-            scores = [rollout["score"] for rollout in row["rollouts"] if rollout["score"] is not None]
+        rollouts = {row["task"]: row["rollouts"] for row in evaluation.tasks}
+        for item in play["tasks"]:
+            proposal = by_item[item]
+            own = rollouts.get(item) or [{"score": None, "error": "the evaluation did not run the task"}]
+            scores = [rollout["score"] for rollout in own if rollout["score"] is not None]
             if scores:
                 proposal["with_hint"], proposal["rollouts"][1] = statistics.fmean(scores), len(scores)
+                proposal["artifacts"][1] = play["artifact"]
                 continue
-            error = f"the plays of {proposal['name']} with its hint gave no reward: {row['rollouts'][0]['error']}"
+            error = f"the plays of {proposal['name']} with its hint gave no reward: {own[0]['error']}"
             print(error)
             if is_last:
                 progress["error"] = progress["error"] or cut(error)
             else:
-                unscored.append(row["task"])
-        play.update(attempt=play["attempt"] + 1, tasks=unscored)
+                unscored.append(item)
+        play.update(attempt=play["attempt"] + 1, tasks=unscored, artifact=None)
         save()
     return None
 
@@ -506,7 +525,17 @@ def generation_report(proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     for proposal in proposals:
         fate = {
             name: proposal[name]
-            for name in ("index", "skill", "name", "item", "split", "refusal", "could_not_run", "rollouts")
+            for name in (
+                "index",
+                "skill",
+                "name",
+                "item",
+                "split",
+                "refusal",
+                "could_not_run",
+                "rollouts",
+                "artifacts",
+            )
         }
         if proposal["without_hint"] is None:
             is_refused = bool(proposal["refusal"]) and not proposal["could_not_run"]

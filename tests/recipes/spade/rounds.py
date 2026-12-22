@@ -30,6 +30,7 @@ from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_rec
 from reef.control.recipe.round_training import train_action_progress
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.training_jobs import JobStatus
@@ -159,11 +160,13 @@ class HeldComponent(StubTrainingComponent):
         self.submitted.append(job)
         self.statuses[job.job_id] = JobStatus(job.job_id, "running")
 
-    def end(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
+    def end(
+        self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None, saves_artifact: bool = True
+    ) -> None:
         """End the last job: ``rewards`` maps the name of each task to the rewards of its rollouts."""
         job = self.submitted[-1]
         found = {task: list(rewards[task_name(task)]) for task in self.tasks[-1] if task_name(task) in rewards}
-        saved = () if error is not None else self.train(job)
+        saved = self.train(job) if error is None and saves_artifact else ()
         state = "finished" if error is None else "failed"
         self.statuses[job.job_id] = JobStatus(
             job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
@@ -241,7 +244,7 @@ class Rounds:
         fails with ``error`` when it is given."""
         self.settle()
         self.pass_time()
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None, f"no round is due: {self.resume()}"
         work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
@@ -271,8 +274,20 @@ class Rounds:
             assert finished.returncode != 0 and error in finished.stderr, finished.stderr
         else:
             assert finished.returncode == 0, finished.stderr
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         return finished
+
+    def step_loop(self) -> None:
+        """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop
+        decides the round again at its next step."""
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                self.loop.step_scenario(SCENARIO)
+                return
+            except CommitPendingError:
+                assert time.monotonic() < deadline, "the trainer did not commit its result"
+                time.sleep(0.05)
 
     def settle(self) -> None:
         """Wait until the version that a round chose serves, every evaluation ended, and the job that the script filed
@@ -289,10 +304,10 @@ class Rounds:
             assert time.monotonic() < deadline, "the evaluations or the job did not settle"
             time.sleep(0.05)
 
-    def end_job(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
+    def end_job(self, rewards: Mapping[str, Sequence[float]], **options: Any) -> None:
         """End the job that runs (``HeldComponent.end``), and wait until control committed its end."""
         self.settle()
-        self.component.end(rewards, error=error)
+        self.component.end(rewards, **options)
         deadline = time.monotonic() + 30
         while True:
             with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
@@ -362,7 +377,7 @@ class Rounds:
 
     def run_state(self) -> tuple[str, str | None]:
         """The state of the run and its reason, once the loop took the end of its last round."""
-        self.loop.step_scenario(SCENARIO)
+        self.step_loop()
         with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
             run = scenario_recipe_runs(current).read(self.run.run_id)
         assert run is not None
