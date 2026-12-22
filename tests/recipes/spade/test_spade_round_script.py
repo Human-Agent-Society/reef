@@ -24,6 +24,7 @@ from aiohttp import web
 from tests.recipes.spade.rounds import RECIPE, SCENARIO, Rounds, ScoringLab, reply, task_name
 from tests.support.polling import wait_until
 from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import StandInGenerator, generator_state
 
 from recipes.beta.spade import SpadeTaskGenerator
@@ -672,6 +673,30 @@ def test_the_plays_with_the_hint_wait_until_the_new_version_serves(start: Callab
     assert [entry["artifacts"] for entry in report["proposals"]] == [[first, second]] * 2
     # Each play ran on the new version.
     assert rounds.designer.artifact_ids[-2:] == [second, second]
+
+
+@pytest.mark.integration
+def test_the_report_names_the_version_that_a_person_activated_before_the_plays(
+    start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evaluate = recipe_evaluations.evaluate
+
+    def activating(dispatcher, evaluations, credential, body):
+        if body["key"].startswith("hint-") and rounds.serving() != first:
+            # After the round opened, and before its evaluation starts.
+            dispatcher.serving.activate(SCENARIO, first)
+            wait_for_serving(dispatcher, SCENARIO)
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", activating)
+    rounds = start()
+    while rounds.job() is None:
+        rounds.step()
+    first = rounds.serving()
+    rounds.play()
+    assert rounds.serving() == first
+    assert [entry["artifacts"] for entry in rounds.report(0)["proposals"]] == [[first, first]] * 2
+    assert rounds.designer.artifact_ids[-2:] == [first, first]
 
 
 @pytest.mark.integration
