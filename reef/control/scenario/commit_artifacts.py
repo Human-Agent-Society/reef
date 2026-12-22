@@ -143,6 +143,23 @@ class CommitArtifacts:
             }
         return status
 
+    def was_active(self, artifact_id: str, component: str, commit_number: int) -> bool:
+        """Whether ``artifact_id`` was the active artifact of ``component`` right after the commit ``commit_number`` or
+        after a later one, as the commit history tells. False when the store keeps no history: nothing proves it then,
+        and an empty history does not say that the creation artifact is active."""
+        if not self.commits.store.durable:
+            return False
+        queries = self.commits.snapshot_queries
+        records = queries.records()
+        before = active_record([record for record in records if record.commit_number <= commit_number])
+        revisions = [queries.creation_artifact.revision if before is None else before.snapshot.revision]
+        revisions += [r.snapshot.revision for r in records if r.commit_number > commit_number and r.activates]
+        names = self.component_names()
+        return any(
+            queries.bound_artifact_ids(revision, names, self.commits.commit_number).get(component) == artifact_id
+            for revision in revisions
+        )
+
     def snapshot_manifest(self, artifact: Artifact) -> SnapshotComponents:
         """The manifest a snapshot carries: its own, or the one-component manifest a flat snapshot implies."""
         manifest = artifact.components

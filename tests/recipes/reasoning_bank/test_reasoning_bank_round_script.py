@@ -711,7 +711,7 @@ def test_the_bank_follows_the_harness_that_serves(start: Any) -> None:
     rounds.accept(recorded_call("i2", "two"))
     rounds.notes(judged("success"), extracted("Two"))
     # A person goes back to the first harness: the item of the second one is not in its bank.
-    rounds.dispatcher.serving.activate_round_artifact("s", first, None)
+    rounds.dispatcher.serving.activate("s", first)
     rounds.accept(recorded_call("i3", "three"))
     rounds.notes(judged("failure"), extracted("Three"))
     assert [item["slug"] for item in rounds.bank()] == ["one", "three"]
@@ -732,6 +732,38 @@ def test_the_bank_follows_the_harness_that_serves(start: Any) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "unfinished"])
+def test_the_items_of_a_job_go_on_past_a_change_of_the_harness_until_the_job_ends(
+    start: Any, monkeypatch: pytest.MonkeyPatch, finished: bool
+) -> None:
+    rounds = start({"job_samples": 2})
+    seed = rounds.serving()
+    rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
+    rounds.notes(judged("success"), extracted("Zero"), judged("success"), extracted("Zero"))
+    rounds.accept(recorded_call("i3", "three"), recorded_call("i4", "four"))
+    finish = rounds.dispatcher.coordination.work_queue.finish
+
+    def go_back(*arguments: Any, **options: Any) -> None:
+        """End the trial after a person went back to the first harness."""
+        monkeypatch.undo()
+        rounds.dispatcher.serving.activate("s", seed)
+        finish(*arguments, **options)
+
+    monkeypatch.setattr(rounds.dispatcher.coordination.work_queue, "finish", go_back)
+    replies = [judged("success"), extracted("One")]
+    ended = rounds.step(*replies, *([judged("success"), extracted("Two")] if finished else [429]))
+    assert ended.returncode == 0 and rounds.serving() == seed
+    if finished:
+        rounds.accept(recorded_call("i5", "five"), recorded_call("i6", "six"))
+        rounds.notes(judged("success"), extracted("Five"), judged("success"), extracted("Six"))
+        assert [item["slug"] for item in rounds.bank()] == ["five", "six"]
+    else:
+        open_now(rounds)
+        rounds.notes(judged("success"), extracted("Two"))
+        assert [item["slug"] for item in rounds.bank()] == ["one", "two"]
+
+
+@pytest.mark.integration
 def test_the_oldest_item_leaves_first_after_a_return_to_an_older_harness(start: Any) -> None:
     rounds = start({"max_items": 2})
     serving = []
@@ -740,7 +772,7 @@ def test_the_oldest_item_leaves_first_after_a_return_to_an_older_harness(start: 
         rounds.notes(judged("success"), extracted(title))
         serving.append(rounds.serving())
     # The harness of Z and A serves again, two harnesses back. Its skills are A and Z by name, and Z is the older one.
-    rounds.dispatcher.serving.activate_round_artifact("s", serving[1], None)
+    rounds.dispatcher.serving.activate("s", serving[1])
     rounds.accept(recorded_call("i4", "t"))
     assert rounds.notes(judged("success"), extracted("D"))["dropped"] == ["z"]
     assert [item["slug"] for item in rounds.bank()] == ["a", "d"]
