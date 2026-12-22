@@ -7,8 +7,9 @@ from dataclasses import replace
 from typing import Any
 
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
-from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError
+from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundReviewError
 from reef.control.scenario.commit_artifacts import ComponentArtifact
+from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.served_models import ServedModelsPublisher
@@ -38,13 +39,30 @@ class ScenarioServing(RoundActivation):
         self.publisher = publisher
 
     def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
-        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``). The errors of
-        ``Scenario.resolve_artifact`` refuse the choice before anything changes; they become ``RoundChoiceError``."""
+        """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``).
+
+        The errors of ``Scenario.resolve_artifact``, for the choice or for the active artifact that it is compared
+        with, become ``RoundChoiceError``. For an artifact of files, ``unreviewed_changes`` compares it with the one
+        that is active now, which a person can have activated after ``propose`` compared them; a part that it names
+        raises ``RoundReviewError``. The comparison and the activation are in one hold of the scenario's lock.
+        """
         with self.registry.lock_for(scenario):
+            current = self.registry.require(scenario)
+            before = None
             try:
-                self.registry.require(scenario).resolve_artifact(artifact_id, component)
+                selected, after = current.resolve_artifact(artifact_id, component)
+                active = current.artifact_status()[selected.component]["active"]
+                has_files = selected.component == current.components.files_component
+                if has_files and active is not None:
+                    before = current.resolve_artifact(active, selected.component)[1]
             except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
                 raise RoundChoiceError(str(exc)) from exc
+            waiting = unreviewed_changes(current, selected.component, before, after) if has_files else []
+            if waiting:
+                raise RoundReviewError(
+                    f"it changes {', '.join(waiting)} of the artifact that is active now: such a change waits for a "
+                    "person's review"
+                )
             self.activate(scenario, artifact_id, component)
 
     def activate(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
