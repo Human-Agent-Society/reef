@@ -14,7 +14,7 @@ Each round does these things, in this order:
 
 What the script keeps in its state:
 
-- ``progress``, one value: the cursor, the waiting runs, and the job with the items that its runs taught. The script
+- ``progress``, one value: the cursor, the waiting runs, and the job with the bank that its runs made. The script
   writes it after each run, so an attempt or a round that goes on after a stop asks no model again for a run that it
   learned from, and imports the same files.
 - ``bank-<artifact>``: the bank that an artifact serves. A round starts from the bank of the harness that serves, so
@@ -25,6 +25,7 @@ What the script keeps in its state:
 
 import hashlib
 import json
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
@@ -44,8 +45,8 @@ RETRY_SECONDS = 60
 #: The calls of reported runs that the script remembers, so that a second report of a run teaches nothing.
 REMEMBERED_CALLS = 1000
 #: The most bytes of ``progress`` as JSON, below the 1 MiB that Reef takes as one state value. These limits keep it
-#: there: the most runs of one round, the most characters of a run's record ID as JSON, the most ASCII characters of
-#: the reason why a run teaches nothing, and the most bytes of the items of a job or a bank as JSON.
+#: there: the most runs of one round, the most characters of a run's record ID as JSON, the most printable ASCII
+#: characters of the reason why a run teaches nothing, and the most bytes of the items of a job or a bank as JSON.
 MAX_PROGRESS_BYTES = 900_000
 MAX_JOB_SAMPLES = 1000
 MAX_RECORD_CHARACTERS = 128
@@ -87,11 +88,10 @@ def bank_rows(bank: Sequence[MemoryItem]) -> list[dict[str, Any]]:
 
 
 def newest(bank: Sequence[MemoryItem]) -> list[MemoryItem]:
-    """The longest end of ``bank`` that ``MAX_BANK_BYTES`` holds: the oldest items leave first."""
+    """The longest end of ``bank`` that ``MAX_BANK_BYTES`` holds as a JSON list: the oldest items leave first."""
     size, kept = 2, 0
     for item in reversed(bank):
-        # Beside the item, its separator.
-        size += len(json.dumps(asdict(item))) + 2
+        size += len(json.dumps(asdict(item))) + (2 if kept else 0)
         if size > MAX_BANK_BYTES:
             break
         kept += 1
@@ -144,7 +144,7 @@ def learn(record: str, bank: Sequence[MemoryItem]) -> tuple[dict[str, Any], list
         entry["outcome"] = outcome = label(run, judge, success_score)
         items = extract(run, outcome, bank, extractor, step=number + 1, limit=max_items_per_trace)
     except (ReplyError, NoReplyError) as exc:
-        entry["skipped"] = str(exc).encode("ascii", "replace").decode()[:MAX_REASON_CHARACTERS]
+        entry["skipped"] = re.sub(r"[^ -~]", "?", str(exc))[:MAX_REASON_CHARACTERS]
         return entry, []
     safe = screen(items)
     entry["screened"] = len(items) - len(safe)
@@ -152,6 +152,11 @@ def learn(record: str, bank: Sequence[MemoryItem]) -> tuple[dict[str, Any], list
         entry["skipped"] = TOO_LONG
         return entry, []
     return entry, safe
+
+
+def taught_by_job(bank: Sequence[MemoryItem]) -> list[MemoryItem]:
+    """The items of ``bank`` that the runs of the job taught."""
+    return [item for item in bank if item.step >= job["step"]]
 
 
 def refused(exc: ReefClientError) -> str:
@@ -195,8 +200,16 @@ if job is None:
         next_round_for(job_samples - len(progress["waiting"]))
         raise SystemExit(0)
     # ``round`` is the round that finished the job, and None before.
-    # ``items`` holds what the runs of ``learned`` taught together, oldest first, as the bank will hold it.
-    job = {"runs": progress["waiting"], "learned": [], "items": [], "round": None}
+    # ``bank`` is the bank of the harness ``parent`` with what the runs of ``learned`` taught, or None before the first.
+    # Their items have a step from ``step``, and the older ones a lower step.
+    job = {
+        "runs": progress["waiting"],
+        "learned": [],
+        "parent": None,
+        "bank": None,
+        "step": number + 1,
+        "round": None,
+    }
     if max_traces_per_step:
         job["runs"] = job["runs"][:max_traces_per_step]
     progress.update(waiting=[], job=job)
@@ -209,8 +222,10 @@ stored = reef.state.get(bank_key(serving))
 start = items_of_skills(files) if stored is None else [MemoryItem(**row) for row in stored]
 # An item keeps the slug that named it, so it is known by that slug and by the one of its title.
 known = {slug for item in start for slug in (item.slug, slug_of(item.title))}
-taught = [MemoryItem(**row) for row in job["items"]]
-bank = consolidate(start, taught)
+grown = [MemoryItem(**row) for row in job["bank"] or []]
+# Another harness serves since the job began, or no run taught yet: the job goes on from the bank that serves.
+bank = grown if job["parent"] == serving else newest(consolidate(start, taught_by_job(grown)))
+dropped: list[MemoryItem] = []
 for record in job["runs"][len(job["learned"]) :]:
     try:
         # The extractor reads the titles that the runs before added.
@@ -219,16 +234,17 @@ for record in job["runs"][len(job["learned"]) :]:
         print(f"{exc}: the next round goes on in {RETRY_SECONDS} s")
         reef.resume_when(at=time.time() + RETRY_SECONDS)
         raise SystemExit(0) from None
-    bank = consolidate(bank, items)
-    # An item that leaves here leaves the bank too: the same limit holds for the bank, which has older items as well.
-    taught = newest(consolidate(taught, items))
+    longer = consolidate(bank, items)
+    bank = newest(longer)
+    dropped += longer[: len(longer) - len(bank)]
     job["learned"].append(entry)
-    job["items"] = bank_rows(taught)
+    job.update(parent=serving, bank=bank_rows(bank))
     save_progress()
 
-kept = newest(bank[-max_items:] if max_items else bank)
-dropped = bank[: len(bank) - len(kept)]
-bank = kept
+new = [item.slug for item in taught_by_job(bank)]
+if max_items:
+    dropped += bank[:-max_items]
+    bank = bank[-max_items:]
 candidate = with_skills(files, bank)
 kept_banks = {bank_key(serving)}
 refusal = None
@@ -238,7 +254,6 @@ if candidate == files:
 else:
     refusal = publish(candidate, bank)
 learned = job["learned"]
-new = [item.slug for item in taught]
 reasons = [
     {"record": record, "reason": reason}
     for record, entry in zip(job["runs"], learned, strict=True)

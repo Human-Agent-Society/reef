@@ -590,11 +590,25 @@ def test_the_runs_of_one_round_lose_only_the_items_that_the_bank_cannot_hold(sta
     replies = [reply for title, count in lengths.items() for reply in (judged("success"), long_item(title, count))]
     # The items of the first two runs leave: the later ones fill the bank. A stop then loses nothing more.
     assert rounds.step(*replies, 503).returncode == 0
-    assert [row["slug"] for row in rounds.state()["progress"]["job"]["items"]] == ["middle", "late"]
+    assert [row["slug"] for row in rounds.state()["progress"]["job"]["bank"]] == ["middle", "late"]
     open_now(rounds)
     notes = rounds.notes(judged("success"), long_item("Last", 10))
     assert notes["added"] == ["middle", "late", "last"] and notes["skipped"] == [] and notes["runs"] == 5
     assert [row["slug"] for row in rounds.bank()] == ["middle", "late", "last"]
+
+
+@pytest.mark.integration
+def test_a_repeated_attempt_serves_the_bank_that_a_run_shrank(start: Any) -> None:
+    rounds = start({"job_samples": 3})
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(3)))
+    # The second run pushes out the item of the first one, and the third run then writes a short item in its place.
+    items = (("First", 300_000), ("Second", 300_000), ("Second", 10))
+    replies = [reply for title, count in items for reply in (judged("success"), long_item(title, count))]
+    count = rounds.artifact_count()
+    assert rounds.step(*replies, stop_after="POST /artifacts").returncode != 0
+    assert rounds.notes()["added"] == ["second"]
+    assert rounds.artifact_count() == count + 1
+    assert [row["slug"] for row in rounds.bank()] == ["second"]
 
 
 @pytest.mark.integration
