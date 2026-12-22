@@ -1039,6 +1039,7 @@ def test_the_state_values_stay_within_reefs_limit(start: Callable[..., Rounds]) 
         ({"model_api": "other"}, "model_api is one of"),
         ({"model_url": "ftp://model"}, "model_url is an http or https URL"),
         ({"model_url": "http://model", "model_api_key_env": "ABSENT"}, "names ABSENT, which is not set"),
+        ({"model_url": "http://model", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
 def test_a_config_that_cannot_run_fails_the_round_with_its_reason(

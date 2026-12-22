@@ -1089,6 +1089,7 @@ def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> No
         ({"seed": "x"}, "the config value seed cannot be 'x'"),
         ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
         ({"base_rules": ""}, "holds no file of rules"),
+        ({"model_url": "http://x", "model_api_key_env": "REEF_RECIPE_TOKEN"}, "that starts with REEF_ is Reef's"),
     ],
 )
 def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:

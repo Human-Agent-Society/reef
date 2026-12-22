@@ -87,10 +87,16 @@ class Model:
     def of_config(cls, reef: Reef, config: Mapping) -> "Model":
         """The model of ``config``: the one at ``model_url`` with the key of the variable ``model_api_key_env``, or,
         without a ``model_url``, the one that the scenario serves. ``SettingsError`` when the scenario serves none, or
-        when the variable is not set."""
+        when the variable is not set or one of Reef's."""
         name, api = str(config.get("model", "active")), str(config.get("model_api", "openai"))
         if config.get("model_url"):
             variable = str(config.get("model_api_key_env") or "")
+            if variable.startswith("REEF_"):
+                # The token of the round, which opens this run, is in such a variable.
+                raise SettingsError(
+                    f"model_api_key_env names {variable}: a name that starts with REEF_ is Reef's, and its value never "
+                    "goes to a model outside. Give the key another name in src.secrets"
+                )
             key = os.environ.get(variable) if variable else None
             if variable and not key:
                 raise SettingsError(f"model_api_key_env names {variable}, which is not set: add it to src.secrets")
