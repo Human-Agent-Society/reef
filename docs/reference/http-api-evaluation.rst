@@ -17,6 +17,13 @@ serves now. It keeps and checks the route of that model in the same way, and any
 never activates an artifact. Upgrade every evaluation worker before you start such an evaluation: an older worker
 refuses its rollouts.
 
+Both evaluations run on the version that is active, or not at all. After an activation, or a change of the serving
+config, inference can take some time to load the model, and the earlier version serves meanwhile. Reef then refuses the
+evaluation with 409 ``model_not_ready``. The same request passes once the active version serves. When its start failed,
+the message says why; Reef starts it again by itself, or a person activates another version. An artifact that loads
+beside the active one in a traffic split refuses nothing, and neither does another harness on the same model. An
+automatic evaluation waits by itself.
+
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
 every scenario, whatever its runtime. Upgrade every evaluation worker before you start such an evaluation: an older
@@ -234,7 +241,8 @@ present only when the request named one.
        An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, a
        runtime that cannot serve the artifact, or ``model`` in a scenario that serves no model.
    409
-       A known ``start_id`` with another body.
+       A known ``start_id`` with another body. Or ``model_not_ready``: the evaluation needs the model that the
+       scenario serves, and inference has not loaded the active version yet. Try the same request again later.
    501
        ``start_id`` on a store without keyed starts.
 

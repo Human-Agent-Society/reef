@@ -45,15 +45,20 @@ from tests.support.serving import wait_for_serving
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.operations import recipe_evaluations
+from reef.control.operations.evaluation_admission import ModelNotReadyError
+from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RoundRecord, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
+from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.inference import ScenarioModel
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
@@ -717,6 +722,53 @@ def test_an_evaluation_that_was_cancelled_or_is_gone_starts_again(rounds, monkey
     cancel()
     run.passed(proposal_reply(SEED, tree(2)))
     assert run.members()[1]["selected"] is False and run.state()["iteration"] == 2
+
+
+@pytest.mark.integration
+def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endpoint: Endpoint) -> None:
+    run = rounds()
+    # As when inference starts again: the scenario serves its model, and has no route to it yet.
+    routes, publisher = run.dispatcher.coordination.served_models, run.dispatcher.lifecycle.publisher
+    for name in list(routes.read_scenario("s")):
+        routes.delete(ScenarioModel("s", name), control_lease_number=publisher.lease_number)
+    waits = run.passed(proposal_reply(SEED, tree(1)))
+    for _ in range(4):
+        assert "model_not_ready: scenario 's' does not serve its active artifact" in run.output.stdout
+        entries = run.state()["step"]["evaluations"]
+        assert entries == {name: {"tries": 1, "started": False, "first_wait": 0} for name in ("head", "candidate")}
+        run.reopen(waits)
+        waits = run.passed()
+    assert run.lab.runs == []
+    run.dispatcher.serving.redeploy("s")
+    wait_for_serving(run.dispatcher, "s")
+    run.reopen(waits)
+    # One round starts the evaluations, and the next one compares their scores.
+    run.passed()
+    run.passed()
+    assert run.members()[1]["selected"] is True and len(endpoint.prompts) == 1
+
+
+@pytest.mark.integration
+def test_a_model_that_does_not_load_ends_the_run_with_its_reason(rounds, monkeypatch) -> None:
+    run = rounds()
+    replace_in(run, "evaluations.py", "MAX_WAITS = 12", "MAX_WAITS = 2")
+    refusal: RequestStatusError = ModelNotReadyError("the model loads")
+    evaluate = recipe_evaluations.evaluate
+
+    def refusing(dispatcher, evaluations, credential, body):
+        if refusal is not None:
+            raise refusal
+        return evaluate(dispatcher, evaluations, credential, body)
+
+    monkeypatch.setattr(recipe_evaluations, "evaluate", refusing)
+    run.reopen(run.passed(proposal_reply(SEED, tree(1))))
+    assert "did not load in 2 rounds: model_not_ready: the model loads" in run.finished()
+
+    # Another conflict fails the attempt: a script never uses a key for two requests.
+    run = rounds()
+    refusal = ActionConflictError("src used the key for another evaluate request")
+    run.round(proposal_reply(SEED, tree(1)))
+    assert run.output.returncode != 0 and "action_conflict" in run.output.stderr
 
 
 @pytest.mark.integration

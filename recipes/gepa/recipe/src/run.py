@@ -128,8 +128,8 @@ class Search:
         reef.state.set(INDEX, index)
 
     def ended(self, name: str) -> Evaluation | None:
-        """The evaluation ``name`` of the step when it finished; None when it still runs. Then the next round waits for
-        it, and the state is saved. ``NoScoresError`` as ``ended_evaluation``."""
+        """The evaluation ``name`` of the step when it finished; None when it still runs, or waits for the scenario's
+        model. Then the next round waits for it, and the state is saved. ``NoScoresError`` as ``ended_evaluation``."""
         entry = self.step["evaluations"][name]
         if name in ("parent", "child"):
             benchmark = self.settings.train_benchmark
@@ -141,7 +141,7 @@ class Search:
         if isinstance(found, Evaluation):
             return found
         self.save()
-        reef.resume_when(done=found)
+        reef.resume_when(**found)
         return None
 
     def minibatch_places(self) -> tuple[list[str], int, list[tuple[str, int]]]:

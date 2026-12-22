@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -16,14 +17,16 @@ from tests.support.artifact_evaluations import (
     TOKEN,
     ArtifactHandler,
     ArtifactRuntime,
+    LoadingRuntime,
     ModelCallingLab,
     TreeCallingLab,
     created,
     evaluating_server,
     finished,
+    imported_weights,
 )
 from tests.support.polling import wait_until
-from tests.support.runtime_stubs import served_weights_live
+from tests.support.runtime_stubs import StubTrainingComponent, live_objects, served_weights_live
 from tests.support.serving import wait_for_serving
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -31,11 +34,14 @@ from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import automatic_evaluations
+from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.operations.evaluation_admission import EvaluationAdmission, ModelNotReadyError
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
-from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.inference import SERVING_QUEUE, ScenarioModel
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -375,6 +381,131 @@ def test_a_route_with_weights_is_the_one_of_its_artifact() -> None:
         else:
             with pytest.raises(ReefError, match="no longer serves the model"):
                 candidates.serving_runtime("s", served)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("evaluated", ["harness_artifact", "served_model"])
+def test_an_evaluation_waits_until_the_active_version_serves(dispatcher_stack, tmp_path: Path, evaluated: str) -> None:
+    runtime = LoadingRuntime()
+    is_harness = evaluated == "harness_artifact"
+    live = live_objects(StubTrainingComponent(tmp_path / "checkpoints"), runtime)
+    if is_harness:
+        live = replace(live, harness=HarnessFacts(get_adapter("pi")))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    served_models = dispatcher.coordination.served_models
+
+    def served() -> str | None:
+        row = served_models.read(ScenarioModel("s"))
+        return None if row is None else row.artifact_id
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            body: dict[str, Any] = {"model": "active", "harness": {"name": "terminus-2"}}
+
+            async def start(status: int, *reasons: str) -> None:
+                response = await client.post(ROUTE, headers=AUTH, json=body)
+                text = await response.text()
+                assert response.status == status and all(reason in text for reason in reasons), text
+
+            async def serve(weights: dict[str, int]) -> None:
+                fields = {"served": weights, **({"component": "weights"} if weights else {})}
+                response = await client.post("/reef/scenarios/s/update", headers=AUTH, json=fields)
+                assert response.status == 200, await response.text()
+
+            # The first version loads: the scenario will serve one, and has none yet.
+            runtime.loads.clear()
+            await created(client, tmp_path / "tasks", "add")
+            with dispatcher.lifecycle.access.locked("s") as current:
+                first = current.serving_artifact_id()
+            if is_harness:
+                body = {"model": "active", "component": "harness"}
+                body["artifact_id"] = imported_harness(dispatcher, tmp_path / "harness", "Answer in one word.\n")
+            await start(409, "model_not_ready", first)
+            runtime.loads.set()
+            await asyncio.to_thread(wait_until, lambda: served() == first)
+            await start(202)
+
+            # The next version is active, and the route still names the first one.
+            second = imported_weights(dispatcher, tmp_path / "second", "w2")
+            runtime.loads.clear()
+            await asyncio.to_thread(dispatcher.serving.activate, "s", second, "weights")
+            assert served() == first
+            await start(409, "model_not_ready", second)
+            runtime.loads.set()
+            await asyncio.to_thread(wait_until, lambda: served() == second)
+            await start(202)
+
+            # A split: only the active version counts, and not one that loads beside it.
+            runtime.loads.clear()
+            await serve({second: 60, first: 40})
+            await start(202)
+            await serve({second: 40, first: 60})
+            await start(409, "model_not_ready", first)
+            runtime.loads.set()
+            await asyncio.to_thread(wait_until, lambda: served() == first)
+
+            # A version that does not load: the answer says why, and the version that serves can be active again.
+            third = imported_weights(dispatcher, tmp_path / "third", "w3")
+            runtime.load_error = "the weights are broken"
+            await asyncio.to_thread(dispatcher.serving.activate, "s", third, "weights")
+            failed = dispatcher.coordination.serving_requests.current_request
+            await asyncio.to_thread(wait_until, lambda: failed("s").state == "failed")
+            await start(409, "model_not_ready", third, "the weights are broken")
+            await asyncio.to_thread(dispatcher.serving.activate, "s", first, "weights")
+            await start(202)
+
+            await serve({})
+            await start(400, "serves no model now")
+
+    try:
+        asyncio.run(run())
+    finally:
+        runtime.loads.set()
+
+
+@pytest.mark.unit
+def test_a_route_stays_while_its_version_and_its_serving_config_are_the_ones_of_the_scenario() -> None:
+    status = Mock(current_request=lambda scenario: None)
+    admission = EvaluationAdmission.__new__(EvaluationAdmission)
+    admission.serving_status = status
+    served = ServedArtifact("version-1", "http://engine.test", "base")
+    for loaded, active, config, stays in (
+        ("weights", "version-1", {}, True),
+        ("weights", "version-2", {}, False),
+        ("weights", "version-1", {"temperature": 0}, False),
+        # A provider's model, which another harness does not change.
+        (None, "version-2", {}, True),
+        (None, "version-1", {"temperature": 0}, False),
+    ):
+        current = Mock(serving_artifact_id=lambda active=active: active, served_serving_config=lambda c=config: c)
+        current.name = "s"
+        current.components.loaded_component = loaded
+        if stays:
+            admission.check_model_stays(current, served, {})
+        else:
+            with pytest.raises(ModelNotReadyError, match=f"does not serve its active artifact {active} yet"):
+                admission.check_model_stays(current, served, {})
+
+
+@pytest.mark.unit
+def test_an_automatic_evaluation_waits_for_the_model_of_its_scenario(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(automatic_evaluations, "MODEL_RETRY_SECONDS", 0.01)
+    new_artifacts = NewArtifacts()
+    tried: list[str] = []
+
+    class Evaluations(AutomaticEvaluations):
+        def evaluate_new(self, new: NewArtifact) -> None:
+            tried.append(new.artifact_id)
+            if new.artifact_id == "early" and tried.count("early") < 3:
+                raise ModelNotReadyError("the model loads")
+            if new.artifact_id == "broken":
+                raise ReefError("no such task")
+            new_artifacts.close()
+
+    for artifact_id in ("broken", "early"):
+        new_artifacts.queue.put(NewArtifact("s", artifact_id, None, "1"))
+    Evaluations(Mock()).read_new_artifacts(new_artifacts)
+    assert tried == ["broken", "early", "early", "early"]
 
 
 @pytest.mark.integration

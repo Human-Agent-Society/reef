@@ -20,6 +20,7 @@ from reef.control.operations import evaluation_scheduling
 from reef.control.operations.collections import benchmark_task_items, collection_tasks
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
+from reef.core.errors import RequestStatusError
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import (
@@ -48,7 +49,7 @@ from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import JsonValue, ReefError
-from reef.storage.coordination.served_models import ServedModels
+from reef.storage.coordination.served_models import ServedModels, ServingStatus
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
@@ -61,6 +62,15 @@ logger = logging.getLogger(__name__)
 
 #: The owner that every evaluation of the work queue stores: any service instance reads its rollouts.
 QUEUE_OWNER = "evaluations-queue"
+
+
+class ModelNotReadyError(RequestStatusError):
+    """The scenario will serve a model that it does not serve yet: its active version, or the active version with its
+    serving config. An evaluation of the model that serves now would run on a route that is about to go. The same
+    request passes once inference has loaded the model."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="model_not_ready", status=409)
 
 
 @dataclass(frozen=True)
@@ -150,7 +160,8 @@ class EvaluationAdmission:
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
-    ``served_models`` gives the model that a scenario serves now, which answers the evaluation of a harness artifact.
+    ``served_models`` gives the model that a scenario serves now, which answers the evaluation of a harness artifact and
+    of the served model. ``serving_status`` says why the model that it will serve did not load.
     If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation. It always stores
     those of an evaluation of a named benchmark, because its workers can find a task that the scenario does not use
     only by its digest.
@@ -165,6 +176,7 @@ class EvaluationAdmission:
         task_sandbox_provider: str,
         sources: ArtifactSources,
         served_models: ServedModels,
+        serving_status: ServingStatus,
         requires_prepared_templates: bool,
         pin_task_files: bool,
     ) -> None:
@@ -176,6 +188,7 @@ class EvaluationAdmission:
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
         self.served_models = served_models
+        self.serving_status = serving_status
         self.requires_prepared_templates = requires_prepared_templates
         self.pin_task_files = pin_task_files
 
@@ -260,8 +273,9 @@ class EvaluationAdmission:
         self, current: Scenario, runtime: InferenceRuntime | None, request: ArtifactEvaluationRequest
     ) -> CheckedEvaluation:
         """``request``, which names a model, with the model that ``current`` serves now: its ``active`` route, and the
-        serving fields of that route. ``runtime`` is the runtime of ``current``. ``ReefError`` when the scenario serves
-        no model that its runtime reaches, and ``ValueError`` when ``request`` names another model."""
+        serving fields of that route. ``runtime`` is the runtime of ``current``. ``ModelNotReadyError`` when the
+        scenario has no route yet, ``ReefError`` when it serves no model that its runtime reaches, and ``ValueError``
+        when ``request`` names another model."""
         # The route and its serving fields are two reads: a model published between them changes the sequence.
         while True:
             sequence = self.served_models.changed_sequence()
@@ -269,6 +283,8 @@ class EvaluationAdmission:
             serving_config = self.served_models.read_serving_config(current.name)
             if self.served_models.changed_sequence() == sequence:
                 break
+        if served is None and runtime is not None and runtime.serves_requests and current.serves:
+            raise self.model_not_ready(current)
         if served is None or runtime is None:
             raise ReefError(f"scenario {current.name!r} serves no model now, so none can answer the harness")
         if request.model not in (ACTIVE, served.model_name):
@@ -285,6 +301,32 @@ class EvaluationAdmission:
             serving_config,
             served,
         )
+
+    def check_model_stays(
+        self, current: Scenario, served: ServedArtifact, serving_config: Mapping[str, JsonValue] | None
+    ) -> None:
+        """Raise ``ModelNotReadyError`` when ``current`` is about to replace ``served``, its ``active`` route with the
+        serving fields ``serving_config``: rollouts that start after the change would fail, and the others would run on
+        the version before it.
+
+        A route with weights stays while it has the active artifact of the weight component. Another traffic split of
+        the same active artifact, or an artifact that loads beside it, changes nothing. Without a weight component, the
+        scenario has one model, and its route stays when another artifact, such as a harness, becomes active. In both
+        cases the route stays only with the serving config that the scenario has now."""
+        replaces = (
+            current.components.loaded_component is not None and served.artifact_id != current.serving_artifact_id()
+        )
+        if replaces or dict(serving_config or {}) != current.served_serving_config():
+            raise self.model_not_ready(current)
+
+    def model_not_ready(self, current: Scenario) -> ModelNotReadyError:
+        """The refusal of an evaluation while inference has not loaded what ``current`` will serve. It says why the
+        last load failed, when it did."""
+        message = f"scenario {current.name!r} does not serve its active artifact {current.serving_artifact_id()} yet"
+        request = self.serving_status.current_request(current.name)
+        if request is not None and request.state == "failed":
+            message += f": its last start failed, and Reef tries it again: {request.error}"
+        return ModelNotReadyError(message)
 
     def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
         """The files digest of each task of ``benchmark`` of the owner of ``scenario``, by task name, in the order
@@ -406,7 +448,8 @@ class EvaluationAdmission:
         ``settings`` with the model that the scenario serves (``settings.model``), whatever the scenario's artifacts
         are. Without a model, it runs the tasks alone, with a harness that calls none, whatever the runtime is.
 
-        A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
+        An evaluation on the model that the scenario serves raises ``ModelNotReadyError`` while that model is about to
+        be replaced (``check_model_stays``). A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
@@ -428,6 +471,8 @@ class EvaluationAdmission:
                 selection = cast(
                     dict[str, JsonValue], {**current.artifact_selection().to_dict(), component: evaluated_id}
                 )
+            if checked.served is not None:
+                self.check_model_stays(current, checked.served, checked.serving_config)
             request = checked.request
             owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             samples = (
