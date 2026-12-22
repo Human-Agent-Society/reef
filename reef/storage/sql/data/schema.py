@@ -10,6 +10,8 @@ the tables of an earlier version (``reef.storage.sql.schema_upgrades``).
 from __future__ import annotations
 
 import json
+import logging
+import time
 from typing import Any
 
 from sqlalchemy import (
@@ -45,9 +47,12 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import canonical_json
+from reef.storage.data.item_kinds import json_digest
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 from reef.storage.sql.setup import prefix_range
+
+logger = logging.getLogger(__name__)
 
 #: The table of the uses of items by scenarios.
 USES_TABLE = "data_item_use"
@@ -631,6 +636,116 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
+class CurrentNames(SchemaStep):
+    """Version 9 to 10 of the data tables (RFC #2667): the rows get the current names of two older forms, so that no
+    read translates them.
+
+    * An artifact item, in ``data_item`` or ``data_deleted_item``, whose content has the kind ``harness_plugin`` gets
+      the kind ``harness``. Its ``digest`` becomes the ``json_digest`` of the new content, as a create of that
+      content gives it. An artifact's content is always in ``content_json``, never in a segment.
+    * The trajectory set ``samples:<scenario>`` of an owner, which has items in ``data_item_set`` and is the set
+      of the samples that the stages of the scenario made before RFC #2047, gets that name as its source key, as
+      ``record_samples_set`` reads it. When the owner has a stored set of this source key, nothing changes. Else a
+      stored set of this name without a source key gets the key. Else a new stored set of this name and key gets
+      the attributes ``{source: {kind: "record_samples", scenario}}``. A stored set of this name with another
+      source key stays as it is.
+
+    The step logs the number of artifact items and stored sets that it changed. The version changes, so that an
+    earlier Reef refuses the tables: it would write ``harness_plugin`` again.
+    """
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        tables = MetaData(schema=schema)
+        artifact_count = 0
+        for name in ("data_item", "data_deleted_item"):
+            items = Table(
+                name,
+                tables,
+                Column("owner", Text),
+                Column("item_id", Text),
+                Column("kind", String(16)),
+                Column("digest", String(64)),
+                Column("content_json", Text),
+            )
+            moved: list[dict[str, Any]] = []
+            for row in connection.execute(
+                select(items.c.owner, items.c.item_id, items.c.content_json).where(
+                    items.c.kind == "artifact", items.c.content_json.contains('"harness_plugin"', autoescape=True)
+                )
+            ):
+                content = json.loads(row.content_json)
+                if content.get("kind") != "harness_plugin":
+                    continue
+                content["kind"] = "harness"
+                moved.append(
+                    {
+                        "row_owner": row.owner,
+                        "row_item_id": row.item_id,
+                        "content_json": canonical_json(content),
+                        "digest": json_digest(content),
+                    }
+                )
+            if moved:
+                connection.execute(
+                    update(items)
+                    .where(items.c.owner == bindparam("row_owner"), items.c.item_id == bindparam("row_item_id"))
+                    .values(content_json=bindparam("content_json"), digest=bindparam("digest")),
+                    moved,
+                )
+            artifact_count += len(moved)
+        item_sets = Table(
+            "data_item_set", tables, Column("owner", Text), Column("kind", String(16)), Column("name", Text)
+        )
+        stored_sets = Table(
+            "data_set",
+            tables,
+            Column("owner", Text),
+            Column("kind", String(16)),
+            Column("name", Text),
+            Column("source_key", Text),
+            Column("attributes_json", Text),
+            Column("created_at", Float),
+        )
+        prefix = "samples:"
+        set_count = 0
+        for owner, key in connection.execute(
+            select(item_sets.c.owner, item_sets.c.name)
+            .where(
+                item_sets.c.kind == "trajectory_set",
+                func.substr(item_sets.c.name, 1, len(prefix)) == prefix,
+            )
+            .distinct()
+        ).all():
+            owned = (stored_sets.c.owner == owner, stored_sets.c.kind == "trajectory_set")
+            if connection.execute(select(stored_sets.c.name).where(*owned, stored_sets.c.source_key == key)).first():
+                continue
+            named = connection.execute(
+                select(stored_sets.c.source_key).where(*owned, stored_sets.c.name == key)
+            ).first()
+            if named is not None and named.source_key is not None:
+                continue
+            if named is None:
+                attributes = {"source": {"kind": "record_samples", "scenario": key[len(prefix) :]}}
+                connection.execute(
+                    insert(stored_sets).values(
+                        owner=owner,
+                        kind="trajectory_set",
+                        name=key,
+                        source_key=key,
+                        attributes_json=canonical_json(attributes),
+                        created_at=time.time(),
+                    )
+                )
+            else:
+                connection.execute(update(stored_sets).where(*owned, stored_sets.c.name == key).values(source_key=key))
+            set_count += 1
+        logger.info(
+            "the data store upgrade gave %d artifact items the kind harness and %d stored sets their source key",
+            artifact_count,
+            set_count,
+        )
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -641,6 +756,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
+    CurrentNames(),
 )
 
 

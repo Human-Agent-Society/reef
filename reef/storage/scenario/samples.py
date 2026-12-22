@@ -58,19 +58,16 @@ def record_samples_set(data: DataStore, owner: str, scenario: str) -> str:
     from its records: the stored set with the source key ``record_samples_key(scenario)``, which the call makes
     when the owner has none.
 
-    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. A
-    scenario whose trajectories are in the set that the key names, from before RFC #2047, keeps that set: the stored
-    set then gets the key as its name too, and no item moves.
+    A new set gets a UUID as its name, and ``source`` in its attributes: ``{kind: "record_samples", scenario}``. The
+    set of a scenario from before RFC #2047 has the key as its name; the data store's upgrade gave it the key
+    (``CurrentNames``).
     """
     key = record_samples_key(scenario)
     found = data.stored_sets.read(owner, "trajectory_set", source_key=key)
     if found:
         return found[0].name
-    earlier = data.query(owner, kind="trajectory", trajectory_set=key, limit=1, content=False)
     attributes = {"source": {"kind": "record_samples", "scenario": scenario}}
-    return data.stored_sets.create(
-        owner, "trajectory_set", name=key if earlier else None, source_key=key, attributes=attributes
-    )[0].name
+    return data.stored_sets.create(owner, "trajectory_set", source_key=key, attributes=attributes)[0].name
 
 
 def stage_item_id(scenario: str, name: str) -> str:

@@ -360,26 +360,20 @@ def test_metadata_says_what_an_item_is_and_which_scenarios_use_it(store):
 
 @pytest.mark.parametrize("kind", ["harness", "harness_plugin"])
 @pytest.mark.parametrize("adapter", [None, "pi"])
-def test_harness_items_keep_their_storage_format_and_digest_across_versions(open_durable_store, kind, adapter):
+def test_harness_items_store_the_current_kind_and_its_digest(store, kind, adapter):
     content = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
-    legacy = {**content, "kind": "harness_plugin"}
     metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
-    expected = legacy if adapter or kind == "harness_plugin" else content
-    with closing(open_durable_store()) as store:
-        (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
-        assert made.digest == json_digest(expected)
-        with store.transaction(read_only=True) as connection:
-            assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(expected)
-        assert store.delete("acme", "tree")
-    with closing(open_durable_store()) as store:
-        store.deleted_items.restore("acme", ["tree"])
-        assert store.read("acme", "tree").content == content
-        assert store.query("acme", kind="artifact", content=True)[0].content == content
-        for retry in (legacy, content):
-            (again,) = store.create("acme", [NewItem("tree", retry, metadata)])
-            assert not again.inserted and again.digest == made.digest
-        with pytest.raises(ItemConflictError):
-            store.create("acme", [NewItem("tree", {**legacy, "source_uri": "s3://bucket/other/"}, metadata)])
+    (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
+    assert made.digest == json_digest(content)
+    with store.transaction(read_only=True) as connection:
+        assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(content)
+    assert store.read("acme", "tree").content == content
+    # A retry in either spelling finds the stored item.
+    for retry in ("harness_plugin", "harness"):
+        (again,) = store.create("acme", [NewItem("tree", {**content, "kind": retry}, metadata)])
+        assert not again.inserted and again.digest == made.digest
+    with pytest.raises(ItemConflictError):
+        store.create("acme", [NewItem("tree", {**content, "source_uri": "s3://bucket/other/"}, metadata)])
 
 
 def test_changes_to_returned_content_and_metadata_do_not_edit_the_stored_item(store):
@@ -2510,7 +2504,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2653,7 +2647,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2718,9 +2712,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2752,7 +2746,48 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
+
+
+def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
+    current = {"source_uri": "s3://bucket/tree/", "kind": "harness", "component": None}
+    older = {**current, "kind": "harness_plugin"}
+    with closing(open_durable_store()) as store:
+        artifacts = [NewItem(item_id, current, {"kind": "artifact", "adapter": "pi"}) for item_id in ("kept", "gone")]
+        store.create("acme", artifacts)
+        assert store.delete("acme", "gone")
+        # Samples that stages of math and code made before RFC #2047: their set has the source key as its name.
+        store.create("acme", [trajectory("old-math", trajectory_sets=["samples:math"])])
+        store.create("acme", [trajectory("old-code", trajectory_sets=["samples:code"])])
+        assert store.stored_sets.create("acme", "trajectory_set", name="samples:code")[1]
+        prefix = "" if store.uses_table.schema is None else f"{store.uses_table.schema}."
+        with store.transaction() as connection:
+            # A database of version 9: an artifact item stores the older harness kind, with the digest of that content.
+            for table in ("data_item", "data_deleted_item"):
+                connection.execute(
+                    sqlalchemy.text(
+                        f"UPDATE {prefix}{table} SET content_json = :content, digest = :digest WHERE kind = 'artifact'"
+                    ),
+                    {"content": canonical_json(older), "digest": json_digest(older)},
+                )
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+    for _ in range(2):
+        # The second open finds version 10 and changes nothing.
+        with closing(open_durable_store()) as store:
+            assert store.read("acme", "kept").content == current
+            assert store.read("acme", "kept").digest == json_digest(current)
+            (restored,) = store.deleted_items.restore("acme", ["gone"])
+            assert store.read("acme", "gone").content == current
+            assert restored.digest == json_digest(current)
+            assert store.delete("acme", "gone")
+            with store.transaction(read_only=True) as connection:
+                versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+                assert versions.fetchall() == [(10,)]
+            sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
+            assert sets.keys() == {"samples:math", "samples:code"}
+            assert sets["samples:math"].source_key == "samples:math"
+            assert sets["samples:math"].attributes == {"source": {"kind": "record_samples", "scenario": "math"}}
+            assert (sets["samples:code"].source_key, sets["samples:code"].attributes) == ("samples:code", {})
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):

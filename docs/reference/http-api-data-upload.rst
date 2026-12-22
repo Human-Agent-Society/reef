@@ -159,8 +159,8 @@ Creates record and artifact items.
    artifact : kind artifact
        ``content`` is ``{source_uri, kind, component}``: the files' directory; ``model``, ``model_adapter``,
        or ``harness`` (or null); and null. No ``origin``. For a harness tree, set ``metadata.adapter`` to use the
-       item in an evaluation. Reef accepts the old input spelling ``harness_plugin`` and returns ``harness`` for both
-       spellings. The digest covers the stored spelling, which stays compatible with earlier evaluators.
+       item in an evaluation. Reef accepts the old input spelling ``harness_plugin``, and stores and returns
+       ``harness``. The digest covers ``harness``.
        An `artifact import
        <http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__ with ``{"item": "<id>"}`` uses it.
 
