@@ -82,12 +82,11 @@ def ended_evaluation(
     raise NoScoresError(f"{TRIES} evaluations of the tree failed")
 
 
-def evaluated_model(reef: Reef, key: str) -> dict:
-    """The model that answered the evaluation ``key``: ``{"artifact_id", "name"}``. ``artifact_id`` is the artifact with
-    its weights, None for a provider's model, and ``name`` the name that it was served under. An older Reef gives
+def evaluated_model(evaluation: Evaluation) -> dict:
+    """The model that answered ``evaluation``: ``{"artifact_id", "name"}``. ``artifact_id`` is the artifact with its
+    weights, None for a provider's model, and ``name`` the name that it was served under. An older Reef gives
     neither."""
-    value = reef.request("GET", f"/evaluations/{key}?limit=1")
-    return {"artifact_id": value.get("model_artifact_id"), "name": value.get("model")}
+    return {"artifact_id": evaluation.model_artifact_id, "name": evaluation.model}
 
 
 def check_model(found: dict, known: Iterable[dict | None]) -> None:

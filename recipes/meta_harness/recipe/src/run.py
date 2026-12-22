@@ -382,7 +382,7 @@ def compare_trees(search: Search, settings: Settings) -> bool:
                     # A time stays when the other evaluation runs: the one that waits for the model must not wait for it.
                     waiting = found
                 continue
-            model = evaluated_model(reef, found.key)
+            model = evaluated_model(found)
             check_model(model, [each.model for each in search.members])
             scores = {task["task"]: [rollout["score"] for rollout in task["rollouts"]] for task in found.tasks}
             member.runs = [

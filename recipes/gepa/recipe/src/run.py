@@ -152,7 +152,7 @@ class Search:
             tasks = [task for task, _ in self.validation]
         found = ended_evaluation(reef, f"i{self.step['iteration']}-{name}", entry, benchmark, tasks, rollouts)
         if isinstance(found, Evaluation):
-            entry["model"] = evaluated_model(reef, found.key)
+            entry["model"] = evaluated_model(found)
             step_models = [each["model"] for each in self.step["evaluations"].values()]
             check_model(entry["model"], [*(each.model for each in self.archive.candidates), *step_models])
             return found
