@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import socketserver
 import sys
 from collections.abc import Iterator
@@ -18,6 +19,27 @@ QUICK_POLL_SECONDS = {
     "reef.control.workers.training": ("POLL_SECONDS", 0.05),
     "reef.evaluation.service.worker": ("SERVE_POLL_S", 0.05),
 }
+
+
+def freeze_heap() -> None:
+    """Free what nothing uses, and take what stays out of every later garbage collection.
+
+    A worker of the full suite holds the 12,000 collected tests, and what earlier tests left. A full collection of that
+    heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than a lease or a
+    timeout of one or two seconds. After this call, a collection in a test looks only at the newer objects."""
+    gc.collect()
+    gc.freeze()
+
+
+def pytest_collection_finish() -> None:
+    freeze_heap()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    """Freeze the heap between two test files, where no test measures time."""
+    if nextitem is not None and nextitem.path != item.path:
+        freeze_heap()
 
 
 @pytest.fixture(scope="session", autouse=True)
