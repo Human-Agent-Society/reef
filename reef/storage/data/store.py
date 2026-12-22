@@ -99,6 +99,10 @@ class DataStore(ABC):
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
+    * ``join_set(owner, kind, name, item_ids)`` puts each item in the set ``name`` of ``kind``, all or none, and keeps
+      the other sets of each item. A scenario that holds the set uses the items from then on. An unknown ID is an
+      ``ItemNotFoundError``, and an item of another kind than the set's a ``ValueError``. It returns the items, without
+      content.
     * ``replace_task(owner, item_id, files)`` gives the task item ``item_id`` new files. ``files`` is a task
       directory named ``item_id``, which the store copies into the owner's task file partition, or a
       ``TaskFilesReference`` to a directory named ``item_id`` that the partition holds. The item gets the digest of
@@ -236,6 +240,16 @@ class DataStore(ABC):
 
     @abstractmethod
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]: ...
+
+    def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        """Put the items ``item_ids`` of ``owner`` in the set ``name`` of ``kind``, in one transaction.
+
+        An update with a patch replaces the whole list of an item's sets, so a caller that adds one set to it would
+        lose a set that another caller adds meanwhile. This call reads each list and writes it in the transaction.
+
+        SQLite and PostgreSQL support this operation. Other storage plugins can implement it alongside ``update``.
+        """
+        raise NotImplementedError("the data store does not support adding items to a set")
 
     @abstractmethod
     def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem: ...

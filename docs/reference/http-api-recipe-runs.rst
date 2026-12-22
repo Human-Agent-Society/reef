@@ -116,11 +116,12 @@ stage that ended gets 403 ``round_closed``.
 ``state/tests``, which ``src`` cannot see. Both states carry over from one round of a run to the next. A request that
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
-Both scripts read the scenario's records and where a training stands, and set when the next round opens. ``src``
-alone registers trajectory sets and trains, and only when ``permissions.actions`` of ``recipe.yml`` lists the action
-(else 403 ``round_forbidden``). Each of these two actions takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or
+Both scripts read the scenario's records, its tasks and where a training stands, and set when the next round opens.
+``src`` alone registers trajectory sets (``register_set``) and tasks (``register_tasks``) and trains (``train``), and
+only when ``permissions.actions`` of ``recipe.yml`` lists the action (else 403 ``round_forbidden``). Each of these
+actions takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or
 ``-`` that starts with a letter or a digit. The key names what the action writes for the whole run: the trajectory
-set, or the training request. The same key with the same request finds it and writes the same again, also in a later
+set, the benchmark, or the training request. The same key with the same request finds it and writes the same again, also in a later
 attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
 is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
 same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
@@ -356,6 +357,78 @@ leaves no half-written set: the same request then finishes it, also when retenti
 the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
 then, and answers with what it wrote. A record that is no report when ``samples`` is given, a record object of
 another key or value, and a class or config that is not one of the above, return 400.
+
+Register tasks
+--------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/tasks``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "title": "...", "split": "train", "archive": "<base64>"}``, or with ``"tasks": ["<item
+ID>", ...]`` in place of ``archive``. Only ``src`` registers tasks. The action is ``register_tasks``.
+
+The action makes a benchmark, a named set of tasks, of the scenario's owner:
+
+- ``archive``: the base64 text of a tar.gz whose top-level entries are Harbor task directories, one for each new
+  task, named by the task. The archive has at most 32 MiB before base64 (else 413), unpacks to at most 256 MiB and
+  holds at most 1000 tasks. Its form and the limits of one task are those of `Upload tasks
+  <http-api-data-upload.rst#upload-tasks>`__. Each task becomes a task item with a new ID, which no other key, run
+  or scenario gives.
+- ``tasks``: 1 to 1000 distinct IDs of tasks that exist: tasks that the scenario uses, or that this run made (else
+  404). The tasks join the new benchmark and stay in their other ones.
+- ``split``: optional, ``train`` or ``eval``. With it, the scenario holds the benchmark in this split, as
+  ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}`` does. A ``train`` split needs a scenario
+  that trains on imported tasks (else 400). Without it, the scenario does not use the tasks: nothing trains on them.
+  A script so stores its candidates first, and later registers the accepted ones by ID with a split, under another
+  key.
+- ``title``: optional, the benchmark's title, and the key without one.
+
+**Response:** 200 with ``{"set": "...", "tasks": {"<name>": "<item ID>"}}``. ``set`` is the benchmark's name, which
+`Train`_ takes as ``{"benchmark": "<set>"}`` when the scenario holds it in the ``train`` split. ``tasks`` gives the item
+ID of each task by the name of its directory; for a task that the request gives by its ID, the name is that ID.
+
+Two archives of the same files are the same request, also when they were packed at different times. The benchmark
+gets all its tasks at once or none of them. A task that Harbor cannot load, or an archive with a link or a path
+outside a task directory, refuses the whole request with 400.
+
+The benchmark is a stored set of the scenario's owner: ``GET
+/reef/namespaces/{owner}/data/sets/benchmark/{name}`` gives it, also without a split. The ``source`` of its attributes
+names the scenario, the run and the key.
+
+List the tasks of a benchmark
+-----------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/tasks``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. Query: ``benchmark``, the name of a benchmark that the scenario holds or that this run registered
+(else 404); ``after`` (from 0, default 0) and ``limit`` (1 to 1000, default 1000).
+
+**Response:** 200 with ``{"benchmark": "...", "tasks": [...], "next": ...}``. Each task is ``{"id": "...", "name":
+"...", "splits": [...]}``, in the order stored. ``name`` is the name that the task was registered with, or else the last
+part of its ID. ``splits`` lists the splits in which the scenario uses the task, by any benchmark: ``train``,
+``eval``, both or none. ``next`` is the ``after`` of the next page, or null after the last task.
+
+Download a task
+---------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/tasks/{item_id}/archive``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body.
+
+**Response:** 200 with the task's files as a tar.gz (``application/gzip``), below one directory with the task's
+``name``. A script reads a seed with it, or a parent of which it makes variants. A task that the scenario does not
+use and that this run did not make returns 404, as a deleted task does.
 
 Train
 -----

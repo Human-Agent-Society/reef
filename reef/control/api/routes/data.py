@@ -85,6 +85,24 @@ def download_seconds(request: web.Request) -> int:
     return query_int(request, "expires_in", 3600)
 
 
+async def archive_response(request: web.Request, archive: Callable[[Path], tuple[Path, str]]) -> web.StreamResponse:
+    """The file that ``archive`` writes into the new temporary directory that it gets, as a download in chunks.
+    ``archive`` runs in a worker thread and returns the file and its media type (``item_archive``). The directory is
+    removed after the last chunk."""
+    with tempfile.TemporaryDirectory(prefix="reef-item-archive-") as work:
+        file, media_type = await asyncio.to_thread(archive, Path(work))
+        response = web.StreamResponse(
+            headers={"Content-Type": media_type, "Content-Disposition": f'attachment; filename="{file.name}"'}
+        )
+        response.content_length = file.stat().st_size
+        await response.prepare(request)
+        with file.open("rb") as source:
+            while chunk := await asyncio.to_thread(source.read, CHUNK_BYTES):
+                await response.write(chunk)
+        await response.write_eof()
+    return response
+
+
 async def write_body_file(request: web.Request, path: Path, max_bytes: int) -> None:
     """Write the body of ``request`` to the file ``path``, in chunks; HTTP 413 for a body of more than ``max_bytes``.
 
@@ -356,21 +374,8 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
         if request.query.get("signed") == "1":
             url, expires_at = signed_download_url(request, download_seconds(request))
             return web.json_response({"url": url, "expires_at": expires_at})
-        with tempfile.TemporaryDirectory(prefix="reef-item-archive-") as work:
-            file, media_type = await asyncio.to_thread(
-                item_archive, data, request.match_info["owner"], request.match_info["item_id"], Path(work)
-            )
-            response = web.StreamResponse(
-                headers={"Content-Type": media_type, "Content-Disposition": f'attachment; filename="{file.name}"'}
-            )
-            response.content_length = file.stat().st_size
-            await response.prepare(request)
-            # The file goes out in chunks, then the directory is removed.
-            with file.open("rb") as source:
-                while chunk := await asyncio.to_thread(source.read, CHUNK_BYTES):
-                    await response.write(chunk)
-            await response.write_eof()
-        return response
+        owner, item_id = request.match_info["owner"], request.match_info["item_id"]
+        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work))
 
     async def read(request: web.Request) -> web.Response:
         item = await asyncio.to_thread(read_item, data, request.match_info["owner"], request.match_info["item_id"])

@@ -286,7 +286,12 @@ class LocalTaskFileStore(TaskFileStore):
             shutil.copytree(source, staging / source.name)
             sync_tree(staging)
             target.parent.mkdir(parents=True, exist_ok=True)
-            staging.rename(target)
+            try:
+                staging.rename(target)
+            except OSError:
+                # Another write of the same files put its copy in place first.
+                if not target.is_dir():
+                    raise
             sync_directory(target.parent)
         finally:
             shutil.rmtree(staging, ignore_errors=True)

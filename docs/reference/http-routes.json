@@ -315,6 +315,21 @@
     "path": "/reef/scenarios/{scenario}/rounds/v1/sets"
   },
   {
+    "operation": "recipe_rounds.post_tasks",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"
+  },
+  {
+    "operation": "recipe_rounds.get_tasks",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"
+  },
+  {
+    "operation": "recipe_rounds.get_task_archive",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks/{item_id}/archive"
+  },
+  {
     "operation": "recipe_rounds.post_train",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/rounds/v1/train"
