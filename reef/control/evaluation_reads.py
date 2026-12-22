@@ -56,15 +56,33 @@ ENDED_PROGRESS_ENTRIES = 10_000
 
 @dataclass(frozen=True)
 class ProgressEntry:
-    """Progress for one evaluation end, or None for no rollouts or dedicated start.
+    """One cached evaluation end for status and summary queries.
 
-    A saved entry comes from settlement in the evaluation store. A provisional entry comes from
-    the queue after all visible rollouts have ended. Status queries recheck storage for provisional
-    entries so a later settlement takes precedence, even when it saved None.
+    ``saved`` is true for a store result and false for a queue estimate after all visible rollouts ended.
+    ``progress`` is None when there were neither rollouts nor a dedicated start. Otherwise it is a JSON
+    object from ``evaluation_progress`` or its historical equivalent. The cache requires a ``benchmarks``
+    list of objects. Each benchmark and the outer object have integer counts 0 <= scored <= total.
+    Other fields can vary with the writer version. Readers recheck storage for estimates so a later
+    settlement takes precedence, including a saved None.
     """
 
     progress: dict[str, JsonValue] | None
     saved: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.saved, bool):
+            raise TypeError("saved must be a boolean")
+        if self.progress is None:
+            return
+        benchmarks = self.progress.get("benchmarks")
+        if not isinstance(benchmarks, list):
+            raise ValueError("evaluation progress requires a benchmarks list")
+        for row in (self.progress, *benchmarks):
+            if not isinstance(row, dict):
+                raise ValueError("benchmark progress must be an object")
+            scored, total = row.get("scored"), row.get("total")
+            if type(scored) is not int or type(total) is not int or not 0 <= scored <= total:
+                raise ValueError("evaluation progress requires integer counts with 0 <= scored <= total")
 
 
 class EndedProgress:
