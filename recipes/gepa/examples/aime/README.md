@@ -4,6 +4,8 @@ This example validates the [GEPA method](../../README.md) against upstream [GEPA
 the upstream AIME quickstart. It runs the search with Pi, then scores the seed tree and the selected tree on a sealed
 test split.
 
+[`rounds/`](rounds/README.md) runs the same problems with GEPA's recipe directory.
+
 The benchmark is the quickstart's: 45 training problems, 45 validation problems, a sealed 150-problem AIME-2025 test
 split, a 150-call search budget, and seed 0. Nothing here imports `gepa`. The two places that reproduce upstream text,
 the scorer's feedback wording and the epoch-shuffled minibatch order, say so in `harness/aime.py`.
