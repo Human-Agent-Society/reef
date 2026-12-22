@@ -34,6 +34,7 @@ from reef.control.recipe.round_store import (
     RoundResume,
     ScenarioRecipeRuns,
     ScenarioRounds,
+    round_evaluation,
     scenario_recipe_rounds,
     scenario_recipe_runs,
 )
@@ -222,9 +223,13 @@ class RoundLoop(IntervalWorker):
                 removed_after = max(0, removed - resume.retained_before)
             kept = records.count(current.name, request_type=kind, after_sequence=resume.after_sequence)
             return kept + removed_after >= resume.new_records
-        progress = train_action_progress(current, self.queue, rounds.run_id, str(resume.done))
         # The resume route checked the key, so a missing action holds back no round.
-        return progress is None or progress.ended
+        done = str(resume.done)
+        progress = train_action_progress(current, self.queue, rounds.run_id, done)
+        if progress is not None and not progress.ended:
+            return False
+        evaluation = None if resume.script is None else round_evaluation(current, rounds, resume.script, done)
+        return evaluation is None or evaluation.finished_at is not None
 
     def close(self, current: Scenario, run: RecipeRun) -> None:
         """Close the open round of ``run``, which ended: cancel its trial, whose worker then stops it, and decide the

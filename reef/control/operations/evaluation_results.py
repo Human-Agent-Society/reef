@@ -443,11 +443,13 @@ class EvaluationResults:
                 # A candidate's publishing commit keeps it out of automatic activation, even after a restart
                 # or a change to the scenario's activation rule. Explicit evaluations still keep their scores.
                 # The tasks of a named benchmark can be tasks that the scenario trains on, and an evaluation of tasks
-                # alone has no artifact to activate.
+                # alone has no artifact to activate. A round that started an evaluation decides on its own.
+                call = None if current_state is None else current_state.recipe_call
                 if (
                     request.artifact_id is not None
                     and request.component is not None
                     and request.benchmark is None
+                    and not (call is not None and call.from_round)
                     and harness_item(request.harness) is None
                     and not current.artifact_catalog.isolated_artifact(request.artifact_id)
                 ):
