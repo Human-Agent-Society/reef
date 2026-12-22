@@ -44,6 +44,12 @@ EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
 SMALL = {"window_sessions": 2, "job_tasks": 2, "pool_capacity": 8, "review_interval": 0}
 
 
+@pytest.fixture(autouse=True)
+def no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The servers of the tests run on this host: a proxy of the developer cannot reach them."""
+    monkeypatch.setenv("no_proxy", "*")
+
+
 @pytest.fixture
 def start(tmp_path: Path) -> Iterator[Callable[..., Rounds]]:
     """Starts the recipe directory: ``start(service, lab, **config)``."""
