@@ -27,7 +27,8 @@ from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.core.snapshot import SnapshotRef
-from reef.data.worker import DataWorker, copy_scenario_artifacts, data_jobs
+from reef.data.worker import ArtifactCopy, DataWorker
+from reef.deploy.server.startup import data_jobs
 from reef.storage.data.items import StoredItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
@@ -156,7 +157,7 @@ def test_a_scenarios_artifacts_enter_the_library_and_a_scenario_in_another_cell_
             # The data service copies the scenario's first artifact in the background: wait until it did.
             first_artifact = next(row for row in listed if not row["source"].get("item"))
             await library_item(other_cell, f"other/{first_artifact['artifact_id']}")
-            assert copy_scenario_artifacts(second, "other") == 0
+            assert ArtifactCopy(second.lifecycle.access, second.data, None).copy("other") == 0
             missing = await client.get(f"{DATA}/other/{receipt['artifact_id']}")
             assert missing.status == 404
 
@@ -389,7 +390,7 @@ def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, mon
         with monkeypatch.context() as patch:
             patch.setattr(store, "read", recorded_read)
             patch.setattr(store, "read_many", recorded_read_many)
-            assert copy_scenario_artifacts(dispatcher, "s") == 0
+            assert ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, None).copy("s") == 0
         # The copy runs after each commit and the scenario lists every artifact it made: one read covers them all.
         assert item_id not in single_reads and (item_id,) in batched_reads
     finally:

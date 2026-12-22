@@ -72,6 +72,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         *control.glob("dispatcher_*.py"),
         *control.glob("evaluation_*.py"),
         control / "data_access.py",
+        REPO_ROOT / "reef/data/worker.py",
         control / "operations/samples.py",
         control / "operations/sample_processing.py",
         control / "operations/data.py",

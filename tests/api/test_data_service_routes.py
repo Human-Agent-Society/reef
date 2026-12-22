@@ -199,7 +199,7 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
     source.mkdir()
     (source / "a.jsonl").write_bytes(trajectory_lines("t1", "t2", "t3", "t4", "t5"))
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
-    job = DataImport(dispatcher, ArtifactSources.from_setting(()))
+    job = DataImport(dispatcher.data, ArtifactSources.from_setting(()))
     payload = {"owner": "acme", "uri": source.as_uri(), "metadata": {"kind": "trajectory"}}
     try:
         # The test takes the item itself, as two workers one after the other.

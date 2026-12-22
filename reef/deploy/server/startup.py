@@ -43,7 +43,7 @@ from reef.core.http.auth import evaluation_token_for
 from reef.data.client import RemoteWorkQueue
 from reef.data.record_client import RemoteRecords
 from reef.data.transport import configure_queue_transport
-from reef.data.worker import DataWorker, data_jobs
+from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
 from reef.deploy.server.startup_recipes import (
     DeploymentRecipes,
     composes_components,
@@ -267,6 +267,15 @@ def with_service_connections(
             live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
         )
     return live
+
+
+def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
+    """Bind the deployment's store, scenario access and archive handlers before workers start."""
+    return (
+        ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, harness_adapter(dispatcher.live)),
+        DataImport(dispatcher.data, sources),
+        DataExport(dispatcher.data, writers),
+    )
 
 
 def build_dispatcher(
