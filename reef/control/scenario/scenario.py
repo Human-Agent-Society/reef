@@ -519,6 +519,11 @@ class Scenario:
         with self.snapshot_queries.publication_lock:
             return self.commit_artifacts.artifact_status()
 
+    def was_active(self, artifact_id: str, component: str, commit_number: int) -> bool:
+        """Whether ``artifact_id`` was active at ``commit_number`` or later; see :meth:`CommitArtifacts.was_active`."""
+        with self.snapshot_queries.publication_lock:
+            return self.commit_artifacts.was_active(artifact_id, component, commit_number)
+
     def artifact_snapshot(self, artifact_id: str, component: str | None = None) -> tuple[str, SnapshotRef]:
         """The component that ``artifact_id`` names and the ref of the snapshot that minted it, without materializing
         the snapshot; see :meth:`CommitArtifacts.artifact_snapshot`."""

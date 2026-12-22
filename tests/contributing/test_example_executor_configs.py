@@ -20,7 +20,6 @@ SERVICE_CONFIGS = (
     "recipes/basic/external-provider.yaml",
     "recipes/openclawrl/examples/openclawrl/serve.yaml",
     "recipes/sao/examples/imo_answerbench/serve.yaml",
-    "recipes/beta/coral/examples/coral_demo/serve.yaml",
     "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
     "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
     "recipes/tttd/examples/tttd/serve.yaml",
@@ -30,7 +29,6 @@ SERVICE_CONFIGS = (
 )
 TRAINING_CONFIGS = (
     "recipes/sao/examples/imo_answerbench/serve.yaml",
-    "recipes/beta/coral/examples/coral_demo/serve.yaml",
     "recipes/tttd/examples/tttd/serve.yaml",
     "recipes/tttd/examples/guidance_ttt/serve.yaml",
 )
@@ -65,10 +63,9 @@ def test_training_examples_start_an_inference_component_without_reserving_gpus(r
     training_gpus = int(flags.get("actor-num-nodes", "1")) * int(flags["actor-num-gpus-per-node"])
     serving_gpus = config["reef"]["inference_num_gpus"]
     assert training_gpus + serving_gpus == int(flags["num-gpus-per-node"])
-    if "coral" not in relative:
-        launcher = path.with_name("run.sh").read_text().replace('"', "")
-        devices = ",".join(str(device) for device in range(training_gpus + serving_gpus))
-        assert f"export CUDA_VISIBLE_DEVICES=${{CUDA_VISIBLE_DEVICES:-{devices}}}" in launcher
+    launcher = path.with_name("run.sh").read_text().replace('"', "")
+    devices = ",".join(str(device) for device in range(training_gpus + serving_gpus))
+    assert f"export CUDA_VISIBLE_DEVICES=${{CUDA_VISIBLE_DEVICES:-{devices}}}" in launcher
     if "tttd" in relative:
         assert flags["actor-num-gpus-per-node"] == str(config["training"]["num_gpus"])
     elif "sao" in relative:

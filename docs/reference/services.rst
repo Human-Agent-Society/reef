@@ -609,7 +609,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``served`` : object
-       for a rollout of a harness artifact, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
@@ -672,7 +672,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``served`` : object
-       for a rollout of a harness artifact, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 

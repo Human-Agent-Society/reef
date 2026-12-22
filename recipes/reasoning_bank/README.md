@@ -46,16 +46,20 @@ describes. Each round:
    extractor. The model that the scenario serves does both, and Reef keeps no record of these calls.
 3. Leaves out an item with a credential or an instruction override, and adds the others to the bank.
 4. Imports the serving harness with the bank as its `skills/rb-*` skills, and proposes it. The recipe has no tests, so
-   the proposal serves.
+   the proposal serves. It replaces only the harness that served when the round's attempt opened: any other harness that
+   is active at the end stays. A proposal that is active at the end already, since a person activated it, counts as
+   served.
 
 The bank belongs to the harness that serves it. When a person goes back to an earlier harness, or a new run starts, the
-next round goes on from the skills of the harness that serves then. A new run also learns again from the runs that the
-scenario still keeps. A model that is busy or starts delays the round by five minutes, and the next round goes on with
-the runs that it did not learn from. After 12 rounds in a row without an answer, the job goes on without the run, and
-the round's notes say so. Each round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A run is
-left out at once when a model refuses it, or when a reply is empty or not the asked JSON. A job that
-takes longer than half an hour goes on in the next round. When a change of a skill waits for a person's review
-(`review_kinds: [skill]`), Reef refuses each proposal, since a round cannot ask for a review.
+next round goes on from the skills of the harness that serves then. When the round that ends a job keeps the person's
+harness, the items of the job do not enter the bank. A job that is not finished keeps its items, and goes on from the
+bank of the harness that serves then. A new run also learns again from the runs that the scenario still keeps. A model
+that is busy or starts delays the round by five minutes, and the next round goes on with the runs that it did not learn
+from. After 12 rounds in a row without an answer, the job goes on without the run, and the round's notes say so. Each
+round takes as long as its calls, up to `timeout_s` (600 seconds) for each. A run is left out at once when a model refuses
+it, or when a reply is empty or not the asked JSON. A job that takes longer than half an hour goes on in the next round.
+When a change of a skill waits for a person's review (`review_kinds: [skill]`), Reef refuses each proposal, since a round
+cannot ask for a review.
 
 On Linux, Docker does not know the name `host.docker.internal`: [Minimal recipe](../minimal/README.md#run-the-example)
 says what to set.

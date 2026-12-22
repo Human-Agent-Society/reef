@@ -24,7 +24,7 @@ from reef.control.workers.store_changes import ScenarioWork
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModels
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordRetention
@@ -42,7 +42,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
     The registry uses the supplied scenario factory, admission policy and implicit creation setting.
     ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
     start held and report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
-    access and the optional data store. Work also uses local_workers and the deployment queue.
+    access and the optional data store. Candidates also read the routes in served_models. Work also uses local_workers and the deployment queue.
 
     The record_retention_lock serializes archive pruning with deletion. The ServedModelsPublisher
     (publisher) and EndedWorkSweeper (sweeper) start as None. Assembly assigns each available
@@ -55,6 +55,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         factory: ScenarioFactory,
         *,
         queue: WorkQueue,
+        served_models: ServedModels,
         data_store: DataStore | None,
         admission: ScenarioAdmission | None,
         allow_implicit_creation: bool,
@@ -65,7 +66,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             factory, lifecycle=self, allow_implicit_creation=allow_implicit_creation, admission=admission
         )
         self.access = ScenarioAccess(self.registry, runs_control=runs_control)
-        self.candidates = ScenarioCandidates(self.access, data_store)
+        self.candidates = ScenarioCandidates(self.access, data_store, served_models)
         self.errors = TrainingErrors()
         self.local_workers = LocalTrainingWorkers(self.registry, self.errors, held=True, automatic_jobs=automatic_jobs)
         self.work = ScenarioWork(self.access, queue, self.local_workers, data_store)

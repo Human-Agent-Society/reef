@@ -43,9 +43,10 @@ Recipes
      - ``openclawrl``
      - ``training.backend``: Slime
    * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
-     - The graded sibling attempts of one parent commit of CORAL agents form one group.
+     - A recipe directory. The graded sibling attempts of one parent commit of CORAL agents form one group, and each
+       round trains on complete groups.
      - ``tttd``
-     - ``training.backend``: Slime
+     - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
      - Each request in plain language starts one job. A person activates a tree that changes an extension.
      - ``reefine``
@@ -155,7 +156,8 @@ Meta-Harness can also use a coding agent.
 Use a recipe
 ------------
 
-Copy the recipe file, ``recipe.yaml``, of the recipe's example, and mount it on a scenario while Reef runs:
+Start a recipe directory, such as minimal and CORAL TTT, with ``reef recipe run``, as its README says. For another
+recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
 
 .. code:: bash
 
@@ -169,7 +171,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
+- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
