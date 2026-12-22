@@ -17,6 +17,7 @@ from reef.control.scenario.commit_sequence import CommitSequence
 from reef.control.scenario.live_objects import root_model
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
 from reef.control.scenario.training_commits import TrainingCommits
+from reef.control.scenario.training_starts import training_start
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
 from reef.control.trainers.trainer_types import committed_jobs
 from reef.control.training_requests import ScenarioTrainingRequests
@@ -384,9 +385,9 @@ class Scenario:
                 data, train_from_artifact_id=self.artifact_status()[component]["training_start"]
             )
         artifact_id = request.train_from
-        return trainer.jobs.submit_job(
-            data, start=self.commit_artifacts.request_start(artifact_id, component), train_from_artifact_id=artifact_id
-        )
+        _, snapshot = self.commit_artifacts.resolve_artifact(artifact_id, component)
+        start = training_start(component_trainer, snapshot, single=self.commit_artifacts.binding.components.single)
+        return trainer.jobs.submit_job(data, start=start, train_from_artifact_id=artifact_id)
 
     def served_artifacts(self) -> ServedArtifacts:
         """The artifacts that the scenario served (``ServedArtifacts``).

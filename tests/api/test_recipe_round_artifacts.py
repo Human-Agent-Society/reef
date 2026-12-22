@@ -26,11 +26,10 @@ from reef.control import serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_artifacts
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_access import RoundClosedError
 from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import RecipeRun
+from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -88,9 +87,9 @@ def open_run(
     actions: tuple[str, ...] = ("import_artifact",),
 ) -> RecipeRun:
     """A started run of ``s`` with its round 0 open."""
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(dispatcher, "s").start(source, target, {}, actions=actions)
-        scenario_rounds(dispatcher, "s", run.run_id).open(0, 1, None, None)
+    with dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).start(source, target, {}, actions=actions)
+        scenario_recipe_rounds(current, run.run_id).open(0, 1, None, None)
     return run
 
 
@@ -107,8 +106,8 @@ def loop_run(dispatcher: Dispatcher, tmp_path: Path, manifest: bytes) -> tuple[R
     sources = DirectorySources(tmp_path / "sources")
     sources.put(source_digest(data), data)
     loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(dispatcher, "s").start(source_digest(data), "harness", {}, actions=("import_artifact",))
+    with dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).start(source_digest(data), "harness", {}, actions=("import_artifact",))
     return loop, run
 
 
@@ -270,8 +269,8 @@ def test_an_import_whose_run_ends_meanwhile_publishes_nothing(tmp_path: Path, mo
     check = recipe_artifacts.validate_tree
 
     def stop_and_check(tree, descriptor):
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            scenario_runs(dispatcher, "s").end(run, "stopped", "a person stopped the run")
+        with dispatcher.lifecycle.access.locked("s") as current:
+            scenario_recipe_runs(current).end(run, "stopped", "a person stopped the run")
         return check(tree, descriptor)
 
     monkeypatch.setattr(recipe_artifacts, "validate_tree", stop_and_check)
@@ -352,8 +351,8 @@ async def propose(client: TestClient, run: RecipeRun, artifact_id: str) -> tuple
 
 def candidates(dispatcher: Dispatcher, run: RecipeRun) -> tuple[str, ...]:
     """The candidates of the current round of ``run``."""
-    with dispatcher.lifecycle.registry.lock_for("s"):
-        return scenario_rounds(dispatcher, "s", run.run_id).current().candidates
+    with dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run.run_id).current().candidates
 
 
 @pytest.mark.integration
@@ -482,8 +481,8 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
             recipe_artifacts.propose(dispatcher, src_credential(run), imported)
 
         def stop() -> None:
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                scenario_runs(dispatcher, "s").end(run, "stopped", "a person stopped the run")
+            with dispatcher.lifecycle.access.locked("s") as current:
+                scenario_recipe_runs(current).end(run, "stopped", "a person stopped the run")
 
         after_comparison(stop)
         with pytest.raises(RoundClosedError):

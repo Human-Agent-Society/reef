@@ -20,8 +20,8 @@ from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.testing import OfflinePipeline
@@ -61,15 +61,15 @@ def registered(tmp_path: Path, records, config) -> dict:
             assert (await client.post("/reef/scenarios", headers=auth, json={"name": "s"})).status in (200, 201)
             for record in records:
                 dispatcher.records.accept_record(replace(record, scenario="s"))
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                started = scenario_runs(dispatcher, "s").start(
+            with dispatcher.lifecycle.access.locked("s") as current:
+                started = scenario_recipe_runs(current).start(
                     "0" * 64,
                     "weights",
                     {**manifest.config, **config},
                     actions=manifest.permissions.actions,
                     objectives=manifest.permissions.objectives,
                 )
-                scenario_rounds(dispatcher, "s", started.run_id).open(0, 1, None, None)
+                scenario_recipe_rounds(current, started.run_id).open(0, 1, None, None)
             credential = RoundCredential("s", started.run_id, 0, 1, "src", int(time.time()) + 600)
             src = {"Authorization": f"Bearer {round_token_for(TOKEN, credential)}"}
             reports = [record.agent_record_id for record in records if record.request_type.value == "report"]

@@ -27,8 +27,8 @@ from pathlib import Path
 from reef.artifact.artifact import Artifact, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
-from reef.control.operations.recipe_rounds import open_round, require_phase, scenario_runs
-from reef.control.recipe.round_store import fingerprint_of
+from reef.control.operations.recipe_rounds import open_round, require_phase
+from reef.control.recipe.round_store import fingerprint_of, scenario_recipe_runs
 from reef.control.scenario.harness_parts import harness_descriptor, unreviewed_changes
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
@@ -60,9 +60,8 @@ def read_tree(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: 
     ``files`` maps each path to its text, as the artifact stores them. ``ArtifactNotFoundError`` for an artifact that
     the component does not list. The files are read after the scenario's lock is free, since the read can fetch them.
     """
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-        current = dispatcher.lifecycle.registry.require(credential.scenario)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
         component = file_component(current)
         _, snapshot = current.resolve_artifact(artifact_id, component)
     # Every way into the component checks that its files are UTF-8 text, so the read leaves none out.
@@ -116,9 +115,8 @@ def import_artifact(
             raise ActionConflictError(f"the run used the key {key!r} for another import")
         return row is not None
 
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, IMPORT_ARTIFACT)
-        current = dispatcher.lifecycle.registry.require(credential.scenario)
         if _imported_before(current):
             return {"artifact_id": artifact_id}
         component = file_component(current)
@@ -136,10 +134,10 @@ def import_artifact(
     with tempfile.TemporaryDirectory(prefix="reef-round-import-") as work:
         directory = Path(work) / "tree"
         tree.write(directory)
-        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
+        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
             # The round can close, and another call with the key can import, while the lock was free.
             permitted_run(dispatcher, credential, IMPORT_ARTIFACT)
-            if not _imported_before(dispatcher.lifecycle.registry.require(credential.scenario)):
+            if not _imported_before(current):
                 dispatcher.artifacts.publish_import(
                     credential.scenario,
                     Artifact.local(directory, artifact_id=artifact_id),
@@ -162,17 +160,16 @@ def propose(dispatcher: Dispatcher, credential: RoundCredential, artifact_id: st
     # The artifact that served when the files were compared; None before the first comparison.
     compared: tuple[str | None] | None = None
     while True:
-        with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-            rounds, record = open_round(dispatcher, credential)
+        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+            rounds, record = open_round(current, credential)
             require_phase(credential, "src", "propose a candidate")
             if artifact_id in record.candidates:
                 return record.document()
-            current = dispatcher.lifecycle.registry.require(credential.scenario)
             listed = current.artifact_catalog.artifacts()
             row = next((row for row in listed if row["artifact_id"] == artifact_id), None)
             if row is None:
                 raise ArtifactNotFoundError(f"scenario {credential.scenario!r} has no artifact {artifact_id!r}")
-            run = scenario_runs(dispatcher, credential.scenario).running()
+            run = scenario_recipe_runs(current).running()
             if run is not None and row["component"] not in (None, run.target):
                 raise ValueError(
                     f"artifact {artifact_id} is a {row['component']} artifact; the recipe trains {run.target}"

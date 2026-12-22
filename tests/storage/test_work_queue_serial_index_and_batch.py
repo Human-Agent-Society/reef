@@ -10,8 +10,8 @@ import sqlalchemy
 from tests.support.runtime_stubs import StubInferenceRuntime, served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
+from reef.control.api.app import assemble_evaluations
 from reef.control.evaluation_progress import rollout_work
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.recipe.base import Recipe
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -41,7 +41,7 @@ def test_settle_batches_multiple_rollout_appends(dispatcher_stack, tmp_path: Pat
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(StubInferenceRuntime()))
     )
     dispatcher.lifecycle.create_scenario("s")
-    results = ArtifactEvaluations(dispatcher).results
+    results = assemble_evaluations(dispatcher).results
     request = ArtifactEvaluationRequest(
         "a1",
         "weights",

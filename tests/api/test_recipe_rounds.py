@@ -11,9 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import RoundStoreError
+from reef.control.recipe.round_store import RoundStoreError, scenario_recipe_rounds, scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, round_token_for
 
 TOKEN = "service-token"
@@ -37,10 +36,10 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             artifacts = await (await client.get("/reef/scenarios/s/artifacts", headers=AUTH)).json()
             active = next(row for row in artifacts["artifacts"] if row["active"])
             artifact_id = active["artifact_id"]
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 # The run trains the component of the scenario's active artifact.
-                run = scenario_runs(dispatcher, "s").start("0" * 64, active["component"], {})
-                rounds = scenario_rounds(dispatcher, "s", run.run_id)
+                run = scenario_recipe_runs(current).start("0" * 64, active["component"], {})
+                rounds = scenario_recipe_rounds(current, run.run_id)
                 rounds.open(0, 1, artifact_id, artifact_id)
             src, tests = bearer(run.run_id, "src"), bearer(run.run_id, "tests")
 
@@ -64,12 +63,12 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             unknown = await client.post(f"{ROUND}/propose", headers=src, json={"artifact_id": "no-such-artifact"})
             assert unknown.status == 404
 
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 current = rounds.current()
                 assert current is not None and current.candidates == (artifact_id,)
             # The tests run after src ended: their first call moves the round to tests.
             assert (await (await client.get(f"{ROUND}/round", headers=tests)).json())["stage"] == "tests"
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 record = rounds.current()
             # src's token closes when the round moves on: round_closed comes before what src may not do.
             for path in ("state/src/lr", "state/tests"):
@@ -85,7 +84,7 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
                 await client.post(f"{ROUND}/propose", headers=tests, json={"artifact_id": artifact_id})
             ).status == 403
 
-            with dispatcher.lifecycle.registry.lock_for("s"):
+            with dispatcher.lifecycle.access.locked("s") as current:
                 rounds.advance(record, "decided")
                 rounds.open(1, 1, artifact_id, artifact_id)
             # A token of an earlier round opens nothing, and the state carries over to the next round.
@@ -95,11 +94,11 @@ def test_src_writes_its_state_and_proposes_and_the_tests_read_them(dispatcher_st
             # The service token is no round token.
             assert (await client.get(f"{ROUND}/round", headers=AUTH)).status == 403
             # A stopped run's tokens open nothing, and the next run starts with empty states.
-            with dispatcher.lifecycle.registry.lock_for("s"):
-                runs = scenario_runs(dispatcher, "s")
+            with dispatcher.lifecycle.access.locked("s") as current:
+                runs = scenario_recipe_runs(current)
                 runs.end(run, "stopped", "test")
                 second = runs.start("0" * 64, "weights", {})
-                scenario_rounds(dispatcher, "s", second.run_id).open(0, 1, None, None)
+                scenario_recipe_rounds(current, second.run_id).open(0, 1, None, None)
             assert (await client.get(f"{ROUND}/state/src/lr", headers=next_src)).status == 403
             fresh = await client.get(f"{ROUND}/state/src/lr", headers=bearer(second.run_id, "src"))
             assert (await fresh.json())["value"] is None
@@ -114,9 +113,9 @@ def test_rounds_open_in_order(dispatcher_stack, tmp_path: Path) -> None:
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "s"})
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            rounds = scenario_rounds(
-                dispatcher, "s", scenario_runs(dispatcher, "s").start("0" * 64, "weights", {}).run_id
+        with dispatcher.lifecycle.access.locked("s") as current:
+            rounds = scenario_recipe_rounds(
+                current, scenario_recipe_runs(current).start("0" * 64, "weights", {}).run_id
             )
             with pytest.raises(RoundStoreError, match="round 0, attempt 1"):
                 rounds.open(1, 1, None, None)

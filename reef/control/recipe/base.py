@@ -181,7 +181,12 @@ class Recipe(Plugin):
         (``PipelineSettings.with_samples_config``). An empty ``config`` returns this recipe."""
         if not config:
             return self
-        return replace(self, pipeline_stages=Recipe.stages(self).with_samples_config(config))
+        # Merge before decoding. Reading stages first would discard a saved samples override.
+        stages = self.pipeline_stages or Recipe.stages(self)
+        if any(key in config for key in OLDER_LAG_KEYS):
+            remaining = {key: value for key, value in stages.samples.config.items() if key not in OLDER_LAG_KEYS}
+            stages = replace(stages, samples=replace(stages.samples, config=remaining))
+        return replace(self, pipeline_stages=stages.with_samples_config(config))
 
     @property
     def report_type(self) -> type[Report] | None:
