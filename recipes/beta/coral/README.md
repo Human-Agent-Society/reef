@@ -154,7 +154,7 @@ finally:
     stop.set()
     reporting.join(timeout=60)  # the watcher reports once more after the stop
     if reporting.is_alive():
-        print("Reef did not take the last reports in time: those attempts do not train")
+        print("The reports did not finish in time: Reef may not have the last attempts")
     else:
         watcher.poll_once()  # what an error in the thread left unreported
 ```
@@ -244,7 +244,9 @@ The recipe class `recipes.beta.coral.recipe:CoralRecipe` is gone. A scenario tha
 1. Before you upgrade Reef, unmount the recipe from each such scenario. The scenario keeps its records and versions:
 
    ```bash
-   curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
+   export REEF_TOKEN=reef-local             # its token
+   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
      -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
    ```
 
