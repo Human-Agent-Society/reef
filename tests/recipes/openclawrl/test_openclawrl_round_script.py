@@ -295,18 +295,22 @@ def test_a_turn_waits_past_a_call_that_is_no_next_state_and_a_call_answers_only_
         # u2 continues the messages of u1, but names e3: it is the next state of e3 alone.
         call("u1", color),
         call("u2", replied("u1", color, "No, a warm one."), parent="e3"),
+        # In a session, s2 only adds the reply of s1, and s3 comes from a client that restarted its transcript.
+        call("s1", count, session="s"),
+        call("s2", [*count, {"role": "assistant", "content": "reply-s1"}], session="s"),
+        call("s3", [{"role": "user", "content": "Count further."}], session="s"),
     ]
-    prm = StubPRM({"e1": [1, 1, 1], "e3": [1, 1, 1], "u1": [1, 1, 1]}, {})
+    prm = StubPRM({turn: [1, 1, 1] for turn in ("e1", "e3", "u1", "s1", "s2")}, {})
     try:
         for record in records:
             reef.dispatcher.records.accept_record(replace(record, scenario="s"))
-        run_round(tmp_path, reef, "openclawrl", script_config(prm, job_samples=2))
+        run_round(tmp_path, reef, "openclawrl", script_config(prm, job_samples=3))
         made = by_turn(reef.wait_for_job().samples)
     finally:
         prm.close()
 
-    assert set(made) == {"reply-e1", "reply-e3"}
-    assert {turn for turn, _ in prm.calls} == {"e1", "e3"}
+    assert set(made) == {"reply-e1", "reply-e3", "reply-s1"}
+    assert {turn for turn, _ in prm.calls} == {"e1", "e3", "s1"}
 
 
 @pytest.mark.unit

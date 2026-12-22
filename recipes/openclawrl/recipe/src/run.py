@@ -30,10 +30,11 @@ Each round does four things, in this order:
    opens when the calls that a job is missing came after the cursor, or at once when the round stopped reading
    after ``judge_budget_s``.
 
-The state keeps only small values: the cursor, the open tagged sessions, the turns that wait for their next state
-(each for at most ``session_ttl_s``), the pending sets, the served versions, the key of the job and counters. A round
-that fails runs again as its next attempt: each step reads the state that the step before it wrote, the judgments
-are kept before they are used, and each action has a key that its repeat reuses.
+The state value ``progress`` holds what the next step needs: the cursor, the open tagged sessions, the turns that wait
+for their next state (each for at most ``session_ttl_s``), the pending sets, the served versions, the job and
+counters. It is one value, so each step writes all of its progress or none. A round that fails runs again as its next
+attempt: it goes on from the last ``progress``, the judgments are kept before they are used, and each action has a
+key that its repeat reuses.
 """
 
 import hashlib
@@ -49,7 +50,7 @@ from reef_client.recipe import Reef
 
 #: The most teacher candidates of one record of register_set.
 MAX_TEACHERS = 16
-#: The most turns that wait for their next state, and the most open sessions: each list is one state value, which
+#: The most turns that wait for their next state, and the most open sessions: ``progress`` holds both, and a state value
 #: holds at most 1 MiB.
 MAX_OPEN = 4096
 #: The most calls that one batch links: one page of the records route.
@@ -106,7 +107,7 @@ def kept_record(record_id: str) -> dict | None:
 
 def digest(value: Any) -> str:
     """A short hash of the JSON value ``value``: it names a record in a key, and compares two requests."""
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:32]
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:24]
 
 
 def is_main_turn(row: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
@@ -145,13 +146,13 @@ class Links:
     Purpose: ``link`` reads each call in order and answers the turn that it is the next state of.
     """
 
-    def __init__(self) -> None:
-        self.sessions: dict[str, list[Any]] = {tag: rest for tag, *rest in reef.state.get("sessions", [])}
-        self.waiting: dict[str, list[Any]] = {turn: rest for turn, *rest in reef.state.get("waiting", [])}
-        self.counts: dict[str, int] = dict(reef.state.get("counts", {}))
+    def __init__(self, progress: Mapping[str, Any]) -> None:
+        self.sessions: dict[str, list[Any]] = {tag: rest for tag, *rest in progress.get("sessions", [])}
+        self.waiting: dict[str, list[Any]] = {turn: rest for turn, *rest in progress.get("waiting", [])}
+        self.counts: dict[str, int] = dict(progress.get("counts", {}))
 
     def document(self) -> dict[str, Any]:
-        """The state values that the constructor reads."""
+        """The part of ``progress`` that the constructor reads."""
         return {
             "sessions": [[tag, *rest] for tag, rest in self.sessions.items()],
             "waiting": [[turn, *rest] for turn, rest in self.waiting.items()],
@@ -186,7 +187,9 @@ class Links:
                 self.sessions[tag] = previous
                 self.count("retries")
                 return None
-            self.sessions[tag] = [record_id, key, created_at]
+            # A call that only adds the newest turn's reply leaves that turn in place: it still waits.
+            extends = previous is not None and previous[1] == echo
+            self.sessions[tag] = previous if extends else [record_id, key, created_at]
             if len(self.sessions) > max_open_sessions:
                 self.sessions.pop(next(iter(self.sessions)))
                 self.count("evicted")
@@ -209,10 +212,11 @@ class Links:
         return followed if is_next_state else None
 
 
-def served_versions(proposed: str | None) -> list[str]:
-    """The versions that serve, oldest first, the newest last: at most ``max_artifact_lag + 1`` of them. The version
-    that this round proposes serves once Reef decides the round, so it is the newest."""
-    versions = list(reef.state.get("versions", []))
+def served_versions(known: list[str], proposed: str | None) -> list[str]:
+    """The versions that serve, oldest first, the newest last: ``known``, those of the round before, then the version
+    that serves now and the version that this round proposes, which serves once Reef decides the round. At most
+    ``max_artifact_lag + 1`` of them."""
+    versions = list(known)
     for version in (reef.round.serving_artifact, proposed):
         if version is not None and (not versions or versions[-1] != version):
             versions.append(version)
@@ -283,10 +287,12 @@ def teacher_record(turn: Mapping[str, Any], judgment: Mapping[str, Any]) -> dict
 
 
 # 1. The start of the round, kept the first time: wait for the job, or propose its artifact.
+progress = dict(reef.state.get("progress", {}))
+started = progress.get("training")
 plan = reef.state.get(f"round-{number}")
 if plan is None:
     plan = {"propose": None, "wait": None, "ended": None}
-    training_key = reef.state.get("training")
+    training_key = started
     if training_key is not None:
         training = reef.training(training_key)
         if not training.ended:
@@ -295,19 +301,18 @@ if plan is None:
             plan["ended"] = training_key
             if training.state == "finished" and training.artifact_id is not None:
                 plan["propose"] = training.artifact_id
+    plan["versions"] = served_versions(progress.get("versions", []), plan["propose"])
     reef.state.set(f"round-{number}", plan)
 if plan["wait"] is not None:
     reef.resume_when(done=plan["wait"])
     raise SystemExit(0)
-started = reef.state.get("training")
 if started is not None and started != plan["ended"]:
     # An earlier attempt of this round started a job: the next round opens when it ends.
     reef.resume_when(done=started)
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
-versions = served_versions(plan["propose"])
-reef.state.update(training=None, versions=versions)
+versions = plan["versions"]
 
 prm = None
 tokenizer = None
@@ -327,11 +332,20 @@ if prm_url:
     )
 
 deadline = time.monotonic() + judge_budget_s
-cursor = int(reef.state.get("cursor", 0))
-pending = fresh(list(reef.state.get("pending", [])), versions)
-jobs = int(reef.state.get("jobs", 0))
-links = Links()
+cursor = int(progress.get("cursor", 0))
+pending = fresh(list(progress.get("pending", [])), versions)
+jobs = int(progress.get("jobs", 0))
+links = Links(progress)
 stopped = False
+
+
+def save(training: str | None = None) -> None:
+    """Keep the progress of the round in one write. ``training`` is the key of the job that it started, or None."""
+    values = {"cursor": cursor, "pending": pending, "versions": versions, "jobs": jobs, "training": training}
+    reef.state.set("progress", {**values, **links.document()})
+
+
+save()
 while True:
     # 4. Train once job_samples pending turns are fresh. A repeat of the round repeats the same train call.
     if len(pending) >= job_samples:
@@ -342,7 +356,8 @@ while True:
             objective="openclawrl",
             parameters=job_parameters,
         )
-        reef.state.update(training=key, jobs=jobs + 1, pending=pending[job_samples:])
+        jobs, pending = jobs + 1, pending[job_samples:]
+        save(training=key)
         reef.resume_when(done=key)
         raise SystemExit(0)
     if time.monotonic() >= deadline:
@@ -384,10 +399,10 @@ while True:
         if trajectories.trajectory_count > 0:
             links.count("registered")
             pending.append([trajectories.name, turn.get("artifact_id")])
-    reef.state.update(cursor=through, pending=pending, **links.document())
+    cursor = through
+    save()
     for turn, _ in batch:
         reef.state.delete(f"judgment-{digest(turn['agent_record_id'])}")
-    cursor = through
 
 # The next round opens at once when this one stopped reading, else when the calls that a job is missing came: each
 # call gives at most one turn its next state.

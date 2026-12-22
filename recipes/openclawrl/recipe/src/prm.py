@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import collections
 import copy
+import http.client
 import json
 import re
-import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -259,7 +259,8 @@ class PRMClient:
         return score, candidates
 
     def generate(self, messages: list[dict[str, str]]) -> str:
-        """One judge generation, with the reference's request body; "" when the call fails."""
+        """One judge generation, with the reference's request body; "" when the call fails: no connection or a
+        timeout (``OSError``), a broken answer, or one that is no JSON."""
         prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         payload = {
             "text": prompt,
@@ -283,7 +284,7 @@ class PRMClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
                 data = json.loads(response.read().decode())
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):
             return ""
         if not isinstance(data, dict):
             return ""
