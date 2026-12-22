@@ -839,6 +839,10 @@ def resume_when(
             done = require_text(body["done"], "done")
             training = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done)
             evaluation = round_evaluation(current, rounds, credential.phase, done)
+            filed = rounds.filed_evaluation(credential.phase, done)
+            if filed is not None and filed.evaluation_id is None:
+                # The evaluation may run: the wait must not be for a training of the same key alone.
+                raise ValueError(f"the evaluate call with the key {done!r} did not finish: repeat it first")
             if training is None and evaluation is None:
                 raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
             resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)

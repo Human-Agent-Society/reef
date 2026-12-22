@@ -21,6 +21,7 @@ from typing import cast
 
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluation_reads_calls import rollout_call_metadata
 from reef.control.evaluation_trajectories import call_record
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.collections import benchmark_task_items
@@ -29,15 +30,16 @@ from reef.control.operations.recipe_rounds import RoundPermissionError, open_rou
 from reef.control.operations.recipe_tasks import owner_data, reachable_tasks
 from reef.control.recipe.round_store import FiledEvaluation, fingerprint_of, round_evaluation, scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
-from reef.core.evaluation.calls import EvaluationCall
 from reef.core.evaluation.requests import MODEL_FREE_AGENTS
 from reef.core.http.auth import RoundCredential, RoundPhase
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
-from reef.protocol.base import JsonValue, require_text
-from reef.storage.data.items import ItemNotFoundError
+from reef.protocol.base import JsonValue, ReefError, require_text
+from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.sets import SetNotFoundError
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStartConflictError, StoredEvaluation
+from reef.storage.scenario.record_items import stored_evaluation_call
 
 #: The agents that a script names as ``harness``. Another agent configuration can name a class that the evaluation
 #: service imports, or a variable of its environment, so only a client with the service token gives one.
@@ -65,8 +67,8 @@ MAX_TASK_PAGE = 100
 #: The most characters of an error, and of a reply, that a read answers: the last ones of a longer text.
 MAX_ERROR_CHARACTERS = 2000
 MAX_REPLY_CHARACTERS = 32_768
-#: The most kept calls that the read of a rollout looks at, for the agent's last reply and for the verifier's calls.
-MAX_READ_CALLS = 16
+#: The most calls of the verifier that the read of a rollout answers.
+MAX_VERIFIER_CALLS = 16
 
 
 def evaluate(
@@ -122,7 +124,13 @@ def evaluate(
             names = benchmark_tasks_to_run(dispatcher, credential, request) if "benchmark" in request else None
             filed = FiledEvaluation(fingerprint, task_names=names)
             rounds.write_filed_evaluation(credential.phase, key, filed)
-        stored = evaluations.start(credential.scenario, filed.chosen(request), recipe_call=call)
+        try:
+            stored = evaluations.start(credential.scenario, filed.chosen(request), recipe_call=call)
+        except (ValueError, ReefError):
+            # A refusal started nothing. Another error can come after the start: its filing stays, and says so.
+            if not was_started(evaluations, credential.scenario, request, filed, call):
+                rounds.drop_filed_evaluation(credential.phase, key)
+            raise
         rounds.write_filed_evaluation(credential.phase, key, replace(filed, evaluation_id=stored.evaluation_id))
     return {"evaluation_id": stored.evaluation_id}
 
@@ -292,40 +300,48 @@ def rollout(
 
     The fields of ``rollout_result``, ``task`` and ``task_index``, and the texts that Reef keeps of the rollout's last
     attempt that called a model: ``reply``, the agent's last reply with text, or None, and ``verifier_calls``, the first
-    ``MAX_READ_CALLS`` model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each
+    ``MAX_VERIFIER_CALLS`` model calls that the task's verifier wrote to ``/logs/verifier/judge/calls.jsonl``, each
     ``{label, reply}``. ``MissingResourceError`` for a rollout that the evaluation does not have."""
     stored = filed_evaluation(dispatcher, credential, script, key)
     request, scenario = stored.request, credential.scenario
     if not (0 <= task_index < len(request.task_names) and 0 <= repeat < request.rollouts_per_task):
         raise MissingResourceError(f"the evaluation {key!r} has no rollout {task_index}/{repeat}")
-    (result,) = rollout_results(reads, scenario, stored, task_index * request.rollouts_per_task + repeat, 1)
-    place = (scenario, stored.evaluation_id, task_index, repeat)
-    calls, verifier = reads.rollout_calls(*place), reads.rollout_calls(*place, "verifier")
+    results = rollout_results(reads, scenario, stored, task_index * request.rollouts_per_task + repeat, 1)
+    if not results:
+        raise MissingResourceError(f"Reef no longer keeps the evaluation {key!r}")
+    place = reads.call_store(scenario)
+    calls, verifier = (
+        rollout_call_metadata(place, scenario, stored.evaluation_id, task_index, repeat, caller)
+        for caller in ("agent", "verifier")
+    )
     # The calls come in attempt order, so the last call names the last attempt that made one.
-    attempt = max((made[-1].summary.attempt for made in (calls, verifier) if made), default=0)
+    attempt = max((made[-1][1].attempt for made in (calls, verifier) if made), default=0)
     replies = (
-        reply_text(scenario, stored.evaluation_id, call)
-        for call in reversed(calls[-MAX_READ_CALLS:])
-        if call.summary.attempt == attempt
+        reply_text(place, scenario, stored.evaluation_id, item)
+        for item, summary in reversed(calls)
+        if summary.attempt == attempt and summary.status == 200
     )
     judged: list[JsonValue] = [
-        {"label": call.summary.label, "reply": reply_text(scenario, stored.evaluation_id, call)}
-        for call in reads.rollout_calls(*place, "verifier", attempt=attempt)[:MAX_READ_CALLS]
+        {"label": summary.label, "reply": reply_text(place, scenario, stored.evaluation_id, item)}
+        for item, summary in [made for made in verifier if made[1].attempt == attempt][:MAX_VERIFIER_CALLS]
     ]
     return {
         "task": request.task_names[task_index],
         "task_index": task_index,
-        **result,
+        **results[0],
         "reply": next((reply for reply in replies if reply), None),
         "verifier_calls": judged,
     }
 
 
-def reply_text(scenario: str, evaluation_id: str, call: EvaluationCall) -> str | None:
-    """The text of the reply to ``call`` (``call_view``), its last ``MAX_REPLY_CHARACTERS``; None for no reply."""
-    view = None
-    if call.summary.status == 200:
-        view = call_view(call_record(scenario, evaluation_id, call))
+def reply_text(place: tuple[DataStore, str] | None, scenario: str, evaluation_id: str, item: StoredItem) -> str | None:
+    """The text of the reply to the kept call of ``item`` (``call_view``), its last ``MAX_REPLY_CHARACTERS``. None for a
+    call without a reply, or one that was removed since ``place``, the data store and the owner, listed it."""
+    stored = None if place is None else place[0].read(place[1], item.item_id)
+    if stored is None:
+        return None
+    call = stored_evaluation_call(stored)
+    view = call_view(call_record(scenario, evaluation_id, call)) if call.summary.status == 200 else None
     return None if view is None else str(view["reply"])[-MAX_REPLY_CHARACTERS:]
 
 

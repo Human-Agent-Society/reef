@@ -596,6 +596,10 @@ class ScenarioRounds:
         document = json.dumps(filed.document())
         self.store.write_state_document(key=f"{self.prefix}evaluation/{script}/{key}", document=document)
 
+    def drop_filed_evaluation(self, script: RoundPhase, key: str) -> None:
+        """Forget what ``script`` filed under ``key``: its start was refused."""
+        self.store.delete_state_document(key=f"{self.prefix}evaluation/{script}/{key}")
+
     def set_plan(self, key: str) -> SetPlan | None:
         """The plan of the ``register_set`` action ``key`` of the run, or None before its first call stored one."""
         document = self.store.state_document(f"{self.prefix}set/{key}")

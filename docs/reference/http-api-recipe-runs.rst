@@ -681,7 +681,8 @@ Set when the next round opens
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
 - ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key``, or the evaluation that
   this script started with ``key`` (`Evaluate`_), ended, in success or failure. When both have the key, the round waits
-  for both. A key that names neither returns 400.
+  for both, also for a training that takes the key later. A key that names neither returns 400, and so does one whose
+  `Evaluate`_ call stopped before its answer: repeat that call first.
 
 A later call replaces the condition. An attempt that fails keeps no condition: the next attempt sets its own.
 

@@ -282,6 +282,7 @@ def test_a_key_keeps_its_evaluation_and_a_read_outlives_the_rollouts(tmp_path: P
         with monkeypatch.context() as patch:
             patch.setattr(ScenarioRounds, "write_filed_evaluation", write_before_the_start)
             await opened.evaluate("e", status=500, **fields)
+        assert "repeat it first" in await opened.call("POST", "/resume", status=400, json={"done": "e"})
         with opened.dispatcher.lifecycle.access.locked("s") as scenario:
             (interrupted,) = scenario.store.evaluations.newest()
         await opened.mark("held", benchmark)
@@ -373,6 +374,7 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
         second = max(tasks.values())
         # Reef refuses the start after it chose the tasks: the key takes another request, and checks the tasks again.
         await opened.evaluate("e", status=404, benchmark=benchmark, artifact_id="missing")
+        assert opened.rounds.filed_evaluation("src", "e") is None
         await opened.mark("held", benchmark)
         await opened.evaluate("e", status=404, benchmark=benchmark)
         await opened.mark("held")
