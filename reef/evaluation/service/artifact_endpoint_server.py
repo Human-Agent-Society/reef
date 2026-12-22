@@ -15,10 +15,9 @@ from urllib.parse import urlsplit
 
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 
-from reef.artifact.artifact import Artifact
 from reef.core.http.wire import parse_content_length
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
-from reef.inference.contracts import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceStream
+from reef.inference.contracts import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +25,9 @@ logger = logging.getLogger(__name__)
 REFUSAL_STATUSES = (401, 402, 403, 429)
 #: The error of a call that came after its rollout ended, with no provider refusal before.
 CLOSED_ERROR = "the evaluation endpoint closed: its rollout ended"
+#: The longest wait for one step of an endpoint's start or stop, and for one call with its stream, in seconds.
+LOOP_STEP_TIMEOUT_SECONDS = 5.0
+CALL_TIMEOUT_SECONDS = 3600.0
 
 
 class OpenedStream:
@@ -73,16 +75,18 @@ class OpenedStream:
 class ArtifactCallResponder(ABC):
     """The artifact and call handler contract that ``ArtifactEndpointServer`` serves.
 
-    Values: ``artifact`` is the materialized artifact that calls sample. ``session_key`` is the session key sent
+    Values: ``sampled_artifact`` is the artifact that calls sample. ``session_key`` is the session key sent
     with relayed stream calls, or None. ``closed`` is set when the server closes so no call waits or starts after
-    shutdown.
+    shutdown. The constructor sets all three: a type checker does not report a declared field that a subclass never
+    sets.
 
     Purpose: decouple ``ArtifactEndpointServer`` from ``ArtifactEndpoint`` without mixin inheritance.
     """
 
-    artifact: Artifact
-    session_key: str | None
-    closed: threading.Event
+    def __init__(self, sampled_artifact: InferenceArtifact, session_key: str | None) -> None:
+        self.sampled_artifact = sampled_artifact
+        self.session_key = session_key
+        self.closed = threading.Event()
 
     @abstractmethod
     async def answer(self, path: str, payload: dict[str, Any]) -> tuple[int, Mapping[str, Any] | OpenedStream]:
@@ -132,7 +136,8 @@ class ArtifactEndpointServer:
             raise
 
     def start_loop(self) -> None:
-        """Start ``loop`` in its own thread, and open ``connections`` on it within 5 s. When they cannot be opened,
+        """Start ``loop`` in its own thread, and open ``connections`` on it within
+        ``LOOP_STEP_TIMEOUT_SECONDS``. When they cannot be opened,
         stop the loop again (``stop_loop``) and raise the error."""
         loop = asyncio.new_event_loop()
         loop_ready = threading.Event()
@@ -148,7 +153,7 @@ class ArtifactEndpointServer:
         self.loop = loop
         self.loop_thread = loop_thread
         try:
-            asyncio.run_coroutine_threadsafe(self.connections.open(), loop).result(timeout=5.0)
+            asyncio.run_coroutine_threadsafe(self.connections.open(), loop).result(timeout=LOOP_STEP_TIMEOUT_SECONDS)
         except BaseException:
             self.stop_loop()
             raise
@@ -196,12 +201,13 @@ class ArtifactEndpointServer:
             await asyncio.gather(*pending, return_exceptions=True)
 
     def stop_loop(self) -> None:
-        """Stop the calls, close ``connections`` and stop ``loop``, with a wait of at most 5 s for each step.
+        """Stop the calls, close ``connections`` and stop ``loop``, with a wait of at most ``LOOP_STEP_TIMEOUT_SECONDS`` for
+        each step.
 
         The steps are: wait for the calls in flight to end, else cancel their futures; cancel and drain their tasks
         while the loop still runs; wait for them again; close the connections; stop the loop, join its thread, and
         close the loop when its thread ended. A step that times out is logged, and the next step runs."""
-        if not self.inflight_done.wait(timeout=5.0):
+        if not self.inflight_done.wait(timeout=LOOP_STEP_TIMEOUT_SECONDS):
             with self.inflight_lock:
                 pending = list(self.inflight_futures)
             for future in pending:
@@ -210,18 +216,23 @@ class ArtifactEndpointServer:
         thread = self.loop_thread
         if loop is not None and not loop.is_closed():
             try:
-                asyncio.run_coroutine_threadsafe(self.cancel_inflight_tasks(), loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(self.cancel_inflight_tasks(), loop).result(
+                    timeout=LOOP_STEP_TIMEOUT_SECONDS
+                )
             except (RuntimeError, concurrent.futures.TimeoutError):
                 logger.warning(
-                    "timed out draining artifact endpoint tasks for %s", self.responder.artifact.artifact_id
+                    "timed out draining artifact endpoint tasks for %s", self.responder.sampled_artifact.artifact_id
                 )
-        self.inflight_done.wait(timeout=5.0)
+        self.inflight_done.wait(timeout=LOOP_STEP_TIMEOUT_SECONDS)
         if loop is not None and not loop.is_closed():
             try:
-                asyncio.run_coroutine_threadsafe(self.connections.close(), loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(self.connections.close(), loop).result(
+                    timeout=LOOP_STEP_TIMEOUT_SECONDS
+                )
             except (RuntimeError, concurrent.futures.TimeoutError):
                 logger.warning(
-                    "timed out closing artifact endpoint connections for %s", self.responder.artifact.artifact_id
+                    "timed out closing artifact endpoint connections for %s",
+                    self.responder.sampled_artifact.artifact_id,
                 )
         self.loop = None
         self.loop_thread = None
@@ -230,7 +241,7 @@ class ArtifactEndpointServer:
         if not loop.is_closed():
             loop.call_soon_threadsafe(loop.stop)
         if thread is not None:
-            thread.join(timeout=5.0)
+            thread.join(timeout=LOOP_STEP_TIMEOUT_SECONDS)
         if not loop.is_closed() and (thread is None or not thread.is_alive()):
             loop.close()
 
@@ -301,7 +312,7 @@ class ArtifactCallHandler(BaseHTTPRequestHandler):
             with endpoint_server.inflight_lock:
                 endpoint_server.inflight_futures.add(call_future)
             try:
-                result = call_future.result(timeout=3600.0)
+                result = call_future.result(timeout=CALL_TIMEOUT_SECONDS)
             except concurrent.futures.CancelledError:
                 if self.claim_reply():
                     self.reply(503, {"error": {"message": CLOSED_ERROR}})
@@ -311,7 +322,9 @@ class ArtifactCallHandler(BaseHTTPRequestHandler):
                 if self.claim_reply():
                     self.reply(504, {"error": {"message": "the model call timed out"}})
                 else:
-                    logger.warning("a stream of artifact %s timed out", endpoint_server.responder.artifact.artifact_id)
+                    logger.warning(
+                        "a stream of artifact %s timed out", endpoint_server.responder.sampled_artifact.artifact_id
+                    )
                 return
             except Exception as exc:
                 if self.claim_reply():
@@ -377,7 +390,7 @@ class ArtifactCallHandler(BaseHTTPRequestHandler):
             # The client already has the head: a failure can only end the answer.
             logger.warning(
                 "a stream of artifact %s ended early: %s: %s",
-                endpoint_server.responder.artifact.artifact_id,
+                endpoint_server.responder.sampled_artifact.artifact_id,
                 type(exc).__name__,
                 exc,
             )

@@ -529,10 +529,14 @@ Evaluate
 scripts evaluate. The action is ``evaluate``. The fields are those of `Start an evaluation
 <http-api-evaluation.rst#start-an-evaluation>`__, and no others:
 
-- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation checks the tasks with
-  ``oracle`` or ``nop``.
-- ``harness``: the agent, exactly ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``.
-  ``model``: ``active``, in place of ``harness`` for a harness artifact.
+- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation runs ``terminus-2`` on
+  the model that the scenario serves (``"model": "active"``), or checks the tasks with ``oracle`` or ``nop``.
+- ``harness``: the agent, ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``. ``terminus-2``
+  also takes ``kwargs``, an object of these keys alone: ``max_turns`` (integer 1–1000), ``temperature`` (number 0–2)
+  and ``enable_summarize`` (boolean). A script sets no other option of the agent.
+- ``model``: ``active``, the model that the scenario serves now. It goes beside ``terminus-2`` without an artifact, or
+  in place of ``harness`` for a harness artifact. When the scenario stops serving that model, each rollout that has
+  not started fails.
 - ``benchmark``, ``collection``, ``task_names``: the tasks. ``task_names`` lists item IDs. It picks tasks of the
   benchmark, or without one, tasks of the ``eval`` split. An evaluation of a benchmark runs at most 1000 tasks.
 - ``rollouts_per_task`` (1 to 64), ``max_concurrent_rollouts`` and ``max_failed_fraction``.

@@ -13,6 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_evaluations import AUTH, TOKEN, ArtifactRuntime, JudgingLab, created, evaluating_server
 from tests.support.runtime_stubs import served_weights_live
+from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import packed
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -119,8 +120,14 @@ class Round:
         queue.finish(EVALUATIONS_QUEUE, item.id, "w", {**result, "rewards": None} if score is None else result)
 
 
-def with_round(tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, lab: JudgingLab | None = None) -> None:
-    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
+def with_round(
+    tmp_path: Path,
+    check: Callable[[Round], Awaitable[None]],
+    *,
+    lab: JudgingLab | None = None,
+    runtime: ArtifactRuntime | None = None,
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(runtime or ArtifactRuntime()))
     dispatcher.lifecycle.round_loop.stop()
 
     async def run() -> None:
@@ -140,12 +147,14 @@ def with_round(tmp_path: Path, check: Callable[[Round], Awaitable[None]], *, lab
 
 
 class AnyTaskLab(JudgingLab):
-    """A ``JudgingLab`` that gives each task the reward 1."""
+    """A ``JudgingLab`` that gives each task the reward 1, and keeps each agent that ran."""
 
     def __init__(self, trials: Path) -> None:
         super().__init__({}, trials)
+        self.agents: list[dict[str, Any]] = []
 
     async def run(self, task_path, agent, *, key, tags, overrides):
+        self.agents.append(dict(agent))
         self.rewards = {**self.rewards, task_path.name: 1.0}
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
 
@@ -216,6 +225,80 @@ def test_a_script_reads_the_rewards_and_texts_of_its_evaluation_and_src_nothing_
             await opened.call("GET", f"/records/{record_id.replace('/', '%2F')}", status=404)
 
     with_round(tmp_path, check, lab=AnyTaskLab(tmp_path / "trials"))
+
+
+def test_a_script_evaluates_the_served_model_with_the_options_of_the_agent(tmp_path: Path) -> None:
+    # The runtime serves no artifact on request: the calls go to the model that the scenario serves.
+    runtime, lab = ArtifactRuntime(any_artifact=False), AnyTaskLab(tmp_path / "trials")
+
+    async def check(opened: Round) -> None:
+        benchmark, _ = await opened.tasks("made", "a")
+        await asyncio.to_thread(wait_for_serving, opened.dispatcher, "s")
+        options = {"max_turns": 8, "temperature": 0.5, "enable_summarize": False}
+        fields: dict[str, Any] = {
+            "artifact_id": None,
+            "model": "active",
+            "harness": {"name": "terminus-2", "kwargs": options},
+            "benchmark": benchmark,
+        }
+
+        def with_options(value: object) -> dict[str, Any]:
+            return {**fields, "harness": {"name": "terminus-2", "kwargs": value}}
+
+        for name, value in (
+            # Each of these names a class to import, a file, a variable of the environment, or another model.
+            ("llm_backend", "os:system"),
+            ("parser_name", "os:system"),
+            ("model_info", {}),
+            ("trajectory_config", {}),
+            ("session_id", "../x"),
+            ("api_base", "http://elsewhere"),
+            ("llm_kwargs", {"api_key": "${REEF_TOKEN}"}),
+            ("llm_call_kwargs", {"extra_body": {"model": "x"}}),
+            ("env", {"KEY": "${REEF_TOKEN}"}),
+            # Harbor's other name for max_turns is not in the list.
+            ("episodes", 5),
+        ):
+            refused = await opened.evaluate("e", status=400, **with_options({name: value}))
+            assert "max_turns, temperature alone" in refused
+        for wrong in (
+            None,
+            [],
+            "max_turns",
+            {"max_turns": 0},
+            {"max_turns": 1001},
+            {"max_turns": "${REEF_TOKEN}"},
+            {"temperature": "{api_key}"},
+            {"temperature": 2.5},
+            {"enable_summarize": 1},
+        ):
+            await opened.evaluate("e", status=400, **with_options(wrong))
+        for harness in (
+            {"name": "oracle", "kwargs": {}},
+            {"name": "terminus-2", "kwargs": options, "env": {"KEY": "x"}},
+            {"name": "terminus-2", "model_name": "other"},
+            {"name": ["terminus-2"]},
+            "terminus-2",
+        ):
+            refused = await opened.evaluate("e", status=400, **{**fields, "harness": harness})
+            assert "with one of the names" in refused
+        for wrong_model in ({"model": "other"}, {"model": None}, {"harness": {"name": "oracle"}}):
+            await opened.evaluate("e", status=400, **{**fields, **wrong_model})
+        # No refusal used the key.
+        started = await opened.evaluate("e", **fields)
+        assert "action_conflict" in await opened.evaluate("e", status=409, **with_options({"max_turns": 9}))
+        read = await opened.ended("e")
+        assert (read["evaluation_id"], read["mean_score"]) == (started, 1.0)
+        assert (await opened.call("GET", "/evaluations/e/rollouts/0/0"))["reply"] == "ls"
+        [agent] = lab.agents
+        assert {name: agent["kwargs"][name] for name in options} == options
+        assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["name"] == "terminus-2"
+        assert runtime.handler.artifact_ids == [opened.artifact_id] and runtime.served == []
+        # The tests evaluate it on the held-out tasks.
+        await opened.evaluate("e", "tests", **{**fields, "benchmark": None})
+        assert [task["task"] for task in (await opened.ended("e", "tests"))["tasks"]] == ["held", "other"]
+
+    with_round(tmp_path, check, lab=lab, runtime=runtime)
 
 
 def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:

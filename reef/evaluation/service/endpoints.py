@@ -109,6 +109,9 @@ class CandidateArtifacts(ABC):
     ``candidate(scenario, artifact_id, component)`` returns the runtime of ``scenario`` and the materialized
     artifact that ``artifact_id`` names for ``component``. It raises ``ReefError`` for a scenario without a
     runtime, and as ``Scenario.resolve_artifact`` does for an unknown artifact or component.
+    ``serving_runtime(scenario, served)`` returns the runtime alone, for a rollout that calls the model that the
+    scenario serves. ``served`` is the route of that model when Reef accepted the evaluation. It raises ``ReefError``
+    when the scenario does not serve that model at that route now, and for a scenario without a runtime.
     ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
     ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
     ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
@@ -150,6 +153,9 @@ class CandidateArtifacts(ABC):
         """Keep ``task_directory``, which ``candidate_task_version`` or ``candidate_task_for_digest`` returned, on
         disk until the block ends (``TaskFileStore.hold``). The default holds nothing."""
         return nullcontext()
+
+    @abstractmethod
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime: ...
 
     @abstractmethod
     def candidate(
@@ -221,9 +227,14 @@ class LocalCandidateEndpoints(CandidateEndpoints):
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
-        if rollout.artifact_id is None:
+        artifact = None
+        if rollout.served is not None:
+            # The calls go to the model that the scenario serves, also those of a harness artifact.
+            runtime = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
+        elif rollout.artifact_id is not None:
+            runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
+        else:
             raise ValueError("a rollout without a model has no candidate to open")
-        runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
         # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
         session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"
         with ArtifactEndpoint(
@@ -234,7 +245,6 @@ class LocalCandidateEndpoints(CandidateEndpoints):
             cooldowns=self.cooldowns,
             session_key=session_key,
             serving_config=rollout.serving_config,
-            live_route=rollout.served is not None,
         ) as endpoint:
             yield CandidateEndpoint(endpoint.url, None)
 
