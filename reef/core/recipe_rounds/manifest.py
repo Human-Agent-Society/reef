@@ -100,9 +100,9 @@ class SrcLimits(ScriptLimits):
     """The ``src`` script of a round: a ``ScriptLimits`` below ``src/`` that may also reach more hosts and secrets.
 
     Values: ``egress`` holds distinct hostnames, IP addresses or CIDR ranges that Harbor's allowlist accepts, beyond
-    the recipe API and the model gateway. ``secrets`` holds distinct names of workspace secrets, each in upper case
-    letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable of the same
-    name.
+    the recipe API and the scenario's served model. ``secrets`` holds distinct names of workspace secrets, each in
+    upper case letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable
+    of the same name.
     """
 
     egress: tuple[str, ...] = ()

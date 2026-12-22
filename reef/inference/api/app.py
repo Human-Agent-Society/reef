@@ -10,6 +10,8 @@ from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
+from reef.control.recipe.round_access import require_open_round
+from reef.core.http.auth import round_credential
 from reef.core.http.web import add_public_route, service_application
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
@@ -77,6 +79,10 @@ def add_inference_routes(app: web.Application, replica: InferenceReplica) -> Non
 
     async def evaluation(request: web.Request) -> web.StreamResponse:
         path = checked(request.match_info["route"])
+        credential = round_credential(request)
+        if credential is not None:
+            # A recipe's round script calls the model. Its token says when it expires, not whether its round still runs.
+            await asyncio.to_thread(require_open_round, replica.storage, credential)
         return await replica.answer(request, path, scenario=request.match_info["scenario"], record=False, rollout=True)
 
     async def artifact(request: web.Request) -> web.StreamResponse:

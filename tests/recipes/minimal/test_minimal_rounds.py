@@ -111,6 +111,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         sources=sources,
         tokens=(TOKEN,),
         recipe_api_url=f"http://{host}:{served.port}",
+        served_url=None,
+        serving=dispatcher.coordination.serving_requests,
         harbor=shutil.which("harbor") or str(Path(sys.executable).parent / "harbor"),
         environment="docker",
         work_directory=tmp_path / "work",

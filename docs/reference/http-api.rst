@@ -70,7 +70,9 @@ Four credentials open fewer routes; Reef never reads a token from a query:
   ``artifacts/{artifact_id}``
   (`Inference <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__).
 - **Round token:** each script of a recipe's round gets one. It opens only the round routes of its scenario while its
-  round runs the script (`Recipe runs <http-api-recipe-runs.rst>`__).
+  round runs the script (`Recipe runs <http-api-recipe-runs.rst>`__). The token of ``src`` also opens ``POST
+  /reef/scenarios/{scenario}/evaluation/v1/*`` of its scenario
+  (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).

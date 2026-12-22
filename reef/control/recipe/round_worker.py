@@ -23,10 +23,11 @@ from pathlib import Path, PurePosixPath
 
 from reef.control.recipe.sources import RecipeSourceError, RecipeSources, unpack_source
 from reef.core.http.auth import RoundCredential, RoundPhase, round_token_for
-from reef.core.http.public import ROUND
+from reef.core.http.public import EVALUATION, ROUND
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTaskError, write_round_task
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.inference import SERVE_KIND_CONTRACT
 from reef.core.work.recipe_rounds import (
     MAX_CARRY_CHARACTERS,
     RECIPE_ROUND_KIND,
@@ -38,6 +39,7 @@ from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 from reef.execution.workers import QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue
+from reef.storage.coordination.served_models import ServingStatus
 from reef.storage.coordination.work_queue import WorkItem, WorkLeaseLostError, WorkQueue
 
 logger = logging.getLogger(__name__)
@@ -88,12 +90,21 @@ def round_routes_url(recipe_api_url: str, scenario: str) -> str:
     return recipe_api_url.rstrip("/") + ROUND.format(scenario=urllib.parse.quote(scenario, safe=""))
 
 
+def served_model_url(served_url: str, scenario: str) -> str:
+    """The base URL of the unrecorded calls to the model that ``scenario`` serves, at the ``served_url`` of the model
+    routes: what ``src`` gets as ``REEF_MODEL_GATEWAY_URL``. An OpenAI client takes it with ``/v1``, an Anthropic
+    client as it is."""
+    return served_url.rstrip("/") + EVALUATION.format(scenario=urllib.parse.quote(scenario, safe=""))
+
+
 class RoundTrialWorker(QueueWorker):
     """The worker of the ``recipe_round`` items of one evaluation process.
 
     Values: as ``QueueWorker``, on ``RECIPE_ROUNDS_QUEUE``. ``sources`` holds the recipe directories, or is None in a
     deployment that keeps none. ``tokens`` are the deployment's service tokens, which key the round tokens.
-    ``recipe_api_url`` is where the scripts reach control, or None. ``harbor`` is the Harbor program and
+    ``recipe_api_url`` is where the scripts reach control, or None. ``served_url`` is where ``src`` reaches the model
+    routes, or None when they have the address of ``recipe_api_url``. ``serving`` says whether a scenario serves a
+    model (``serves_model``). ``harbor`` is the Harbor program and
     ``environment`` the Harbor environment of each trial; a ``docker`` environment leaves the network public, since
     Docker cannot enforce Harbor's allowlist. ``work_directory`` holds a directory for each round while it runs.
     ``environ`` gives the value of each secret that a recipe names.
@@ -112,6 +123,8 @@ class RoundTrialWorker(QueueWorker):
         sources: RecipeSources | None,
         tokens: Iterable[str],
         recipe_api_url: str | None,
+        served_url: str | None,
+        serving: ServingStatus,
         harbor: str,
         environment: str,
         work_directory: Path,
@@ -125,6 +138,8 @@ class RoundTrialWorker(QueueWorker):
         self.sources = sources
         self.tokens = tuple(tokens)
         self.recipe_api_url = recipe_api_url
+        self.served_url = served_url
+        self.serving = serving
         self.harbor = harbor
         self.environment = environment
         self.work_directory = work_directory
@@ -184,7 +199,13 @@ class RoundTrialWorker(QueueWorker):
                     manifest,
                     self.context(manifest, work),
                     RoundNetwork(
-                        round_routes_url(self.recipe_api_url, scenario), restricted=self.environment != "docker"
+                        round_routes_url(self.recipe_api_url, scenario),
+                        (
+                            served_model_url(self.served_url or self.recipe_api_url, scenario)
+                            if self.serves_model(scenario)
+                            else None
+                        ),
+                        restricted=self.environment != "docker",
                     ),
                     root / "task",
                     carried,
@@ -209,6 +230,13 @@ class RoundTrialWorker(QueueWorker):
             except (RecipeSourceError, RecipeManifestError, RoundTaskError, RoundTrialError, ValueError) as exc:
                 logger.warning("round %s of recipe run %s of %r failed: %s", work.round, work.run_id, scenario, exc)
                 return RoundTrialResult(str(exc) or type(exc).__name__)
+
+    def serves_model(self, scenario: str) -> bool:
+        """Whether control asks inference to serve a model for ``scenario``. True also while the model starts: a call
+        then answers 503. False before the scenario's first serving request, in a deployment whose runtime serves
+        none, and for a scenario that serves nothing."""
+        item = self.serving.current_request(scenario)
+        return item is not None and SERVE_KIND_CONTRACT.payload_of(item).request is not None
 
     def token(self, scenario: str, work: RoundWork, phase: RoundPhase) -> str:
         """The round token of ``phase`` for ``work``; ``ValueError`` in a deployment without service tokens."""
@@ -240,4 +268,4 @@ class RoundTrialWorker(QueueWorker):
         return manifest.src.timeout_seconds + tests + TRIAL_OVERHEAD_SECONDS
 
 
-__all__ = ["RoundTrialWorker", "pack_carry", "unpack_carry"]
+__all__ = ["RoundTrialWorker", "pack_carry", "round_routes_url", "served_model_url", "unpack_carry"]

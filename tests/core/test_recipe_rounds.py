@@ -147,7 +147,11 @@ def test_a_round_task_is_a_harbor_task_with_a_separate_verifier(tmp_path):
     assert task.config.agent.network_mode == NetworkMode.ALLOWLIST
     assert task.config.agent.allowed_hosts == ["recipe-api.reef.internal", "llm-gateway.reef.internal", "prm.internal"]
     assert task.config.verifier.environment_mode == VerifierEnvironmentMode.SEPARATE
-    assert task.config.verifier.allowed_hosts == ["recipe-api.reef.internal", "llm-gateway.reef.internal"]
+    # Only src calls the served model: the tests get neither its address nor its host.
+    assert task.config.verifier.allowed_hosts == ["recipe-api.reef.internal"]
+    assert task.config.environment.allowed_hosts == ["recipe-api.reef.internal"]
+    assert task.config.solution.env["REEF_MODEL_GATEWAY_URL"] == "https://llm-gateway.reef.internal"
+    assert "REEF_MODEL_GATEWAY_URL" not in task.config.verifier.env
     assert task.config.artifacts == ["/workspace/notes"]
     # The tokens and secrets are names of the trial process's variables, never their values.
     assert task.config.solution.env["REEF_RECIPE_TOKEN"] == "${REEF_RECIPE_SRC_TOKEN}"
@@ -269,3 +273,5 @@ def test_a_round_task_for_a_local_environment_leaves_the_network_public(tmp_path
     assert task.config.agent.network_mode == NetworkMode.PUBLIC
     assert task.config.verifier.network_mode == NetworkMode.PUBLIC
     assert task.config.solution.env["REEF_RECIPE_API_URL"] == "http://127.0.0.1:8900"
+    # A scenario that serves no model gives src no address.
+    assert "REEF_MODEL_GATEWAY_URL" not in task.config.solution.env

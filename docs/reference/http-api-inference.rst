@@ -172,10 +172,11 @@ Make an evaluation call
 
    **Served by:** `inference <services.rst#inference>`__
 
-A model call of an evaluation rollout, without a record.
+A model call of an evaluation rollout, or of the ``src`` script of a recipe's round, without a record.
 
 **Request:** as for ``/v1/{route}``, without a stream. The `evaluation token <http-api.rst#authentication>`__
-opens it.
+opens it, and the round token of ``src`` while its round runs
+(`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
 
 **Response:** 200 with the engine's body and ``x-reef-artifact-id``.
 
@@ -185,6 +186,8 @@ opens it.
 
    400
        ``"stream": true``.
+   403
+       ``round_closed``: a round token whose round no longer runs ``src``.
 
 Make a component's evaluation call
 ----------------------------------

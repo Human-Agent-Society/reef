@@ -167,7 +167,7 @@ def evaluation_token_for(tokens: str | Iterable[str] | None) -> str | None:
     return hmac.new(token_digest(accepted[0]), EVALUATION_TOKEN_CONTEXT, hashlib.sha256).hexdigest()
 
 
-#: What a round token's HMAC covers before its claims, so the token is good for the round routes alone.
+#: What a round token's HMAC covers before its claims, so the token is good for what ``round_token_opens`` allows alone.
 ROUND_TOKEN_CONTEXT = b"reef-recipe-round\n"
 ROUND_TOKEN_PREFIX = "reef-round."
 RoundPhase = Literal["src", "tests"]
@@ -182,7 +182,7 @@ class RoundCredential:
     from 1. ``phase`` is ``src`` or ``tests``: the script that holds the token. ``expires_at`` is a positive Unix
     time in whole seconds, after which the token opens nothing. Purpose: control makes one for each script of a
     round (``round_token_for``); the authentication middleware reads it back from a valid token, and the round
-    routes read it (``round_credential``) to decide what the script may do.
+    routes and the evaluation route read it (``round_credential``) to decide what the script may do.
     """
 
     scenario: str
@@ -245,9 +245,13 @@ PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/pag
 #: segment: the only routes an evaluation token opens.
 EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
 
-#: The routes of the scripts of a recipe's rounds, matched on the raw path: the only routes a round token opens, and
-#: only for the scenario that the router reads from the path.
+#: The routes of the scripts of a recipe's rounds, matched on the raw path: a round token opens them for the scenario
+#: that the router reads from the path.
 ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
+
+#: The unrecorded calls to the model that a scenario serves, matched on the raw path: the only other routes that a
+#: round token opens, for ``src`` alone. The evaluation routes that name an artifact or a component stay closed.
+ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/evaluation/v1/.+$")
 
 
 def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
@@ -334,16 +338,21 @@ def download_signature_opens(request: web.Request, accepted: tuple[bytes, ...]) 
 
 
 def round_token_opens(request: web.Request, credential: str, accepted: tuple[bytes, ...]) -> bool:
-    """Whether ``credential`` is a valid, unexpired round token of the scenario of the round route of ``request``.
+    """Whether ``credential`` is a valid, unexpired round token that opens the route of ``request``.
 
     Input: a request, the credential it presented, and the digests of the accepted service tokens. Output: True only
-    when the raw path is a ``ROUND_ROUTES`` path, ``credential`` is a ``round_token_for`` token whose signature
-    matches one accepted digest, the token has not expired, and its scenario is the scenario that the router read
-    from the path. On True, the function stores the token's claims in the request under ``ROUND_CREDENTIAL``. A
-    token that is not valid base64url gives False. It raises nothing for a token that Reef did not sign.
+    when the raw path is a ``ROUND_ROUTES`` path, or the request is a POST of a ``ROUND_MODEL_ROUTES`` path and the
+    token is of ``src``; ``credential`` is a ``round_token_for`` token whose signature matches one accepted digest;
+    the token has not expired; and its scenario is the scenario that the router read from the path. On True, the
+    function stores the token's claims in the request under ``ROUND_CREDENTIAL``: the handler checks with them that
+    the round is open, which the token does not say. A token that is not valid base64url gives False. It raises
+    nothing for a token that Reef did not sign.
     """
-    route = ROUND_ROUTES.match(request.rel_url.raw_path)
-    if route is None or not credential.startswith(ROUND_TOKEN_PREFIX):
+    raw_path = request.rel_url.raw_path
+    calls_model = request.method == "POST" and ROUND_MODEL_ROUTES.match(raw_path) is not None
+    if not calls_model and ROUND_ROUTES.match(raw_path) is None:
+        return False
+    if not credential.startswith(ROUND_TOKEN_PREFIX):
         return False
     encoded, separator, signature = credential.removeprefix(ROUND_TOKEN_PREFIX).partition(".")
     if not separator:
@@ -362,6 +371,8 @@ def round_token_opens(request: web.Request, credential: str, accepted: tuple[byt
     round_token = RoundCredential(*json.loads(claims))
     # The router's scenario, not a decoding of the raw path: the two differ for an invalid escape such as %FF.
     if round_token.expires_at < time.time() or round_token.scenario != request.match_info.get("scenario"):
+        return False
+    if calls_model and round_token.phase != "src":
         return False
     request[ROUND_CREDENTIAL] = round_token
     return True
@@ -443,9 +454,11 @@ def create_authentication_middleware(
          (``EVALUATION_ROUTES``) only. The service hands one to the recipe for
          its evaluation rollouts and method, which run candidate code: that code
          can sample the served artifact, and nothing else of the service;
-       - a round token (``round_token_for``, ``round_token_opens``), on the
-         round routes (``ROUND_ROUTES``) of its own scenario alone, on any
-         method, until it expires. The route reads its claims
+       - a round token (``round_token_for``, ``round_token_opens``), until it
+         expires, on the round routes (``ROUND_ROUTES``) of its own scenario,
+         on any method, and, for a token of ``src``, on a POST of an unrecorded
+         call to the model that its own scenario serves
+         (``ROUND_MODEL_ROUTES``). Each of these routes reads its claims
          (``round_credential``) and checks that its round is open.
 
     After the checks, the middleware stores under ``SERVICE_CREDENTIAL`` whether
@@ -481,6 +494,7 @@ __all__ = [
     "MAX_DOWNLOAD_URL_SECONDS",
     "PAGE_KEY_CONTEXT",
     "PAGE_ROUTES",
+    "ROUND_MODEL_ROUTES",
     "ROUND_ROUTES",
     "SERVICE_CREDENTIAL",
     "SIGNED_DOWNLOADS",

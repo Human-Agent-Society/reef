@@ -298,11 +298,10 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
             assert (response.status, await response.text()) == (200, "src 3")
             response = await client.post("/reef/scenarios/mine/rounds/v1/state", headers=headers)
             assert response.status == 200
-            # Another scenario, a route that is no round route, and an evaluation route stay closed.
+            # Another scenario and a route that is no round route stay closed.
             for method, path in (
                 ("GET", "/reef/scenarios/other/rounds/v1/context"),
                 ("GET", "/protected"),
-                ("POST", "/reef/scenarios/mine/evaluation/v1/messages"),
                 ("POST", "/reef/scenarios/mine/update"),
             ):
                 response = await client.request(method, path, headers=headers)
@@ -318,6 +317,36 @@ def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
             literal = {"Authorization": f"Bearer {round_token('a%FFb')}"}
             response = await client.get("/reef/scenarios/a%25FFb/rounds/v1/context", headers=literal)
             assert response.status == 200
+
+    asyncio.run(run())
+
+
+def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -> None:
+    async def run() -> None:
+        call = "/reef/scenarios/mine/evaluation/v1/chat/completions"
+        async with _make_client("secret") as client:
+            # An OpenAI client sends the token as a Bearer credential, an Anthropic one in x-api-key.
+            for headers in ({"Authorization": f"Bearer {round_token()}"}, {"x-api-key": round_token()}):
+                response = await client.post(call, headers=headers)
+                assert response.status == 200
+            service_token = "/reef/scenarios/mine/evaluation/v1/service-token"
+            response = await client.post(service_token, headers={"x-api-key": round_token()})
+            assert (response.status, await response.text()) == (200, "False")
+
+            refused = [
+                ("POST", call, round_token(phase="tests")),
+                ("POST", call, round_token("other")),
+                ("POST", call, round_token(expires_at=int(time.time()) - 1)),
+                ("GET", call, round_token()),
+                # Calls that make a record, and evaluation calls that name an artifact or a component.
+                ("POST", "/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/artifacts/r1/evaluation/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/components/harness/evaluation/v1/chat/completions", round_token()),
+            ]
+            for method, path, token in refused:
+                response = await client.request(method, path, headers={"Authorization": f"Bearer {token}"})
+                assert response.status == 401, (method, path)
 
     asyncio.run(run())
 

@@ -10,12 +10,14 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from tests.support.recipe_sources import tar_gz
+from tests.support.serving import serve_payload
 
 from reef.control.recipe import round_worker
 from reef.control.recipe.round_worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
+from reef.core.work.inference import WITHDRAWAL, ServePayload
 from reef.core.work.recipe_rounds import RoundWork
 from reef.execution.sandbox.round_trial import RoundTrial, RoundTrialError
 from reef.storage.sql.coordination.store import memory_coordination
@@ -46,13 +48,26 @@ def source(tmp_path: Path) -> tuple[DirectorySources, str]:
 
 
 def worker(
-    tmp_path: Path, sources: DirectorySources | None, *, url: str | None = "https://reef.test"
+    tmp_path: Path,
+    sources: DirectorySources | None,
+    *,
+    url: str | None = "https://reef.test",
+    served_url: str | None = None,
+    serves: ServePayload | None = None,
 ) -> RoundTrialWorker:
+    """A round worker; ``serves`` is what control asked inference to serve for the scenario ``s``."""
+    coordination = memory_coordination()
+    if serves is not None:
+        lease = coordination.control_lease.acquire("control")
+        assert lease is not None
+        coordination.serving_requests.request("s", serves, control_lease_number=lease.number)
     return RoundTrialWorker(
-        memory_coordination().work_queue,
+        coordination.work_queue,
         sources=sources,
         tokens=(TOKEN,),
         recipe_api_url=url,
+        served_url=served_url,
+        serving=coordination.serving_requests,
         harbor="harbor",
         environment="docker",
         work_directory=tmp_path / "work",
@@ -114,6 +129,35 @@ def test_a_round_runs_with_its_context_tokens_secrets_and_carried_files(tmp_path
     assert (seen["tokens"].src, seen["tokens"].tests) == (expected["src"], expected["tests"])
     assert seen["secrets"] == {"HF_TOKEN": "secret"} and seen["environment"] == "docker"
     assert seen["timeout"] == 600 + 300 + round_worker.TRIAL_OVERHEAD_SECONDS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("serves", "served_url", "expected"),
+    [
+        (serve_payload("M0"), None, "https://reef.test/reef/scenarios/s/evaluation"),
+        (serve_payload("M0"), "https://models.test/", "https://models.test/reef/scenarios/s/evaluation"),
+        (WITHDRAWAL, "https://models.test", None),
+        (None, "https://models.test", None),
+    ],
+    ids=["control address", "own address", "serves nothing", "never served"],
+)
+def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
+    tmp_path: Path, monkeypatch, serves: ServePayload | None, served_url: str | None, expected: str | None
+) -> None:
+    sources, digest = source(tmp_path)
+    seen = {}
+
+    def fake_trial(task, manifest, tokens, jobs_path, **_):
+        seen.update(tomllib.loads((task.directory / "task.toml").read_text()))
+        return RoundTrial(jobs_path, None, RoundCheckResult(None, "none"), {})
+
+    monkeypatch.setattr(round_worker, "run_round_trial", fake_trial)
+    result = worker(tmp_path, sources, serves=serves, served_url=served_url).run_round("s", work_of(digest))
+
+    assert result.error is None
+    assert seen["solution"]["env"].get("REEF_MODEL_GATEWAY_URL") == expected
+    assert "REEF_MODEL_GATEWAY_URL" not in seen["verifier"]["env"]
 
 
 @pytest.mark.unit
