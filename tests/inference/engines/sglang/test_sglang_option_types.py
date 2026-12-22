@@ -21,6 +21,7 @@ class FakeServerArgs:
     context_length: int | None = None
     mem_fraction_static: float = 0.9
     enable_memory_saver: bool = False
+    cuda_graph_backend_prefill: str | None = None
 
 
 class FakeStructArgs:
@@ -62,6 +63,32 @@ def test_quoted_numbers_reach_server_args_as_numbers(fake_server_args):
 
 def test_quoted_boolean_reaches_server_args_as_a_boolean(fake_server_args):
     assert server_options({"enable-memory-saver": "false"})["enable_memory_saver"] is False
+
+
+def test_null_value_is_preserved_for_a_nullable_scalar(fake_server_args):
+    assert server_options({"context-length": None})["context_length"] is None
+
+
+def test_null_value_is_rejected_for_a_non_nullable_scalar(fake_server_args):
+    with pytest.raises(ValueError, match="reads option 'mem_fraction_static' as a number"):
+        server_options({"mem-fraction-static": None})
+
+
+def test_quoted_false_memory_saver_does_not_disable_cuda_graph_prefill(fake_server_args):
+    options = server_options({"enable-memory-saver": "false"})
+    assert options["enable_memory_saver"] is False
+    assert options.get("cuda_graph_backend_prefill") is None
+
+
+def test_quoted_true_memory_saver_disables_cuda_graph_prefill(fake_server_args):
+    options = server_options({"enable-memory-saver": "true"})
+    assert options["enable_memory_saver"] is True
+    assert options["cuda_graph_backend_prefill"] == "disabled"
+
+
+def test_a_number_outside_the_float_range_names_the_option(fake_server_args):
+    with pytest.raises(ValueError, match="reads option 'mem_fraction_static' as a number"):
+        server_options({"mem-fraction-static": 10**400})
 
 
 def test_a_value_the_field_cannot_accept_names_the_option(fake_server_args):

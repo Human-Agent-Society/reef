@@ -43,6 +43,14 @@ def _resolve(annotation: Any) -> Any:
     return _PRIMITIVES.get(annotation.strip(), annotation) if isinstance(annotation, str) else annotation
 
 
+def _allows_none(annotation: Any) -> bool:
+    """True when ``annotation`` explicitly admits ``None`` (``X | None`` / ``Optional[X]``)."""
+    annotation = _resolve(annotation)
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        return any(item is _NONE for item in typing.get_args(annotation))
+    return False
+
+
 def _declared(annotation: Any) -> Any:
     """``X`` for ``X | None`` and ``Optional[X]``, otherwise ``annotation``."""
     annotation = _resolve(annotation)
@@ -54,6 +62,8 @@ def _declared(annotation: Any) -> Any:
 
 
 def _coerce(key: str, value: Any, annotation: Any, source: str) -> Any:
+    if value is None and _allows_none(annotation):
+        return None
     declared = _declared(annotation)
     if declared is bool:
         return _coerce_bool(key, value, source)
@@ -94,7 +104,7 @@ def _coerce_float(key: str, value: Any, source: str) -> Any:
     if isinstance(value, (int, str)):
         try:
             return float(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
     raise ValueError(f"{source} reads option {key!r} as a number, and its value {value!r} is not one")
 
