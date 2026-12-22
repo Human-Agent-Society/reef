@@ -25,9 +25,18 @@ On Linux, Docker does not know `host.docker.internal`, and a container does not 
 `127.0.0.1`. Before you start Reef, change two keys in a copy of `serve.yaml`, as
 [the minimal recipe](../../../../minimal/README.md#run-the-example) describes:
 
-- `reef.host: 0.0.0.0`, so that Reef listens on every address of the host. Keep the token: other machines may reach it.
+- `reef.host: 0.0.0.0`, so that Reef listens on every address of the host.
 - `reef.recipe-api-url`: an address of the host that a container reaches, such as Docker's bridge,
   `http://172.17.0.1:8900`.
+
+Other machines may then reach Reef, and the token opens the whole API. So use a long random token in place of
+`reef-local`, and keep it in a file that only you can read. A second start uses the same file:
+
+```bash
+[ -s ~/.reef-gepa-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-gepa-token)
+chmod 600 ~/.reef-gepa-token
+export REEF_TOKEN=$(cat ~/.reef-gepa-token)
+```
 
 In a second terminal, with the same variables, create the scenario and give it the two benchmarks for training:
 

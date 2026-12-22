@@ -136,6 +136,9 @@ and accepts and archives by the same rules. It differs in these points:
 - Reef runs the parent on the minibatch also when the parent serves. The built-in method reads the reported traffic of
   the harness that serves.
 - No score is reused: a parent runs again on a task that it ran before. Both count the same metric calls.
+- The archive keeps each score for the whole run, and a round does not learn which model gave it. So keep the model that
+  the scenario serves, its serving settings and the endpoint behind it the same for the whole run. When one of them
+  changes, start a new run: its search starts with the harness that serves, and scores it again.
 - The minibatches always follow GEPA's epoch order over the training benchmark, whose tasks are sorted by name.
 - A new version that a person serves is a new seed also when only a config or code file changed. A version of the
   archive that a person serves again keeps its scores, and is no new seed.

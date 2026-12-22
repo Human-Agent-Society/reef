@@ -32,7 +32,7 @@ from urllib.parse import urlencode
 import pytest
 from tests.support import gepa_search
 from tests.support.gepa_search import SEED_TEXT, TRAIN, VAL, output_for, reflect, score_of
-from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_jobs import PI_SEED, IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
@@ -688,6 +688,49 @@ def test_a_repeated_attempt_proposes_only_against_the_harness_that_the_child_bea
         assert run.state()["proposed"] is None and len(run.candidates()) == 3
 
 
+#: Two harnesses of a person that differ in more than their rules, and the second one without its rules.
+FIRST_OF_PERSON = {"rules.md": "first"}
+WITHOUT_RULES = {"config/primary.json": PI_SEED.files["config/primary.json"]}
+SECOND_OF_PERSON = {**WITHOUT_RULES, "rules.md": "second"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("write", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("stage", ["base rules", "first plan", "later plan"])
+def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt(
+    rounds, tmp_path: Path, stage: str, write: int
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    other = SECOND_OF_PERSON
+    if stage == "base rules":
+        # Only the attempt that follows gives this harness its rules.
+        other = WITHOUT_RULES
+    elif stage == "first plan":
+        run.passed()
+    else:
+        for _ in range(5):
+            run.passed()
+        # The parent of the next iteration is the best candidate, in the harness that a person activated.
+        run.activate(FIRST_OF_PERSON)
+    lost = run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}, meanwhile=lambda: run.activate(other))
+    assert run.output.returncode in (0, 9), run.output.stderr
+    assert lost is not None and (write > 1 or lost.attempt == 2)
+    # No action of the lost attempt stands in the way: the search goes on.
+    for _ in range(3):
+        run.passed()
+    if stage == "base rules":
+        assert run.rules() == SEED_TEXT
+    else:
+        assert run.rules() == "second"
+    files = component_files(
+        run.current.components, run.current.resolve_artifact(run.serving(), "harness")[1], "harness"
+    )
+    assert files.items() >= WITHOUT_RULES.items()
+
+
 def cancel(run: GepaRounds) -> str:
     """Cancel the newest evaluation, which ``run.lab.open`` holds back, as a person does, and return its ID."""
     evaluation_id = run.evaluation()
@@ -885,7 +928,12 @@ socket.getaddrinfo, socket.socket = getaddrinfo, Socket
 @pytest.mark.integration
 def test_the_time_of_a_call_covers_every_address_of_the_host(rounds, tmp_path: Path) -> None:
     (tmp_path / "sitecustomize.py").write_text(TWO_ADDRESSES)
-    environ = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+    environ = {
+        "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+        # A proxy of the developer would take the call.
+        "no_proxy": "*",
+        "NO_PROXY": "*",
+    }
     run = rounds(model_url="http://two.test")
     run.script((0.25, 0.25), better=(0.5, 0.5))
     run.passed()

@@ -15,11 +15,15 @@ One iteration of GEPA's search, over two to four rounds:
 Each evaluation outlives the round that starts it, and the next round opens when it ended. The state holds the scores
 and the lineage of the candidates, and no text: those are in the artifacts. A round writes the index of the state last,
 in one value, and each action before it has a key that follows from the index. So an attempt that runs again repeats
-the round from its start and finds what the first one did. The model's reply is kept before the child is imported.
+the round from its start and finds what the first one did. A person can activate another harness between two attempts.
+So the state holds the plan of an iteration before its first evaluation starts, and the key of an import names its files.
+The model's reply is kept before the child is imported.
 """
 
+import hashlib
 import json
 import time
+from collections.abc import Mapping
 
 from archive import Archive
 from evaluations import NoScoresError, ended_evaluation, entry_of, places, read_examples, rollouts_of, score_of
@@ -164,6 +168,13 @@ def train_tasks(benchmark: str, most: int | None = None) -> list[list[str]]:
     return [[task["id"], task["name"]] for task in sorted(tasks, key=lambda task: (task["name"], task["id"]))]
 
 
+def import_files(name: str, files: Mapping[str, str], parent: str) -> str:
+    """The new version ``files``, edited from ``parent``. The same ``name`` with the same files and parent gives the same
+    version, and other ones another version."""
+    digest = hashlib.sha256(json.dumps([parent, files], sort_keys=True).encode()).hexdigest()[:32]
+    return reef.import_artifact(files, key=f"{name}-{digest}", parent_artifact_id=parent)
+
+
 def plan(search: Search, serving: str) -> bool:
     """Open the next iteration, or end the run when the budget is spent."""
     archive, settings = search.archive, search.settings
@@ -175,7 +186,7 @@ def plan(search: Search, serving: str) -> bool:
                 f"the harness that serves holds no file of {', '.join(settings.components)}, and base_rules gives none"
             )
         files = {**tree.files, RULES_FILE: settings.base_rules}
-        artifact = reef.import_artifact(files, key="base-rules", parent_artifact_id=serving)
+        artifact = import_files("base-rules", files, serving)
         search.adds_base_rules, search.proposed = False, {
             "round": reef.round.round,
             "artifact": artifact,
@@ -207,7 +218,7 @@ def plan(search: Search, serving: str) -> bool:
         texts = {path: held[path] for path in evolved_paths(held, tree, settings.components)}
         files = with_texts(tree.files, texts)
         if files != held:
-            artifact = reef.import_artifact(files, key=f"parent-{iteration}", parent_artifact_id=serving)
+            artifact = import_files(f"parent-{iteration}", files, serving)
     search.step = {
         "phase": "reflect",
         "iteration": iteration,
@@ -216,6 +227,7 @@ def plan(search: Search, serving: str) -> bool:
         "minibatch": minibatch,
         "evaluations": {"parent": entry_of(artifact)},
     }
+    search.save()
     return True
 
 
@@ -269,7 +281,7 @@ def reflect(search: Search, serving: str) -> bool:
     child_files, child = {**files, component: text}, step["head"]
     if child_files != head.files:
         try:
-            child = reef.import_artifact(child_files, key=f"child-{step['iteration']}", parent_artifact_id=child)
+            child = import_files(f"child-{step['iteration']}", child_files, child)
         except ReefClientError as exc:
             if exc.status not in (400, 413):
                 raise
@@ -404,6 +416,10 @@ def main() -> None:
         raise SettingsError("the scenario serves no harness")
     Model.of_config(reef, config)
     search = Search(settings)
+    if search.proposed is not None and not search.archive.candidates:
+        # The version only gave the harness its base rules. When a person activated another harness instead of it, that
+        # one may need them too.
+        search.adds_base_rules = serving not in (search.proposed["head"], search.proposed["artifact"])
     if search.proposed is not None and search.proposed["round"] == reef.round.round:
         # An attempt that runs again after it wrote the state proposes the same version again, unless a person activated
         # another harness since: the version was not compared with that one.
