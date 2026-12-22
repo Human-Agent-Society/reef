@@ -40,8 +40,15 @@ from runs import read_run
 
 #: The record type that names the runs of each source.
 SOURCES = {"finished": "inference", "reported": "report"}
-#: The seconds until the next round when a model does not answer.
-RETRY_SECONDS = 60
+#: The seconds until the next round when a model does not answer, and the rounds without an answer after which the job
+#: goes on without the run, so that a run whose calls always run out of time stops no later one.
+RETRY_SECONDS = 300
+MAX_WAITS = 12
+#: The seconds after which a round starts no other run, but leaves the rest of the job to the next round, and the most
+#: seconds that the two model calls of one run may take. Both together leave time to import the harness: Reef stops a
+#: script at ``src.timeout_sec`` and counts the attempt as failed.
+ROUND_SECONDS = 1800
+RUN_SECONDS = 1500
 #: The calls of reported runs that the script remembers, so that a second report of a run teaches nothing.
 REMEMBERED_CALLS = 1000
 #: The most bytes of ``progress`` as JSON, below the 1 MiB that Reef takes as one state value. These limits keep it
@@ -61,6 +68,7 @@ SCREEN_REFUSAL = "an item carries a credential or an instruction override"
 #: Why the items of a whole run stay out of the bank.
 TOO_LONG = "the items are too long for the bank"
 
+started = time.monotonic()
 reef = Reef.from_env()
 config = reef.config
 source = str(config.get("runs", "finished"))
@@ -79,6 +87,12 @@ number = reef.round.round
 serving = reef.round.serving_artifact
 if serving is None:
     raise SystemExit("the scenario serves no harness to add skills to")
+judge = model_of(reef, str(config.get("judge_model", "served")), config)
+extractor = model_of(reef, str(config.get("extract_model", "served")), config)
+if judge.timeout_s + extractor.timeout_s > RUN_SECONDS:
+    raise SystemExit(
+        f"timeout_s of the judge and of the extractor are at most {RUN_SECONDS} together: a run calls both in one round"
+    )
 
 
 def bank_key(artifact_id: str) -> str:
@@ -136,7 +150,8 @@ def learn(record: str, bank: Sequence[MemoryItem]) -> tuple[dict[str, Any], list
     """What the run of ``record`` teaches: the entry that the job keeps of it, and the items that may enter the bank.
     The entry has the run's ``outcome``, or None without one, whether the judge gave it (``judged``), ``skipped``, why
     the run adds nothing, or None, and ``screened``, the number of items that stay out of the bank (``screen``).
-    ``ModelUnavailableError`` when a model does not answer now."""
+    ``ModelUnavailableError`` when a model does not answer now, until the run got no answer in ``MAX_WAITS`` rounds: it
+    then adds nothing."""
     entry: dict[str, Any] = {"outcome": None, "judged": False, "skipped": None, "screened": 0}
     # The calls of this run are in progress["taken"] since the script chose it.
     run = read_run(reef, source, record, ())
@@ -144,11 +159,18 @@ def learn(record: str, bank: Sequence[MemoryItem]) -> tuple[dict[str, Any], list
         entry["skipped"] = "the scenario no longer keeps the run"
         return entry, []
     entry["judged"] = run.score is None
+    reason = None
     try:
         entry["outcome"] = outcome = label(run, judge, success_score)
         items = extract(run, outcome, bank, extractor, step=number + 1, limit=max_items_per_trace)
+    except ModelUnavailableError as exc:
+        if job["first_wait"] is None or number - job["first_wait"] + 1 < MAX_WAITS:
+            raise
+        reason = f"no answer in {MAX_WAITS} rounds: {exc}"
     except (ReplyError, NoReplyError) as exc:
-        entry["skipped"] = re.sub(r"[^ -~]", "?", str(exc))[:MAX_REASON_CHARACTERS]
+        reason = str(exc)
+    if reason is not None:
+        entry["skipped"] = re.sub(r"[^ -~]", "?", reason)[:MAX_REASON_CHARACTERS]
         return entry, []
     safe = screen(items)
     entry["screened"] = len(items) - len(safe)
@@ -204,11 +226,13 @@ if job is None:
         next_round_for(job_samples - len(progress["waiting"]))
         raise SystemExit(0)
     # ``round`` is the round that finished the job, and None before.
+    # ``first_wait`` is the first of the rounds in a row in which the next run got no answer of a model, or None.
     # ``bank`` is the bank of the harness ``parent`` with what the runs of ``learned`` taught, or None before the first.
     # Their items have a step from ``step``, and the older ones a lower step.
     job = {
         "runs": progress["waiting"],
         "learned": [],
+        "first_wait": None,
         "parent": None,
         "bank": None,
         "dropped": [],
@@ -220,8 +244,6 @@ if job is None:
     progress.update(waiting=[], job=job)
     save_progress()
 
-judge = model_of(reef, str(config.get("judge_model", "served")), config)
-extractor = model_of(reef, str(config.get("extract_model", "served")), config)
 files = reef.artifact_tree(serving).files
 stored = reef.state.get(bank_key(serving))
 start = items_of_skills(files) if stored is None else [MemoryItem(**row) for row in stored]
@@ -233,10 +255,18 @@ whole = grown if job["parent"] == serving else consolidate(start, taught_by_job(
 bank = newest(whole)
 dropped = [*job["dropped"], *(item.slug for item in whole[: len(whole) - len(bank)])]
 for record in job["runs"][len(job["learned"]) :]:
+    if time.monotonic() - started > ROUND_SECONDS:
+        print(f"{len(job['learned'])} of {len(job['runs'])} runs are done: the next round goes on")
+        reef.resume_when(at=time.time())
+        raise SystemExit(0)
     try:
         # The extractor reads the titles that the runs before added.
         entry, items = learn(record, bank)
     except ModelUnavailableError as exc:
+        # The number of the round counts, so an attempt that runs again does not count its round twice.
+        if job["first_wait"] is None:
+            job["first_wait"] = number
+        save_progress()
         print(f"{exc}: the next round goes on in {RETRY_SECONDS} s")
         reef.resume_when(at=time.time() + RETRY_SECONDS)
         raise SystemExit(0) from None
@@ -244,7 +274,7 @@ for record in job["runs"][len(job["learned"]) :]:
     bank = newest(longer)
     dropped += [item.slug for item in longer[: len(longer) - len(bank)]]
     job["learned"].append(entry)
-    job.update(parent=serving, bank=bank_rows(bank), dropped=dropped[-MAX_DROPPED_SLUGS:])
+    job.update(first_wait=None, parent=serving, bank=bank_rows(bank), dropped=dropped[-MAX_DROPPED_SLUGS:])
     save_progress()
 
 new = [item.slug for item in taught_by_job(bank)]
