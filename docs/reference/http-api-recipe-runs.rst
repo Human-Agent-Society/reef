@@ -296,12 +296,14 @@ Register a trajectory set
    **Served by:** `control <services.rst#control>`__
 
 **Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
-distinct records of the scenario, each its ID or ``{"record": "<ID>", "group": "...", "teacher": {...},
-"teachers": [...], "weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src``
-registers a set.
+distinct records of the scenario, each its ID or ``{"record": "<ID>", "calls": [...], "group": "...", "teacher":
+{...}, "teachers": [...], "weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only
+``src`` registers a set.
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
-inference record that it references, with the report's ``score`` as the reward.
+inference record that it references, with the report's ``score`` as the reward. The reply of each call of a
+trajectory trains. Each trajectory also has the time of its last call (``extra.reef.training.rollout_created_at``), from
+which the training service can report how long a rollout waited.
 
 With ``samples``, every record is a report, and a built-in samples class makes the samples of each report, as it
 makes them for a recipe file that names it in ``pipeline.samples``: the report's set holds the calls of the
@@ -317,46 +319,54 @@ trajectories that it references, in reference order, then the report. ``samples`
   ``ScoredRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and ``StudentSequenceSamples`` need
   ``TeacherContextReport``: without it, the request returns 400.
 
-Control runs no other class. A record object then names, for each trajectory that the record gives, what a script
+Control runs no other class. A record object names, for each trajectory that the record gives, what a script
 decides of it, in place of what a samples class gives:
 
+- ``calls``: for a report, one or more distinct inference record IDs. The report then gives one trajectory of exactly
+  these calls, in this order, and the reply of each trains; the messages that a call read before its reply are
+  context. A script names, for example, the last call of a conversation to train its reply alone, or the calls of
+  several conversations as one sample. The record of a call lists the calls of its conversation (``trajectory``,
+  `Read one record`_). The records of a request name at most 10000 calls together. ``calls`` goes without
+  ``samples``.
 - ``group``: a text of 1 to 200 characters, the trajectory's group: the comparison set of a grouped algorithm, such as
   ``tttd``, which compares the rewards within a group.
 - ``teacher``: the request that a distillation teacher reads before the student's reply, ``{"messages": [...],
-  "tools": [...], "max_prompt_tokens": ..., "max_tokens": ...}``. ``messages`` is a list of chat messages; ``tools``
+  "tools": [...], "max_prompt_tokens": ..., "max_tokens": ...}``. ``messages`` is a list of chat messages, or null for
+  a teacher that reads the student's own sequence, as in on-policy distillation from another model; ``tools``
   is optional; the two limits are optional non-negative ints, 0 for none: the teacher's prompt is cut to
   ``max_prompt_tokens``, and a teacher sequence longer than ``max_tokens`` does not train. A script writes it from
   the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
   call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
-  it, and goes without ``samples``.
+  it, or of the one call in its ``calls``, and goes without ``samples``.
 - ``teachers``: 1 to 16 teacher candidates, for a teacher that reads one of several prompts, such as OpenClaw-RL's
   hints: each ``{"hint": "...", "messages": [...], ...}``, a ``teacher`` request with the text that it adds. A
-  candidate's ``messages`` may be null: its teacher reads the student's own sequence. A record names ``teacher`` or
-  ``teachers``, not both; with ``teachers`` too, it gives each call alone and goes without ``samples``.
+  record names ``teacher`` or ``teachers``, not both; ``teachers`` too gives each call alone, and goes without
+  ``samples``.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 - ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
   scores, such as a call that the script judged itself. It goes without ``samples``: a samples class takes each
   reward from its report.
 
-Each trajectory is in the scenario's train split, with its group when it has one. The groups, teachers, weights and
-rewards are part of the request: another one with the key returns 409.
+Each trajectory is in the scenario's train split, with its group when it has one. The calls, groups, teachers, weights
+and rewards are part of the request: another one with the key returns 409.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give
 no trajectory:
 
-- a record that the scenario no longer keeps, or a record one of whose calls it no longer keeps. Retention removes
-  the oldest records, so a record that a script read may be gone when it registers the set. A record gives a whole
-  trajectory or none.
+- a record that the scenario no longer keeps, or a record one of whose calls, also of those in ``calls``, it no
+  longer keeps. Retention removes the oldest records, so a record that a script read may be gone when it registers
+  the set. A record gives a whole trajectory or none.
 - with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
   an OPD report whose ``teacher_context`` is not empty.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
 leaves no half-written set: the same request then finishes it, also when retention removed its records since. When
 the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
-then, and answers with what it wrote. A record that is no report when ``samples`` is given, a record object of
-another key or value, and a class or config that is not one of the above, return 400.
+then, and answers with what it wrote. A record that is no report when ``samples`` or its ``calls`` is given, a
+record of ``calls`` that is no inference record, a record object of another key or value, and a class or config that
+is not one of the above, return 400.
 
 Register tasks
 --------------
