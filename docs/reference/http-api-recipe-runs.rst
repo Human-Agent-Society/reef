@@ -337,8 +337,9 @@ Train
 
 **Request:** ``{"key": "...", "sets": [...], "objective": "...", "parameters": {...}, "train_from": "...", "text":
 "..."}``. Only ``key`` is required. ``sets`` and ``train_from`` are those of ``POST /reef/train``, such as
-``[{"name": "<set>"}]``. ``objective`` names a built-in objective of the training backend, such as ``sft``, and goes
-in ``parameters.objective``; ``parameters`` holds the other job parameters. Only ``src`` trains.
+``[{"name": "<set>"}]``, or ``[{"benchmark": "<name>"}]`` for the scenario's train tasks of a benchmark. ``objective``
+names a built-in objective of the training backend, such as ``sft``, and goes in ``parameters.objective``;
+``parameters`` holds the other job parameters. Only ``src`` trains.
 
 The action files a training request of the scenario, as ``POST /reef/train`` does, and returns at once. The job
 runs while the round goes on: ``src`` can wait for it (`Read a training`_) and propose its artifact in the same round,
@@ -359,12 +360,24 @@ Read a training
 
 **Request:** No body. ``key`` names a `Train`_ action of the run.
 
-**Response:** 200 with ``request_id``, ``state``, ``job_id``, ``artifact_id`` and ``error``. ``state`` is ``queued``
-before the request has a job, ``running`` while its job runs, ``finished`` once control committed the job's end,
-after all its checkpoints, and ``failed`` when the request or its job failed or a person cancelled it; ``error`` says
-why. ``artifact_id`` is the artifact of the job's newest committed checkpoint; when the state is ``finished``, the
+**Response:** 200 with ``request_id``, ``state``, ``job_id``, ``artifact_id``, ``error`` and ``metrics``. ``state`` is
+``queued`` before the request has a job, ``running`` while its job runs, ``finished`` once control committed the job's
+end, after all its checkpoints, and ``failed`` when the request or its job failed or a person cancelled it; ``error``
+says why. ``artifact_id`` is the artifact of the job's newest committed checkpoint; when the state is ``finished``, the
 artifact of its last checkpoint, the candidate to propose. A key that
 names no train action returns 400.
+
+``metrics`` is null until the job ends, and stays null for a request that failed without a job. For a job that ended,
+in success or failure, it is an object with what the training backend reported for the whole job:
+
+- ``rollout_rewards``, for a job on tasks: each task's name with the list of the rewards of its rollouts. The name of
+  a task of a benchmark is its item ID. A rollout without a score gives no reward, so the list can be empty. A job
+  that failed before its rollouts ended may report no ``rollout_rewards``.
+- each metric that is one number, text or boolean, or null, such as ``scored_share`` or ``optimizer_steps``. The names
+  depend on the backend and the objective.
+
+The backend's other lists and objects are not in the answer, since nothing limits their size: for example the advantage
+of each sample or the token counts of each rollout.
 
 Set when the next round opens
 -----------------------------
