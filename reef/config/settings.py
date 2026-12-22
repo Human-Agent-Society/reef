@@ -260,7 +260,7 @@ class ServiceSettings:
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
     )
-    #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
+    #: The provider's primary API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
         "openai",
         public_path=("inference", "upstream_api"),
@@ -268,6 +268,12 @@ class ServiceSettings:
             "Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or "
             "anthropic (Anthropic Messages)."
         ),
+    )
+    #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
+    upstream_apis: tuple[str, ...] = config_option(
+        (),
+        public_path=("inference", "upstream_apis"),
+        help="Supported provider API dialects as a JSON/YAML list (openai, responses, anthropic).",
     )
     inference_timeout_s: float = config_option(
         300.0, public_path=("inference", "timeout_s"), help="Inference request timeout in seconds; a positive number."

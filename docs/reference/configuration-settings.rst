@@ -278,6 +278,9 @@ Request providers and engines that serve trained weights.
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
 
+   ``inference.upstream-apis`` : list : []
+       Supported provider API dialects as a JSON/YAML list (openai, responses, anthropic).
+
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.
 
@@ -325,8 +328,11 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.base-url`` : string : empty
        Inference provider base URL.
 
-   ``inference.runtime.api`` : string : openai
-       Provider API format.
+   ``inference.runtime.api`` : string : unset
+       Primary provider API format.
+
+   ``inference.runtime.apis`` : list : []
+       Supported provider API formats, in preference order.
 
    ``inference.runtime.api-key`` : string : unset
        Provider credential.

@@ -800,6 +800,58 @@ def test_budgeted_binding_keeps_model_metadata() -> None:
     assert budgeted.config_overlays(get_adapter("codex")) == binding.config_overlays(get_adapter("codex"))
 
 
+def test_multi_protocol_runtime_selects_matching_dialect_per_adapter() -> None:
+    from reef.harness.runs.model_binding import ModelBindingError, select_runtime_api
+
+    runtime = InferenceProxyRuntime(
+        model_path="multi",
+        base_url="http://gateway",
+        api_key="k",
+        apis=("openai", "responses", "anthropic"),
+    )
+    assert runtime.api == "openai"
+    assert runtime.apis == ("openai", "responses", "anthropic")
+    assert select_runtime_api(runtime, get_adapter("pi")) == "openai"
+    assert select_runtime_api(runtime, get_adapter("opencode")) == "openai"
+    assert select_runtime_api(runtime, get_adapter("hermes")) == "openai"
+    assert select_runtime_api(runtime, get_adapter("claude")) == "anthropic"
+    assert select_runtime_api(runtime, get_adapter("codex")) == "responses"
+
+    claude_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("claude"))
+    codex_binding = ModelBinding.from_runtime(runtime, descriptor=get_adapter("codex"))
+    assert claude_binding.api == "anthropic"
+    assert codex_binding.api == "responses"
+    assert ModelBinding.from_runtime(runtime, api="anthropic").api == "anthropic"
+
+    openai_and_responses = InferenceProxyRuntime(
+        model_path="m", base_url="http://gateway", apis=("openai", "responses")
+    )
+    assert ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("codex")).api == "responses"
+    with pytest.raises(ModelBindingError, match=r"runtime's API dialects \(openai, responses\)"):
+        ModelBinding.from_runtime(openai_and_responses, descriptor=get_adapter("claude"))
+    with pytest.raises(ValueError, match="not served by this runtime"):
+        ModelBinding.from_runtime(openai_and_responses, api="anthropic")
+
+
+def test_harness_models_binds_adapter_dialect_on_multi_protocol_runtime() -> None:
+    from reef.harness.runs.harness_models import HarnessModels
+
+    runtime = InferenceProxyRuntime(
+        model_path="shared-model",
+        base_url="http://gateway",
+        apis=("openai", "responses", "anthropic"),
+    )
+    claude_models = HarnessModels(runtime=runtime, adapter="claude", model_name="shared-model")
+    codex_models = HarnessModels(
+        runtime=runtime,
+        adapter="codex",
+        model_name="shared-model",
+        model_metadata={"shared-model": ModelMetadata(context_window=128_000, reasoning=False)},
+    )
+    assert claude_models.served().api == "anthropic"
+    assert codex_models.served().api == "responses"
+
+
 @pytest.mark.parametrize(
     ("failure_kind", "expected_status"),
     [

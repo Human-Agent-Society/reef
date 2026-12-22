@@ -14,7 +14,7 @@ import math
 import time
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -34,6 +34,7 @@ from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,
     InferenceStream,
+    normalize_provider_apis,
 )
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
 from reef.inference.residency import ADAPTER_NAME_PREFIX
@@ -52,9 +53,6 @@ HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
-
-#: Provider API dialects the proxy can describe to the training side.
-PROVIDER_APIS = ("openai", "responses", "anthropic")
 
 #: The ``error.metadata.limit_source`` of OpenRouter's temporary limit on the requests of a key in flight.
 OPENROUTER_IN_FLIGHT_LIMIT = "openrouter_in_flight_budget"
@@ -427,15 +425,15 @@ class InferenceProxyRuntime(InferenceRuntime):
         model_path: str = "",
         base_url: str,
         api_key: str | None = None,
-        api: str = "openai",
+        api: str | None = None,
+        apis: Sequence[str] | None = None,
         inference_timeout_s: float = 300.0,
     ) -> None:
         super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
-        if api not in PROVIDER_APIS:
-            raise ValueError(f"inference proxy api must be one of {PROVIDER_APIS}, got {api!r}")
+        self._apis = normalize_provider_apis(api=api, apis=apis, label="inference proxy api")
+        self._api = self._apis[0]
         self._model_path = model_path
         self._api_key = api_key
-        self._api = api
         self._inference_handler = HttpInferenceHandler(
             self.base_url,
             request_headers=ProviderRequestHeaders(api_key) if api_key else None,
@@ -453,11 +451,15 @@ class InferenceProxyRuntime(InferenceRuntime):
 
     @property
     def api(self) -> str:
-        """The provider's API dialect (``openai``, ``responses``, or
+        """The provider's primary API dialect (``openai``, ``responses``, or
         ``anthropic``). The proxy forwards whatever path a client calls; this
-        tells the training side which dialect to speak when it calls the model
-        itself."""
+        tells single-dialect callers which dialect to speak."""
         return self._api
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects the upstream proxy endpoint serves, in preference order, starting with ``api``."""
+        return self._apis
 
     @property
     def inference_handler(self) -> InferenceHandler:
@@ -483,10 +485,17 @@ class InferenceProxyRuntime(InferenceRuntime):
 
 @dataclass(frozen=True)
 class InferenceProxySettings:
-    """Connection configuration owned by the inference proxy adapter."""
+    """Connection configuration owned by the inference proxy adapter.
+
+    Values: ``base_url`` is a non-empty provider base URL; ``api`` is None or one of ``PROVIDER_APIS``;
+    ``apis`` is a tuple of supported dialects from ``PROVIDER_APIS`` (empty when unset, in which case ``api`` or
+    ``openai`` applies alone); ``timeout_s`` > 0. Purpose: ``InferenceProxyRuntimeFactory`` parses and builds
+    an ``InferenceProxyRuntime`` from it.
+    """
 
     base_url: str = config_option("", help="Inference provider base URL.")
-    api: str = config_option("openai", help="Provider API format.")
+    api: str | None = config_option(None, help="Primary provider API format.")
+    apis: tuple[str, ...] = config_option((), help="Supported provider API formats, in preference order.")
     api_key: str | None = config_option(None, help="Provider credential.")
     api_key_env: str | None = config_option(None, help="Environment variable containing the provider credential.")
     timeout_s: float = config_option(300.0, help="Inference request timeout in seconds.")
@@ -496,6 +505,7 @@ class InferenceProxySettings:
             raise ValueError("runtime.base_url must be a non-empty string")
         if self.timeout_s <= 0:
             raise ValueError("runtime.timeout_s must be positive")
+        normalize_provider_apis(api=self.api, apis=self.apis or None, label="runtime.api")
 
 
 class InferenceProxyRuntimeFactory(RuntimeFactory):
@@ -513,11 +523,13 @@ class InferenceProxyRuntimeFactory(RuntimeFactory):
         recipe_config: Mapping[str, Any],
         environ: Mapping[str, str],
     ) -> InferenceRuntime:
+        configured_apis = config["apis"]
         return InferenceProxyRuntime(
             model_path=model_path,
             base_url=config_string(config, "base_url"),
             api_key=config_secret(config, environ, "api_key", "api_key_env"),
             api=config["api"],
+            apis=configured_apis if configured_apis else None,
             inference_timeout_s=config["timeout_s"],
         )
 
@@ -540,6 +552,12 @@ def resolve_proxy_runtime(
     api_key = _env_value(values, "REEF_UPSTREAM_API_KEY")
     if api_key is not None:
         config["api_key"] = api_key
+    api = _env_value(values, "REEF_UPSTREAM_API")
+    if api is not None:
+        config["api"] = api
+    apis_raw = _env_value(values, "REEF_UPSTREAM_APIS")
+    if apis_raw is not None:
+        config["apis"] = [entry.strip() for entry in apis_raw.split(",") if entry.strip()]
     timeout_raw = _env_value(values, "REEF_INFERENCE_TIMEOUT_S")
     if timeout_raw is not None:
         config["timeout_s"] = float(timeout_raw)
@@ -554,7 +572,6 @@ def _env_value(values: Mapping[str, str], name: str) -> str | None:
 
 
 __all__ = [
-    "PROVIDER_APIS",
     "ArtifactRequestHeaders",
     "HttpInferenceHandler",
     "InferenceProxyRuntime",
