@@ -199,16 +199,15 @@ class Variants:
         the policy."""
         serving = self.reef.round.serving_artifact
         if slot["calibration"] is None or slot["calibration"]["artifact"] != serving:
-            # The rewards of two versions are no pass rate of either.
-            slot["calibration"] = self.calibration.new(serving)
-            slot["evaluations"] += 1
+            self.start_calibration(slot, serving)
         calibration, passed = slot["calibration"], slot["passed"]
         # The key names the version too: another one can serve before an attempt after a stop.
         version = hashlib.sha256(str(serving).encode()).hexdigest()[:12]
         while True:
+            key = f"variant-{slot['number']}-calibration-{slot['evaluations']}-{version}-{calibration['number']}"
             try:
                 evaluation = self.reef.evaluate(
-                    key=f"variant-{slot['number']}-calibration-{slot['evaluations']}-{version}-{calibration['number']}",
+                    key=key,
                     harness="terminus-2",
                     harness_kwargs=self.calibration.agent,
                     model="active",
@@ -228,6 +227,14 @@ class Variants:
             if not evaluation.ended:
                 self.wait_for_calibration(slot)
                 return False
+            artifact = self.evaluated_artifact(key)
+            if None not in (artifact, serving) and artifact != serving:
+                # A person activated it after the round that started the evaluation opened. When the person went back
+                # since, only the answer shows it. The next round knows the version that serves then.
+                print(f"the calibration of {self.name(slot)} starts again: it ran on {artifact}, not on {serving}")
+                self.start_calibration(slot, artifact)
+                self.wait(slot, is_change=True)
+                return False
             rows = evaluation.tasks
             rollouts = rows[0]["rollouts"] if rows else [{"score": None, "error": evaluation.error}]
             if not self.calibration.take(calibration, rollouts):
@@ -240,6 +247,21 @@ class Variants:
         if defect is not None:
             raise AdmissionError(defect)
         return True
+
+    def start_calibration(self, slot: dict[str, Any], artifact: str | None) -> None:
+        """Start the calibration of ``slot`` with the version ``artifact``, without the rewards of another version: those
+        of two are no pass rate of either. One that starts again keeps its end, however often that happens."""
+        earlier = slot["calibration"]
+        slot["calibration"] = self.calibration.new(artifact)
+        slot["evaluations"] += 1
+        if earlier is not None:
+            slot["calibration"]["until"] = earlier["until"]
+            self.check_time(slot)
+
+    def evaluated_artifact(self, key: str) -> str | None:
+        """The version that the evaluation ``key`` ran on, or None when Reef does not name it, such as an older one."""
+        artifact = self.reef.request("GET", f"/evaluations/{key}?limit=1").get("model_artifact_id")
+        return None if artifact is None else str(artifact)
 
     def wait_for_calibration(self, slot: dict[str, Any]) -> None:
         """Set the next look at a calibration, whose time must not be up."""

@@ -747,6 +747,104 @@ def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endp
     assert run.members()[1]["selected"] is True and len(endpoint.prompts) == 1
 
 
+def evaluation_on(name: str | None, artifact: str | None) -> Callable[..., dict[str, Any]]:
+    """The read of an evaluation of a round, whose model is ``name`` with the weights ``artifact``."""
+    evaluation = recipe_evaluations.evaluation
+    return lambda *given, **page: {**evaluation(*given, **page), "model": name, "model_artifact_id": artifact}
+
+
+@pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, endpoint: Endpoint, monkeypatch) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert [each["model"] for each in run.members()] == [{"artifact_id": None, "name": "qwen"}] * 2
+    run.passed(proposal_reply(tree(1), tree(2)))
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on("another", None))
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    assert run.members()[2]["runs"] is None and run.serving().files == tree(1).files
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_names_no_model_ends_no_run(rounds, monkeypatch) -> None:
+    run = rounds()
+    named = recipe_evaluations.evaluation
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on(None, None))
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    assert [each["model"] for each in run.members()] == [{"artifact_id": None, "name": None}] * 2
+    # The first model that Reef names is the one that the later scores must have.
+    monkeypatch.setattr(recipe_evaluations, "evaluation", named)
+    run.passed(proposal_reply(tree(1), tree(2)))
+    run.passed()
+    assert run.members()[2]["model"]["name"] == "qwen" and run.members()[2]["selected"] is True
+
+
+@pytest.mark.integration
+def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_finds(
+    rounds, monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    evaluation, fields = recipe_evaluations.evaluation, {"model": "another", "state": "running"}
+
+    def candidate_later(dispatcher, reads, credential, script, key, **page):
+        # The head ran on the first model and the candidate on the next one, and the head ends first.
+        value = evaluation(dispatcher, reads, credential, script, key, **page)
+        return {**value, **fields} if key.startswith("i1-candidate-") else value
+
+    monkeypatch.setattr(recipe_evaluations, "evaluation", candidate_later)
+    # The attempt ends after it wrote the scores of the head, and before it wrote the index.
+    run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": "1"})
+    assert run.output.returncode == 9 and run.state()["step"]["evaluations"]["head"]["tries"] == 1
+    assert [each["runs"] is None for each in run.members()] == [False, True]
+    del fields["state"]
+    run.round()
+    assert run.members()[1]["runs"] is None
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    assert run.serving().files == SEED.files
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ["meta_harness", "gepa"])
+def test_two_scores_come_from_one_model_as_far_as_both_name_it(recipe: str) -> None:
+    script = f"""
+import json, sys
+sys.path.insert(0, {str(RECIPE.parents[1] / recipe / "recipe" / "src")!r})
+from evaluations import SettingsError, check_model
+
+def said(found, *known):
+    model, *earlier = (each and {{"artifact_id": each[0], "name": each[1]}} for each in (found, *known))
+    try:
+        check_model(model, earlier)
+    except SettingsError as exc:
+        return str(exc)
+
+print(json.dumps([
+    said(("v1", "b"), ("v1", "a")),
+    said((None, "a"), (None, "a")),
+    said(("v1", "b"), (None, "a")),
+    said((None, None), ("v1", "a")),
+    said((None, None), (None, None)),
+    said((None, "a"), None),
+    said((None, "a")),
+    said(("v2", "a"), ("v1", "a")),
+    said((None, "b"), (None, "a")),
+    # One of the earlier scores is enough, whatever the others say.
+    said(("v2", "a"), (None, None), None, ("v1", "a"), ("v2", "a")),
+]))
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    *compare, versions, names, among = json.loads(ran.stdout)
+    # An engine that starts again can serve the same weights under another name.
+    assert compare == [None] * 7
+    assert "changed from v1 to v2" in versions and "changed from a to b" in names and "changed from v1 to v2" in among
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("late", ["head", "candidate"])
 def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(

@@ -103,9 +103,11 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
 - A failed run does not run again. The mean score in a prompt leaves it out, as the prompt says.
 - An evaluation that failed or was cancelled runs again, up to three times. Then the tree loses; for the harness that
   serves, the run ends.
-- Each tree runs once, on the model that the scenario serves then, and a round does not learn which model that was. So
-  keep that model, its serving settings and the endpoint behind it the same for the whole run. When one of them
-  changes, start a new run: it scores the harness that serves again, and its search starts without the earlier trees.
+- Each tree runs once, on the model that the scenario serves then, and all scores of a run must come from one model. When
+  the scenario serves another model, the run ends with the reason, before it compares the new scores. Start a new run
+  then: it scores the harness that serves again, and its search starts without the earlier trees. A round does not see a
+  change of the serving settings, or another model behind the same name of a provider: keep those the same for the whole
+  run.
 - A tree replaces only the harness that it was compared with. When a person activates another harness before the round
   that proposes the tree is decided, that harness stays. The next iteration goes on from it, and the search keeps the
   tree.

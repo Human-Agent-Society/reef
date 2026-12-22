@@ -520,6 +520,7 @@ def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, round
             "artifact": candidate["texts"]["rules.md"],
             "parent": candidate["parent"],
             "runs": [[score] for score in candidate["val_scores"]],
+            "model": {"artifact_id": None, "name": "qwen"} if candidate["val_scores"] else None,
             "minibatch_scores": candidate["minibatch_scores"],
             "discovered_at": candidate["discovered_at"],
             "cursor": candidate["cursor"],
@@ -870,6 +871,56 @@ def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(
     run.passed()
     step = run.state()["step"]
     assert step is None or step["evaluations"]["validation"]["started"]
+
+
+@pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    # The base rules, the parent on the minibatch, and the reflection on it.
+    for _ in range(3):
+        run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert run.state()["step"]["evaluations"]["parent"]["model"] == {"artifact_id": None, "name": "qwen"}
+    evaluation = recipe_evaluations.evaluation
+    monkeypatch.setattr(
+        recipe_evaluations, "evaluation", lambda *given, **page: {**evaluation(*given, **page), "model": "another"}
+    )
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    # The child has no score, and the seed still serves.
+    assert run.state()["step"]["phase"] == "compare" and len(run.candidates()) == 1
+
+
+@pytest.mark.integration
+def test_an_attempt_after_a_stop_still_knows_the_model_of_the_scores_that_it_finds(
+    rounds, monkeypatch, tmp_path: Path
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    environ = {"PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}", "CRASH_AFTER": "1"}
+    evaluation, seed = recipe_evaluations.evaluation, {"model": "another", "state": "running"}
+
+    def seed_later(dispatcher, reads, credential, script, key, **page):
+        # Only the validations name their model. The child's ran on the first one and the seed's on the next one, and
+        # the child's ends first.
+        value = evaluation(dispatcher, reads, credential, script, key, **page)
+        if "validation" not in key:
+            return {**value, "model": None}
+        return {**value, **seed} if "seed-validation" in key else value
+
+    monkeypatch.setattr(recipe_evaluations, "evaluation", seed_later)
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    while (run.state()["step"] or {}).get("phase") != "validate":
+        run.passed()
+    # The attempt ends after it wrote the scores of the child, and before it wrote the index.
+    run.round(environ=environ)
+    assert run.output.returncode == 9 and [each["runs"] is None for each in run.candidates()] == [True, False]
+    assert run.state()["step"]["evaluations"]["validation"]["model"] is None
+    del seed["state"]
+    run.round()
+    assert run.candidates()[0]["runs"] is None
+    assert "the scenario's model changed from qwen to another" in run.finished()
 
 
 @pytest.mark.integration
