@@ -151,7 +151,7 @@ if plan["train"] is not None and "sets" not in plan:
         if made is None:
             records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
             # A key names one request. An attempt that finds fewer reports than the one before makes another request.
-            keys[index:] = [f"round-{number}-reports-{index}" + (f"-without-{gone}" if gone else "")]
+            keys[index : index + 1] = [f"round-{number}-reports-{index}" + (f"-without-{gone}" if gone else "")]
             reef.state.set(f"round-{number}", plan)
             if not records:
                 continue
