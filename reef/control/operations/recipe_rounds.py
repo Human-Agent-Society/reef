@@ -54,7 +54,7 @@ def open_round(dispatcher: Dispatcher, credential: RoundCredential) -> tuple[Sce
     so the first call with a tests token of a round in ``src`` moves the round to ``tests``: from then on, ``src``'s
     token opens nothing. ``RoundClosedError`` otherwise. The caller holds the scenario's lock.
     """
-    store = dispatcher.registry.require(credential.scenario).store.tasks.open(RUNS_STORE_NAME)
+    store = dispatcher.lifecycle.registry.require(credential.scenario).store.tasks.open(RUNS_STORE_NAME)
     rounds, record = current_round(store, credential)
     if credential.phase == "tests" and record.stage == "src":
         record = rounds.advance(record, "tests")
