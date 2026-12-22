@@ -74,7 +74,7 @@ from reef.control.recipe.interface.events import (
 from reef.control.recipe.stages import PipelineSettings, staleness_rule
 from reef.control.trainers.memory_store import memory_data_store
 from reef.control.trainers.pipeline_decisions import RECIPE_STATE_STORE_NAME, PipelineDecisions, PipelineDecisionsHost
-from reef.control.trainers.pipeline_job_data import JobDataPipeline, PipelineJobData, PipelineStores
+from reef.control.trainers.pipeline_job_data import PipelineJobData, PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries, PipelineReads, PipelineReadsBase
 from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.recipe_calls import RecipeCall, RecipeCalls
@@ -111,7 +111,7 @@ logger = logging.getLogger(__name__)
 MAX_READ_RECORDS = 100_000
 
 
-class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline):
+class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost):
     """Turn a scenario's records into typed job data through a recipe's two stages.
 
     Each pipeline runs one recipe for one scenario. Its state includes the training mode, the automatic
@@ -267,7 +267,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.requests = PipelineRequests()
 
         #: The job data handed out (``build_job_data``) until the trainer acknowledges or releases it.
-        self.job_data = PipelineJobData(self)
+        self.job_data = PipelineJobData(self.scenario, self.facts, self.untrained, self.requests)
 
         self.set_training_mode(context.training_mode)
 
@@ -452,9 +452,15 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         self.advance()
         if self.job_data.pending is not None or self.sample_reads.next_request() is not None:
             return True
-        if self.context.training_mode != "auto" or sample_count is None:
-            return False
-        return self.sample_reads.ready_automatic_job(sample_count)
+        return self.automatic_job_ready(sample_count)
+
+    def automatic_job_ready(self, sample_count: int | None) -> bool:
+        """Check the automatic job threshold only after giving requests priority."""
+        return (
+            self.context.training_mode == "auto"
+            and sample_count is not None
+            and self.sample_reads.ready_automatic_job(sample_count)
+        )
 
     def build_job_data(self, sample_count: int | None) -> JobData:
         """Return the handed out job data, or build the next job's data when ``ready`` for ``sample_count``.
@@ -466,11 +472,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         """
         if self.job_data.pending is not None:
             return self.job_data.pending.data
-        if not self.ready(sample_count):
-            raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
+        self.advance()
         request = self.sample_reads.next_request()
-        failed = request is not None and request.id in self.requests.failures
-        return self.job_data.build(sample_count, request, request_failed=failed)
+        if request is None and not self.automatic_job_ready(sample_count):
+            raise RuntimeError(f"scenario {self.scenario!r} has no job data ready")
+        return self.job_data.build(self.store, sample_count, request, self.give)
 
     # ------------------------------------------- stores and work outside the lock
 

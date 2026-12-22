@@ -23,10 +23,9 @@ from aiohttp import web
 from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
 from reef.artifact.sources import ArtifactSources
 from reef.config.settings import ServiceSettings
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
@@ -588,7 +587,7 @@ def build_app(
         components=components,
     )
     try:
-        evaluations = ArtifactEvaluations(
+        evaluations = assemble_evaluations(
             dispatcher,
             task_sandbox_provider=settings.task_sandbox_provider,
             new_artifacts=new_artifacts,

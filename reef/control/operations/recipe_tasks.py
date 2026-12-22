@@ -26,9 +26,9 @@ from reef.control.operations.collections import checked_hold
 from reef.control.operations.data import check_task_directories, sync_touched
 from reef.control.operations.data_transfer import item_archive
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
-from reef.control.operations.recipe_rounds import open_round, scenario_rounds
+from reef.control.operations.recipe_rounds import open_round
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
-from reef.control.recipe.round_store import TaskSetPlan, fingerprint_of
+from reef.control.recipe.round_store import TaskSetPlan, fingerprint_of, scenario_recipe_rounds
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
@@ -217,8 +217,8 @@ def write_task_set(
     fingerprint = request.fingerprint(identities)
     conflict = f"the run used the key {key!r} for another register_tasks request"
     source_key = f"recipe-round:{scenario}:{run_id}:{key}"
-    with dispatcher.lifecycle.registry.lock_for(scenario):
-        plan = scenario_rounds(dispatcher, scenario, run_id).task_set_plan(key)
+    with dispatcher.lifecycle.access.locked(scenario) as current:
+        plan = scenario_recipe_rounds(current, run_id).task_set_plan(key)
     if plan is not None and plan.request != fingerprint:
         raise ActionConflictError(conflict)
     if plan is not None and store.stored_sets.read(owner, BENCHMARK, source_key=source_key):
@@ -237,10 +237,10 @@ def write_task_set(
         },
     }
     check_set_attributes(attributes)
-    with dispatcher.lifecycle.registry.lock_for(scenario):
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         # The round may have ended while the tasks were unpacked and checked.
         permitted_run(dispatcher, credential, "register_tasks")
-        rounds = scenario_rounds(dispatcher, scenario, run_id)
+        rounds = scenario_recipe_rounds(current, run_id)
         plan = rounds.task_set_plan(key)
         if plan is not None and plan.request != fingerprint:
             raise ActionConflictError(conflict)
@@ -341,8 +341,8 @@ def list_tasks(
     the splits in which the scenario uses the task, by any benchmark: none for a task that it does not use. ``next`` is
     the ``after`` of the next page, or None after a page of fewer than ``limit`` tasks.
     """
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
     data, owner = owner_data(dispatcher, credential.scenario)
     store = data.require_store()
     held = any(
@@ -369,8 +369,8 @@ def task_archive(
     """Write the tar.gz of the files of the task ``item_id``, below a directory of its name (``task_name``), into
     ``directory``; return the file and its media type (``item_archive``). ``ItemNotFoundError`` for a task that the
     script does not reach (``reachable_tasks``)."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
     data, owner = owner_data(dispatcher, credential.scenario)
     (item,) = reachable_tasks(data, credential, owner, [item_id])
     return item_archive(data, owner, item_id, directory, name=task_name(item))

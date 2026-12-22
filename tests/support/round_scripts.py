@@ -22,8 +22,8 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -90,8 +90,8 @@ def run_round(
     current = dispatcher.lifecycle.registry.get_or_create("s")
     target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
     if run_id is None:
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            run = scenario_runs(dispatcher, "s").start(
+        with dispatcher.lifecycle.access.locked("s") as current:
+            run = scenario_recipe_runs(current).start(
                 "0" * 64,
                 target,
                 {**manifest.config, **config},
@@ -99,7 +99,7 @@ def run_round(
                 objectives=manifest.permissions.objectives,
             )
             run_id = run.run_id
-            scenario_rounds(dispatcher, "s", run_id).open(0, 1, None, None)
+            scenario_recipe_rounds(current, run_id).open(0, 1, None, None)
     work = RoundWork(
         run_id=run_id,
         round=0,
@@ -140,16 +140,16 @@ def accept_reports(dispatcher, count: int, **payload: object) -> None:
 def set_plan_sizes(reef: ServedReef, run_id: str, prefix: str, count: int) -> list[int | None]:
     """The number of records of the ``register_set`` requests ``<prefix>-0`` to ``<prefix>-<count - 1>`` of round 0
     of the run ``run_id``; None for a key that no request used."""
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plans = [rounds.set_plan(f"{prefix}-{index}") for index in range(count)]
     return [None if plan is None else plan.records for plan in plans]
 
 
 def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dict]:
     """The trajectories of the set that the ``register_set`` request ``key`` of the run ``run_id`` wrote."""
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
-        plan = scenario_rounds(reef.dispatcher, "s", run_id).set_plan(key)
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
     if plan is None:
         raise LookupError(f"the run registered no set {key!r}")
     items = reef.dispatcher.data.store.query("s", kind="trajectory", trajectory_set=plan.set_name)
@@ -158,5 +158,5 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
 
 def current_resume(reef: ServedReef, run_id: str):
     """When the round of the run ``run_id`` that is open now asked to open the next round."""
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
-        return scenario_rounds(reef.dispatcher, "s", run_id).current().resume
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().resume

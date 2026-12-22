@@ -102,8 +102,13 @@ class TrainingStatus:
         if len(current.trainers) > 1:
             # Each component's trainer commits on its own; report each one beside the scenario-wide commit number.
             components: dict[str, Any] = {}
+            latest = {
+                record.component: record
+                for record in current.snapshot_queries.records()
+                if record.operation == "training"
+            }
             for component_trainer in current.trainers:
-                last = current.commit_artifacts.last_record_for(component_trainer.component)
+                last = latest.get(component_trainer.component)
                 components[str(component_trainer.component)] = {
                     "job_data_ready": component_trainer.trainer.job_data_ready(),
                     "training_mode": component_trainer.trainer.pipeline.context.training_mode,

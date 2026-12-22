@@ -12,7 +12,6 @@ from reef.control.evaluation_trajectories import (
     iter_attempt_trajectories,
     verifier_trajectory,
 )
-from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
@@ -29,8 +28,7 @@ from reef.storage.data.item_kinds import evaluation_call_id
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import check_evaluation_trajectory, record_source
 from reef.storage.data.store import DataStore
-from reef.storage.data.sync import ScenarioUses
-from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationSource, StoredEvaluation
 from reef.storage.scenario.record_items import (
     evaluation_call_items,
     evaluation_call_summary,
@@ -96,8 +94,8 @@ def rollout_call_metadata(
 class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    Access locks scenarios. The queue holds their rollout work. The scenario settings resolve
-    the owner of each scenario in the optional data store. All four belong to one deployment.
+    The source supplies evaluation records and their owners. The queue holds rollout work.
+    The optional data store holds each owner's calls. All three belong to one deployment.
     The scored rollout processor uses these reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
     Lookup and export return None for a missing evaluation. An evaluation with no matching
@@ -107,12 +105,9 @@ class EvaluationCallReads:
     all counted calls arrive or the settlement interval expires.
     """
 
-    def __init__(
-        self, access: ScenarioAccess, queue: WorkQueue, scenarios: ScenarioUses, store: DataStore | None
-    ) -> None:
-        self.access = access
+    def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
+        self.source = source
         self.queue = queue
-        self.scenarios = scenarios
         self.store = store
 
     def rollouts(
@@ -143,13 +138,13 @@ class EvaluationCallReads:
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
-        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-            return current.store.evaluations.read(evaluation_id)
+        with self.source.evaluation_store(scenario) as store:
+            return store.read(evaluation_id)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
         deployment without a data store, or for an unknown scenario."""
-        owner = self.scenarios.scenario_owner(scenario)
+        owner = self.source.scenario_owner(scenario)
         data = self.store
         return None if data is None or owner is None else (data, owner)
 

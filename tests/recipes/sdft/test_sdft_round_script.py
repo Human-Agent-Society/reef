@@ -16,16 +16,15 @@ from tests.support.round_scripts import (
     set_plan_sizes,
 )
 
-from reef.control.operations.recipe_rounds import scenario_runs
-from reef.control.recipe.round_store import ScenarioRounds
+from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_runs
 
 DEMONSTRATION = {"teacher_context": "Answer: 4"}
 
 
 def running_run(reef: ServedReef) -> str:
     """The ID of the run that the scenario runs."""
-    with reef.dispatcher.lifecycle.registry.lock_for("s"):
-        run = scenario_runs(reef.dispatcher, "s").running()
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        run = scenario_recipe_runs(current).running()
     if run is None:
         raise LookupError("no run")
     return run.run_id

@@ -30,13 +30,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.recipe_rounds import (
-    RoundPermissionError,
-    open_round,
-    require_phase,
-    scenario_rounds,
-    scenario_runs,
-)
+from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, require_phase
 from reef.control.recipe.round_access import RoundClosedError
 from reef.control.recipe.round_store import (
     STATE_KEY_PATTERN,
@@ -45,6 +39,8 @@ from reef.control.recipe.round_store import (
     SetPlan,
     check_reason,
     fingerprint_of,
+    scenario_recipe_rounds,
+    scenario_recipe_runs,
 )
 from reef.control.recipe.round_training import round_request_id, train_action_progress
 from reef.core.errors import MissingResourceError, RequestStatusError
@@ -100,10 +96,10 @@ def action_key(value: JsonValue) -> str:
 def permitted_run(dispatcher: Dispatcher, credential: RoundCredential, action: str) -> RecipeRun:
     """The run of ``credential`` when its token opens the current round, its script is ``src``, and the recipe's
     ``permissions.actions`` list ``action``; ``RoundClosedError`` or ``RoundPermissionError`` otherwise."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
         require_phase(credential, "src", f"take the action {action}")
-        run = scenario_runs(dispatcher, credential.scenario).running()
+        run = scenario_recipe_runs(current).running()
         if run is None or run.run_id != credential.run_id:
             raise RoundClosedError(f"recipe run {credential.run_id} does not run")
         if action not in run.actions:
@@ -120,8 +116,8 @@ def read_records(
     request_type: RequestType | None,
 ) -> dict[str, JsonValue]:
     """A page of the scenario's records after ``after_sequence``, as the scenario's record listing gives it."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
     return dispatcher.records.read_records(
         credential.scenario, after_sequence=after_sequence, limit=limit, request_type=request_type
     )
@@ -133,20 +129,20 @@ def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: 
     the calls of the trajectory that it ends, oldest first, each ``{record, artifact_id, kept}``: the calls that a
     trajectory of the record holds, such as a multi-turn sample of it. ``kept`` is false, and ``artifact_id`` null,
     for a call that the scenario no longer keeps."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-    detail = dispatcher.records.read_record(credential.scenario, record_id)
-    if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
-        return detail
-    records = dispatcher.lifecycle.registry.require(credential.scenario).records
-    stored = records.read_for_audit(credential.scenario, record_id)
-    calls = records.trajectory(credential.scenario, record_id)
-    read = records.read_many(credential.scenario, calls)
-    trajectory = [
-        {"record": call, "artifact_id": read[call].artifact_id if call in read else None, "kept": call in read}
-        for call in calls
-    ]
-    return {**detail, "call": None if stored is None else call_view(stored.item), "trajectory": trajectory}
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
+        detail = dispatcher.records.read_record(credential.scenario, record_id)
+        if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
+            return detail
+        records = current.records
+        stored = records.read_for_audit(credential.scenario, record_id)
+        calls = records.trajectory(credential.scenario, record_id)
+        read = records.read_many(credential.scenario, calls)
+        trajectory = [
+            {"record": call, "artifact_id": read[call].artifact_id if call in read else None, "kept": call in read}
+            for call in calls
+        ]
+        return {**detail, "call": None if stored is None else call_view(stored.item), "trajectory": trajectory}
 
 
 def call_view(record: AgentRecord) -> dict[str, Any] | None:
@@ -219,8 +215,8 @@ def register_set(
     found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
     if found:
         request_of(found[0])
-    with dispatcher.lifecycle.registry.lock_for(scenario):
-        plan = scenario_rounds(dispatcher, scenario, run_id).set_plan(key)
+    with dispatcher.lifecycle.access.locked(scenario) as current:
+        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
     if plan is not None and plan.request != fingerprint:
         raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
     if found and plan is not None:
@@ -237,8 +233,8 @@ def register_set(
         plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped))
         # A title that the set refuses fails here, before the plan or an item is written.
         check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
-        with dispatcher.lifecycle.registry.lock_for(scenario):
-            rounds = scenario_rounds(dispatcher, scenario, run_id)
+        with dispatcher.lifecycle.access.locked(scenario) as current:
+            rounds = scenario_recipe_rounds(current, run_id)
             stored = rounds.set_plan(key)
             if stored is not None and stored.request != fingerprint:
                 raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
@@ -454,8 +450,8 @@ def registered_set(dispatcher: Dispatcher, credential: RoundCredential, key: str
     permitted_run(dispatcher, credential, "register_set")
     data = dispatcher.data.store
     owner = dispatcher.settings.scenario_owner(scenario)
-    with dispatcher.lifecycle.registry.lock_for(scenario):
-        plan = scenario_rounds(dispatcher, scenario, run_id).set_plan(action_key(key))
+    with dispatcher.lifecycle.access.locked(scenario) as current:
+        plan = scenario_recipe_rounds(current, run_id).set_plan(action_key(key))
     # The set is made last: with it, its plan holds.
     source_key = f"recipe-round:{scenario}:{run_id}:{key}"
     if (
@@ -620,12 +616,12 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
     # One hold of the lock: the run cannot end, and the scenario cannot unload as idle, between the check, the filing
     # and the wake.
     fingerprint = fingerprint_of({"key": key, **request})
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         run = permitted_run(dispatcher, credential, "train")
         named = parameters.get("objective")
         if named is not None and named not in run.objectives:
             raise RoundPermissionError(f"the recipe's permissions.objectives do not list {named!r}")
-        rounds = scenario_rounds(dispatcher, credential.scenario, credential.run_id)
+        rounds = scenario_recipe_rounds(current, credential.run_id)
         filed = rounds.filed_request(key)
         if filed is not None:
             if filed != fingerprint:
@@ -648,9 +644,8 @@ def train(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str
 
 def training(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
     """Where the training of the ``train`` action ``key`` of the run stands (``TrainingProgress``)."""
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        open_round(dispatcher, credential)
-        current = dispatcher.lifecycle.registry.require(credential.scenario)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        open_round(current, credential)
         progress = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, key)
         if progress is None:
             raise ValueError(f"the run took no train action with the key {key!r}")
@@ -670,10 +665,10 @@ def resume_when(
         raise ValueError("resume_when takes exactly one of new_records, at and done")
     if "new_records" not in body and set(body) & {"after_sequence", "request_type"}:
         raise ValueError("after_sequence and request_type go with new_records")
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        rounds, record = open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, record = open_round(current, credential)
         if "new_records" in body:
-            resume = new_records_condition(dispatcher, credential.scenario, body)
+            resume = new_records_condition(current.records, credential.scenario, body)
         elif "at" in body:
             at = body["at"]
             if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -681,14 +676,13 @@ def resume_when(
             resume = RoundResume(at=float(at))
         else:
             done = require_text(body["done"], "done")
-            current = dispatcher.lifecycle.registry.require(credential.scenario)
             if train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done) is None:
                 raise ValueError(f"the run took no train action with the key {done!r}")
             resume = RoundResume(done=done)
         return rounds.resume_when(record, resume).document()
 
 
-def new_records_condition(dispatcher: Dispatcher, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
+def new_records_condition(records: RecordStore, scenario: str, body: Mapping[str, JsonValue]) -> RoundResume:
     """The ``new_records`` condition of ``body``, with the counts of the scenario's records that it needs now. The
     caller holds the scenario's lock."""
     new_records, cursor, kind = body["new_records"], body.get("after_sequence"), body.get("request_type")
@@ -697,7 +691,6 @@ def new_records_condition(dispatcher: Dispatcher, scenario: str, body: Mapping[s
     if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
         raise ValueError("after_sequence is a record sequence, an integer from 0")
     request_type = None if kind is None else RequestType(require_text(kind, "request_type"))
-    records = dispatcher.lifecycle.registry.require(scenario).records
     if cursor is not None or request_type is not None:
         # The script's cursor or a record type: the records that the scenario keeps count. Retention removes the
         # oldest records first, so the records after a recent cursor are the last that it removes.
@@ -723,6 +716,6 @@ def finish(dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[st
     if set(body) != {"reason"}:
         raise ValueError("finish takes the one key reason")
     reason = check_reason(require_text(body["reason"], "reason"))
-    with dispatcher.lifecycle.registry.lock_for(credential.scenario):
-        rounds, record = open_round(dispatcher, credential)
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        rounds, record = open_round(current, credential)
         return rounds.finish(record, reason).document()

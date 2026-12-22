@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from tests.support.trajectory_uploads import dispatcher_for
 
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.api.app import assemble_evaluations
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe.base import Recipe
@@ -42,7 +42,7 @@ def runner(tmp_path: Path):
     dispatcher = dispatcher_for(tmp_path, Recipe())
     dispatcher.lifecycle.registry.get_or_create("s")
     try:
-        yield RecipeCallRunner(dispatcher, RecipeCalls(), ArtifactEvaluations(dispatcher))
+        yield RecipeCallRunner(dispatcher, RecipeCalls(), assemble_evaluations(dispatcher))
     finally:
         dispatcher.close()
 

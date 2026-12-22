@@ -238,7 +238,14 @@ def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now
         and item.ended_at >= now - window
         for item in items
     )
-    counts = _counts(items, len(request.task_names))
+    # Older requests have no task list. Their result or retained rollout positions give the plan.
+    task_count = len(request.task_names)
+    if not task_count:
+        if stored.result is not None:
+            task_count = len(stored.result.scores.tasks)
+        else:
+            task_count = max((item_position(item.id)[1] + 1 for item in items), default=0)
+    counts = _counts(items, task_count)
     eta = None
     if stored.state in ("queued", "running") and recent and window > 0:
         eta = (cast(int, counts["total"]) - cast(int, counts["ended"])) * window / recent
