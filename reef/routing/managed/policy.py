@@ -15,8 +15,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import os
-import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -33,7 +31,7 @@ from aiohttp import (
 )
 
 from reef.core.errors import InternalError
-from reef.storage.durable_files import fsync_dir, write_json
+from reef.storage.durable_files import write_json, write_text
 
 #: At most this many bytes of one management reply are read and decoded; any remainder is not read.
 MANAGEMENT_REPLY_LIMIT_BYTES = 16 * 1024 * 1024
@@ -230,23 +228,6 @@ def document_etag(data: bytes) -> str:
     return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
-def write_private_atomically(path: Path, text: str) -> None:
-    """Replace ``path`` with owner-only ``text``; the file and its directory entry are synced first."""
-    directory = path.parent
-    descriptor, temporary = tempfile.mkstemp(prefix=".policy-", dir=directory)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-    fsync_dir(directory)
-
-
 @dataclass(frozen=True)
 class CommittedPolicy:
     """The router document and Reef manifest that the deployment serves, as the policy journal records them.
@@ -381,5 +362,5 @@ class PolicyStateStore:
         directory = self.path.parent / "committed"
         directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / (snapshot_version.removeprefix("sha256:") + ".yaml")
-        write_private_atomically(path, manifest.read_text(encoding="utf-8"))
+        write_text(path, manifest.read_text(encoding="utf-8"), mode=0o600)
         return path

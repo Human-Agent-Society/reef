@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,7 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.execution.workers import QueueWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.data.items import NewItem
 from reef.storage.data.training_job import TrainingJob
@@ -227,7 +228,8 @@ class Rounds:
         self.stop_call: list[str] = []
         self.stops = 0
         self.component = HeldComponent(tmp_path / "checkpoints")
-        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
+        self.runtime = ArtifactRuntime()
+        self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, self.runtime))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
         self.dispatcher.workers.add(
@@ -238,6 +240,10 @@ class Rounds:
                 lab=lab,
             )
         )
+        for worker in self.dispatcher.workers.snapshot():
+            if isinstance(worker, QueueWorker):
+                # A test ends many jobs and evaluations, and a deployment looks at each once in half a second.
+                worker.poll_seconds = 0.02
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         current = self.dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         assert current is not None
@@ -336,12 +342,20 @@ class Rounds:
         return finished
 
     def step_loop(self) -> None:
-        """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop
-        decides the round again at its next step."""
+        """One step of the round loop, which decides a round again at its next step while a commit is pending."""
+        self.once_committed(lambda: self.loop.step_scenario(SCENARIO))
+
+    def activate(self, artifact_id: str) -> None:
+        """Activate the weights ``artifact_id`` as a person does, who tries again while a commit is pending."""
+        self.once_committed(lambda: self.dispatcher.serving.activate(SCENARIO, artifact_id, "weights"))
+
+    def once_committed(self, change: Callable[[], object]) -> None:
+        """Call ``change`` until Reef takes it. Reef refuses it while the trainer commits a job, such as one that the
+        last round started."""
         deadline = time.monotonic() + 30
         while True:
             try:
-                self.loop.step_scenario(SCENARIO)
+                change()
                 return
             except CommitPendingError:
                 assert time.monotonic() < deadline, "the trainer did not commit its result"

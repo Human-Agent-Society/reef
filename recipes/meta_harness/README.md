@@ -113,6 +113,8 @@ agent, as a folder of prompts for Reef's `AgentMethod`.
   serve. It stays in the artifact list, where a person can activate it, and in the search.
 - A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
   row without an answer, the iteration ends without a tree.
+- While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
+  no try. After 12 rounds in a row, the run ends with the reason.
 - The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
 
 ## Move from the built-in method

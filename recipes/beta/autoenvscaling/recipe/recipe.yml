@@ -36,6 +36,18 @@ config:
   max_checks: 6
   max_turns: 250
   agent_timeout_seconds: 2700
+  # The calibration of each variant that passed its checks: off, measure (only print what it found) or refuse. The policy
+  # that serves runs the variant calibration_rollouts times, and up to calibration_max_rollouts times when the mean
+  # reward is within calibration_margin of an edge of the band. The variant is kept when the mean is inside the band and
+  # the standard deviation of the rewards at least calibration_min_reward_std.
+  calibration: "off"
+  calibration_rollouts: 4
+  calibration_max_rollouts: 8
+  calibration_margin: 0.15
+  calibration_min_reward_std: 0.1
+  # The options of terminus-2 in evaluate. They must make it the agent of job_parameters: its thinking, the length of its
+  # replies, and a run with a full context that ends and is scored.
+  calibration_agent: {enable_summarize: false, score_full_context: true}
   # The pass-rate band, for a task's first job and for the reviews of the pool. Null is no bound.
   band_low: 0.25
   band_high: 0.75

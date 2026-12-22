@@ -41,12 +41,19 @@ from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.task_rollouts import RolloutSettings, RolloutTokens, TaskJobRollouts, run_train_tasks, task_name
+from reef.train.task_rollouts import (
+    RolloutSettings,
+    RolloutTokens,
+    TaskJobRollouts,
+    run_train_tasks,
+    task_name,
+    task_rollout_settings,
+)
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerModelClients
 from reef.train.tinker_backend.facts import TinkerFacts, TinkerServiceFacts
 from reef.train.tinker_backend.objectives import resolve_objective
-from reef.train.tinker_backend.parameters import TinkerJobParameters, rollout_settings
+from reef.train.tinker_backend.parameters import TinkerJobParameters
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering, TinkerServiceSettings, TinkerSettings
@@ -268,7 +275,7 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         if not self.clients.samples:
             raise ValueError("this Tinker component has no sampler, so it cannot roll tasks out")
         self.job_parameters(parameters)
-        rollout_settings(parameters)
+        task_rollout_settings(parameters, "rollout", RolloutSettings)
 
     def close_resources(self) -> None:
         try:

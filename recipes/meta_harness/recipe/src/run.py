@@ -355,7 +355,7 @@ def compare_trees(search: Search, settings: Settings) -> bool:
     """Keep the scores of the proposed tree, and propose it when its mean is above that of the harness that served when
     the iteration began. Answers whether the round goes on."""
     step = search.step
-    running = None
+    waiting = None
     for name in ("head", "candidate"):
         member = search.members[step[name]]
         if member.runs is not None:
@@ -376,8 +376,10 @@ def compare_trees(search: Search, settings: Settings) -> bool:
             print(exc)
             member.runs = [[None] * settings.rollouts_per_task for _ in search.tasks]
         else:
-            if isinstance(found, str):
-                running = found
+            if isinstance(found, dict):
+                if waiting is None or "at" not in waiting:
+                    # A time stays when the other evaluation runs: the one that waits for the model must not wait for it.
+                    waiting = found
                 continue
             scores = {task["task"]: [rollout["score"] for rollout in task["rollouts"]] for task in found.tasks}
             member.runs = [
@@ -386,10 +388,11 @@ def compare_trees(search: Search, settings: Settings) -> bool:
             member.evaluation = found.key
             search.new.add(found.key)
         search.changed.add(step[name])
-    if running is not None:
-        # Both evaluations run at once; the next round opens when this one ended.
+    if waiting is not None:
+        # Both evaluations run at once; the next round opens for the last one that is not done, or at the time of one that
+        # waits for the model.
         search.save()
-        reef.resume_when(done=running)
+        reef.resume_when(**waiting)
         return False
     candidate, head = search.members[step["candidate"]], search.members[step["head"]]
     means = paired_means(candidate, head)

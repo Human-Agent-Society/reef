@@ -31,6 +31,10 @@ from recipes.beta.autoenvscaling import (
 from recipes.beta.autoenvscaling.checks import PassRateBand
 from recipes.beta.autoenvscaling.generator import (
     DEFAULT_AGENT_TIMEOUT_SECONDS,
+    DEFAULT_CALIBRATION_MARGIN,
+    DEFAULT_CALIBRATION_MAX_ROLLOUTS,
+    DEFAULT_CALIBRATION_MIN_STD,
+    DEFAULT_CALIBRATION_ROLLOUTS,
     DEFAULT_MAX_CHECKS,
     DEFAULT_MAX_MODEL_CALLS,
     seed_tasks,
@@ -531,13 +535,16 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
 ) -> None:
     # The modules of src/ import each other by their own names, as the script does.
     monkeypatch.syspath_prepend(str(RECIPE / "src"))
+    import calibration
+    from calibration import MOST_ROLLOUTS, CalibrationRule
+    from pool import Band
     from variants import new_slot
 
-    config = {"pool_capacity": 440, "review_window": 14, "count": 100}
+    config = {"pool_capacity": 370, "review_window": 14, "count": 100}
     rounds = start([seed("a"), seed("b")], **config)
     rounds.step()
     # The longest IDs, and a number whose text is as long as one gets.
-    names = [f"{index:06d}{'i' * limits.ID_BYTES}"[: limits.ID_BYTES - 2] for index in range(440 - 1 + 100)]
+    names = [f"{index:06d}{'i' * limits.ID_BYTES}"[: limits.ID_BYTES - 2] for index in range(370 - 1 + 100)]
     number = -1.2345678901234567e-100
     parent = {"task": names[0], "pass_rate": -number, "rollouts": 1024, "direction": "simpler"}
     progress = rounds.progress()
@@ -571,6 +578,11 @@ def test_the_largest_state_of_a_config_is_within_the_bound_of_the_script(
     checked = {"digest": "f" * 16, "benchmark": "f" * 32, "task": names[0]}
     slot.update(passed=checked, candidate={**checked, "attempt": 3, "evaluation": 10**6, "agent": "oracle"})
     slot["candidate"]["oracle"] = -number
+    rule = CalibrationRule(4, MOST_ROLLOUTS, 0.1, 0.1, Band(0.25, 0.75), True, {})
+    rewards = {"rewards": [number] * MOST_ROLLOUTS, "error": "\U0001f600" * calibration.ERROR_CHARACTERS}
+    # A slot has a candidate or a calibration.
+    calibrating = {**slot, "candidate": None, "calibration": {**rule.new("f" * 64), **rewards}}
+    slot = max(slot, calibrating, key=lambda one: len(json.dumps(one)))
     progress["batch"].update(solved=names[:100], variants=[slot] * 50)
     assert len(json.dumps(slot)) <= limits.VARIANT_BYTES
     bound = limits.most_state_bytes(active_tasks=len(names), count=100, rewards=14, variants=50)
@@ -602,6 +614,22 @@ def test_the_configs_of_the_example_hold_what_its_recipe_files_set(name: str, re
         assert used[key] == generator[key]
     # Variants need two secrets, so a config leaves them off.
     assert used["variant_share"] == 0 and used["jobs_per_batch"] == samples["jobs-per-round"]
+    # The calibration runs the agent of the job.
+    job_agent = (parameters.get("rollout") or parameters["harbor"])["agent"]["kwargs"]
+    assert used["calibration"] == generator["calibration"] == "refuse"
+    assert used["calibration_agent"] == {
+        "enable_thinking": job_agent["llm_kwargs"]["extra_body"]["chat_template_kwargs"]["enable_thinking"],
+        "max_reply_tokens": job_agent["llm_kwargs"]["max_tokens"],
+        "enable_summarize": job_agent["enable_summarize"],
+        "score_full_context": True,
+    }
+    defaults = {
+        "calibration_rollouts": DEFAULT_CALIBRATION_ROLLOUTS,
+        "calibration_max_rollouts": DEFAULT_CALIBRATION_MAX_ROLLOUTS,
+        "calibration_margin": DEFAULT_CALIBRATION_MARGIN,
+        "calibration_min_reward_std": DEFAULT_CALIBRATION_MIN_STD,
+    }
+    assert {key: used[key] for key in defaults} == defaults
     assert used["max_checks"] == DEFAULT_MAX_CHECKS and used["max_turns"] == DEFAULT_MAX_MODEL_CALLS
     assert used["agent_timeout_seconds"] == DEFAULT_AGENT_TIMEOUT_SECONDS
     assert used["contamination"] == generator.get("contamination", "off")
