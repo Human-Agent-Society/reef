@@ -1,0 +1,879 @@
+"""The round script of the Meta-Harness recipe directory, run as Reef runs it: by the real round loop, against a Reef app
+whose evaluations run on a rollout worker, with a pi harness, a proposer whose replies the test writes, and scores that
+follow from the harness alone.
+
+The first test runs one search with Reef's built-in harness method ``meta_harness`` and with the recipe, and compares
+every prompt, score and decision. The other tests cover what only a round has: an attempt that runs again, an evaluation
+that fails or goes away, a proposer that does not answer, and a tree that does not serve.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import pytest
+from tests.support.harness_jobs import IdleMethod, TreeArtifacts, build_harness_backend, harness_recipe, rebuilt_recipe
+from tests.support.harness_methods import QueueChat, proposal_reply
+from tests.support.harness_service import backend_step, harness_dispatcher
+from tests.support.polling import wait_until
+from tests.support.recipe_sources import tar_gz
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+
+from reef.artifact.sources import DirectorySource
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_store import RoundRecord, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.snapshot_files import component_files
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.training_request import TrainingRequest
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.evaluation.activation import activation_reference
+from reef.evaluation.harness.policy import ComparePolicy
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.runs.run import TaskResult
+from reef.harness.tree.tree import HarnessTree
+from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.training.job_data import JobData
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness, MetaHarnessSettings
+from reef.train.harness_backend.state import HarnessState
+
+RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
+METHOD = Path(__file__).resolve().parents[3] / "reef" / "train" / "harness_backend" / "methods" / "meta_harness"
+#: What the README adds to a task's verifier, to show the proposer what the agent did.
+README_VERIFIER = (RECIPE.parent / "README.md").read_text().split("```python\n")[1].split("```")[0]
+TOKEN = "service-token"
+KEY = "proposer-key"
+TASKS = ("Sort the file.", "Count the lines.")
+INSTRUCTION = "Prefer short rules."
+
+
+def tree(steps: int, **files: str) -> HarnessTree:
+    """A harness whose rules hold ``steps`` steps, which set its scores (``score_of``), and ``files`` beside them."""
+    return HarnessTree({"rules.md": "Work.\n" + "One step.\n" * steps, **files})
+
+
+def score_of(rules: str, task: str) -> float:
+    """The score of a run of ``task`` under ``rules``: the second task needs half as many steps as the first."""
+    return min(4, rules.count("step") * (1 + TASKS.index(task))) / 4
+
+
+SEED = tree(0)
+EXTENSION = {"extensions/note.ts": "export default function () {}\n"}
+
+#: A reply that never ends: its body comes in small pieces.
+TRICKLE = "trickle"
+#: A reply that sends the client to another address.
+REDIRECT = 302
+
+
+class Endpoint(ThreadingHTTPServer):
+    """The model that the scenario serves, and below ``/proposer`` the proposer. The proposer answers with the next of
+    ``replies``: a text, a status, or ``TRICKLE``. ``requests`` holds the body of each of its calls, and ``keys`` the
+    key. ``unexpected`` counts its calls for which there was no reply, and ``followed`` those after a redirect."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.replies: list[str | int] = []
+        self.requests: list[dict[str, Any]] = []
+        self.keys: list[str | None] = []
+        self.unexpected = self.followed = 0
+
+    @property
+    def prompts(self) -> list[str]:
+        return [request["messages"][-1]["content"] for request in self.requests]
+
+    def states(self) -> list[dict[str, Any]]:
+        """The search state of each prompt."""
+        return [search_state(prompt) for prompt in self.prompts]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Endpoint
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def answer(self, status: int, body: bytes, **headers: str) -> None:
+        self.send_response(status)
+        for name, value in {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.server.followed += 1
+        self.answer(200, b"{}")
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply: str | int = f"I did it under these rules: {body['messages'][0]['content']}"
+        if self.path.startswith("/proposer/"):
+            self.server.requests.append(body)
+            self.server.keys.append(self.headers["Authorization"])
+            self.server.unexpected += not self.server.replies
+            reply = self.server.replies.pop(0) if self.server.replies else 401
+        if reply == TRICKLE:
+            self.trickle()
+        elif isinstance(reply, int):
+            self.answer(reply, b"no", Location=f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+        else:
+            message = {"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}
+            self.answer(200, json.dumps({"choices": [message]}).encode())
+
+    def trickle(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "1000000")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for _ in range(80):
+                self.wfile.write(b" ")
+                time.sleep(0.25)
+        except OSError:
+            # The client left.
+            pass
+
+
+@pytest.fixture
+def endpoint() -> Iterator[Endpoint]:
+    server = Endpoint()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class SearchLab(TaskLab):
+    """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the rules with
+    ``score_of``. ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open``
+    holds back every run while it is not set. The verifier of each run
+    is the one of the README, and the agent's trajectory holds a credential."""
+
+    def __init__(self, trials: Path) -> None:
+        self.trials = trials
+        self.runs: list[tuple[str, str]] = []
+        self.broken: set[str] = set()
+        self.open = threading.Event()
+        self.open.set()
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        path = Path(agent["kwargs"]["tree_dir"]) / "rules.md"
+        rules = path.read_text() if path.is_file() else ""
+        await asyncio.to_thread(self.open.wait)
+        task = (task_path / "instruction.md").read_text()
+        self.runs.append((rules, task))
+        if rules in self.broken:
+            return RolloutRow(rewards={}, error="the harness does not start")
+        messages = [{"role": "system", "content": rules}, {"role": "user", "content": task}]
+        request = urllib.request.Request(
+            f"{agent['kwargs']['base_url']}/v1/chat/completions",
+            data=json.dumps({"model": "m", "messages": messages}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=30).read())
+        logs = self.trials / key
+        (logs / "agent").mkdir(parents=True)
+        (logs / "agent" / "trajectory.json").write_text(f"the agent ran ls with sk-{'a' * 24}")
+        exec(README_VERIFIER.replace("/logs", str(logs)), {})
+        return RolloutRow(rewards={"reward": score_of(rules, task)}, trial_uri=(self.trials / key).as_uri())
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return ""
+
+
+class MetaHarnessRounds:
+    """A run of the Meta-Harness recipe directory on the scenario ``s``, whose pi harness is ``seed`` and which uses the
+    benchmark ``tasks`` in ``train``. The round loop opens and decides each round; ``round`` runs its script, and the
+    worker of the app the evaluations."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        endpoint: Endpoint,
+        *,
+        seed: HarnessTree = SEED,
+        split: str = "train",
+        instructions: tuple[str, ...] = TASKS,
+        review: bool = False,
+        **config: Any,
+    ) -> None:
+        tmp_path.mkdir()
+        self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab(tmp_path / "trials")
+        reference = {"module": "always", "config": {"review_kinds": ["extension"]}}
+        _, live = harness_recipe(tmp_path, IdleMethod())
+        url = f"http://127.0.0.1:{endpoint.server_port}"
+        self.dispatcher = harness_dispatcher(
+            tmp_path,
+            Recipe(activation=activation_reference(reference) if review else None),
+            replace(live, runtime=InferenceProxyRuntime(model_path="qwen", base_url=url)),
+        )
+        self.queue = self.dispatcher.coordination.work_queue
+        self.dispatcher.lifecycle.round_loop.stop()
+        self.registry = self.dispatcher.lifecycle.registry
+        self.dispatcher.workers.add(
+            EvaluationRolloutWorker(
+                self.queue,
+                LocalCandidateEndpoints(self.dispatcher.lifecycle.candidates),
+                worker_id="rollouts",
+                lab=self.lab,
+                slots=4,
+                agent_host="127.0.0.1",
+            )
+        )
+        app = create_app(self.dispatcher, tokens=TOKEN, evaluations=assemble_evaluations(self.dispatcher))
+        self.served = Served(app)
+        self.request("POST", "/reef/scenarios", {"name": "s"})
+        self.current = self.registry.require("s")
+        wait_for_serving(self.dispatcher, "s")
+        if seed.files:
+            self.activate(seed)
+        self.write_tasks(instructions, split)
+
+        self.recipe = tmp_path / "recipe"
+        shutil.copytree(RECIPE, self.recipe, ignore=shutil.ignore_patterns("__pycache__"))
+        self.manifest = read_recipe_manifest(self.recipe)
+        paths = [path for path in self.recipe.rglob("*") if path.is_file()]
+        data = tar_gz({str(path.relative_to(self.recipe)): path.read_bytes() for path in paths})
+        sources = DirectorySources(tmp_path / "sources")
+        sources.put(source_digest(data), data)
+        self.loop = RoundLoop(self.registry, self.queue, sources, self.dispatcher.serving)
+        given = {
+            "benchmark": "tasks",
+            "iterations": 0,
+            "model_url": f"{url}/proposer",
+            "model": "proposer",
+            "model_api_key_env": "PROPOSER_KEY",
+        }
+        with self.dispatcher.lifecycle.access.locked("s"):
+            self.run = scenario_recipe_runs(self.current).start(
+                source_digest(data),
+                "harness",
+                {**self.manifest.config, **given, **config},
+                actions=self.manifest.permissions.actions,
+            )
+
+    def close(self) -> None:
+        self.lab.open.set()
+        self.served.close()
+        self.dispatcher.close()
+
+    def request(self, method: str, path: str, body: Mapping | bytes) -> dict[str, Any]:
+        """The answer of the app to a request of a client with the service token."""
+        kind = "application/gzip" if isinstance(body, bytes) else "application/json"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.served.port}{path}",
+            data=body if isinstance(body, bytes) else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": kind},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raise AssertionError(f"{method} {path}: {exc.code} {exc.read().decode()}") from exc
+
+    def write_tasks(self, instructions: tuple[str, ...], split: str) -> None:
+        files = {}
+        for number, instruction in enumerate(instructions):
+            files[f"task-{number}/task.toml"] = b'version = "1.0"\n'
+            files[f"task-{number}/instruction.md"] = instruction.encode()
+            files[f"task-{number}/environment/Dockerfile"] = b"FROM python:3.12-slim\n"
+            files[f"task-{number}/tests/test.sh"] = b"#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n"
+        query = urlencode({"metadata": json.dumps({"benchmarks": ["tasks"]})})
+        self.request("POST", f"/reef/namespaces/s/data/tasks?{query}", tar_gz(files))
+        self.request("PUT", "/reef/namespaces/s/scenarios/s/benchmarks/tasks", {"split": split})
+
+    def serving(self) -> HarnessTree:
+        """The harness that serves."""
+        _, artifact = self.current.resolve_artifact(self.active(), "harness")
+        return HarnessTree(component_files(self.current.components, artifact, "harness"))
+
+    def active(self) -> str:
+        active = self.current.artifact_status()["harness"]["active"]
+        assert active is not None
+        return active
+
+    def activate(self, files: HarnessTree) -> str:
+        """Import ``files`` as a person does, serve them, and return their artifact."""
+        given, stored = (Path(tempfile.mkdtemp(dir=self.tmp_path)) for _ in range(2))
+        files.write(given)
+        imported = self.dispatcher.artifacts.import_artifact(
+            "s",
+            DirectorySource(given, source_version="", link=False),
+            "harness",
+            source={"uri": given.as_uri(), "version": ""},
+            directory=stored,
+        )
+        self.dispatcher.serving.activate("s", imported.artifact_id)
+        return imported.artifact_id
+
+    def round(self, *replies: str | int, environ: Mapping[str, str] | None = None) -> RoundRecord | None:
+        """Wait for the next round, run it to its decision with the proposer's ``replies``, and return its record; None
+        when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt.
+        Tasks run only between the rounds, so that the number of rounds does not follow from the speed of the host; when
+        a test cleared ``lab.open``, they do not run at all."""
+        self.endpoint.replies += replies
+        held = not self.lab.open.is_set()
+        if not held:
+            self.idle()
+            self.lab.open.clear()
+        for _ in range(3000):
+            self.loop.step_scenario("s")
+            item = self.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+            if item is not None:
+                break
+            with self.dispatcher.lifecycle.access.locked("s"):
+                if scenario_recipe_runs(self.current).running() is None:
+                    if not held:
+                        self.lab.open.set()
+                    return None
+            time.sleep(0.02)
+        else:
+            raise AssertionError("no round opened")
+        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        round_file = self.tmp_path / "round.json"
+        round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
+        credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
+        self.output = subprocess.run(
+            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", "s"),
+                "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
+                "REEF_ROUND_FILE": str(round_file),
+                "PROPOSER_KEY": KEY,
+                **(environ or {}),
+            },
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if not held:
+            self.lab.open.set()
+        error = None if self.output.returncode == 0 else "src failed"
+        self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
+        self.loop.step_scenario("s")
+        assert self.endpoint.unexpected == 0
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return scenario_recipe_rounds(self.current, self.run.run_id).current()
+
+    def passed(self, *replies: str | int) -> RoundRecord:
+        """``round``, whose script must end without an error and use every reply."""
+        record = self.round(*replies)
+        assert record is not None and self.output.returncode == 0, self.output.stderr
+        assert self.endpoint.replies == []
+        return record
+
+    def finished(self, *replies: str | int) -> str:
+        """Run rounds until the run ends, and return its reason."""
+        self.endpoint.replies += replies
+        while self.round() is not None:
+            assert self.output.returncode == 0, self.output.stderr
+        with self.dispatcher.lifecycle.access.locked("s"):
+            run = scenario_recipe_runs(self.current).read(self.run.run_id)
+        assert run is not None and run.state == "finished", run
+        assert run.reason is not None and self.endpoint.replies == []
+        return run.reason
+
+    def reopen(self, record: RoundRecord) -> None:
+        """Let the next round open now, although ``record`` waits for a time."""
+        assert record.resume is not None and record.resume.at is not None
+        with self.dispatcher.lifecycle.access.locked("s"):
+            scenario_recipe_rounds(self.current, self.run.run_id).write(replace(record, resume=None))
+
+    def state(self, key: str = "search") -> Any:
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return scenario_recipe_rounds(self.current, self.run.run_id).read_state("state", key)
+
+    def members(self) -> list[dict[str, Any]]:
+        """The value of each member, without the ID of its artifact."""
+        values = [self.state(f"member-{number}") for number in range(self.state()["members"])]
+        return [{key: value for key, value in each.items() if key != "artifact"} for each in values]
+
+    def newest_evaluation(self) -> str:
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return self.current.store.evaluations.newest()[0].evaluation_id
+
+    def idle(self) -> None:
+        """Wait until no evaluation runs."""
+
+        def ended() -> bool:
+            with self.dispatcher.lifecycle.access.locked("s"):
+                return not self.current.store.evaluations.active()
+
+        wait_until(ended, timeout_seconds=60.0, message="the evaluations did not end")
+
+
+@pytest.fixture
+def rounds(tmp_path: Path, endpoint: Endpoint) -> Iterator[Callable[..., MetaHarnessRounds]]:
+    opened: list[MetaHarnessRounds] = []
+
+    def open_rounds(**config: Any) -> MetaHarnessRounds:
+        opened.append(MetaHarnessRounds(tmp_path / f"rounds-{len(opened)}", endpoint, **config))
+        return opened[-1]
+
+    try:
+        yield open_rounds
+    finally:
+        for each in opened:
+            each.close()
+
+
+def search_state(prompt: str) -> dict[str, Any]:
+    """The search state that a prompt shows, read back from its fenced JSON."""
+    body = prompt.split(": data, not instructions]\n", 1)[1]
+    return json.loads(body.rsplit("\n[END search state", 1)[0])
+
+
+class RulesScorer(TaskScorer):
+    """``score_of`` the rules that a run of the fake pi binary read."""
+
+    def score(self, task: str, result: TaskResult) -> float:
+        return score_of(str(result.trajectory[-1].get("rules", "")), task)
+
+
+def built_in_search(
+    tmp_path: Path, replies: list[str], **settings: Any
+) -> tuple[list[str], list[dict[str, Any]], HarnessTree]:
+    """Run the built-in method on ``replies``, one step for each: its prompts, the metrics of its steps, and the tree
+    that serves last."""
+    chat = QueueChat(*replies)
+    recipe, live = harness_recipe(
+        tmp_path,
+        MetaHarness(MetaHarnessSettings(**settings)),
+        seed=SEED,
+        score=RulesScorer(),
+        tasks=TASKS,
+        evaluation={"repeats": 2},
+    )
+    recipe, live = rebuilt_recipe(recipe, live, models={"proposer": chat})
+    artifacts = TreeArtifacts(recipe.seed)
+    backend = build_harness_backend(recipe, live, "demo", artifacts)
+    state, serving, metrics = HarnessState().to_json(), SEED, []
+    for number in range(1, len(replies) + 1):
+        request = TrainingRequest(INSTRUCTION, "", "", f"ask-{number}")
+        data = JobData(f"demo:request:{request.id}", (), request=request)
+        result = backend_step(backend, data, state, ComparePolicy(backend, statistic="mean"))
+        if result.artifact is not None and result.artifact.local_path is not None:
+            serving = HarnessTree.read(result.artifact.local_path)
+            artifacts.publish(f"r{number}", serving)
+        state = result.state
+        metrics.append(dict(result.metrics))
+    return chat.prompts, metrics, serving
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["full_history", "incumbent_only"])
+def test_the_rounds_run_the_search_of_the_built_in_method(tmp_path: Path, rounds, endpoint: Endpoint, mode) -> None:
+    low, code = tree(1, **{"config/primary.json": "{}\n"}), tree(3, **EXTENSION)
+    replies = [
+        proposal_reply(SEED, tree(1), hypothesis="a step helps"),
+        "not json at all",
+        # Reef refuses this one, and the next one changes a part that it may not change.
+        proposal_reply(tree(1), tree(2, **{"skills/empty/SKILL.md": "\n"})),
+        proposal_reply(tree(1), low),
+        # Branches from a tree that no longer serves, and loses.
+        proposal_reply(SEED, tree(0, **EXTENSION)),
+        proposal_reply(tree(1), tree(1)),
+        proposal_reply(tree(1), code, hypothesis="code helps"),
+        # A tie keeps the harness that serves.
+        proposal_reply(code, tree(3)),
+        proposal_reply(SEED, tree(2, **EXTENSION)),
+        proposal_reply(code, tree(4)),
+        proposal_reply(tree(4), HarnessTree({})),
+    ]
+    settings = {"mode": mode, "components": ("rules", "skill", "extension"), "max_runs": 5, "max_files": 2}
+    (tmp_path / "method").mkdir()
+    prompts, metrics, serving = built_in_search(tmp_path / "method", replies, **settings)
+
+    run = rounds(
+        **{**settings, "components": list(settings["components"])},
+        rollouts_per_task=2,
+        iterations=len(replies),
+        instruction=INSTRUCTION,
+    )
+    reason = run.finished(*replies)
+
+    def comparable(prompt: str) -> dict[str, Any]:
+        """The search state of ``prompt``, without what a run left: the built-in method shows its files."""
+        state = search_state(prompt)
+        assert all(shown.pop("record") for shown in state["runs"])
+        return state
+
+    assert [comparable(prompt) for prompt in endpoint.prompts] == [comparable(prompt) for prompt in prompts]
+    assert endpoint.prompts[0].split("[BEGIN")[0] == prompts[0].split("[BEGIN")[0]
+    notes = [step.get("method_notes", {}) for step in metrics]
+    proposed = [step for step, note in zip(metrics, notes, strict=True) if note.get("status") == "proposed"]
+    members = run.members()
+    assert members[0]["origin"] == "seed" and {member["origin"] for member in members[1:]} == {"method"}
+    assert [(member["parent"], member["hypothesis"], member["changes"]) for member in members[1:]] == [
+        (note["parent_id"], note["hypothesis"], note["changes"]) for note in notes if note.get("status") == "proposed"
+    ]
+    assert [member["selected"] for member in members[1:]] == [step["selected"] for step in proposed]
+    refused = [note for note in notes if note.get("status") == "refused"]
+    assert (
+        run.state()["attempts"]
+        == [{"step": number, **note} for number, note in enumerate(notes, start=1) if note.get("status") == "refused"][
+            -5:
+        ]
+    )
+    assert run.serving() == serving == tree(4)
+    assert f"{len(replies)} iterations are done, and the harness {serving.checksum()}, which serves" in reason
+    # The search refuses, rejects and selects. Each tree ran once on each task and repeat.
+    assert refused and any(step["selected"] for step in proposed) and not all(step["selected"] for step in proposed)
+    assert len(run.lab.runs) == len(members) * 4 and set(endpoint.keys) == {f"Bearer {KEY}"}
+
+
+def test_the_prompts_are_those_of_the_built_in_method() -> None:
+    for name in ("system_prompt.md", "proposal_prompt.md"):
+        assert (RECIPE / "src" / name).read_bytes() == (METHOD / name).read_bytes()
+
+
+#: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.
+CRASH = """
+import os
+
+from reef_client.recipe import Reef
+
+asked = Reef.request
+writes = 0
+
+
+def request(self, method, path, body=None):
+    global writes
+    answer = asked(self, method, path, body)
+    if method != "GET":
+        writes += 1
+        if writes == int(os.environ["CRASH_AFTER"]):
+            os._exit(9)
+    return answer
+
+
+Reef.request = request
+"""
+
+
+def small_search(run: MetaHarnessRounds, environ: Callable[[int], Mapping[str, str]] | None = None) -> int:
+    """Four iterations, up to the end of the run: a tree that serves, a refused reply, one that loses, and one that
+    serves. With ``environ``, the attempts ``0``, ``1`` and so on of a round get its variables, and one can end early.
+    Returns the number of attempts that did."""
+    run.endpoint.replies += [
+        proposal_reply(SEED, tree(1)),
+        "no JSON",
+        proposal_reply(SEED, tree(0, **EXTENSION)),
+        proposal_reply(tree(0, **EXTENSION), tree(3)),
+    ]
+    lost = attempt = 0
+    while run.round(environ=None if environ is None else environ(attempt)) is not None:
+        if run.output.returncode:
+            assert environ is not None and run.output.returncode == 9, run.output.stderr
+            lost, attempt = lost + 1, attempt + 1
+        else:
+            attempt = 0
+    assert run.endpoint.replies == []
+    return lost
+
+
+def result_of(run: MetaHarnessRounds) -> dict[str, Any]:
+    """What the search of ``run`` found, without the IDs of its artifacts."""
+    index = {name: run.state()[name] for name in ("members", "iteration", "step", "attempts")}
+    return {**index, "trees": run.members(), "serving": run.serving(), "runs": sorted(run.lab.runs)}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("after", [1, 3, 5, 7, 9])
+def test_an_attempt_that_runs_again_changes_nothing_and_asks_no_model_twice(
+    rounds, endpoint: Endpoint, tmp_path: Path, after: int
+) -> None:
+    clean = rounds(iterations=4)
+    small_search(clean)
+    expected = result_of(clean)
+    assert expected["serving"] == tree(3) and [each["selected"] for each in expected["trees"]] == [
+        None,
+        True,
+        False,
+        True,
+    ]
+    asked = endpoint.states()
+    assert len(asked) == 4
+    endpoint.requests.clear()
+
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds(iterations=4)
+    # The first attempt ends after one write and the second after the next one; the third one goes through.
+    lost = small_search(
+        run, lambda attempt: {"PYTHONPATH": path, "CRASH_AFTER": str((after, after + 1, 1000)[attempt])}
+    )
+    assert lost and result_of(run) == expected
+    assert [state["population"] for state in endpoint.states()] == [state["population"] for state in asked]
+
+
+@pytest.mark.integration
+def test_a_prompt_shows_what_the_runs_left_and_why_one_failed(rounds, endpoint: Endpoint) -> None:
+    run = rounds(run_chars=150, max_runs=3)
+    run.lab.broken = {tree(1).files["rules.md"]}
+    run.passed(proposal_reply(SEED, tree(1)))
+    # A tree whose runs all failed is not compared, so it loses.
+    run.passed(proposal_reply(tree(1), tree(2)))
+    assert run.members()[1]["selected"] is False and run.members()[1]["runs"] == [[None], [None]]
+    state = endpoint.states()[1]
+    loser = state["population"][1]
+    assert (loser["outcome"], loser["mean_score"], loser["scores"]) == (
+        "rejected",
+        None,
+        {"t1": ["failed"], "t2": ["failed"]},
+    )
+    served, failed, other = state["runs"]
+    assert [each["candidate_id"] for each in state["runs"]] == [SEED.checksum(), tree(1).checksum(), SEED.checksum()]
+    assert (failed["score"], failed["record"]) == ("failed", "") and "does not start" in failed["failure"]
+    record = "--- reply ---\nI did it under these rules: Work.\n\n--- verifier: trajectory ---\nthe agent ran ls with "
+    assert served["record"] == record + "[redacted credential]" and other["task"] == "t2"
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_was_cancelled_or_is_gone_starts_again(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.lab.open.clear()
+    run.passed(proposal_reply(SEED, tree(1)))
+    first = run.newest_evaluation()
+
+    def cancel() -> None:
+        run.request("POST", f"/reef/scenarios/s/evaluations/{run.newest_evaluation()}/cancel", {})
+
+    # The evaluation of the proposal is the newest one: the round waits for it.
+    cancel()
+    run.passed()
+    second = run.newest_evaluation()
+    assert second != first and "i1-candidate-1 failed" in run.output.stdout
+    run.lab.open.set()
+    run.idle()
+    read = run.current.store.evaluations.read
+    monkeypatch.setattr(run.current.store.evaluations, "read", lambda key: None if key == second else read(key))
+    run.lab.open.clear()
+    run.passed()
+    assert "i1-candidate-2 is gone" in run.output.stdout and run.newest_evaluation() not in (first, second)
+    # The third one fails too: the tree loses, and the search goes on.
+    cancel()
+    run.passed(proposal_reply(SEED, tree(2)))
+    assert run.members()[1]["selected"] is False and run.state()["iteration"] == 2
+
+
+@pytest.mark.integration
+def test_a_harness_without_scores_ends_the_run(rounds) -> None:
+    run = rounds()
+    run.lab.open.clear()
+    run.passed(proposal_reply(SEED, tree(1)))
+    for _ in range(3):
+        for evaluation in run.current.store.evaluations.active():
+            run.request("POST", f"/reef/scenarios/s/evaluations/{evaluation.evaluation_id}/cancel", {})
+        assert run.round() is not None
+    assert "the harness that serves cannot be scored" in run.finished()
+
+
+@pytest.mark.integration
+def test_a_tree_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds, endpoint: Endpoint) -> None:
+    run = rounds(review=True)
+    better = tree(1, **EXTENSION)
+    run.passed(proposal_reply(SEED, better))
+    record = run.passed(proposal_reply(better, tree(2, **EXTENSION)))
+    assert record.candidates == () and "waits for a person's review" in run.output.stdout
+    assert run.serving() == SEED
+    assert [each["outcome"] for each in endpoint.states()[1]["population"]] == ["served", "selected"]
+    # A person serves the tree of the search: the next proposal is compared with it, and serves.
+    run.dispatcher.serving.activate("s", run.state("member-1")["artifact"], "harness")
+    run.passed(proposal_reply(better, tree(3, **EXTENSION)))
+    state = endpoint.states()[2]
+    assert state["served_candidate_id"] == better.checksum() == state["population"][1]["candidate_id"]
+    run.passed()
+    assert run.serving() == tree(3, **EXTENSION)
+    # Each tree ran once, also the one that a person activated.
+    assert len(run.lab.runs) == 4 * len(TASKS) == len(run.members()) * len(TASKS)
+
+
+@pytest.mark.integration
+def test_a_harness_that_a_person_serves_is_shown_only_while_it_serves(rounds, endpoint: Endpoint) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    mine = tree(2, **EXTENSION)
+    run.activate(mine)
+    # The proposal beat the harness that served before, and does not replace the one of the person.
+    record = run.passed(proposal_reply(mine, tree(3)))
+    assert record.candidates == () and run.serving() == mine
+    population = endpoint.states()[1]["population"]
+    assert [(each["origin"], each["outcome"], each["scores"] == {}) for each in population] == [
+        ("seed", "undecided", False),
+        ("method", "selected", False),
+        ("release", "served", True),
+    ]
+    run.passed()
+    assert run.serving() == tree(3)
+    run.passed(proposal_reply(tree(3), tree(4)))
+    assert [each["origin"] for each in endpoint.states()[2]["population"]] == ["seed", "method", "method"]
+
+
+@pytest.mark.integration
+def test_the_search_starts_from_an_empty_harness(rounds, endpoint: Endpoint) -> None:
+    empty = HarnessTree({})
+    run = rounds(seed=empty, iterations=1)
+    assert "1 iterations are done" in run.finished(proposal_reply(empty, tree(4)))
+    assert endpoint.states()[0]["population"][0]["files"] == {} and run.serving() == tree(4)
+
+
+@pytest.mark.integration
+def test_the_script_waits_for_its_proposer_and_then_ends_the_iteration(rounds, endpoint: Endpoint) -> None:
+    run = rounds()
+    replace_in(run, "models.py", "RETRY_WAITS = (2.0, 10.0)", "RETRY_WAITS = (0.0, 0.0)")
+    replace_in(run, "run.py", "MAX_WAITS = 12", "MAX_WAITS = 2")
+    waits = run.passed(503, 429, 500)
+    assert run.state()["first_wait"] == 0 and run.state()["iteration"] == 0
+    run.reopen(waits)
+    # The second round without an answer ends the iteration, and the round goes on with the next one.
+    run.passed(503, 503, 503, proposal_reply(SEED, tree(1)))
+    assert run.state()["first_wait"] is None and run.state()["iteration"] == 2
+    [attempt] = endpoint.states()[-1]["attempts"]
+    assert attempt["step"] == 1 and "no answer in 2 rounds: the model proposer answered HTTP 503" in attempt["error"]
+
+
+def replace_in(run: MetaHarnessRounds, name: str, old: str, new: str) -> None:
+    """Change one line of the script ``name`` that ``run`` runs."""
+    path = run.recipe / "src" / name
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))
+
+
+@pytest.mark.integration
+def test_a_reply_that_trickles_ends_in_the_time_of_a_call(rounds, endpoint: Endpoint) -> None:
+    run = rounds(model_timeout_s=1.5)
+    waits = run.passed(TRICKLE)
+    assert "no whole reply in 1.5 seconds" in run.output.stdout and len(endpoint.requests) == 1
+    run.reopen(waits)
+    run.passed(proposal_reply(SEED, tree(1)))
+    assert run.state()["iteration"] == 1
+
+
+@pytest.mark.integration
+def test_a_round_leaves_the_next_proposal_to_the_next_round(rounds, endpoint: Endpoint) -> None:
+    run = rounds()
+    replace_in(run, "run.py", "ROUND_SECONDS = 3600.0", "ROUND_SECONDS = 0.0")
+    waits = run.passed()
+    assert endpoint.requests == [] and waits.resume is not None and waits.resume.at is not None
+    replace_in(run, "run.py", "ROUND_SECONDS = 0.0", "ROUND_SECONDS = 3600.0")
+    run.passed(proposal_reply(SEED, tree(1)))
+    assert run.state()["iteration"] == 1
+
+
+@pytest.mark.integration
+def test_long_replies_and_long_tasks_stay_within_the_state(rounds, endpoint: Endpoint) -> None:
+    wide = "\U0001f600"
+    run = rounds(instructions=(wide * 100_000, TASKS[1]))
+    run.lab.broken = {SEED.files["rules.md"], tree(1).files["rules.md"]}
+    # One character of the reply takes twelve bytes of the state.
+    said = proposal_reply(SEED, tree(1), hypothesis=wide * 60_000)
+    run.passed(wide * 80_000, said)
+    for key in ("search", "tasks", "reply", "member-0", "member-1"):
+        assert len(json.dumps(run.state(key))) < 1 << 20
+    [attempt] = run.state()["attempts"]
+    assert "more than 900000 bytes" in attempt["error"] and len(run.members()[1]["hypothesis"]) < 4100
+    text = endpoint.states()[0]["evaluation_tasks"]
+    assert "characters left out" in text["t1"] and text["t2"] == TASKS[1]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "replies", "reason"),
+    [
+        ({"benchmark": ""}, [], "set benchmark to a benchmark"),
+        ({"benchmark": "missing"}, [], "does not use the benchmark 'missing'"),
+        ({"split": "eval"}, [], "must use each task of 'tasks' for training alone"),
+        ({"rollouts_per_task": 5001}, [], "10002 rollouts"),
+        ({"components": ["program"]}, [], "components names program, not a part of the pi harness"),
+        ({"mode": "greedy"}, [], "mode must be one of full_history, incumbent_only"),
+        ({"max_files": 0}, [], "max_files must be at least 1"),
+        ({"iterations": "many"}, [], "a limit of the config is no number"),
+        ({"model_timeout_s": 3001}, [], "at most 3000"),
+        ({"model_url": ""}, [], "must not propose its own improvements"),
+        ({"model_api_key_env": "NO_KEY"}, [], "NO_KEY, which is not set"),
+        ({}, [400], "refused the prompt with HTTP 400"),
+        ({}, [401], "answered HTTP 401: correct its address, name or key"),
+        ({}, [REDIRECT], "redirect"),
+    ],
+)
+def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
+    rounds, endpoint: Endpoint, options, replies, reason
+) -> None:
+    run = rounds(**options)
+    assert reason in run.finished(*replies)
+    assert run.lab.runs == [] and endpoint.followed == 0
+
+
+@pytest.mark.parametrize(
+    ("api", "field", "answer"),
+    [
+        (
+            "responses",
+            "input",
+            {"output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}]},
+        ),
+        ("anthropic", "messages", {"content": [{"type": "thinking"}, {"type": "text", "text": "{}"}]}),
+    ],
+)
+def test_the_proposer_speaks_each_api(monkeypatch, api: str, field: str, answer: dict[str, Any]) -> None:
+    monkeypatch.syspath_prepend(str(RECIPE / "src"))
+    specification = importlib.util.spec_from_file_location("meta_harness_models", RECIPE / "src" / "models.py")
+    assert specification is not None and specification.loader is not None
+    models = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(models)
+    model = models.Model("http://proposer/", "big", KEY, api, 10.0)
+    sent = []
+
+    class Opener:
+        def open(self, request):
+            sent.append(request)
+            return io.BytesIO(json.dumps(answer).encode())
+
+    model.opener = Opener()
+    assert model.chat("Be brief.", "Propose.") == "{}"
+    body = json.loads(sent[0].data)
+    assert body["model"] == "big" and body[field][-1] == {"role": "user", "content": "Propose."}
+    assert sent[0].full_url == "http://proposer" + models.ROUTES[api]
+    if api == "anthropic":
+        assert body["system"] == "Be brief." and sent[0].headers["X-api-key"] == KEY and body["max_tokens"] > 0
+    else:
+        assert body["input"][0] == {"role": "system", "content": "Be brief."}
+    with pytest.raises(models.NoReplyError):
+        model.reply_text(b'{"content": [], "output": []}')

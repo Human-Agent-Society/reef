@@ -4,12 +4,15 @@ Meta-Harness searches over complete harness trees, code included, for a fixed mo
 reads the whole search so far and writes one new tree; Reef publishes it when its mean score on fixed evaluation tasks
 beats the served tree's. The method follows [Meta-Harness](https://github.com/stanford-iris-lab/meta-harness)
 (Lee et al., [arXiv:2603.28052](https://arxiv.org/abs/2603.28052)). The method is Reef's built-in harness method
-`meta_harness`; this directory holds its example and its results.
+`meta_harness`; this directory holds its example, its results, and a recipe directory, `recipe/`, that runs the same
+search in rounds.
 
-- **You will:** search for a better Terminus 2 agent on Terminal-Bench 2, one training request per step.
+- **You will:** search for a better Terminus 2 agent on Terminal-Bench 2, one training request per step, or for a
+  better pi or opencode harness on your own tasks, with the recipe directory.
 - **You need:** a Reef checkout, the model under test and a separate proposer model, no GPU. The Terminal-Bench
   example also needs Linux, Python 3.12+, Git LFS, bubblewrap, an E2B key and a
-  [Terminal-Bench 2](https://github.com/harbor-framework/terminal-bench-2) checkout at the pinned revision.
+  [Terminal-Bench 2](https://github.com/harbor-framework/terminal-bench-2) checkout at the pinned revision. The recipe
+  directory needs Docker and a benchmark of Harbor tasks.
 
 ## Run the example
 
@@ -26,6 +29,32 @@ pip install -e .
 `pip install -e .` installs the example's `terminus` adapter. The dry run checks the pinned tasks and renders the
 seed, without model calls. A live run sends one training request per step and writes `work/<campaign-id>/summary.json`:
 each candidate's parent, outcome and scores.
+
+### Run the recipe directory
+
+The recipe directory runs the search as a script in rounds, each in a Docker container. It evolves a harness that runs
+in the task's container, such as pi or opencode, and not Terminus 2. The deployment file has a `harness.adapter`, and
+the two keys that run recipe directories, as in [Write a recipe](../../docs/developer-guide/write-a-recipe.rst#run-the-recipe).
+
+First give the scenario a benchmark to search on. The scenario mounts no recipe file and uses the benchmark in `train`.
+Upload the Harbor tasks as a benchmark
+([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
+`PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
+
+Then name the proposer in a copy of the directory, because a round reaches only the hosts of its `recipe.yml`:
+
+```bash
+cp -R recipes/meta_harness/recipe my-search
+# In my-search/recipe.yml: egress: [api.example.com] and secrets: [PROPOSER_API_KEY]
+reef recipe run my-agent my-search --config '{"benchmark": "my-tasks", "model_url": "https://api.example.com",
+  "model": "big-model", "model_api_key_env": "PROPOSER_API_KEY"}'
+```
+
+`reef serve` needs `PROPOSER_API_KEY` in its environment. `reef recipe status my-agent` shows the run, and its reason
+when it ended; `reef recipe stop my-agent RUN_ID` stops it. On Linux, set `reef.recipe-api-url` to an address of the host
+that a container reaches ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+
+The search starts from the harness that serves. To start from another one, import and serve it first.
 
 ## What it trains
 
@@ -45,10 +74,18 @@ A training request starts each job:
 
 [`algorithm.py`](../../reef/train/harness_backend/methods/meta_harness/algorithm.py) describes the job, the prompt and the refused replies.
 
+The recipe directory runs one iteration in two or three rounds, because a round ends while its tasks run:
+
+1. Show the proposer the search, store the tree of its reply, and run the tree on the benchmark. The harness that
+   serves runs too, when it has no scores yet.
+2. When the runs ended, propose the tree if its mean score is above that of the harness that serves. This round ends
+   for a tree that is proposed; without one, it starts the next iteration.
+
 ## When to use it
 
 - To search over complete harness trees, code included, on fixed tasks with a scorer.
-- With any Reef adapter and any run scorer.
+- With any Reef adapter and any run scorer. The recipe directory takes an adapter whose harness runs in the task's
+  container, and the verifier of the tasks scores.
 
 To rewrite only harness text, with GEPA's minibatch and Pareto rules, use [GEPA](../gepa/README.md).
 To learn from live sessions, use [ACE](../ace/README.md) or [ReasoningBank](../reasoning_bank/README.md).
@@ -74,6 +111,17 @@ Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
 - `recipe.config.evolution.evaluation`: fixed `tasks` and a `scorer`. Keep the tasks fixed (no task collection), so
   that the scores of all candidates stay comparable.
 
+Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
+key):
+
+- `benchmark`: the tasks, at most 1000, which the scenario uses in `train` alone. `rollouts_per_task` (1) sets the runs of
+  each one. One tree runs at most 10,000 rollouts.
+- `iterations` (4): the run ends after this many proposals, also counting the refused ones. 0 sets no limit.
+- `model_url`, `model`, `model_api` (`openai`, `responses` or `anthropic`), `model_api_key_env` and `model_timeout_s`
+  (1800, at most 3000): the proposer. The served model never proposes.
+- `mode`, `components`, `max_files`, `max_runs` and `run_chars`: as for the built-in method.
+- `instruction`: what you ask of the search, which each prompt shows.
+
 Deployment file ([`serve.yaml`](examples/terminal_bench/serve.yaml),
 [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -94,11 +142,67 @@ Upstream's proposer is a coding agent that reads the search as files. `MetaHarne
 model call per job with an excerpt of the history. [`agent/`](agent/README.md) runs the upstream form on the
 deployment's coding agent, as a folder of prompts for Reef's `AgentMethod`.
 
+## Differences of the recipe directory
+
+The recipe directory shows the proposer the same search, refuses the same replies with the same words, and selects by
+the same rule as the built-in method. It differs in these points:
+
+- The proposer reads less of a run: the agent's last reply, and the texts that the task's verifier writes to
+  `/logs/verifier/judge/calls.jsonl`
+  ([Read a rollout](../../docs/reference/http-api-recipe-runs.rst#read-a-rollout-of-an-evaluation)). The built-in
+  method shows an excerpt of all files that the run left. [Show the proposer more of a run](#show-the-proposer-more-of-a-run)
+  says how a task gives more.
+- A run without a score does not run again. The comparison leaves out its pair, as the built-in method's does.
+- An evaluation that failed or was cancelled runs again, up to three times. Then the tree loses; for the harness that
+  serves, the run ends.
+- When a person activates another harness while a tree runs, that tree does not serve. The next iteration goes on from
+  the harness of the person, and the search keeps the tree.
+- When a change of the tree waits for a person's review, such as with `review_kinds: [extension]`, the tree does not
+  serve. It stays in the artifact list, where a person can activate it, and in the search.
+- A proposer that does not answer loses no iteration: the next round asks again after five minutes. After 12 rounds in a
+  row without an answer, the iteration ends without a tree.
+- The state keeps at most 4000 characters of a hypothesis, of the changes and of an error.
+
+### Show the proposer more of a run
+
+The proposer learns most from what the agent did. When you can change the verifier of your tasks, let it add the
+agent's trajectory to its texts, for example with these lines in its Python code:
+
+```python
+import json
+from pathlib import Path
+
+message = {"role": "assistant", "content": Path("/logs/agent/trajectory.json").read_text()}
+line = {
+    "label": "trajectory",
+    "request": {},
+    "response": {"choices": [{"message": message, "finish_reason": "stop"}]},
+    "started_at": 0,
+    "duration_s": 0,
+}
+calls = Path("/logs/verifier/judge/calls.jsonl")
+calls.parent.mkdir(parents=True, exist_ok=True)
+with calls.open("a") as file:
+    file.write(json.dumps(line) + "\n")
+```
+
+A round reads the last 32,768 characters of each text, and a prompt shows `run_chars` characters of a run: its first and
+its last ones. Raise `run_chars` with a proposer that reads long prompts.
+
 ## Files
 
 ```text
 meta_harness/
   README.md            this page
+  recipe/              the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml         the manifest: the script, its config and what it may do
+    environment/Dockerfile  the image of each round
+    src/run.py         one round: go on with the search until it waits for an evaluation
+    src/population.py  the trees of the search, and what a prompt shows of them and of their runs
+    src/proposal.py    the fields of the proposer's reply, and the checks of its tree
+    src/evaluations.py  the evaluations of an iteration
+    src/models.py      the calls to the proposer
+    src/system_prompt.md, src/proposal_prompt.md  the prompts, the same as the built-in method's
   agent/               the same search with a coding agent as the proposer (AgentMethod prompts)
   examples/terminal_bench/
                        the Terminal-Bench search and its terminus adapter
@@ -120,5 +224,5 @@ meta_harness/
 ```
 
 The method's tests are in
-[`tests/train/harness_backend/methods/meta_harness/`](../../tests/train/harness_backend/methods/meta_harness/), and the
-example's in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).
+[`tests/train/harness_backend/methods/meta_harness/`](../../tests/train/harness_backend/methods/meta_harness/), and
+those of the example and of the recipe directory in [`tests/recipes/meta_harness/`](../../tests/recipes/meta_harness/).
