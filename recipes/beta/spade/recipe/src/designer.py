@@ -51,6 +51,8 @@ COPY_FLAGS = re.compile(r"(?:--\S*\s+)*")
 #: on Linux. Each one is compared with every file.
 MAX_WILDCARD_SOURCES = 100
 MAX_WILDCARD_CHARS = 4096
+#: A directive that makes another character than the backslash continue a line, which ``dockerfile_lines`` does not read.
+ESCAPE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*escape[ \t]*=[ \t]*[^\\\s]", re.M | re.I)
 HEREDOC_PATTERN = re.compile(r"<<[-~]?[ \t]*['\"]?[A-Za-z_][A-Za-z0-9_]*")
 SCAFFOLD_LINES = {
     "Dockerfile": "Install or copy over any environment dependencies here",
@@ -192,6 +194,8 @@ def task_errors(files: Mapping[str, str]) -> list[str]:
     if len(files["instruction.md"].strip()) < MIN_INSTRUCTION_CHARS:
         errors.append(f"the instruction has fewer than {MIN_INSTRUCTION_CHARS} characters")
     dockerfile, solution = files["environment/Dockerfile"], files["solution/solve.sh"]
+    if ESCAPE_DIRECTIVE.search(dockerfile):
+        errors.append("the Dockerfile sets another escape character than the backslash")
     errors += [f"Dockerfile: {error}" for error in dockerfile_errors(dockerfile)]
     lines = dockerfile_lines(dockerfile)
     instructions = {line.split(None, 1)[0].upper() for line in lines if line}

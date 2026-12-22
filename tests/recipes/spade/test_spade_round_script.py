@@ -420,6 +420,7 @@ def test_a_comment_or_a_continued_line_is_no_instruction(designer_module: Module
             designer_module.task_files(with_dockerfile(dockerfile))
         return str(refused.value)
 
+    assert "escape character" in errors("# escape=`\nFROM ubuntu:24.04\nRUN echo \\\nCOPY missing.conf /app/\n")
     assert "does not install tmux" in errors("FROM ubuntu:24.04\n# tmux\nRUN true\n")
     assert "Dockerfile" in errors("FROM ubuntu:24.04\nRUN apt-get install tmux\n\\")
     assert "needs FROM" in errors("RUN apt-get install tmux \\\nFROM ubuntu:24.04\n")
