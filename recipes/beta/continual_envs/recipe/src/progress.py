@@ -42,11 +42,18 @@ class ProgressStore:
         self.state.set("progress", self.head)
 
     def save_document(self, name: str, value: Any) -> int:
-        """Write ``value`` as the document ``name``, and return the number of its pieces."""
+        """Write ``value`` as the document ``name``, and return the number of its pieces. The pieces of a longer document
+        of this name go, such as one of a round that stopped before it kept their number: the last one first, so a stop
+        in between leaves none that a later save does not find."""
         text = json.dumps(value)
         pieces = [text[start : start + PIECE_CHARACTERS] for start in range(0, len(text), PIECE_CHARACTERS)]
         for index, piece in enumerate(pieces):
             self.state.set(f"{name}-{index}", piece)
+        end = len(pieces)
+        while self.state.get(f"{name}-{end}") is not None:
+            end += 1
+        for index in reversed(range(len(pieces), end)):
+            self.state.delete(f"{name}-{index}")
         return len(pieces)
 
     def load_document(self, name: str, pieces: int) -> Any:

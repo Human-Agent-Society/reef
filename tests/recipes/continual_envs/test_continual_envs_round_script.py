@@ -411,6 +411,16 @@ def test_a_progress_above_the_limit_of_one_value_is_saved_whole_or_not_at_all() 
         assert ProgressStore(state).load() == (small if allowed < needed else large)
 
 
+@pytest.mark.unit
+def test_a_shorter_document_leaves_no_piece_of_a_longer_one() -> None:
+    state = LimitedState()
+    # A round stopped after it wrote three pieces, before it kept their number.
+    assert ProgressStore(state).save_document("sessions-0", "x" * (PIECE_CHARACTERS * 2 + 1)) == 3
+    assert ProgressStore(state).save_document("sessions-0", "y") == 1
+    assert list(state.values) == ["sessions-0-0"]
+    assert ProgressStore(state).load_document("sessions-0", 1) == "y"
+
+
 @pytest.mark.integration
 def test_a_pool_above_the_limit_of_one_value_keeps_each_task(start: Callable[..., Rounds]) -> None:
     capacity = 2500
