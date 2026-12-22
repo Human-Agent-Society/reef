@@ -678,6 +678,23 @@ def declared_live(*, harness: bool) -> LiveObjects:
 
 
 @pytest.mark.unit
+def test_a_records_only_deployment_can_reopen_a_flat_scenario_without_weights(
+    tmp_path: Path, dispatchers: _Dispatchers
+) -> None:
+    factory = _repository(tmp_path)
+    training = DeclaredFacts()
+    training.trains_scenario_models = True
+    live = LiveObjects(runtime=StubInferenceRuntime(), training=training)
+    first, _ = dispatchers.open(recipe=Recipe(), live=live, backend_factory=factory)
+    assert _scenario(first).snapshot_queries.root_source.empty_weights
+    first.close()
+    second, _ = dispatchers.open(recipe=Recipe(), live=LiveObjects(), backend_factory=factory)
+    reopened = _scenario(second)
+    assert reopened.components.names == ()
+    assert not reopened.missing_weights()
+
+
+@pytest.mark.unit
 def test_a_deployment_serving_fewer_components_than_registered_is_refused(
     tmp_path: Path, dispatchers: _Dispatchers
 ) -> None:

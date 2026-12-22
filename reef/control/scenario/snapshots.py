@@ -39,7 +39,7 @@ class ScenarioSnapshots:
         #: Where the creation artifact, the scenario's root snapshot, came from; its row lists it as ``source``.
         self.root_source = root_source
         # The factory read this identity at load. A later failure to fetch the manifest must not stop serving.
-        self.empty_weights_id = root_artifacts.components["weights"] if root_source.empty_weights else None
+        self.empty_weights_id = root_artifacts.components.get("weights") if root_source.empty_weights else None
         self.recorded_creation_components: Mapping[str, str] | None = None
         self.creation_components_read = False
         self.creation_read_failed_at: int | None = None
