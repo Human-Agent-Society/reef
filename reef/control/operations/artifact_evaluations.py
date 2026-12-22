@@ -215,6 +215,12 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                if stored.recipe_call != recipe_call:
+                    # A client's evaluation is not that of a recipe's call, nor the reverse, whatever start ID a client
+                    # chose.
+                    raise EvaluationStartConflictError(
+                        f"the start ID {start_id!r} belongs to another caller's evaluation"
+                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)

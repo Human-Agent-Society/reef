@@ -24,9 +24,11 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RoundResume, ScenarioRounds
 from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.scenario.evaluations import EvaluationRecipeCall
 
 pytestmark = pytest.mark.integration
 
@@ -370,5 +372,24 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
         await opened.evaluate("e", benchmark=benchmark, task_names=[second])
         waiting = await opened.call("GET", "/evaluations/e")
         assert [task["task"] for task in waiting["tasks"]] == [second]
+
+    with_round(tmp_path, check)
+
+
+def test_a_client_s_evaluation_with_the_start_id_of_a_round_is_not_the_round_s(tmp_path: Path) -> None:
+    async def check(opened: Round) -> None:
+        benchmark, tasks = await opened.tasks("made", "a")
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "e")
+        fields = {"artifact_id": opened.artifact_id, **AGENT, "benchmark": benchmark, "task_names": [*tasks.values()]}
+        client = await opened.client.post(
+            "/reef/scenarios/s/evaluations",
+            headers=AUTH,
+            json={**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id},
+        )
+        assert client.status == 202, await client.text()
+        assert "another caller" in await opened.evaluate("e", status=409, benchmark=benchmark)
+        await opened.call("GET", "/evaluations/e", status=404)
+        # Another key starts the round's own evaluation.
+        assert await opened.evaluate("e2", benchmark=benchmark) != (await client.json())["evaluation_id"]
 
     with_round(tmp_path, check)
