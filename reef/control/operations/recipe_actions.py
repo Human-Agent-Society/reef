@@ -493,6 +493,12 @@ def called_trajectory(
         raise ValueError(
             f"the calls of record {report.agent_record_id!r} have different tools: one sample has one list"
         )
+    return reported_trajectory(report, inferences)
+
+
+def reported_trajectory(report: AgentRecord, inferences: tuple[AgentRecord, ...]) -> Mapping[str, Any]:
+    """The trajectory of the calls ``inferences`` with the score of ``report`` as its reward, or no reward without one,
+    and the report's feedback, ID and task, and the calls' IDs as ``references``, in its metadata."""
     score = report_score(report)
     sample = SampleAssembly(SampleAssemblySettings()).with_report(
         make_trajectory(inferences, score), ReportContext(report, score, inferences)
@@ -526,7 +532,6 @@ def set_trajectories(
             if trajectory is not None:
                 given.append(trajectory)
         else:
-            reward = report_score(record) if record.request_type is RequestType.REPORT else None
             ends = record.references if record.request_type is RequestType.REPORT else (record_id,)
             # A teacher request describes the call that the record ends: the record then gives that call alone, as a
             # distillation sample of it, so the teacher scores only that call's reply.
@@ -536,8 +541,12 @@ def set_trajectories(
             # A call of the record that is gone leaves the record without a trajectory, rather than with a part of one.
             if all(calls and all(call in read for call in calls) for calls in ended):
                 for calls in ended:
-                    sample = make_trajectory((read[call] for call in calls), reward)
-                    given.append(sample.with_training(rollout_created_at=read[calls[-1]].created_at).trajectory)
+                    inferences = tuple(read[call] for call in calls)
+                    if record.request_type is RequestType.REPORT:
+                        given.append(reported_trajectory(record, inferences))
+                        continue
+                    sample = make_trajectory(inferences, None)
+                    given.append(sample.with_training(rollout_created_at=inferences[-1].created_at).trajectory)
         if not given:
             skipped.append(record_id)
             continue

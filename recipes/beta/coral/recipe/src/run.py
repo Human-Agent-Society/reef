@@ -23,6 +23,7 @@ is kept in the script's state the first time, so an attempt repeats the same cal
 answers each repeat with what the first call did.
 """
 
+import json
 import math
 import time
 
@@ -84,9 +85,10 @@ def attempt_of(report: dict) -> dict | None:
     ends = [kept_record(reference) for reference in report["references"]]
     if any(end is None or not all(call["kept"] for call in end["trajectory"]) for end in ends):
         return attempt
-    # The calls of one conversation have the same tools, those of the call that ends it.
-    tools = [end["payload"].get("tools") or None for end in ends]
-    if any(listed != tools[0] for listed in tools):
+    # The calls of one conversation have the same tools, those of the call that ends it. Reef compares the tools as
+    # JSON text, in which true and 1 differ, unlike in Python.
+    tools = {json.dumps(end["payload"].get("tools") or None, sort_keys=True) for end in ends}
+    if len(tools) > 1:
         return None
     calls = [call for end in ends for call in end["trajectory"]]
     # A dict keeps the order, and each call once.

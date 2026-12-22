@@ -182,13 +182,21 @@ def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef,
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ({"type": "object"}, {"type": "object", "required": ["path"]}),
+        # Equal in Python, and not as JSON text, as register_set compares them.
+        ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1}),
+    ],
+)
 def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes_the_next_sibling(
-    reef: ServedReef, tmp_path: Path
+    reef: ServedReef, tmp_path: Path, parameters: tuple[dict, dict]
 ) -> None:
     accept_attempt(reef, "a", None, 0.1)
-    for name, tool in (("i-x0", "read"), ("i-x1", "write")):
-        messages = [{"role": "user", "content": f"Work on x with {tool}."}]
-        tools = [{"type": "function", "function": {"name": tool, "parameters": {"type": "object"}}}]
+    for name, schema in zip(("i-x0", "i-x1"), parameters, strict=True):
+        messages = [{"role": "user", "content": f"Work on x in {name}."}]
+        tools = [{"type": "function", "function": {"name": "read", "parameters": schema}}]
         called = inference(name, scenario="s", messages=messages, tools=tools, response=REPLY)
         reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
     reef.dispatcher.records.accept_record(

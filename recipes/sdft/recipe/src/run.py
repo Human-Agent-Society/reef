@@ -137,7 +137,8 @@ if plan["train"] is not None and "sets" not in plan:
         records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
         if not records:
             continue
-        # A key names one request. An attempt that finds fewer reports than the one before makes another request.
+        # A key names one request. An attempt that finds fewer reports than the one before makes another request: when
+        # an attempt stopped after this call and before the plan was kept, the job trains the reports that are left.
         key = f"round-{number}-reports-{start // SET_RECORDS}" + (f"-without-{gone}" if gone else "")
         made = reef.register_set(records, key=key)
         if made.trajectory_count > 0:

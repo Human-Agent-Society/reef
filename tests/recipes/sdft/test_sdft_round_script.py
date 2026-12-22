@@ -125,6 +125,9 @@ def test_the_demonstration_ends_the_teacher_s_request_and_the_student_s_last_cal
     # Only the reply of the reported call trains, not that of the call before it.
     replies = [step for step in made["i-later"]["steps"] if step["source"] == "agent"]
     assert [step.get("is_copied_context", False) for step in replies] == [True, False]
+    # The sample names its report, as the sample of a rollout that is trained without a script does.
+    sampled = made["i-question"]["extra"]["reef"]
+    assert (sampled["report_agent_record_id"], sampled["references"]) == ("r-question", ["i-question"])
     # A report needs no score.
     rewards = {name: made[f"i-{name}"]["extra"]["reef"]["reward"] for name in requests}
     assert rewards == {"question": 0.5, "later": 0.0, "tool": 0.0, "empty": 0.0}
