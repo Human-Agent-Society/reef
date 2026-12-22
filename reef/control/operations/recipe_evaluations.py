@@ -429,10 +429,14 @@ def short_texts(value: Any) -> Any:
         return shown_end(value, MAX_MESSAGE_TEXT_CHARACTERS)
     if isinstance(value, Mapping):
         shown: dict[str, Any] = {}
-        for position, (name, item) in enumerate(value.items()):
-            name = short_texts(name)
-            # Two names can become the same text.
-            shown[f"{name} ({position})" if name in shown else name] = short_texts(item)
+        counts: dict[str, int] = {}
+        for name, item in value.items():
+            name = unused = short_texts(name)
+            # Two names can become the same text: the next ones get a number.
+            while unused in shown:
+                counts[name] = counts.get(name, 1) + 1
+                unused = f"{name} ({counts[name]})"
+            shown[unused] = short_texts(item)
         return shown
     if isinstance(value, list):
         return [short_texts(item) for item in value]

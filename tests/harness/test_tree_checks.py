@@ -140,6 +140,8 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
     ("body", "left"),
     [
         ("\n" + "A1b/" * 16 + "\nc3==\n-----END RSA PRIVATE KEY-----\nNext line.", "\nNext line."),
+        # Without an end, a line of one word can be a part of the key.
+        ("\n" + "A1b/" * 16 + "\nDone\nNext line.", "\nNext line."),
         # A key in a JSON string.
         ("\\n" + "A1b/" * 16 + "\\nc3==\\n-----END RSA PRIVATE KEY-----\\nNext line.", "\\nNext line."),
         # An encrypted key has header lines.

@@ -424,12 +424,14 @@ def test_a_script_reads_no_part_of_a_key_that_the_cut_opens() -> None:
     key = "-----BEGIN PRIVATE " + "KEY-----\n" + "A1b/" * 16 + "\n-----END PRIVATE KEY-----"
     text = f"The key: {key} and " + "x" * 50
     assert recipe_evaluations.shown_end(text, 100) == "The key: [redacted credential] and " + "x" * 50
-    call = {"id": "c", "function": {"name": "write", "arguments": {key: {"text": key}, "sk-" + "a" * 20: 2}}}
+    arguments = {"[redacted credential] (2)": 0, key: {"text": key}, "sk-" + "a" * 20: 1}
+    call = {"id": "c", "function": {"name": "write", "arguments": arguments}}
     [shown] = recipe_evaluations.newest_messages([{"role": "assistant", "content": key, "tool_calls": [call]}])
     assert shown["content"] == "[redacted credential]"
     assert shown["tool_calls"][0]["function"]["arguments"] == {
+        "[redacted credential] (2)": 0,
         "[redacted credential]": {"text": "[redacted credential]"},
-        "[redacted credential] (1)": 2,
+        "[redacted credential] (3)": 1,
     }
 
 
