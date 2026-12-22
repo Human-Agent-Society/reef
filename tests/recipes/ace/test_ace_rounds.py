@@ -79,9 +79,14 @@ def curation(*contents: str, section: str = "Others") -> str:
     )
 
 
+#: The replies of a ``ScriptedModel`` that never end (``ScriptedHandler.trickle``).
+TRICKLING_HEADERS, TRICKLING_BODY = "trickling headers", "trickling body"
+
+
 class ScriptedModel(ThreadingHTTPServer):
     """A model endpoint that answers ``replies`` in order: a text as the assistant's reply, a number as that status,
-    and bytes as the whole body. ``requests`` holds the path and the body of each request."""
+    ``TRICKLING_HEADERS`` and ``TRICKLING_BODY`` as a reply that never ends, and bytes as the whole body. ``requests`` holds the path and the body of each request.
+    """
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
@@ -97,10 +102,31 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
+    def trickle(self, part: str) -> None:
+        """Send a reply that never ends, in small pieces: its ``part`` is ``headers`` or ``body``."""
+        self.send_response(200)
+        piece = b"X-Piece: 1\r\n"
+        if part == "body":
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            piece = b" "
+        self.close_connection = True
+        try:
+            self.flush_headers()
+            for _ in range(80):
+                self.wfile.write(piece)
+                time.sleep(0.25)
+        except OSError:
+            # The client left.
+            pass
+
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
         reply = self.server.replies.pop(0) if self.server.replies else 500
+        if reply in (TRICKLING_HEADERS, TRICKLING_BODY):
+            self.trickle(reply.split()[-1])
+            return
         if isinstance(reply, int):
             answer, status = b"refused", reply
         elif isinstance(reply, bytes):
@@ -672,6 +698,26 @@ def test_a_run_whose_model_never_answers_is_left_out_after_12_rounds(
     reason = "no answer in 12 rounds: the model active answered HTTP 503"
     assert ace.notes()["skipped"] == [{"trace": "i-a", "reason": reason}]
     assert (ace.notes()["runs"], ace.notes()["added"]) == (3, 2)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("trickling", [TRICKLING_HEADERS, TRICKLING_BODY])
+def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
+    rounds: Callable[..., AceRounds], model: ScriptedModel, trickling: str
+) -> None:
+    outside = {"url": f"http://127.0.0.1:{model.server_port}", "model": "big-model", "timeout_s": 2}
+    ace = rounds(job_samples=2, model="big", models={"big": outside})
+    ace.accept(*session("a", "First."), *session("b", "Second."))
+    began = time.monotonic()
+    waits = ace.passed(reflection(), curation("From a."), trickling)
+    # The reply sends for 20 seconds, with a piece every quarter of a second.
+    assert 2 <= time.monotonic() - began < 12
+    assert "no whole reply in 2 seconds" in ace.output.stdout
+    assert waits.stage == "decided" and waits.resume is not None and waits.resume.at is not None
+    assert ace.state()["progress"]["job"]["done"] == 1
+    open_next_round_now(ace)
+    ace.passed(reflection(), curation("From b."))
+    assert "From a." in ace.rules() and "From b." in ace.rules()
 
 
 @pytest.mark.unit

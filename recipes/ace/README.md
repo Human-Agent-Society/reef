@@ -152,7 +152,8 @@ The recipe directory has the prompts, the limits and the merge of the built-in m
   version does not serve, and writes over a person's edit of the block.
 - A model that does not answer loses no run: the next round tries again after five minutes. After 12 rounds in a row
   without an answer, the job goes on without the run. Each round takes as long as its calls, up to `timeout_s` (600
-  seconds) for each. A run that the model refuses, such as one that is too long for it, is skipped.
+  seconds) for each. A run is skipped at once when the model refuses it, such as one that is too long for it, or when a
+  reply is empty or not the asked JSON.
 - A model call follows no redirect, so its key goes to no other host. A redirect fails the round, with the reason.
 - Reef imports a harness of at most 16 MiB. The lessons past that go as those past `max_bullets` do.
 - A lesson with a credential across two lines is refused alone. The built-in method keeps the last playbook then, and
