@@ -229,6 +229,9 @@ variant trains only when the mean is inside the band and the rewards vary. `meas
 - **A new version waits.** All rollouts of a calibration need the same version. So the artifact of a job that ends
   meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. When a person
   activates another version, the calibration starts again, and the artifact that waited is not proposed.
+- **Do not activate another version during a calibration.** A round knows the version that served when it opened, and
+  Reef runs the rollouts on the version that serves when they start. A version that a person activates between the two
+  gives a part of the rewards, and the round does not see it.
 - **A rollout without a score is no pass rate.** It runs once more. A variant with fewer than two scores is refused as not
   measured. So is one whose calibration takes more than 6 hours.
 

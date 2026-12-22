@@ -190,15 +190,15 @@ def propose_artifact() -> None:
         return
     if proposal["round"] not in (None, number):
         return
-    if proposal["round"] is None and any(slot["calibration"] is not None for slot in open_variants()):
-        return
     if proposal["serving"] != reef.round.serving_artifact:
-        # Also before an attempt after a stop.
+        # Also before an attempt after a stop, and while a calibration runs: a person can go back to the version before.
         print(f"the artifact {proposal['artifact']} is not proposed: a person activated another one since")
         progress["proposal"] = None
         save()
         return
     if proposal["round"] is None:
+        if any(slot["calibration"] is not None for slot in open_variants()):
+            return
         proposal["round"] = number
         save()
     # Also in an attempt after a stop, whose round lost the proposal.

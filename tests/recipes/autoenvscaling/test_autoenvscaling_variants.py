@@ -567,6 +567,27 @@ def test_a_variant_outside_the_reach_of_the_policy_does_not_train(
 
 
 @pytest.mark.integration
+def test_an_artifact_that_waited_is_not_proposed_after_a_person_went_back(start: Callable[..., Rounds]) -> None:
+    # Each mean of four rewards is on the edge of the band, so each calibration takes two rounds or more.
+    rounds = start(GOOD_AGENT, "bcdefg", {}, refill_tasks=9, policy=[0.0, 1.0, 0.0, 0.0] * 12, **CALIBRATED)
+    drain(rounds, lambda: has_job(rounds))
+    first = rounds.serving()
+    parent = {"task": "b", "pass_rate": 1.0, "rollouts": 4, "direction": "harder"}
+    write_progress(rounds, {**rounds.progress(), "parents": [parent]})
+    drain(rounds, lambda: bool(slots(rounds)) and slots(rounds)[0]["calibration"] is not None)
+    rounds.end_job({"b": (1.0, 0.0), "c": (1.0, 0.0)})
+    rounds.step()
+    waiting = rounds.progress()["proposal"]["artifact"]
+    # A person tries the artifact that waits, and goes back to the version before it.
+    rounds.dispatcher.serving.activate(SCENARIO, waiting, "weights")
+    rounds.step()
+    assert rounds.progress()["proposal"] is None and slots(rounds)[0]["calibration"]["artifact"] == waiting
+    rounds.dispatcher.serving.activate(SCENARIO, first, "weights")
+    drain(rounds, lambda: "variant" in rounds.progress()["results"])
+    assert rounds.serving() == first
+
+
+@pytest.mark.integration
 def test_an_attempt_after_a_stop_does_not_undo_what_a_person_activated(
     start: Callable[..., Rounds], monkeypatch: pytest.MonkeyPatch
 ) -> None:
