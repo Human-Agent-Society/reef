@@ -3,9 +3,11 @@
 import http.client
 import json
 import os
+import signal
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from reef_client.provider_protocol import provider_headers
@@ -31,6 +33,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, *_: Any) -> None:
         return None
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Raises ``TimeoutError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
+
+    def _out_of_time(*_: Any) -> None:
+        raise TimeoutError(f"no whole reply in {seconds:g} seconds")
+
+    signal.signal(signal.SIGALRM, _out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 class Model:
@@ -92,12 +110,16 @@ class Model:
             method="POST",
         )
         try:
-            with self.opener.open(request, timeout=self.timeout) as response:
-                answer = response.read()
+            with deadline(self.timeout):
+                try:
+                    with self.opener.open(request) as response:
+                        answer = response.read()
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in REFUSED:
+                        raise
+                    reason = exc.read(300).decode("utf-8", "replace")
+                    raise ModelRefusedError(f"the model refused the request with status {exc.code}: {reason}") from exc
         except urllib.error.HTTPError as exc:
-            if exc.code in REFUSED:
-                reason = exc.read(300).decode("utf-8", "replace")
-                raise ModelRefusedError(f"the model refused the request with status {exc.code}: {reason}") from exc
             if exc.code in UNAVAILABLE:
                 raise ModelUnavailableError(f"the model answered with status {exc.code}") from exc
             raise

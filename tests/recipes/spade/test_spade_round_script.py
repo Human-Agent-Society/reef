@@ -4,11 +4,14 @@ replies, the checks, the jobs, the plays with the hint and the reports, as the r
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 import re
+import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -506,11 +509,19 @@ def test_a_task_that_reef_does_not_take_and_a_copy_are_refused(
 # --------------------------------------------------------------------------------------------- a Designer outside Reef
 
 
+@dataclass(frozen=True)
+class Trickle:
+    """An answer with the status ``status`` whose body comes in small pieces and does not end for 20 seconds."""
+
+    status: int
+
+
 class OutsideModel:
     """A model endpoint on a port of this host. ``answers`` holds the answer to each call in turn: a status, a text
-    that is the whole body, or a mapping, the JSON body. The last one repeats. ``keys`` holds the key of each call."""
+    that is the whole body, a mapping, the JSON body, or a ``Trickle``. The last one repeats. ``keys`` holds the key of each call.
+    """
 
-    def __init__(self, *answers: int | str | Mapping[str, Any]) -> None:
+    def __init__(self, *answers: int | str | Mapping[str, Any] | Trickle) -> None:
         self.answers = list(answers)
         self.keys: list[str | None] = []
         self.bodies: list[dict[str, Any]] = []
@@ -525,6 +536,14 @@ class OutsideModel:
         self.keys.append(request.headers.get("Authorization"))
         self.bodies.append({"route": request.match_info["route"], **await request.json()})
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Trickle):
+            response = web.StreamResponse(status=answer.status)
+            await response.prepare(request)
+            with contextlib.suppress(ConnectionError):
+                for _ in range(80):
+                    await response.write(b" ")
+                    await asyncio.sleep(0.25)
+            return response
         if isinstance(answer, int):
             headers = {"Location": f"{self.url}/elsewhere"} if answer == 302 else {}
             return web.Response(status=answer, text="the test says so", headers=headers)
@@ -568,6 +587,24 @@ def test_a_designer_outside_reef_that_is_down_or_answers_garbage(start: Callable
         assert set(model.keys) == {"Bearer sk-1"} and len(model.keys) == 5
         assert model.bodies[0]["model"] == "writer" and model.bodies[0]["max_tokens"] == 9
         assert rounds.designer.prompts == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [200, 400])
+def test_a_reply_that_trickles_ends_in_the_time_of_a_call_and_the_round_keeps_its_progress(
+    start: Callable[..., Rounds], status: int
+) -> None:
+    with OutsideModel(chat(reply(1)), Trickle(status), chat(reply(2))) as model:
+        rounds = start(**of_outside(model, count=2, model_timeout_seconds=2))
+        began = time.monotonic()
+        finished = rounds.step()
+        # The reply sends for 20 seconds, with a piece every quarter of a second.
+        assert 2 <= time.monotonic() - began < 12
+        assert finished.returncode == 0 and "no whole reply in 2 seconds" in finished.stdout
+        assert set(rounds.resume() or {}) == {"at"}
+        assert (len(rounds.progress()["proposals"]), rounds.progress()["failures"]) == (1, 1)
+        rounds.play()
+        assert [entry["refusal"] for entry in rounds.report(0)["proposals"]] == ["", ""] and len(model.bodies) == 3
 
 
 @pytest.mark.integration
