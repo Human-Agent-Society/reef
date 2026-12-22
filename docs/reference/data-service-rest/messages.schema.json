@@ -1821,6 +1821,9 @@
         "serving_config": {
           "type": "object"
         },
+        "served": {
+          "$ref": "#/$defs/ServedArtifact"
+        },
         "task_digest": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"

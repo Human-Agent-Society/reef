@@ -32,6 +32,7 @@ from reef.core.messages import (
     read_text,
     read_text_map,
 )
+from reef.core.serving import ServedArtifact
 from reef.core.work.harness import token_limits
 from reef.core.work.images import PreparedImage, prepared_images_from_json
 from reef.core.work.inference import (
@@ -181,6 +182,9 @@ class EvaluationRollout(Message):
       templates; true only on ``e2b``. Missing reads as false.
     - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
       Older items omit it and use the current serving request.
+    - ``served`` (object): for a rollout of a harness artifact, the route of the model that the scenario served at
+      admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The
+      agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
     - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
       that pins no task files.
 
@@ -205,10 +209,13 @@ class EvaluationRollout(Message):
     requires_prepared_templates: bool = False
     task_digest: str | None = None
     serving_config: Mapping[str, JsonValue] | None = None
+    served: ServedArtifact | None = None
 
     def __post_init__(self) -> None:
         if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
             raise TypeError("serving_config must be an object")
+        if self.served is not None and (not isinstance(self.served, ServedArtifact) or self.tree is None):
+            raise ValueError("served is the ServedArtifact that a rollout of a harness tree calls")
         for value, name in (
             (self.scenario, "scenario"),
             (self.evaluation_id, "evaluation_id"),
@@ -257,8 +264,13 @@ class EvaluationRollout(Message):
 
     @property
     def dedicated(self) -> bool:
-        """Whether this evaluation owns the server that its rollouts use."""
-        return self.serving_config is not None and self.serving_config.get("dedicated_evaluation") is True
+        """Whether this evaluation owns the server that its rollouts use. An evaluation that calls the model that the
+        scenario serves (``served``) owns none."""
+        return (
+            self.served is None
+            and self.serving_config is not None
+            and self.serving_config.get("dedicated_evaluation") is True
+        )
 
     def item_id(self) -> str:
         return rollout_item_id(self.evaluation_id, self.task_index, self.repeat)
@@ -283,6 +295,7 @@ class EvaluationRollout(Message):
                 "owner": self.owner,
                 "requires_prepared_templates": self.requires_prepared_templates,
                 **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
+                **({"served": self.served.to_json()} if self.served is not None else {}),
                 **({"task_digest": self.task_digest} if self.task_digest is not None else {}),
             },
         )
@@ -323,6 +336,7 @@ class EvaluationRollout(Message):
                 read_bool(value, "requires_prepared_templates", default=False),
                 read_optional_text(value, "task_digest"),
                 read_object(value, "serving_config") if "serving_config" in value else None,
+                ServedArtifact.from_json(value["served"]) if "served" in value else None,
             )
         except MessageError:
             raise

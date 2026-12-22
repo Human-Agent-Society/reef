@@ -267,15 +267,16 @@ class Scenario:
         """Why this scenario cannot evaluate an artifact of ``component``, a component that the scenario declares
         with a kind; None when it can.
 
-        Reef evaluates a model artifact (``RFC #959``): the artifacts hold no harness, and the runtime answers each
-        call from the artifact that the call names (``InferenceRuntime.serves_any_artifact``).
+        Reef evaluates a harness artifact with the model that the scenario serves, so the scenario needs a runtime
+        only. It evaluates a model artifact (``RFC #959``) when the artifacts hold no harness, and the runtime answers
+        each call from the artifact that the call names (``InferenceRuntime.serves_any_artifact``).
         """
         kinds = {name: declared.kind for name, declared in self._components.components.items()}
+        runtime = self.runtime
         if kinds[component] == "harness":
-            return "Reef does not evaluate a harness artifact yet (RFC #959, step 2)"
+            return f"scenario {self.name!r} has no runtime to answer the harness" if runtime is None else None
         if "harness" in kinds.values():
             return "Reef evaluates a model artifact only in a scenario whose artifacts hold no harness"
-        runtime = self.runtime
         if runtime is None or not runtime.serves_any_artifact:
             return (
                 f"scenario {self.name!r}'s runtime serves only its current artifact, so it cannot evaluate an "
