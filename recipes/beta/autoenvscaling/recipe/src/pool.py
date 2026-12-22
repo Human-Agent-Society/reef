@@ -66,10 +66,10 @@ class Pool:
     """The accepted tasks that train, in ``value``, the part of the script's state that keeps them.
 
     ``value`` holds ``tasks``, which maps the item ID of each active task to ``{"jobs": <its jobs that ended>,
-    "rewards": [<its last rewards, oldest first>]}``; ``queue``, the IDs of the tasks that wait for a job, in the order
-    in which jobs take them; ``jobs``, the number of jobs that ended; and ``reviews``, the number of reviews. An active
-    task waits in ``queue`` or trains in the running job. ``capacity`` is 0 when each task trains once, and else the
-    number of active tasks at which the pool is full.
+    "rewards": [<its last rewards, oldest first>], "benchmark": <the one of a variant, or None for a seed>}``;
+    ``queue``, the IDs of the tasks that wait for a job, in the order in which jobs take them; ``jobs``, the number of
+    jobs that ended; and ``reviews``, the number of reviews. An active task waits in ``queue`` or trains in the running
+    job. ``capacity`` is 0 when each task trains once, and else the number of active tasks at which the pool is full.
     """
 
     def __init__(self, value: dict[str, Any], capacity: int, rule: ReviewRule) -> None:
@@ -89,8 +89,8 @@ class Pool:
     def active_count(self) -> int:
         return len(self.value["tasks"])
 
-    def add(self, task: str) -> None:
-        self.value["tasks"][task] = {"jobs": 0, "rewards": []}
+    def add(self, task: str, benchmark: str | None = None) -> None:
+        self.value["tasks"][task] = {"jobs": 0, "rewards": [], "benchmark": benchmark}
         self.value["queue"].append(task)
 
     def take(self, least: int, most: int) -> list[str]:

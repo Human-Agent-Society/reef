@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import tempfile
 import threading
@@ -19,23 +18,26 @@ from tests.recipes.autoenvscaling.support import (
     TOKEN,
     ClaudeExecutor,
     NoChecks,
-    ScriptedClaudeSession,
     ScriptedExecutor,
     ScriptedRollouts,
-    ScriptedSession,
+    SeedDesigner,
+    SnapshotClaudeSession,
+    SnapshotSession,
     StandInDesigner,
     cursor,
+    files_under,
     generating_config,
     parents,
     report,
     run_tasks,
+    seed_task,
     serving_reef,
     sources_file,
     state,
     write_workspace_task,
 )
 from tests.support.config_helpers import mounted_deployment
-from tests.support.task_service_stubs import DOCUMENT, StandInGenerator
+from tests.support.task_service_stubs import StandInGenerator
 
 from recipes.beta.autoenvscaling import (
     AgentDesigner,
@@ -47,7 +49,6 @@ from recipes.beta.autoenvscaling import (
     DesignedTask,
     DesignerOutageError,
     ReviewCheck,
-    SeedVariantDesigner,
     SessionSource,
     TaskDesigner,
     TaskVariant,
@@ -73,7 +74,6 @@ from reef.config.parsing import recipe_settings_from_mapping
 from reef.core.plugins import PluginConfigError
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, extend_split_by_source
-from reef.execution.sandbox.process import ProcessOutcome
 from reef.protocol.samples.generator import OracleResult
 from reef.samples.generated_tasks.generation import split_source_ids
 from reef.samples.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
@@ -87,88 +87,10 @@ HISTORY_MARK = "keeps its history up to the checked-out commit"
 SEED_ID = "seed-0123456789abcdef"
 
 
-def seed_task(number: int, config: Mapping[str, Mapping[str, object]] | None = None) -> HarborTask:
-    """A seed as the TMax converter writes one: its own image and fixture, and a solution that does nothing."""
-    document = json.loads(json.dumps(DOCUMENT).replace("8471", str(9100 + number)))
-    environment = {**document["environment"], "fixtures/data.txt": f"seed {number}\n"}
-    return HarborTask(
-        name=f"tmax-{number}",
-        files={
-            "instruction.md": document["instruction"],
-            **{f"tests/{path}": text for path, text in document["tests"].items()},
-            **{f"environment/{path}": text for path, text in environment.items()},
-            "solution/solve.sh": "#!/bin/bash\nexit 0\n",
-        },
-        metadata={"tmax_task": f"TMax_{number}"},
-        config=dict(config or {}),
-    )
-
-
 def write_seeds(root: Path, count: int, config: Mapping[str, Mapping[str, object]] | None = None) -> Path:
     for number in range(count):
         write_harbor_task(seed_task(number, config), root)
     return root
-
-
-class SeedDesigner(SeedVariantDesigner):
-    """Writes a task as the agent would, from a session or, without one, from the parent alone; it checks the task
-    once through the generator's checks and returns two receipts. ``sources``, ``variants`` and ``checks`` keep
-    what each run got and what its check answered."""
-
-    def __init__(self) -> None:
-        self.sources: list[str | None] = []
-        self.variants: list[TaskVariant | None] = []
-        self.checks: list[dict[str, object]] = []
-
-    def design(
-        self,
-        source: SessionSource,
-        work_dir: Path,
-        checks: CandidateChecks,
-        *,
-        tags: Mapping[str, str],
-        stop: threading.Event,
-    ) -> DesignedTask:
-        return self.write(source, work_dir, checks, tags=tags, variant=None)
-
-    def vary(
-        self,
-        source: SessionSource,
-        work_dir: Path,
-        checks: CandidateChecks,
-        *,
-        tags: Mapping[str, str],
-        stop: threading.Event,
-        variant: TaskVariant,
-    ) -> DesignedTask:
-        return self.write(source, work_dir, checks, tags=tags, variant=variant)
-
-    def vary_seed(
-        self,
-        work_dir: Path,
-        checks: CandidateChecks,
-        *,
-        tags: Mapping[str, str],
-        stop: threading.Event,
-        variant: TaskVariant,
-    ) -> DesignedTask:
-        return self.write(None, work_dir, checks, tags=tags, variant=variant)
-
-    def write(
-        self,
-        source: SessionSource | None,
-        work_dir: Path,
-        checks: CandidateChecks,
-        *,
-        tags: Mapping[str, str],
-        variant: TaskVariant | None,
-    ) -> DesignedTask:
-        self.sources.append(None if source is None else source.record_id)
-        self.variants.append(variant)
-        port = 8000 + 100 * int(tags["generation"]) + int(tags["index"])
-        task_dir = write_workspace_task(work_dir / "workspace" / "task", port)
-        self.checks.append(checks.check(task_dir))
-        return DesignedTask(workspace_reply(task_dir), ("agent-1", "agent-2"))
 
 
 class ScriptedOracle(StandInGenerator):
@@ -499,35 +421,6 @@ def test_an_eval_seed_is_held_out_and_never_varied(tmp_path: Path) -> None:
     assert [parent["name"] for parent in parents(tmp_path)] == [trained.name]
     asyncio.run(generator.generate(REQUEST))
     assert [variant.parent for variant in designer.variants if variant is not None] == [trained.name]
-
-
-def files_under(root: Path, *folders: str) -> dict[str, str]:
-    return {
-        path.relative_to(root).as_posix(): path.read_text()
-        for folder in folders
-        for path in sorted((root / folder).rglob("*"))
-        if path.is_file()
-    }
-
-
-class SnapshotSession(ScriptedSession):
-    """The scripted pi sandbox; it keeps the inputs and the workspace as the agent finds them."""
-
-    seen: dict[str, str] = {}
-
-    def launch(self, argv: Sequence[str], *, root: Path, workspace: Path, **options: object) -> ProcessOutcome:
-        self.seen = files_under(root, "inputs", "workspace")
-        return super().launch(argv, root=root, workspace=workspace, **options)
-
-
-class SnapshotClaudeSession(ScriptedClaudeSession):
-    """The scripted Claude Code sandbox; it keeps the inputs and the workspace as the agent finds them."""
-
-    seen: dict[str, str] = {}
-
-    def launch(self, argv: Sequence[str], *, root: Path, workspace: Path, **options: object) -> ProcessOutcome:
-        self.seen = files_under(root, "inputs", "workspace")
-        return super().launch(argv, root=root, workspace=workspace, **options)
 
 
 @pytest.mark.unit
