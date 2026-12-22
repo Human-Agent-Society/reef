@@ -11,9 +11,8 @@ from reef.artifact.sources import SourceFiles
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
-from reef.protocol.base import JsonValue
 
 
 class ArtifactOperations:
@@ -33,35 +32,6 @@ class ArtifactOperations:
         """Each component's artifacts of ``scenario``, newest first, with each component's active one marked."""
         with self.work.access.locked(scenario) as current:
             return current.artifact_catalog.artifacts()
-
-    def serving_artifacts(self, scenario: str) -> tuple[tuple[dict[str, Any], ...], dict[str, JsonValue]] | None:
-        """Read the artifact list and serving override under one scenario lock.
-
-        Return None for an unknown or deleted scenario. Check registration before allocating a
-        per-name lock. A deletion between the check and the locked read also counts as missing.
-        A reader without a runtime reports the stored override. A runtime that refuses the
-        settings serves with deployment defaults, so its override is empty.
-        """
-        if not self.registry.directory.has(scenario) or self.registry.was_deleted(scenario):
-            return None
-        try:
-            with self.work.access.locked(scenario) as current:
-                # Serving settings can change without a commit. A remote instance can also outlive
-                # its registration until the deletion follower catches up.
-                component = current.components.loaded_component
-                config = self.registry.storage.read_settings(scenario).serving_config
-                override = {} if component is None else config.component(component)
-                if override and current.runtime is not None:
-                    try:
-                        current.effective_serving_config(config)
-                    except ValueError:
-                        override = {}
-                listed = current.artifact_catalog.artifacts()
-                if self.registry.was_deleted(scenario):
-                    return None
-                return listed, override
-        except (ScenarioNotFoundError, ScenarioDeletedError):
-            return None
 
     def train_from(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Start ``component``'s trainer of ``scenario`` from ``artifact_id``; what serves stays."""
@@ -137,9 +107,3 @@ class ArtifactOperations:
             )
             self.registry.lifecycle.scenario_committed(current)
             return published
-
-    def current_artifact(self, scenario: str) -> Artifact:
-        current = self.registry.get_or_create(scenario)
-        if current is None:
-            raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
-        return Artifact(current.repository.require_current_artifact(), current.repository)

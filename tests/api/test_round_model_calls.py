@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.inference_app import build_inference_app
 from tests.support.openai_stub import StubOpenAI
 from tests.support.round_scripts import TOKEN, ServedReef, run_round
 from tests.support.serving import wait_for_serving
@@ -20,7 +21,6 @@ from tests.support.serving import wait_for_serving
 from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.scenario import Scenario
 from reef.core.http.auth import RoundCredential, round_token_for
-from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 

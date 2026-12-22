@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from tests.support.component_trainers import advance_job
 from tests.support.records import memory_records, report, token_inference
 from tests.support.runtime_stubs import STUB_ROOT, StubTrainingComponent
 from tests.support.samples_service import make_samples
@@ -121,7 +122,7 @@ def test_trainer_dispatches_only_required_data_types() -> None:
         records.append(report("report", "inference"))
         make_samples(trainer)
         assert received == ["report"]
-        assert trainer.data_offset == 2
+        assert trainer._data_offset == 2
     finally:
         trainer.close()
         component.close()
@@ -131,7 +132,7 @@ def test_trainer_dispatches_only_required_data_types() -> None:
 @pytest.mark.unit
 def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> None:
     trainer, component, _ = report_trainer
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     assert result.metrics["training_job"]["event"] == "submitted"
     assert len(component.submitted) == 1
@@ -146,11 +147,11 @@ def test_trainer_waits_for_commit_before_acknowledging_batch(report_trainer) -> 
 @pytest.mark.unit
 def test_a_job_without_a_checkpoint_ends_without_an_artifact(report_trainer) -> None:
     trainer, _, _ = report_trainer
-    submitted = trainer.jobs.advance_job()
+    submitted = advance_job(trainer.jobs)
     assert submitted is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
 
-    ended = trainer.jobs.advance_job()
+    ended = advance_job(trainer.jobs)
 
     assert ended is not None and ended.artifact is None
     assert ended.metrics["training_job"]["event"] == "finished"
@@ -161,11 +162,11 @@ def test_a_job_without_a_checkpoint_ends_without_an_artifact(report_trainer) -> 
 @pytest.mark.unit
 def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting(report_trainer) -> None:
     trainer, component, _ = report_trainer
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     prepared = trainer.jobs.prepare_commit(result)
     assert trainer.state == JobLoopState("example:base").to_dict()
-    assert trainer.jobs.advance_job() is result
+    assert advance_job(trainer.jobs) is result
     assert trainer.jobs.prepare_commit(result) is prepared
     assert len(component.submitted) == 1
 
@@ -173,14 +174,14 @@ def test_retry_before_settlement_reuses_the_prepared_result_without_resubmitting
 @pytest.mark.unit
 def test_trainer_reads_only_new_records(report_trainer) -> None:
     trainer, component, records = report_trainer
-    first = trainer.jobs.advance_job()
+    first = advance_job(trainer.jobs)
     assert first is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(first))
     records.append(report("report", "inference"))
     make_samples(trainer)
-    ended = trainer.jobs.advance_job()
+    ended = advance_job(trainer.jobs)
     assert ended is not None
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     assert len(component.submitted) == 1
-    assert trainer.data_offset == 2
+    assert trainer._data_offset == 2

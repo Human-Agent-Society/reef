@@ -346,7 +346,7 @@ class Scenario:
         trainer = self.trainer_for(component)
         # Automatic training waits until the selected artifact serves, so that it does not train the samples of the
         # artifact before. A job's end waits too: the worker polls while a job runs, so the step after the end
-        # comes without a new record. A request names its samples (``TrainingPipeline.request_entries``), so manual
+        # comes without a new record. A request names its samples (``TrainingRequest.samples``), so manual
         # training does not wait, also when the selected artifact does not start.
         if trainer.pipeline.context.training_mode == "auto" and automatic_jobs and not self.selection_serves():
             return None

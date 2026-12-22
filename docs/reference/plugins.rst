@@ -337,7 +337,7 @@ Import from ``reef.plugins.samples``.
 
 **Functions**
 
-``record_document``, ``report_score``.
+``record_document``, ``recorded_response``, ``report_score``.
 
 **Other classes and values**
 
