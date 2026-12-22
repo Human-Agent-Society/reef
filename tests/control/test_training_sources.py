@@ -3,8 +3,9 @@
 import pytest
 
 from reef.control.ingest import member_share, replay_selection, resolve_selection
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_job_data import repeated
+from reef.control.trainers.pipeline_job_data import PlanBatches, repeated
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
@@ -128,6 +129,20 @@ def test_sets_cannot_split_the_copies_of_a_comparison_group():
         with pytest.raises(ValueError, match="group"):
             resolved(first, second)
     assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
+
+
+def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
+    samples = trajectory_samples(one="a", two="b")
+    request = TrainingRequest("fit", "", "", id="fit")
+    plan = JobPlan((JobPlanEntry("a", group="g"), JobPlanEntry("b", group="g")))
+    for second, is_refused in ((1, True), (2, False)):
+        sets = request_sets([{"name": "one", "repeat": 2}, {"name": "two", "repeat": second}])
+        resolved = resolve_selection(request, sets, samples)
+        if is_refused:
+            with pytest.raises(ValueError, match="same repeat"):
+                PlanBatches.of(samples, plan, resolved, "d")
+        else:
+            assert PlanBatches.of(samples, plan, resolved, "d").copies == (0, 1)
 
 
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():

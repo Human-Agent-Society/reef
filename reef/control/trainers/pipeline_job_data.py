@@ -45,8 +45,14 @@ class PlanBatches(SampleBatches):
     @classmethod
     def of(cls, samples: TrainerSamples, plan: JobPlan, request: TrainingRequest, data_id: str) -> PlanBatches:
         """The batches of ``plan``: all its entries, then the entries that ``request`` trains a second time, then those
-        it trains a third time, and so on, each time in the plan's order."""
+        it trains a third time, and so on, each time in the plan's order. ``ValueError`` when the recipe put samples
+        with different repeats in one comparison group: a later copy of the group would lack members."""
         repeats = request.repeated_samples
+        group_repeats: dict[str, int] = {}
+        for entry in plan.entries if repeats else ():
+            repeat = repeats.get(entry.sample_id, 1)
+            if entry.group is not None and group_repeats.setdefault(entry.group, repeat) != repeat:
+                raise ValueError(f"the samples of comparison group {entry.group!r} need the same repeat")
         batches: list[tuple[JobPlanEntry, ...]] = []
         copies: list[int] = []
         for copy in range(max((repeats.get(sample_id, 1) for sample_id in plan.sample_ids), default=1)):
