@@ -6,6 +6,7 @@ in the task's container with the model that the scenario serves.
 
 - **You will:** search for better rules of a pi harness, and see each version that scores higher serve.
 - **You need:**
+  - Reef, [installed from a checkout](../../../../../docs/getting-started/installation.rst#install-reef-on-a-laptop).
   - Docker on the host of Reef, for the rounds and the tasks.
   - A model endpoint that speaks the OpenAI API, and no GPU.
   - The Python package `datasets`, which downloads the problems from Hugging Face.
@@ -22,20 +23,19 @@ reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
 ```
 
 On Linux, Docker does not know `host.docker.internal`, and a container does not reach a Reef that listens on
-`127.0.0.1`. Before you start Reef, change two keys in a copy of `serve.yaml`, as
-[the minimal recipe](../../../../minimal/README.md#run-the-example) describes:
-
-- `reef.host: 0.0.0.0`, so that Reef listens on every address of the host.
-- `reef.recipe-api-url`: an address of the host that a container reaches, such as Docker's bridge,
-  `http://172.17.0.1:8900`.
-
-Other machines may then reach Reef, and the token opens the whole API. So use a long random token in place of
-`reef-local`, and keep it in a file that only you can read. A second start uses the same file:
+`127.0.0.1`. So start Reef with a copy of `serve.yaml` in which Reef listens on every address of the host, and a round
+calls it at an address of the host that a container reaches, here the address of Docker's bridge
+([Run the example](../../../../minimal/README.md#run-the-example) of `minimal`). Other machines may then reach Reef, and
+the token opens the whole API. So use a long random token in place of `reef-local`, and keep it in a file that only you
+can read. A second start uses the same file. In place of the last command above:
 
 ```bash
 [ -s ~/.reef-gepa-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-gepa-token)
 chmod 600 ~/.reef-gepa-token
 export REEF_TOKEN=$(cat ~/.reef-gepa-token)
+sed -e 's/host: 127.0.0.1/host: 0.0.0.0/' -e 's/host.docker.internal/172.17.0.1/' \
+  recipes/gepa/examples/aime/rounds/serve.yaml > recipes/gepa/work/serve.yaml
+reef serve -c recipes/gepa/work/serve.yaml
 ```
 
 In a second terminal, with the same variables, create the scenario and give it the two benchmarks for training:
@@ -80,7 +80,9 @@ of the first and the last version with `rollouts_per_task` 5. The recipe's scrip
 
 - The agent keeps pi's own system prompt and tools. The other example replaces the system prompt with the rules and
   turns the tools off.
-- The verifier reads the last reply of the agent from its trajectory and looks for `### <answer>` in it.
+- The verifier reads the last reply of the agent from its trajectory and looks for `### <answer>` in it. As there, a
+  run whose command failed scores 0. The other example also gives 0 to a run that left files behind; here each run has
+  its own container, and nothing looks for them.
 
 ## Results
 
@@ -97,3 +99,5 @@ rounds/
   config.json    the config of the run
   serve.yaml     the deployment
 ```
+
+The tests are in [`tests/recipes/gepa/test_gepa_aime_tasks.py`](../../../../../tests/recipes/gepa/test_gepa_aime_tasks.py).

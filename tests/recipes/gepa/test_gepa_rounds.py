@@ -316,6 +316,8 @@ class GepaRounds:
             )
 
     def close(self) -> None:
+        # A failed test can leave runs that wait.
+        self.lab.open.set()
         self.served.close()
         self.dispatcher.close()
 
@@ -1093,6 +1095,34 @@ def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(ro
     run = rounds(**options)
     assert reason in run.finished()
     assert run.lab.runs == []
+
+
+def test_a_failed_validation_run_is_never_above_the_score_of_another_candidate() -> None:
+    archive = loaded("gepa_recipe_archive", RECIPE / "src" / "archive.py").Archive(seed=0)
+    archive.add_seed("seed")
+    archive.record_validation(0, [[-1.0, None], [0.5, 0.5]])
+    archive.record_validation(archive.add_child("child", 0, [1.0]), [[None, None], [None, 1.0]])
+    assert archive.scored_runs(1) == [[-1.0, 0.0], [0.0, 1.0]] and archive.scored_runs(0) == [[-1.0, 0.0], [0.5, 0.5]]
+    assert archive.fronts() == {0: {0, 1}, 1: {0, 1}}
+
+
+@pytest.mark.integration
+def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_person_activates_it(rounds) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5), other=(0.75, 0.75), best=(1.0, 1.0))
+    run.lab.broken = {("better", f"aime-validation-{number:03d}") for number in range(4)}
+    # The base rules, the parent, the child, and the validation that starts and ends.
+    for _ in range(5):
+        run.passed()
+    child = run.candidates()[1]
+    assert run.rules() == SEED_TEXT and all(score is None for task in child["runs"] for score in task)
+    run.lab.broken = set()
+    run.dispatcher.serving.activate("s", run.state("candidate-1")["artifact"])
+    # The open iteration goes on against the seed, so its child does not serve. The next one has the candidate as its head.
+    for _ in range(6):
+        run.passed()
+    assert run.rules() == "best"
+    assert run.candidates()[1]["runs"] == [[0.5]] * 4
 
 
 def test_the_archive_draws_as_that_of_the_built_in_method(monkeypatch) -> None:

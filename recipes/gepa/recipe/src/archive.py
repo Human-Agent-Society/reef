@@ -36,13 +36,6 @@ class Candidate:
     discovered_at: int = 0
     cursor: int = 0
 
-    @property
-    def val_scores(self) -> list[float] | None:
-        """The score of each validation task, the mean of its rollouts with a failed one as 0; None without a pass."""
-        if self.runs is None:
-            return None
-        return [sum(score or 0.0 for score in task) / len(task) for task in self.runs]
-
     def to_json(self) -> dict:
         """The candidate's own value of the state. ``Archive.to_index`` holds its cursor, which moves."""
         return {name: value for name, value in asdict(self).items() if name != "cursor"}
@@ -115,12 +108,44 @@ class Archive:
         self.candidates[number].runs = [list(task) for task in runs]
         self.changed.add(number)
 
+    def forget_empty_validation(self, number: int) -> bool:
+        """Drop the validation pass of the candidate ``number`` when it gave no score at all, and say whether it did."""
+        runs = self.candidates[number].runs
+        if runs is None or any(score is not None for scores in runs for score in scores):
+            return False
+        self.candidates[number].runs = None
+        self.changed.add(number)
+        return True
+
+    def scored_runs(self, number: int) -> list[list[float]] | None:
+        """The validation pass of the candidate ``number`` with a score for each rollout; None without a pass.
+
+        A failed rollout counts as 0, or as the lowest score that a candidate has for the same rollout when that is
+        lower. So a failure is never better than what another candidate did. The candidate itself can cause it, such as
+        with an agent whose work keeps the verifier busy until its time is over, and Reef does not tell such a failure
+        from one outside the harness."""
+        runs = self.candidates[number].runs
+        if runs is None:
+            return None
+        passes = [candidate.runs for candidate in self.candidates if candidate.runs is not None]
+        return [
+            [
+                min([0.0, *(held[task][rollout] or 0.0 for held in passes)]) if score is None else score
+                for rollout, score in enumerate(scores)
+            ]
+            for task, scores in enumerate(runs)
+        ]
+
+    def val_scores(self, number: int) -> list[float]:
+        """The mean of ``scored_runs`` for each validation task; empty without a pass."""
+        return [sum(scores) / len(scores) for scores in self.scored_runs(number) or ()]
+
     def fronts(self) -> dict[int, set[int]]:
         """The candidates that hold the best score of each validation task, by the task's index."""
         fronts: dict[int, set[int]] = {}
         best: dict[int, float] = {}
-        for number, candidate in enumerate(self.candidates):
-            for task, score in enumerate(candidate.val_scores or ()):
+        for number in range(len(self.candidates)):
+            for task, score in enumerate(self.val_scores(number)):
                 if task not in best or score > best[task]:
                     best[task] = score
                     fronts[task] = {number}
@@ -130,7 +155,7 @@ class Archive:
 
     def mean_val(self, number: int) -> float:
         """The mean validation score of the candidate ``number``; 0 before its pass."""
-        scores = self.candidates[number].val_scores
+        scores = self.val_scores(number)
         return sum(scores) / len(scores) if scores else 0.0
 
     def plan(self, train_size: int, validation_size: int, minibatch_size: int) -> tuple[int, list[int]]:

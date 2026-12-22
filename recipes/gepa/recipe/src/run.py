@@ -194,7 +194,7 @@ def plan(search: Search, serving: str) -> bool:
     if not evolved_paths(tree.files, tree, settings.components):
         if not search.adds_base_rules or "rules" not in settings.components:
             raise SettingsError(
-                f"the harness that serves holds no file of {', '.join(settings.components)}, and base_rules gives none"
+                f"the harness that serves holds no file of {', '.join(settings.components)}, and base_rules gives none that serves"
             )
         files = {**tree.files, RULES_FILE: settings.base_rules}
         artifact = import_files("base-rules", files, serving)
@@ -210,6 +210,9 @@ def plan(search: Search, serving: str) -> bool:
         if known:
             # A proposal serves now, or a person went back to a candidate.
             archive.served = known[-1]
+            if archive.forget_empty_validation(archive.served):
+                # No child could beat it: it runs again, as a seed does.
+                archive.metric_calls += len(search.validation) * settings.validation_rollouts
         else:
             # GEPA scores its seed before its first iteration. Here the pass runs with the first child that needs it,
             # at the same price.
@@ -317,7 +320,7 @@ def reflection(search: Search, evaluation: Evaluation, runs: list[tuple[str, int
 
 def compare(search: Search, serving: str) -> bool:
     """Accept the child when it beats its parent on the minibatch. A failed run of the child counts as 0, or as the
-    score of the parent when that is lower, so it never helps the child (``paired_means``)."""
+    score of the parent when that is lower, so it never helps the child (``Archive.scored_runs``)."""
     archive, step = search.archive, search.step
     row, child = step["row"], step["evaluations"]["child"]["artifact"]
     scored: list[float | None] = [None] * len(step["minibatch"])
@@ -378,7 +381,7 @@ def validate(search: Search, serving: str) -> bool:
         search.save()
         return False
     archive.metric_calls += len(order) * settings.validation_rollouts
-    means = paired_means(archive.candidates[step["candidate"]].runs, archive.candidates[step["served"]].runs)
+    means = paired_means(archive.scored_runs(step["candidate"]), archive.candidates[step["served"]].runs)
     summary = "no validation run has a score of the harness that serves"
     better = False
     if means is not None:
@@ -396,11 +399,9 @@ def validate(search: Search, serving: str) -> bool:
 
 def paired_means(child: list, served: list) -> tuple[float, float] | None:
     """The mean scores of both versions over the rollouts that have a score of the harness that serves, None when there
-    is none. A failed run of the child counts as 0, or as the other score when that is lower, so it never helps the
-    child: the child itself can cause the failure, such as with an agent whose work keeps the verifier busy until its
-    time is over, and Reef does not tell such a failure from one outside the harness."""
+    is none. ``child`` has a score for each rollout (``Archive.scored_runs``)."""
     pairs = [pair for mine, theirs in zip(child, served, strict=True) for pair in zip(mine, theirs, strict=True)]
-    scored = [(min(0.0, theirs) if mine is None else mine, theirs) for mine, theirs in pairs if theirs is not None]
+    scored = [(mine, theirs) for mine, theirs in pairs if theirs is not None]
     if not scored:
         return None
     return sum(mine for mine, _ in scored) / len(scored), sum(theirs for _, theirs in scored) / len(scored)
@@ -431,9 +432,8 @@ def main() -> None:
     Model.of_config(reef, config)
     search = Search(settings)
     if search.proposed is not None and not search.archive.candidates:
-        # The version only gave the harness its base rules. When a person activated another harness instead of it, that
-        # one may need them too.
-        search.adds_base_rules = serving not in (search.proposed["head"], search.proposed["artifact"])
+        # The version only gave the harness its base rules. When it does not serve, the one that serves may need them.
+        search.adds_base_rules = serving != search.proposed["artifact"]
     if search.proposed is not None and search.proposed["round"] == reef.round.round:
         # An attempt that runs again after it wrote the state proposes the same version again, unless a person activated
         # another harness since: the version was not compared with that one.

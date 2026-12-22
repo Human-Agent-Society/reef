@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from reef.control.operations.data import check_task_directories
+from reef.harness.harbor.rollouts import COMMAND_FILE
 
 AIME = Path(__file__).resolve().parents[3] / "recipes" / "gepa" / "examples" / "aime"
 RECIPE_SOURCE = AIME.parents[1] / "recipe" / "src"
@@ -87,6 +88,24 @@ def test_the_verifier_reads_the_answer_from_the_last_reply(
         check=True,
     )
     assert ("### 42" in read.stdout) == reply
+
+
+@pytest.mark.parametrize(("exit_code", "reward"), [(None, 1), (0, 1), (1, 0)])
+def test_a_run_whose_command_failed_scores_0(tasks: Path, tmp_path: Path, exit_code: int | None, reward: int) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": "### 42"}]}))
+    if exit_code is not None:
+        (logs / COMMAND_FILE).write_text(json.dumps({"exit_code": exit_code, "stdout": "", "stderr": ""}))
+    code = "import pathlib, sys, verify; print(verify.reward_of(pathlib.Path(sys.argv[1]), '### 42'))"
+    read = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(logs)],
+        cwd=tasks / "aime-train-000" / "tests",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert int(read.stdout) == reward
 
 
 @pytest.mark.parametrize("score", [0.0, 1.0])

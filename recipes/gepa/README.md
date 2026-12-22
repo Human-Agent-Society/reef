@@ -42,9 +42,9 @@ reef recipe run my-agent recipes/gepa/recipe \
 
 [AIME with the recipe directory](examples/aime/rounds/README.md) gives every command, from the tasks to the run. To
 explain to the reflection model why a run scored what it did, replace `src/feedback.py` in a copy of the directory.
-`reef recipe status my-agent` shows the runs, and `reef recipe stop my-agent RUN_ID` stops one. On Linux, set
-`reef.recipe-api-url` of the deployment file to an address of the host that a container reaches
-([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+`reef recipe status my-agent` shows the runs, and `reef recipe stop my-agent RUN_ID` stops one. On Linux, change
+`reef.host` and `reef.recipe-api-url` in a copy of the deployment file, so that a container reaches Reef, and start
+Reef with this copy and a long random token ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
 
 ## What it trains
 
@@ -108,7 +108,8 @@ key):
 - `base_rules`: the rules of a harness that has no file to rewrite when the run starts; empty adds none.
 - `model_url`, `model`, `model_api` (`openai` or `anthropic`) and `model_api_key_env`: a reflection model outside Reef.
   Also add its host to `src.egress` and the variable of its key to `src.secrets` of a copy of the directory. Without a
-  `model_url`, the model that the scenario serves reflects.
+  `model_url`, the model that the scenario serves reflects. An `http://` address sends the key and the prompts
+  unencrypted: use one only in a network that you trust.
 
 Deployment file ([`serve.yaml`](examples/aime/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
@@ -141,12 +142,14 @@ and accepts and archives by the same rules. It differs in these points:
   changes, start a new run: its search starts with the harness that serves, and scores it again.
 - The minibatches always follow GEPA's epoch order over the training benchmark, whose tasks are sorted by name.
 - A new version that a person serves is a new seed also when only a config or code file changed. A version of the
-  archive that a person serves again keeps its scores, and is no new seed.
+  archive that a person serves again keeps its scores, and is no new seed. When its validation gave no score at all, it
+  runs again.
 - The child serves when its mean is higher over the validation runs that have a score of the harness that serves. A
-  failed run of the child counts there as 0, or as the other score when that is lower. The child itself can cause such
-  a failure, for example with work that keeps the verifier busy until its time is over. The built-in method leaves out
-  every pair with a failed run, so a child can win there on the runs that are left. A failed run of the child counts
-  in the same way on the minibatch, where the built-in method always takes 0.
+  failed run counts as 0, or as the lowest score that a version has for the same run when that is lower. This holds
+  for the child in this comparison and on the minibatch, and for each version in the draw of the parents. The version
+  itself can cause such a failure, for example with work that keeps the verifier busy until its time is over. The
+  built-in method takes 0 on the minibatch and in the draw. In this comparison, it leaves out every pair with a failed
+  run, so a child can win there on the runs that are left.
 - An evaluation that failed or was cancelled runs again, up to three times. Then a child loses; for the harness that
   serves or a parent, the run ends.
 - A model that does not answer loses no iteration: the next round asks again after five minutes. After 12 such rounds,
