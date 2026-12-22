@@ -369,7 +369,7 @@ because other processes can read a command line.
 
 To use the adapter, ship ``adapter.yaml`` as package data, and register an entry point of the group
 ``reef.harness_adapters`` that names an ``AdapterDescriptor``, or a function without arguments that returns one
-(`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
+(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: toml
 

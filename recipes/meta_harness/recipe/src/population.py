@@ -1,8 +1,8 @@
 """The population of the search, and what a prompt shows of it.
 
 A member is one harness tree: the seed, a tree that the method proposed, or one that a person activated. The state holds
-its scores and what its proposer said, and no files: those are in its artifact. The prompt has the form of Reef's
-built-in method ``meta_harness``.
+its scores and what its proposer said, and no files: those are in its artifact. The prompt has the form that Reef's
+earlier built-in method ``meta_harness`` gave it.
 """
 
 import itertools

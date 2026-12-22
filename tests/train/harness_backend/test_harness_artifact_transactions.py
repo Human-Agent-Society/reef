@@ -4,8 +4,7 @@ import copy
 
 import pytest
 from tests.support.git_lfs import fake_git_lfs
-from tests.support.harness_jobs import rebuilt_recipe
-from tests.support.harness_methods import IMPROVED, SEED, QueueChat, meta_harness_recipe, proposal_reply
+from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import checkpoint_result, report_once
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError
@@ -13,6 +12,7 @@ from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import FixedRecipe
+from reef.harness.tree.tree import TreePatch
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -22,8 +22,14 @@ __all__ = ["fake_git_lfs"]
 
 @pytest.fixture(params=["memory", "git"])
 def publication_case(tmp_path, request):
-    chat = QueueChat(proposal_reply(SEED, IMPROVED))
-    recipe, live = meta_harness_recipe(tmp_path, chat)
+    # The method proposes one tree, whose rules score higher. ``steps`` holds the step of each of its runs.
+    steps = []
+
+    def improve(workspace, services):
+        steps.append(workspace.step)
+        return TreePatch(changed_rules("marker rules\n"))
+
+    recipe, live = harness_recipe(tmp_path, improve, evaluation={"policy": "compare", "statistic": "mean"})
     # A new scenario's root snapshot holds the recipe's seed, as a deployment's does.
     memory = InMemoryRepositoryBackend.factory(directory=tmp_path / "memory")
 
@@ -40,12 +46,12 @@ def publication_case(tmp_path, request):
             cache_dir=tmp_path / "cache",
         )
 
-    return recipe, live, factory, chat, tmp_path / "records"
+    return recipe, live, factory, steps, tmp_path / "records"
 
 
 @pytest.mark.parametrize("recovery", ["retry", "restart"])
 def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publication_case, monkeypatch, recovery):
-    recipe, live, factory, chat, records = publication_case
+    recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
         factory(),
         live=live,
@@ -61,7 +67,7 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         result = checkpoint_result(scenario)
         # The state after the job's submission, which the failed checkpoint commit keeps.
         previous = copy.deepcopy(scenario.trainer.state)
-        assert result.artifact is not None and len(chat.prompts) == 1
+        assert result.artifact is not None and len(steps) == 1
         assert isinstance(scenario.store, CommitHistoryScenarioStore)
         journal = scenario.store.commit_history
         assert journal is not None
@@ -108,13 +114,13 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         assert scenario.trainer.state == (result.state if recovery == "retry" else previous)
         assert scenario.commit_number == (2 if recovery == "retry" else 1)
         assert scenario.repository.require_current_artifact() == scenario.repository.backend.current()
-        assert len(chat.prompts) == 1
+        assert len(steps) == 1
     finally:
         restarted.close()
 
 
 def test_restart_repairs_artifact_head_from_successful_journal_commit(publication_case, monkeypatch):
-    recipe, live, factory, chat, records = publication_case
+    recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
         factory(),
         live=live,
@@ -165,7 +171,7 @@ def test_restart_repairs_artifact_head_from_successful_journal_commit(publicatio
         assert (
             scenario.repository.require_current_artifact() == scenario.repository.backend.current() == committed_head
         )
-        assert len(scenario.store.history()) == 2 and len(chat.prompts) == 1
+        assert len(scenario.store.history()) == 2 and len(steps) == 1
     finally:
         restarted.close()
 
@@ -205,7 +211,7 @@ def test_without_a_journal_the_backend_publication_remains_the_commit(publicatio
 
 
 def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_again(publication_case, monkeypatch):
-    recipe, live, factory, chat, records = publication_case
+    recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
         factory(),
         live=live,
@@ -231,7 +237,7 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
         committed = scenario.store.history()[-1]
         scenario.training_commits.commit(result)
 
-        assert scenario.commit_number == 2 and len(chat.prompts) == 1
+        assert scenario.commit_number == 2 and len(steps) == 1
         assert scenario.repository.require_current_artifact() == committed.snapshot
         assert scenario.repository.materialize(committed.snapshot).local_path.is_dir()
         assert len(scenario.store.history()) == 2
@@ -240,7 +246,7 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
 
 
 def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publication_case, monkeypatch):
-    recipe, live, factory, chat, records = publication_case
+    recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
         factory(),
         live=live,
@@ -302,6 +308,6 @@ def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publi
     try:
         with pytest.raises(ArtifactConflictError):
             restarted.lifecycle.registry.get_or_create("postcommit-head-conflict")
-        assert len(chat.prompts) == 1
+        assert len(steps) == 1
     finally:
         restarted.close()

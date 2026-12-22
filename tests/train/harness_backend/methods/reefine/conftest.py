@@ -1,8 +1,8 @@
-"""The Reefine method's tests see the Terminal-Bench campaign's terminus adapter as installed (``register_terminus``):
+"""The terminus adapter is installed for the tests of the Reefine method (``register_terminus``):
 Reefine plays task directories on that adapter."""
 
 from __future__ import annotations
 
-from tests.support.terminus_campaign import register_terminus
+from tests.support.terminus_adapter import register_terminus
 
 register_terminus()

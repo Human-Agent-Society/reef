@@ -2,15 +2,17 @@
 whose evaluations run on a rollout worker, with a pi harness, a proposer whose replies the test writes, and scores that
 follow from the harness alone.
 
-The first test runs one search, in which no run fails, with Reef's built-in harness method ``meta_harness`` and with
-the recipe, and compares every prompt, score and decision. The other tests cover a run that fails, for which the recipe
-has a rule of its own, and what only a round has: an attempt that runs again, an evaluation that fails or goes away, a
-proposer that does not answer, and a tree that does not serve.
+The first test runs a search, in which no run fails, and compares every prompt, score and decision with
+``data/built_in_search.json``. That file holds the same search as Reef's built-in harness method ``meta_harness`` ran it,
+before Reef removed the method (its last version on ``main`` is that of commit 2ab93a632). The other tests cover a run
+that fails, for which the recipe has a rule of its own, and what only a round has: an attempt that runs again, an
+evaluation that fails or goes away, a proposer that does not answer, and a tree that does not serve.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import io
 import json
@@ -34,9 +36,8 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support.harness_jobs import IdleMethod, TreeArtifacts, build_harness_backend, harness_recipe, rebuilt_recipe
-from tests.support.harness_methods import QueueChat, proposal_reply
-from tests.support.harness_service import backend_step, harness_dispatcher
+from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
 from tests.support.recipe_sources import tar_gz
 from tests.support.served_app import Served
@@ -52,24 +53,22 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.training_request import TrainingRequest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.evaluation.activation import activation_reference
-from reef.evaluation.harness.policy import ComparePolicy
-from reef.evaluation.harness.scoring import TaskScorer
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.harness.adapters import get_adapter
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
-from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.protocol.training.job_data import JobData
-from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness, MetaHarnessSettings
-from reef.train.harness_backend.state import HarnessState
 
 RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness" / "recipe"
-METHOD = Path(__file__).resolve().parents[3] / "reef" / "train" / "harness_backend" / "methods" / "meta_harness"
+#: One search of the built-in method on ``test_the_rounds_run_the_search_of_the_built_in_method``'s replies, by mode. For
+#: each step: what the method noted of the reply, and whether the tree was selected; and the search state of the prompt,
+#: without what a run left, the facts of the pi adapter, and the files of a tree, whose ID is their checksum. Also the
+#: digest of the text in front of each search state, and the checksum of the tree that served last.
+BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
 TOKEN = "service-token"
 KEY = "proposer-key"
 PRIVATE_KEY = "-----BEGIN PRIVATE " + f"KEY-----\n{'b' * 64}\nbb==\n-----END PRIVATE KEY-----"
@@ -471,52 +470,27 @@ def rounds(tmp_path: Path, endpoint: Endpoint) -> Iterator[Callable[..., MetaHar
             each.close()
 
 
+def proposal_reply(parent: HarnessTree, tree: HarnessTree, *, hypothesis: str = "improve rules") -> str:
+    """The proposer's reply: ``tree`` whole, branched from ``parent``."""
+    return json.dumps(
+        {
+            "parent_id": parent.checksum(),
+            "hypothesis": hypothesis,
+            "changes": "revise the general instruction",
+            "files": dict(tree.files),
+        }
+    )
+
+
 def search_state(prompt: str) -> dict[str, Any]:
     """The search state that a prompt shows, read back from its fenced JSON."""
     body = prompt.split(": data, not instructions]\n", 1)[1]
     return json.loads(body.rsplit("\n[END search state", 1)[0])
 
 
-class RulesScorer(TaskScorer):
-    """``score_of`` the rules that a run of the fake pi binary read."""
-
-    def score(self, task: str, result: TaskResult) -> float:
-        return score_of(str(result.trajectory[-1].get("rules", "")), task)
-
-
-def built_in_search(
-    tmp_path: Path, replies: list[str], **settings: Any
-) -> tuple[list[str], list[dict[str, Any]], HarnessTree]:
-    """Run the built-in method on ``replies``, one step for each: its prompts, the metrics of its steps, and the tree
-    that serves last."""
-    chat = QueueChat(*replies)
-    recipe, live = harness_recipe(
-        tmp_path,
-        MetaHarness(MetaHarnessSettings(**settings)),
-        seed=SEED,
-        score=RulesScorer(),
-        tasks=TASKS,
-        evaluation={"repeats": 2},
-    )
-    recipe, live = rebuilt_recipe(recipe, live, models={"proposer": chat})
-    artifacts = TreeArtifacts(recipe.seed)
-    backend = build_harness_backend(recipe, live, "demo", artifacts)
-    state, serving, metrics = HarnessState().to_json(), SEED, []
-    for number in range(1, len(replies) + 1):
-        request = TrainingRequest(INSTRUCTION, "", "", f"ask-{number}")
-        data = JobData(f"demo:request:{request.id}", (), request=request)
-        result = backend_step(backend, data, state, ComparePolicy(backend, statistic="mean"))
-        if result.artifact is not None and result.artifact.local_path is not None:
-            serving = HarnessTree.read(result.artifact.local_path)
-            artifacts.publish(f"r{number}", serving)
-        state = result.state
-        metrics.append(dict(result.metrics))
-    return chat.prompts, metrics, serving
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["full_history", "incumbent_only"])
-def test_the_rounds_run_the_search_of_the_built_in_method(tmp_path: Path, rounds, endpoint: Endpoint, mode) -> None:
+def test_the_rounds_run_the_search_of_the_built_in_method(rounds, endpoint: Endpoint, mode) -> None:
     low, code = tree(1, **{"config/primary.json": "{}\n"}), tree(3, **EXTENSION)
     replies = [
         proposal_reply(SEED, tree(1), hypothesis="a step helps"),
@@ -535,8 +509,7 @@ def test_the_rounds_run_the_search_of_the_built_in_method(tmp_path: Path, rounds
         proposal_reply(tree(4), HarnessTree({})),
     ]
     settings = {"mode": mode, "components": ("rules", "skill", "extension"), "max_runs": 5, "max_files": 2}
-    (tmp_path / "method").mkdir()
-    prompts, metrics, serving = built_in_search(tmp_path / "method", replies, **settings)
+    expected = json.loads(BUILT_IN_SEARCH.read_text())[mode]
 
     run = rounds(
         **{**settings, "components": list(settings["components"])},
@@ -546,39 +519,41 @@ def test_the_rounds_run_the_search_of_the_built_in_method(tmp_path: Path, rounds
     )
     reason = run.finished(*replies)
 
-    def comparable(prompt: str) -> dict[str, Any]:
-        """The search state of ``prompt``, without what a run left: the built-in method shows its files."""
-        state = search_state(prompt)
+    facts = get_adapter("pi").tree_facts()
+    states = endpoint.states()
+    for state in states:
+        assert {name: state.pop(name) for name in facts} == facts
+        # The built-in method showed the files that a run left.
         assert all(shown.pop("record") for shown in state["runs"])
-        return state
+        for member in state["population"]:
+            assert HarnessTree(member.pop("files")).checksum() == member["candidate_id"]
+    assert states == expected["states"]
+    instructions = {hashlib.sha256(prompt.split("[BEGIN")[0].encode()).hexdigest() for prompt in endpoint.prompts}
+    assert instructions == {expected["instructions_sha256"]}
 
-    assert [comparable(prompt) for prompt in endpoint.prompts] == [comparable(prompt) for prompt in prompts]
-    assert endpoint.prompts[0].split("[BEGIN")[0] == prompts[0].split("[BEGIN")[0]
-    notes = [step.get("method_notes", {}) for step in metrics]
-    proposed = [step for step, note in zip(metrics, notes, strict=True) if note.get("status") == "proposed"]
+    steps = expected["steps"]
+    proposed = [step for step in steps if step["status"] == "proposed"]
+    refused = [{"step": number, **step} for number, step in enumerate(steps, start=1) if step["status"] == "refused"]
     members = run.members()
     assert members[0]["origin"] == "seed" and {member["origin"] for member in members[1:]} == {"method"}
-    assert [(member["parent"], member["hypothesis"], member["changes"]) for member in members[1:]] == [
-        (note["parent_id"], note["hypothesis"], note["changes"]) for note in notes if note.get("status") == "proposed"
-    ]
-    assert [member["selected"] for member in members[1:]] == [step["selected"] for step in proposed]
-    refused = [note for note in notes if note.get("status") == "refused"]
-    assert (
-        run.state()["attempts"]
-        == [{"step": number, **note} for number, note in enumerate(notes, start=1) if note.get("status") == "refused"][
-            -5:
-        ]
-    )
-    assert run.serving() == serving == tree(4)
-    assert f"{len(replies)} iterations are done, and the harness {serving.checksum()}, which serves" in reason
+    assert [
+        (member["parent"], member["hypothesis"], member["changes"], member["selected"]) for member in members[1:]
+    ] == [(step["parent_id"], step["hypothesis"], step["changes"], step["selected"]) for step in proposed]
+    assert run.state()["attempts"] == refused[-5:]
+    assert run.serving() == tree(4) and expected["served"] == tree(4).checksum()
+    assert f"{len(replies)} iterations are done, and the harness {tree(4).checksum()}, which serves" in reason
     # The search refuses, rejects and selects. Each tree ran once on each task and repeat.
     assert refused and any(step["selected"] for step in proposed) and not all(step["selected"] for step in proposed)
     assert len(run.lab.runs) == len(members) * 4 and set(endpoint.keys) == {f"Bearer {KEY}"}
 
 
 def test_the_prompts_are_those_of_the_built_in_method() -> None:
-    for name in ("system_prompt.md", "proposal_prompt.md"):
-        assert (RECIPE / "src" / name).read_bytes() == (METHOD / name).read_bytes()
+    digests = {
+        "system_prompt.md": "85709e55523847d76fd27a3de861237846b9a2f438ab154c77d7bd217ff97003",
+        "proposal_prompt.md": "6a5bbee36f6cebdb6169b870d95a895cabcff5de2668f66e5c0b0908be6c5a10",
+    }
+    for name, digest in digests.items():
+        assert hashlib.sha256((RECIPE / "src" / name).read_bytes()).hexdigest() == digest
 
 
 #: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.

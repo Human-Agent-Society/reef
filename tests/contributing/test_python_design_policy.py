@@ -146,7 +146,6 @@ def test_protocol_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys, relativ
         "dist/example.py",
         "recipes/tttd/examples/tttd/harbor/circle_packing_10/environment/score.py",
         "recipes/tttd/examples/tttd/results/run/best_solution.py",
-        "recipes/meta_harness/results/reef_harness.py",
         "tests/harness/data/harness_goldens/native/example.py",
     ],
 )

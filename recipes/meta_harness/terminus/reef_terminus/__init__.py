@@ -1,10 +1,10 @@
-"""The terminus adapter of the Terminal-Bench campaign: Harbor's Terminus 2 as a Reef harness.
+"""The terminus adapter: Harbor's Terminus 2 as a Reef harness.
 
 Terminus 2 is a Harbor agent class rather than a CLI. This package is its
 adapter (``adapter.yaml``, ``render.py``, ``execution.py``), the runner that
 the adapter's runs launch (``reef-terminus``: ``runner.py``, ``tree.py``),
 and the reader of the runner's trials (``trajectory.py``). Installing the
-campaign registers the adapter as ``terminus`` on the ``reef.harness_adapters``
+package registers the adapter as ``terminus`` on the ``reef.harness_adapters``
 entry point group, and the ``reef-terminus`` console script.
 
 The runner reads the tree Reef rendered into ``REEF_TERMINUS_DIR``, hands it to
@@ -27,13 +27,13 @@ from reef.harness.adapters.descriptor_parser import load_descriptor
 
 
 def descriptor() -> AdapterDescriptor:
-    """The terminus adapter: the ``reef.harness_adapters`` entry point that installing the campaign registers."""
+    """The terminus adapter: the ``reef.harness_adapters`` entry point that installing this package registers."""
     return load_descriptor(Path(__file__).parent / ADAPTER_FILE)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """The ``reef-terminus`` console script: run one task through harbor."""
-    parser = argparse.ArgumentParser(prog="reef-terminus", description="Run one Terminal-Bench task for a reef run.")
+    parser = argparse.ArgumentParser(prog="reef-terminus", description="Run one Harbor task for a reef run.")
     parser.add_argument("--task", required=True, help="the task name harbor should run")
     arguments = parser.parse_args(argv)
     # Imported here so the adapter, its tests, and the registry never need harbor.
