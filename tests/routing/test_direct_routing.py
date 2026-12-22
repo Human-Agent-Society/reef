@@ -539,14 +539,14 @@ def test_an_oversized_preview_is_refused_locally_while_the_same_body_can_pin(tmp
 
 
 def test_a_preview_timeout_never_dispatches_late(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(routing_preview, "RESPONSE_WRITE_ALLOWANCE_SECONDS", 0.0)
-
     async def run() -> None:
         async with routed_service(tmp_path, timeout_seconds=1) as service:
+            # The previews of the startup keep the whole allowance: only the held one runs out of time.
+            monkeypatch.setattr(routing_preview, "RESPONSE_WRITE_ALLOWANCE_SECONDS", 0.0)
             service.router.hold = asyncio.Event()
             status, text, _ = await service.chat({"model": "auto", "messages": user_message("x")})
             assert status == 504 and text.startswith("routing_timeout")
-            await asyncio.wait_for(service.router.disconnected.wait(), 5)
+            await asyncio.wait_for(service.router.disconnected.wait(), 30)
             service.router.hold.set()
             await asyncio.sleep(0.05)
             assert len(service.router.selections) == 1

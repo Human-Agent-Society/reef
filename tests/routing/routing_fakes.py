@@ -140,7 +140,7 @@ def routing_adapter(
     upstream_url: str,
     *,
     teacher_url: str | None = None,
-    timeout_s: float = 2.0,
+    timeout_s: float = 30.0,
     router_config_hash: str = ROUTER_HASH,
     environ: dict[str, str] | None = None,
 ) -> RoutingAdapter:

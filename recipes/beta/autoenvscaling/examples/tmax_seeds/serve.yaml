@@ -14,7 +14,8 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  tokens: ["${REEF_TOKEN}"]
+  # Reef does not start without the token: an empty one would open the API to everyone who reaches it.
+  tokens: ["${REEF_TOKEN:?}"]
   run-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/stack
   # The serving engine loads the model, and Slime starts its actor and rollout engines, before /healthz answers.
   ready-timeout: 3600
