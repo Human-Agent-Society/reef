@@ -583,7 +583,9 @@ Hold a benchmark
 
    **Served by:** `data <services.rst#data>`__
 
-Holds a benchmark in one split; a ``train`` hold needs a recipe that trains on imported tasks.
+Holds a benchmark in one split. When the scenario mounts a recipe file, a ``train`` hold needs a recipe that trains on
+imported tasks. A scenario that mounts none can hold any benchmark in ``train``, for the ``src`` script of a
+`recipe run <http-api-recipe-runs.rst>`__.
 
 **Request:** JSON body ``{"split": "train"}`` or ``{"split": "eval"}``.
 

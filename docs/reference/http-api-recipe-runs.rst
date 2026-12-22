@@ -392,9 +392,9 @@ The action makes a benchmark, a named set of tasks, of the scenario's owner:
 - ``tasks``: 1 to 1000 distinct IDs of tasks that exist and that ``src`` reaches (`Download a task`_; else 404). The
   tasks join the new benchmark and stay in their other ones.
 - ``split``: optional, ``train`` or ``eval``. With it, the scenario holds the benchmark in this split, as
-  ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}`` does. A ``train`` split needs a scenario
-  that trains on imported tasks (else 400). A task that the scenario uses in one split cannot get the other (400), so
-  no evaluated task trains. Without ``split``, the scenario does not use the new benchmark, so nothing trains on new
+  ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}`` does. When the scenario mounts a
+  recipe file, a ``train`` split needs a recipe that trains on imported tasks (else 400). A task that the scenario uses
+  in one split cannot get the other (400), so no evaluated task trains. Without ``split``, the scenario does not use the new benchmark, so nothing trains on new
   tasks; a task that it already uses by another benchmark stays in use. A script can store its candidates first. It
   then registers the accepted ones by ID with a split, under another key.
 - ``title``: optional, the benchmark's title, and the key without one.
