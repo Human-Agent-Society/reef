@@ -277,21 +277,17 @@ class ArtifactEndpoint(ArtifactCallResponder):
         self.runtime = runtime
         self.served = served
         self.serving_config = dict(serving_config or {})
-        #: The artifact that each call samples: ``artifact``, or without one the artifact that ``served`` names.
         if artifact is not None:
-            self.sampled_artifact = InferenceArtifact(
-                artifact.artifact_id, artifact.local_path, serving_config=self.serving_config
-            )
+            sampled = InferenceArtifact(artifact.artifact_id, artifact.local_path, serving_config=self.serving_config)
         elif served is not None:
-            self.sampled_artifact = InferenceArtifact(
+            sampled = InferenceArtifact(
                 served.artifact_id, served_model=served.model_name, serving_config=self.serving_config
             )
         else:
             raise ValueError("an endpoint without an artifact needs the served model that it reaches")
+        super().__init__(sampled, session_key)
         self.log_probs = log_probs
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
-        self.session_key = session_key
-        self.closed = threading.Event()
         self.server = ArtifactEndpointServer(self)
 
     @property

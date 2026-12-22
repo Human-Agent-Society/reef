@@ -109,8 +109,9 @@ class CandidateArtifacts(ABC):
     ``candidate(scenario, artifact_id, component)`` returns the runtime of ``scenario`` and the materialized
     artifact that ``artifact_id`` names for ``component``. It raises ``ReefError`` for a scenario without a
     runtime, and as ``Scenario.resolve_artifact`` does for an unknown artifact or component.
-    ``scenario_runtime(scenario)`` returns the runtime alone, for a rollout that calls the model that the scenario
-    serves. It raises ``ReefError`` for a scenario without one.
+    ``serving_runtime(scenario, served)`` returns the runtime alone, for a rollout that calls the model that the
+    scenario serves. ``served`` is the route of that model when Reef accepted the evaluation. It raises ``ReefError``
+    when the scenario does not serve that model at that route now, and for a scenario without a runtime.
     ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
     ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
     ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
@@ -154,7 +155,7 @@ class CandidateArtifacts(ABC):
         return nullcontext()
 
     @abstractmethod
-    def scenario_runtime(self, scenario: str) -> InferenceRuntime: ...
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime: ...
 
     @abstractmethod
     def candidate(
@@ -229,7 +230,7 @@ class LocalCandidateEndpoints(CandidateEndpoints):
         artifact = None
         if rollout.served is not None:
             # The calls go to the model that the scenario serves, also those of a harness artifact.
-            runtime = self.artifacts.scenario_runtime(rollout.scenario)
+            runtime = self.artifacts.serving_runtime(rollout.scenario, rollout.served)
         elif rollout.artifact_id is not None:
             runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
         else:

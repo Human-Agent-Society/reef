@@ -8,11 +8,12 @@ has it); a model artifact of a scenario with a harness returns 400. Reads send `
 
 An evaluation of a harness artifact runs the artifact's tree in each task's container, on the model that the scenario
 serves now. No candidate starts, so any runtime that serves the scenario can answer. The adapter must install with npm,
-uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with: when the
-scenario stops serving that model, the remaining rollouts fail.
+uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with. Reef
+checks it when a rollout starts: when the scenario serves that model no more, or at another route, the rollout fails. A
+rollout that runs goes on for as long as the model answers.
 
 An evaluation of the served model names no artifact: a ``harness`` runs the tasks on the model that the scenario
-serves now. It keeps the route of that model in the same way, and any runtime that serves the scenario can answer. It
+serves now. It keeps and checks the route of that model in the same way, and any runtime that serves the scenario can answer. It
 never activates an artifact. Upgrade every evaluation worker before you start such an evaluation: an older worker
 refuses its rollouts.
 
@@ -221,7 +222,8 @@ Starts an evaluation.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
 benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state. Without an artifact,
-``request.artifact_id``, ``request.component`` and ``policy_evaluation.model`` are null. ``request.benchmark`` is
+``request.artifact_id`` and ``request.component`` are null. For an evaluation of the tasks alone,
+``policy_evaluation.model`` is null too. ``request.benchmark`` is
 present only when the request named one.
 
 **Errors:**
@@ -230,7 +232,7 @@ present only when the request named one.
 
    400
        An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, a
-       runtime that cannot serve the artifact, or a harness artifact of a scenario that serves no model.
+       runtime that cannot serve the artifact, or ``model`` in a scenario that serves no model.
    409
        A known ``start_id`` with another body.
    501

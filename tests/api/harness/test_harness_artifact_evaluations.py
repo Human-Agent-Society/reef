@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -26,17 +29,21 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
 from reef.core.work.inference import SERVING_QUEUE
 from reef.evaluation.activation import EvaluatedActivation
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.adapters import get_adapter
+from reef.harness.harbor.rollouts import TaskLab
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
+from reef.protocol.base import ReefError
 from reef.train.harness_backend.facts import HarnessFacts
 
 ROUTE = "/reef/scenarios/s/evaluations"
@@ -256,6 +263,118 @@ def test_the_model_that_the_scenario_serves_runs_an_agent_without_an_artifact(
             assert refused.status == 400 and "serves no model now" in await refused.text()
 
     asyncio.run(run())
+
+
+class PausedLab(TaskLab):
+    """Runs each trial in ``lab``. The first one ends only after ``resume`` is set, and ``called`` is set once its model
+    call was answered."""
+
+    def __init__(self, lab: TaskLab) -> None:
+        self.lab = lab
+        self.called = threading.Event()
+        self.resume = threading.Event()
+
+    async def run(self, task_path, agent, *, key, tags, overrides):
+        row = await self.lab.run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        self.called.set()
+        assert await asyncio.to_thread(self.resume.wait, 30)
+        return row
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return ""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("evaluated", ["harness_artifact", "served_model"])
+@pytest.mark.parametrize("change", ["withdrawn", "another_harness"])
+def test_a_rollout_starts_only_while_the_scenario_serves_the_model_of_its_evaluation(
+    dispatcher_stack, tmp_path: Path, evaluated: str, change: str
+) -> None:
+    runtime = ProviderRuntime()
+    live = LiveObjects(runtime=runtime, harness=HarnessFacts(get_adapter("pi")))
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, Recipe(), live=live))
+    is_harness = evaluated == "harness_artifact"
+    lab = PausedLab(TreeCallingLab(tmp_path / "logs") if is_harness else AgentLab({"add": 1.0, "sort": 1.0}))
+    dispatcher.workers.add(
+        EvaluationRolloutWorker(
+            dispatcher.coordination.work_queue,
+            LocalCandidateEndpoints(dispatcher.lifecycle.candidates),
+            worker_id="rollouts",
+            lab=lab,
+            agent_host="127.0.0.1",
+        )
+    )
+    served_models = dispatcher.coordination.served_models
+
+    async def run() -> None:
+        evaluations = assemble_evaluations(dispatcher)
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
+            await created(client, tmp_path, "add", "sort")
+            await asyncio.to_thread(wait_for_serving, dispatcher, "s")
+            candidate = imported_harness(dispatcher, tmp_path / "import", "Answer in one word.\n")
+            body: dict[str, Any] = {"model": "active", "max_concurrent_rollouts": 1}
+            body |= {"artifact_id": candidate} if is_harness else {"harness": {"name": "terminus-2"}}
+            response = await client.post(ROUTE, headers=AUTH, json=body)
+            assert response.status == 202, await response.text()
+            assert await asyncio.to_thread(lab.called.wait, 30)
+
+            # The route changes while the first rollout runs. The provider still answers each call.
+            if change == "withdrawn":
+                updated = await client.post("/reef/scenarios/s/update", headers=AUTH, json={"served": {}})
+                assert updated.status == 200, await updated.text()
+                await asyncio.to_thread(wait_until, lambda: not served_models.read_scenario("s"))
+            else:
+                await asyncio.to_thread(dispatcher.serving.activate, "s", candidate, component="harness")
+                await asyncio.to_thread(
+                    wait_until,
+                    lambda: {row.artifact_id for row in served_models.read_scenario("s").values()} == {candidate},
+                )
+            lab.resume.set()
+            answer = await finished(client, (await response.json())["evaluation_id"])
+            items = dispatcher.coordination.work_queue.items(
+                EVALUATIONS_QUEUE, scenario="s", kind=EVALUATION_ROLLOUT_KIND
+            )
+            errors = [item.error for item in sorted(items, key=lambda item: item.id)]
+            if change == "withdrawn":
+                assert errors[0] is None and "no longer serves the model" in str(errors[1])
+                assert len(runtime.handler.models) == 1
+            else:
+                # The scenario names another harness, and the same model answers.
+                assert errors == [None, None] and answer["mean_score"] == 1.0
+                assert len(runtime.handler.models) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_route_with_weights_is_the_one_of_its_artifact() -> None:
+    runtime = CurrentWeightsRuntime()
+    served = ServedArtifact("weights-1", "http://engine.test", "base")
+    moved = ServedArtifact("weights-1", "http://other.test", "base")
+    renamed = ServedArtifact("weights-1", "http://engine.test", "other")
+    trained = ServedArtifact("weights-2", "http://engine.test", "base")
+    routes: dict[str, ServedArtifact] = {}
+    current = Mock(runtime=runtime)
+    access = Mock(locked=lambda scenario: contextlib.nullcontext(current))
+    candidates = ScenarioCandidates(access, None, Mock(read_scenario=lambda scenario: routes))
+    for loaded, rows, serves in (
+        ("weights", {"active": served}, True),
+        # The new weights serve, and the earlier ones serve beside them.
+        ("weights", {"active": trained, "weights-1": served}, True),
+        ("weights", {"active": trained}, False),
+        (None, {"active": trained}, True),
+        (None, {"active": moved}, False),
+        (None, {"active": renamed}, False),
+        (None, {}, False),
+    ):
+        routes.clear()
+        routes.update(rows)
+        current.components.loaded_component = loaded
+        if serves:
+            assert candidates.serving_runtime("s", served) is runtime
+        else:
+            with pytest.raises(ReefError, match="no longer serves the model"):
+                candidates.serving_runtime("s", served)
 
 
 @pytest.mark.integration
