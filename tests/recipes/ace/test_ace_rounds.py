@@ -65,6 +65,8 @@ from reef.train.harness_backend.workspace import Workspace
 ACE_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "ace"
 RECIPE = ACE_DIRECTORY / "recipe"
 TOKEN = "service-token"
+#: A harness of a person without rules.
+WITHOUT_RULES = {"config/primary.json": PI_SEED.files["config/primary.json"]}
 BASE_RULES = "Work in small steps. Check the result of each step before you take the next one.\n"
 
 
@@ -363,6 +365,27 @@ def two_conversations(name: str) -> tuple[AgentRecord, ...]:
     )
 
 
+def two_branches(name: str) -> tuple[AgentRecord, ...]:
+    """A call that two others go on from, and one report that references these two."""
+    system = {"role": "system", "content": "You are an agent."}
+    asked = [system, {"role": "user", "content": "Plan it."}]
+    planned = {"role": "assistant", "content": "A plan."}
+
+    def _after(call: str, user: str) -> AgentRecord:
+        done = {"role": "assistant", "content": f"{user} Done."}
+        messages = [*asked, planned, {"role": "user", "content": user}]
+        return inference(
+            f"i-{name}-{call}", scenario="s", messages=messages, response={"choices": [{"message": done}]}
+        )
+
+    return (
+        inference(f"i-{name}-plan", scenario="s", messages=asked, response={"choices": [{"message": planned}]}),
+        _after("write", "Write it."),
+        _after("review", "Review it."),
+        report(f"r-{name}", f"i-{name}-write", f"i-{name}-review", scenario="s", score=0.5),
+    )
+
+
 class RecordingModel(ModelBinding):
     """The model of the built-in method: it answers ``replies`` in order and keeps the messages of each call."""
 
@@ -387,11 +410,14 @@ class BuiltInAce:
         self.step = 0
 
     def sample(self, rounds: AceRounds, report_id: str) -> TrajectorySample:
-        """The trace that the harness recipe makes of the report ``report_id`` (``ReportSamples``)."""
+        """The trace that the harness recipe makes of the report ``report_id`` (``ReportSamples``). Reef takes no
+        report that references a call inside the trajectory of another one, so only a shared start can repeat a call.
+        """
         records = rounds.current.records
         stored = records.read_for_audit("s", report_id)
         assert stored is not None
-        calls = [call for reference in stored.item.references for call in records.trajectory("s", reference)]
+        trajectories = [records.trajectory("s", reference) for reference in stored.item.references]
+        calls = list(dict.fromkeys(call for trajectory in trajectories for call in trajectory))
         read = records.read_many("s", calls)
         context = ReportContext(stored.item, report_score(stored.item), tuple(read[call] for call in calls), None)
         made = ReportSamples(PipelineContext(scenario="s", report_type=None)).make_sample(context)
@@ -488,6 +514,10 @@ def test_the_rounds_do_what_the_built_in_method_does(
             [session("g", "Fix this."), two_conversations("h")],
             [reflection(), curation("One more."), reflection(), curation("And one more.")],
         ),
+        (
+            [two_branches("i"), session("j", "Fix it again.")],
+            ["no lesson", "no lesson"],
+        ),
     ]
     for sessions, replies in batches:
         ace.accept(*(record for records in sessions for record in records))
@@ -504,7 +534,7 @@ def test_the_rounds_do_what_the_built_in_method_does(
         assert ace.tree() == built_in.tree.files
         assert script_playbook(ace) == built_in.playbook
         # Each batch that changed the rules serves a new version, and the other one keeps the version.
-        assert (record.candidates == ()) == (ace.serving() == served) == (replies == ["no lesson"])
+        assert (record.candidates == ()) == (ace.serving() == served) == (set(replies) == {"no lesson"})
     assert [bullet["id"] for bullet in built_in.playbook["bullets"]] == ["ace-00001", "ace-00005", "ace-00006"]
 
 
@@ -701,10 +731,32 @@ def test_the_base_rules_come_once_also_after_a_lost_attempt(rounds: Callable[...
     assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2
     assert ace.passed().candidates == (ace.serving(),) and ace.rules() == BASE_RULES
     # A person removes the rules: no later round adds the base rules again.
-    activate_files(ace, PI_SEED.files)
+    activate_files(ace, WITHOUT_RULES)
     ace.accept(*session("a", "First."))
     ace.passed(reflection(), curation("From a."))
     assert "From a." in ace.rules() and BASE_RULES not in ace.rules()
+
+
+@pytest.mark.integration
+def test_the_base_rules_come_until_a_version_serves(rounds: Callable[..., AceRounds]) -> None:
+    ace = rounds(base_rules=BASE_RULES)
+    # A person activates another harness without rules while the first round runs, so the version of the round is kept.
+    kept = ace.round(meanwhile=lambda: activate_files(ace, WITHOUT_RULES))
+    assert kept is not None and kept.stage == "decided" and ace.tree() == WITHOUT_RULES
+    ace.accept(*session("a", "First."))
+    ace.passed(reflection(), curation("From a."))
+    assert ace.rules().startswith(BASE_RULES) and "From a." in ace.rules()
+    assert ace.tree().items() >= WITHOUT_RULES.items()
+
+
+@pytest.mark.integration
+def test_the_base_rules_come_with_each_version_that_waits_for_a_review(rounds: Callable[..., AceRounds]) -> None:
+    ace = rounds(base_rules=BASE_RULES, review_kinds=["rules"])
+    assert ace.passed().candidates == () and "the base rules do not serve" in ace.output.stdout
+    ace.accept(*session("a", "First."))
+    ace.passed(reflection(), curation("From a."))
+    held = ace.current.artifact_catalog.artifacts()[0]["artifact_id"]
+    assert ace.tree(held)["rules.md"].startswith(BASE_RULES) and "From a." in ace.tree(held)["rules.md"]
 
 
 @pytest.mark.integration

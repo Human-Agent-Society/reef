@@ -13,7 +13,7 @@ does these things, in this order:
    block of ``rules.md``. The text outside the block stays.
 4. Import the serving harness with this ``rules.md`` and propose it. A recipe without tests serves the proposal.
 
-The first round that proposes also gives a harness without rules the text of ``base_rules``.
+Until a version of this run serves, a harness without rules also gets the text of ``base_rules``.
 
 What the script keeps in its state:
 
@@ -230,19 +230,18 @@ if all(part["path"] != RULES_FILE for part in tree.parts.values()):
         "harness.adapter to an adapter whose tree has rules"
     )
 # ``playbook`` names the parts of the job's playbook, and ``next_number`` is the number of the next new bullet.
-# ``base_rules_round`` is the first round that proposed, and None before.
 progress = {
     "through": 0,
     "waiting": [],
     "taken": [],
     "playbook": {"slot": 1, "parts": 0},
     "next_number": 1,
-    "base_rules_round": None,
     "job": None,
     **reef.state.get("progress", {}),
 }
 rules = files.get(RULES_FILE, "")
-if base_rules and not rules.strip() and progress["base_rules_round"] in (None, number):
+# Every version of this run has rules, so a harness without them never got the base rules, or a person removed them.
+if base_rules and not rules.strip() and not any(past.outcome == "served" for past in reef.round.history):
     rules = f"{base_rules}\n"
 job = progress["job"]
 if job is not None and job["round"] not in (None, number):
@@ -256,8 +255,6 @@ if job is None:
         if refusal is not None:
             print(f"the base rules do not serve: {refusal}")
         progress["job"] = None
-        if progress["base_rules_round"] is None:
-            progress["base_rules_round"] = number
         save_progress()
         next_round_for(job_samples - len(progress["waiting"]))
         raise SystemExit(0)
@@ -323,8 +320,6 @@ notes = {
 }
 print(json.dumps(notes, ensure_ascii=False))
 job["round"] = number
-if progress["base_rules_round"] is None:
-    progress["base_rules_round"] = number
 save_progress()
 state_keys = reef.state.keys()
 for key in state_keys:

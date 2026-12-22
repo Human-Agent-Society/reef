@@ -30,7 +30,8 @@ config:
   max_bullets: 100
   # Remove a lesson when its harmful count exceeds its helpful count by this many or more.
   prune_margin: 2
-  # The rules of a harness that has none when the run starts. The playbook goes below them. Empty adds none.
+  # The rules of a harness that has none, until a version of the run serves. The playbook goes below them. Empty adds
+  # none.
   base_rules: Work in small steps. Check the result of each step before you take the next one.
   # The model of the Reflector and the Curator: served, the model that the scenario serves, as in the paper, or a name
   # of models.

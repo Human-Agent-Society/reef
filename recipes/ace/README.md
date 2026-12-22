@@ -58,8 +58,9 @@ reef recipe run ace-rounds recipes/ace/recipe --model qwen3-8b
 Then connect pi to the scenario `ace-rounds` and report its sessions, as above. The first round gives the harness the
 base rules. Each later round learns from the next `job_samples` reports, imports the new `rules.md` as a new version of
 the harness, and serves it. `reef recipe status ace-rounds` shows the runs, and `reef recipe stop ace-rounds RUN_ID`
-stops one. On Linux, set `reef.recipe-api-url` of `serve.yaml` to an address of the host that a container reaches
-([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+stops one. On Linux, change `reef.host` and `reef.recipe-api-url` in a copy of the deployment file, so that a container
+reaches Reef, and start Reef with this copy and a long random token ([Run the
+example](../minimal/README.md#run-the-example) of `minimal`).
 
 ## What it trains
 
@@ -116,13 +117,14 @@ Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config
 key):
 
 - `job_samples` (1), `max_traces_per_step`, `sections`, `max_bullets` and `prune_margin`: as above.
-- `base_rules`: the rules of a harness that has none when the run starts; empty adds none.
+- `base_rules`: the rules of a harness that has none, until a version of the run serves; empty adds none.
 - `model`: the model of the Reflector and the Curator, `served` or a name of `models`. `served_api` is the API of the
   served model: `openai`, `responses` or `anthropic`.
-- `models`: models outside Reef, such as
-  `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}`. Copy the directory
-  and add the host to `src.egress` and the key's name to `src.secrets` of its `recipe.yml`. `timeout_s`, the seconds of
-  one call, is at most 750, so that the two calls of a run end before Reef stops the round.
+- `models`: models outside Reef, such as `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env":
+  "STRONG_API_KEY"}}`. Copy the directory and add the host to `src.egress` and the key's name to `src.secrets` of its
+  `recipe.yml`. `timeout_s`, the seconds of one call, is at most 750, so that the two calls of a run end before Reef
+  stops the round. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you
+  trust.
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
 
