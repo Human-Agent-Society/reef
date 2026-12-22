@@ -17,7 +17,7 @@ from reef.core.trajectory.index import RecordLink
 from reef.observability.base import ExperimentLogger
 from reef.samples.base import NoSamples, ReadyUnit, SampleRequests, Samples, SampleStage, SetResult
 from reef.samples.context import PipelineContext, RecordReader
-from reef.samples.distill import DemonstrationSamples, StudentSequenceSamples
+from reef.samples.distill import DemonstrationSamples
 from reef.samples.generated_tasks.samples import GeneratedTaskSamples
 from reef.samples.generator.inputs import record_document
 from reef.samples.reports import ReportContext, ReportSamples, SkippedReport, report_score
@@ -82,7 +82,6 @@ __all__ = [
     "Settings",
     "SkippedReport",
     "StoredTask",
-    "StudentSequenceSamples",
     "TaskCandidate",
     "TaskConflictError",
     "TaskFilesNotFoundError",

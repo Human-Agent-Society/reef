@@ -53,7 +53,7 @@ explains the rounds with SDFT's recipe, which works the same way.
 
 ## Run the example
 
-The math example still mounts a recipe file of the same built-in classes (`examples/math/recipe.yaml`) with
+The math example still mounts a recipe file that makes the same samples (`examples/math/recipe.yaml`) with
 `reef scenario mount`: its driver checks each training commit as the recipe file makes it. Download the models, write the chat template and prepare the data as
 [OPD on mathematical reasoning](examples/math/README.md#setup-once) says. Then:
 
@@ -83,15 +83,12 @@ Calls that omit this option still use the model's chat template.
 The `opd` loss is the sampled-token reverse KL between student and teacher, with one optimizer step per batch.
 A reported score does not enter the loss.
 
-Each round of the recipe directory registers its reports with these parts, which ship with Reef:
+Each round of the recipe directory registers its reports. Each report is one sample, whose teacher reads the student's
+own sequence (`teacher` with null `messages` in `register_set`), and Slime's built-in `opd` algorithm trains each job. A
+report trains nothing when its `teacher_context` is not empty, or when it does not reference exactly one call.
 
-- the report type `reef.plugins.samples:TeacherContextReport`: a report names one model call. A report whose
-  `teacher_context` is not empty trains nothing: `register_set` lists it in `skipped`.
-- the samples class `reef.plugins.samples:StudentSequenceSamples`: each report becomes one sample, and the teacher
-  reads the student's own sequence.
-- the objective `opd`: Slime's built-in `opd` algorithm trains each job.
-
-The math example's recipe file names the same parts, with Reef's `WeightTrainingRecipe`.
+The math example's recipe file makes the same samples with Reef's `WeightTrainingRecipe`, the report type
+`reef.plugins.samples:TeacherContextReport` and the samples class [`StudentSequenceSamples`](samples.py).
 
 ## When to use it
 
@@ -151,14 +148,13 @@ opd/
       Dockerfile         the image of each round: Python and reef-client
     src/
       run.py             one round: propose the finished job's artifact, then train opd on the next reports
+  samples.py             StudentSequenceSamples: the samples class of the math example's recipe file
   examples/              deployment files and clients, which Reef does not upload
     math/                DeepMath prompts and AIME'24 evaluation through a reef_client driver (a recipe file)
 ```
 
-The code ships with Reef, one file for each service that runs a part:
+The algorithm ships with Reef, one file for each service that runs a part:
 
-- [`reef/samples/distill.py`](../../reef/samples/distill.py): samples service, `StudentSequenceSamples`: the
-  student's call, whose sequence the teacher scores.
 - [`reef/train/slime_backend/objectives/opd/algorithm.py`](../../reef/train/slime_backend/objectives/opd/algorithm.py):
   training service: OPD's settings; a teacher engine scores the batch here.
 - [`reef/train/slime_backend/objectives/opd/worker.py`](../../reef/train/slime_backend/objectives/opd/worker.py):

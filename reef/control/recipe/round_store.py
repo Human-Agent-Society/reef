@@ -147,8 +147,8 @@ class SetPlan:
 
     Values: ``request`` is the fingerprint of the request (``fingerprint_of``). ``set_name`` is the non-empty name of
     its trajectory set, which each of its items names. ``records`` is the number of records of the request, from 1;
-    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct reports of which a samples
-    class made no sample. Purpose: the first call of a request stores it in the run
+    ``trajectory_count`` the number of the set's items, from 0; ``skipped`` the distinct records that gave
+    no trajectory. Purpose: the first call of a request stores it in the run
     (``ScenarioRounds.write_set_plan``); a later call with the key compares its fingerprint, writes the items or the
     set that a stopped call left unwritten, and answers ``result``.
     """
@@ -535,7 +535,7 @@ class ScenarioRounds:
         """Keep ``plan`` as the plan of the ``register_set`` action ``key``."""
         document = json.dumps(plan.document())
         if len(document.encode()) > MAX_STATE_VALUE_BYTES:
-            raise ValueError("the request skips more reports than one set plan holds: register fewer records")
+            raise ValueError("the request skips more records than one set plan holds: register fewer records")
         self.store.write_state_document(key=f"{self.prefix}set/{key}", document=document)
 
     def task_set_plan(self, key: str) -> TaskSetPlan | None:
