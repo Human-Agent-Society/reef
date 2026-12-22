@@ -269,7 +269,7 @@ notes = {
     "outcomes": {outcome: sum(entry["outcome"] == outcome for entry in learned) for outcome in OUTCOMES},
     "added": [slug for slug in new if slug not in known],
     "replaced": [slug for slug in new if slug in known],
-    "dropped": dropped,
+    "dropped": dropped[-MAX_DROPPED_SLUGS:],
     "skipped": reasons,
     "items": len(bank),
     "refused": refusal,
