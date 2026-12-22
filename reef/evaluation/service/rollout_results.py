@@ -125,14 +125,21 @@ def trial_result(
         # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
         # judge the service. Another attempt can find the service well again.
         raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
-    if not calls.answered:
+    unscored = None
+    if runner.policy_model is None:
+        # The agent calls no model, so no call can be missing. A trial without a reward did not reach the end of its
+        # verifier: the attempt fails with the reason, and the rollout is retried as any other failed attempt.
+        if result.reward is None:
+            unscored = ReefError(f"the trial gave no reward: {result.error or 'its verifier wrote none'}")
+    elif not calls.answered:
         # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
         # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
         # the rollout is retried as any other failed attempt.
-        no_model = ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
+        unscored = ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
+    if unscored is not None:
         if exception_type in TRIAL_EXCEPTION_CAUSES:
-            raise failed_attempt(no_model, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
-        raise no_model
+            raise failed_attempt(unscored, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
+        raise unscored
     score = runner.rollout_score(result)
     if score.is_failed:
         # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.

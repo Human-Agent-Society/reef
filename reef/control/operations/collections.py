@@ -9,31 +9,35 @@ types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
+from reef.storage.data.items import StoredItem
 from reef.storage.data.sets import check_hold
 from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import SPLIT_NAMES
 
 
+def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterator[StoredItem]:
+    """The task items of ``benchmark`` that ``owner`` stores, without their content, in the order stored."""
+    after = 0
+    while page := store.query(
+        owner, kind="task", benchmark=benchmark, after=after, limit=MAX_QUERY_LIMIT, content=False
+    ):
+        yield from page
+        after = page[-1].sequence
+
+
 def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
     """The item IDs of the tasks of each benchmark of ``benchmarks`` that ``owner`` stores, in the order stored."""
-    found: dict[str, tuple[str, ...]] = {}
-    for benchmark in benchmarks:
-        item_ids: list[str] = []
-        after = 0
-        while page := store.query(
-            owner, kind="task", benchmark=benchmark, after=after, limit=MAX_QUERY_LIMIT, content=False
-        ):
-            item_ids.extend(item.item_id for item in page)
-            after = page[-1].sequence
-        found[benchmark] = tuple(item_ids)
-    return found
+    return {
+        benchmark: tuple(item.item_id for item in benchmark_task_items(store, owner, benchmark))
+        for benchmark in benchmarks
+    }
 
 
 def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
@@ -213,6 +217,7 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
 __all__ = [
     "add_to_scenario",
+    "benchmark_task_items",
     "benchmark_tasks",
     "collection_tasks",
     "delete_collection",

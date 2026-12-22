@@ -580,9 +580,9 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the non-empty name of the scenario of the evaluation.
    ``evaluation_id`` : string
        the non-empty ID of the evaluation.
-   ``artifact_id`` : string
+   ``artifact_id`` : string or null
        the non-empty ID of the candidate artifact that the rollout evaluates.
-   ``component`` : string
+   ``component`` : string or null
        the non-empty name of the component of the scenario's artifacts that the candidate is.
    ``task_index`` : integer
        the position of the task in the evaluation's task list, from 0.
@@ -590,7 +590,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the non-empty name of the task.
    ``repeat`` : integer
        the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-   ``model`` : object
+   ``model`` : object or null
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
@@ -641,9 +641,9 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the non-empty name of the scenario of the evaluation.
    ``evaluation_id`` : string
        the non-empty ID of the evaluation.
-   ``artifact_id`` : string
+   ``artifact_id`` : string or null
        the non-empty ID of the candidate artifact that the rollout evaluates.
-   ``component`` : string
+   ``component`` : string or null
        the non-empty name of the component of the scenario's artifacts that the candidate is.
    ``task_index`` : integer
        the position of the task in the evaluation's task list, from 0.
@@ -651,7 +651,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the non-empty name of the task.
    ``repeat`` : integer
        the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-   ``model`` : object
+   ``model`` : object or null
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.

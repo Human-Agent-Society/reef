@@ -112,7 +112,7 @@ class CandidateArtifacts(ABC):
     ``candidate_task(scenario, task_name)`` returns the directory of one of its tasks here.
     ``task_owner(scenario)`` returns the owner that the record of ``scenario`` stores, whose data holds its tasks.
     ``add_evaluation_call(scenario, evaluation_id, artifact_id, call)`` keeps one call of a rollout to the candidate
-    ``artifact_id`` as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
+    ``artifact_id`` (None for a rollout without a candidate, whose verifier can still make calls) as a record item of the scenario's owner (``reef.storage.scenario.record_items.evaluation_call_item``).
     ``add_evaluation_trajectory(scenario, evaluation_id, trajectory)`` keeps one trajectory that a rollout's verifier
     wrote as a trajectory item of that owner (``reef.storage.scenario.record_items.evaluation_trajectory_item``).
 
@@ -158,7 +158,7 @@ class CandidateArtifacts(ABC):
 
     @abstractmethod
     def add_evaluation_call(
-        self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall
+        self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
     ) -> None: ...
 
     @abstractmethod
@@ -221,6 +221,8 @@ class LocalCandidateEndpoints(CandidateEndpoints):
 
     @contextmanager
     def open(self, rollout: EvaluationRollout, served: ServedArtifact | None) -> Iterator[CandidateEndpoint]:
+        if rollout.artifact_id is None:
+            raise ValueError("a rollout without a model has no candidate to open")
         runtime, artifact = self.artifacts.candidate(rollout.scenario, rollout.artifact_id, rollout.component)
         # Each rollout is its own conversation, also when the tasks of an evaluation start with the same messages.
         session_key = f"evaluation:{rollout.evaluation_id}:{rollout.task_index}:{rollout.repeat}"

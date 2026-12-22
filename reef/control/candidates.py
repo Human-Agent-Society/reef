@@ -122,7 +122,9 @@ class ScenarioCandidates(CandidateArtifacts):
             return None
         return self.access.registry.storage.read_settings(scenario).owner
 
-    def add_evaluation_call(self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall) -> None:
+    def add_evaluation_call(
+        self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
+    ) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
         ``ScenarioArchivedError`` when the scenario was archived meanwhile.
