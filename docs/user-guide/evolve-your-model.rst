@@ -87,7 +87,7 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
 .. code:: python
 
    from reef_client import ReefClientError
-   from reef_client.recipe import Reef, TrajectorySet
+   from reef_client.recipe import Reef
 
    #: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
    #: d77573212fa0, main.py).
@@ -138,7 +138,7 @@ with the parameters of the config:
        sets = []
        # register_set takes at most SET_RECORDS records: a larger job registers several sets.
        for index, start in enumerate(range(0, len(plan["train"]), SET_RECORDS)):
-           made = registered_set(keys[index]) if index < len(keys) else None
+           made = reef.registered_set(keys[index]) if index < len(keys) else None
            if made is None:
                records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
                # A key names one request. An attempt that finds fewer reports than the one before makes another request.
@@ -170,7 +170,7 @@ with the parameters of the config:
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
 came after the last one read for each report that is missing, and reads again from the cursor. A round that fails
 runs again, and repeats the same calls with the same keys, as in ``minimal``. The script also keeps the key and
-the name of each set: ``registered_set`` reads a set by its key (`Read a trajectory set
+the name of each set: ``Reef.registered_set`` reads a set by its key (`Read a trajectory set
 <../reference/http-api-recipe-runs.rst#read-a-trajectory-set>`__). So the round trains the same sets when retention
 removed a report in between.
 
