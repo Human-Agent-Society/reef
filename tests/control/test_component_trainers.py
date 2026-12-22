@@ -1073,7 +1073,9 @@ def test_a_job_submitted_on_an_instance_reloaded_under_it_is_the_same_job_on_the
 
 
 @pytest.mark.unit
-def test_an_empty_weights_start_keeps_the_harness_seed(tmp_path: Path, dispatchers: _Dispatchers) -> None:
+def test_an_empty_weights_start_keeps_the_harness_seed(
+    tmp_path: Path, dispatchers: _Dispatchers, monkeypatch: pytest.MonkeyPatch
+) -> None:
     weights = ComponentJobs(WEIGHTS, tmp_path / "candidates", seeded=False)
     weights.facts.trains_scenario_models = True
     dispatcher, _ = dispatchers.open(hold_local_cycles=True, training=weights)
@@ -1104,7 +1106,11 @@ def test_an_empty_weights_start_keeps_the_harness_seed(tmp_path: Path, dispatche
     scenario.set_serves(True)
     assert not scenario.serves
     model = activate(WEIGHTS)
+    # A failed manifest read after load cannot turn real weights back into the empty root.
+    queries = scenario.snapshot_queries
+    monkeypatch.setattr(queries, "creation_components", lambda commit_number: None)
     assert scenario.serves
+    assert scenario.active_artifact_ids() == {HARNESS: updated, WEIGHTS: model}
     with pytest.raises(ValueError, match="no weights to restore"):
         scenario.artifact_changes.restore(empty_commit)
     assert scenario.artifact_changes.restore(scenario.commit_number) == {HARNESS: updated, WEIGHTS: model}

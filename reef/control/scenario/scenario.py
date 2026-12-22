@@ -56,6 +56,7 @@ class Scenario:
         binding: ScenarioBinding,
         repository: Repository,
         root_source: RootSource,
+        root_artifacts: ArtifactSelection,
         store: ScenarioStore,
         trainers: tuple[ComponentTrainer, ...],
         commit_number: int = 0,
@@ -104,7 +105,9 @@ class Scenario:
         self.trainers = validate_component_trainers(trainers, binding.components)
         self._repository = repository
         #: Serializes changes to artifacts, serving and training history.
-        self.commits = CommitSequence(name, repository, store, root_source, commit_number, recovered_head_record)
+        self.commits = CommitSequence(
+            name, repository, store, root_source, root_artifacts, commit_number, recovered_head_record
+        )
         self.commit_artifacts = CommitArtifacts(self.commits, binding, self.trainers)
         self.training_commits = TrainingCommits(
             self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
@@ -202,8 +205,7 @@ class Scenario:
         """Whether the selected weights are still the empty weights of creation."""
         if not self.snapshot_queries.root_source.empty_weights:
             return False
-        with self.snapshot_queries.publication_lock:
-            return self.snapshot_queries.binds_empty_weights(self.artifact_selection().components, self.commit_number)
+        return self.snapshot_queries.binds_empty_weights(self.artifact_selection().components)
 
     def set_serves(self, serves: bool) -> None:
         """Make ``serves`` the scenario's ``serves`` from the next serving request on."""
