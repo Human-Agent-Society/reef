@@ -22,7 +22,8 @@ artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor ta
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
 the scenario's owner names, also from another scenario. It refuses a model artifact on any other runtime. A harness
 artifact runs in the task's container and calls the model that the scenario serves now. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
-artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario.
+artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario, or with another
+harness on the model that the scenario serves now.
 """
 
 from __future__ import annotations

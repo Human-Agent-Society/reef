@@ -18,17 +18,24 @@ Control's round loop runs each running run, one round at a time:
    reach these routes at ``reef.recipe-api-url``, which the deployment must set.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
-#. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
-   without tests serves the last candidate of the round. A choice that waits for a person's review does not serve
-   (`Propose a candidate`_). An artifact that a round trained (`Train`_) or imported (`Import an
-   artifact`_) serves only in this way, or when a person activates it: the scenario's activation rule does not apply
-   to it.
+#. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe without
+   tests serves the last candidate of the round. In two cases, described below the steps, the active artifact stays. An
+   artifact that a round trained (`Train`_) or imported (`Import an artifact`_) serves only in this way, or when a
+   person activates it: the scenario's activation rule does not apply to it.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
    holds at most 768 KiB.
 #. The next round opens once the round is decided, unless a script of the round set a condition (`Set when the next
    round opens`_) or finished the run (`Finish the run`_).
+
+The decision of a round keeps the active artifact in two cases. The outcome of the round is then ``kept``, its reason
+says why, and the next round starts from the active artifact:
+
+- At the decision, the active artifact of the recipe's ``target`` is neither the choice nor the one that was active
+  when the attempt of the round opened, for example because a person activated it. When the person went back to the
+  first artifact before the decision, the choice serves. A choice that is active already counts as served.
+- The choice waits for a person's review (`Propose a candidate`_).
 
 A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
@@ -257,9 +264,8 @@ for a review yet. So a harness artifact that adds, changes or removes a file of 
 message names the parts. Reef compares the artifact with the active harness artifact. It does not matter how the
 artifact was made: by an import or by a training. Without an active one, Reef compares with an empty harness.
 
-Reef compares again when it decides the round, since a person can activate another artifact after the proposal. If the
-chosen artifact then changes such a part, it does not serve, and the artifact that the person activated stays active.
-The round's outcome is ``kept``, its reason names the parts, and the run goes on with the next round.
+Reef compares again when it decides the round, since the active artifact at the proposal can be another one. If the
+chosen artifact then changes such a part, it does not serve, and the round's reason names the parts.
 
 List the scenario's records
 ---------------------------
@@ -529,10 +535,14 @@ Evaluate
 scripts evaluate. The action is ``evaluate``. The fields are those of `Start an evaluation
 <http-api-evaluation.rst#start-an-evaluation>`__, and no others:
 
-- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation checks the tasks with
-  ``oracle`` or ``nop``.
-- ``harness``: the agent, exactly ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``.
-  ``model``: ``active``, in place of ``harness`` for a harness artifact.
+- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation runs ``terminus-2`` on
+  the model that the scenario serves (``"model": "active"``), or checks the tasks with ``oracle`` or ``nop``.
+- ``harness``: the agent, ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``. ``terminus-2``
+  also takes ``kwargs``, an object of these keys alone: ``max_turns`` (integer 1–1000), ``temperature`` (number 0–2)
+  and ``enable_summarize`` (boolean). A script sets no other option of the agent.
+- ``model``: ``active``, the model that the scenario serves now. It goes beside ``terminus-2`` without an artifact, or
+  in place of ``harness`` for a harness artifact. When the scenario stops serving that model, each rollout that has
+  not started fails.
 - ``benchmark``, ``collection``, ``task_names``: the tasks. ``task_names`` lists item IDs. It picks tasks of the
   benchmark, or without one, tasks of the ``eval`` split. An evaluation of a benchmark runs at most 1000 tasks.
 - ``rollouts_per_task`` (1 to 64), ``max_concurrent_rollouts`` and ``max_failed_fraction``.

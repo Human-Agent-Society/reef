@@ -33,6 +33,7 @@ from reef.core.errors import MissingResourceError
 from reef.core.evaluation.requests import MODEL_FREE_AGENTS
 from reef.core.http.auth import RoundCredential, RoundPhase
 from reef.core.http.records import RECIPE_CALL_PREFIX
+from reef.evaluation.service.harnesses import terminus_agent
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.protocol.base import JsonValue, ReefError, require_text
 from reef.storage.data.items import ItemNotFoundError, StoredItem
@@ -41,8 +42,9 @@ from reef.storage.data.store import DataStore
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStartConflictError, StoredEvaluation
 from reef.storage.scenario.record_items import stored_evaluation_call
 
-#: The agents that a script names as ``harness``. Another agent configuration can name a class that the evaluation
-#: service imports, or a variable of its environment, so only a client with the service token gives one.
+#: The agents that a script names as ``harness``. ``terminus-2`` also takes ``kwargs``, those of ``terminus_agent``
+#: alone. Another agent configuration can name a class that the evaluation service imports, a file, or a variable of
+#: its environment, so only a client with the service token gives one.
 ROUND_AGENTS = (str(DEFAULT_AGENT["name"]), *MODEL_FREE_AGENTS)
 #: The fields of an ``evaluate`` request that go to the evaluation as they are.
 PASSED_FIELDS = frozenset(
@@ -82,8 +84,9 @@ def evaluate(
     ``body`` is ``{key, artifact_id?, component?, harness?, model?, benchmark?, collection?, task_names?,
     rollouts_per_task?, max_concurrent_rollouts?, max_failed_fraction?}``: the fields of an evaluation request of the
     scenario, checked as such a request is (``ArtifactEvaluations.start``), and these rules: ``harness`` is
-    ``{"name": <one of ROUND_AGENTS>}``; ``src`` names a ``benchmark`` and no ``collection``; and the script reaches
-    each task of the benchmark, also when ``task_names`` picks some of them.
+    ``{"name": <one of ROUND_AGENTS>}``, for ``terminus-2`` also with ``kwargs`` (``terminus_agent``); ``src`` names a
+    ``benchmark`` and no ``collection``; and the script reaches each task of the benchmark, also when ``task_names``
+    picks some of them.
 
     The run keeps the fingerprint of the request of each key and the tasks that it chose, written before the start, and
     the evaluation's ID, written after it (``FiledEvaluation``). A repeat with the same fingerprint finds the evaluation,
@@ -98,8 +101,19 @@ def evaluate(
     key = action_key(body.get("key"))
     request = {name: value for name, value in body.items() if name != "key" and value is not None}
     harness, count = request.get("harness"), request.get("rollouts_per_task", 1)
-    if harness is not None and harness not in [{"name": name} for name in ROUND_AGENTS]:
-        raise ValueError(f'harness is {{"name": "..."}}, with one of the names {", ".join(ROUND_AGENTS)}')
+    if harness is not None:
+        if (
+            not isinstance(harness, Mapping)
+            or harness.get("name") not in ROUND_AGENTS
+            or set(harness) - ({"name", "kwargs"} if harness["name"] == DEFAULT_AGENT["name"] else {"name"})
+        ):
+            raise ValueError(
+                f'harness is {{"name": "..."}}, with one of the names {", ".join(ROUND_AGENTS)}, and for '
+                f"{DEFAULT_AGENT['name']} also kwargs"
+            )
+        if "kwargs" in harness:
+            # Refuses each kwarg outside its list.
+            terminus_agent(harness["kwargs"])
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_ROLLOUTS_PER_TASK:
         raise ValueError(f"rollouts_per_task is an integer from 1 to {MAX_ROLLOUTS_PER_TASK}")
     if credential.phase == "src" and ("benchmark" not in request or "collection" in request):
