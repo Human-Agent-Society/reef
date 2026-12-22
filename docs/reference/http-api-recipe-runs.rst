@@ -302,8 +302,9 @@ distinct records of the scenario, each its ID or ``{"record": "<ID>", "calls": [
 
 Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
 inference record that it references, with the report's ``score`` as the reward. The reply of each call of a
-trajectory trains. Each trajectory also has the time of its last call (``extra.reef.training.rollout_created_at``), from
-which the training service can report how long a rollout waited.
+trajectory trains, except one that ended abnormally, such as at the token limit: it is context only. Each trajectory
+also has the time of its last call (``extra.reef.training.rollout_created_at``), from which the training service can
+report how long a rollout waited.
 
 With ``samples``, every record is a report, and a built-in samples class makes the samples of each report, as it
 makes them for a recipe file that names it in ``pipeline.samples``: the report's set holds the calls of the
@@ -323,11 +324,11 @@ Control runs no other class. A record object names, for each trajectory that the
 decides of it, in place of what a samples class gives:
 
 - ``calls``: for a report, one or more distinct inference record IDs. The report then gives one trajectory of exactly
-  these calls, in this order, and the reply of each trains; the messages that a call read before its reply are
+  these calls, in this order. Their replies train as above; the messages that a call read before its reply are
   context. A script names, for example, the last call of a conversation to train its reply alone, or the calls of
   several conversations as one sample. The record of a call lists the calls of its conversation (``trajectory``,
-  `Read one record`_). The records of a request name at most 10000 calls together. ``calls`` goes without
-  ``samples``.
+  `Read one record`_). The calls of one sample have the same tools, else 400. The records of a request name at
+  most 10000 calls together. ``calls`` goes without ``samples``.
 - ``group``: a text of 1 to 200 characters, the trajectory's group: the comparison set of a grouped algorithm, such as
   ``tttd``, which compares the rewards within a group.
 - ``teacher``: the request that a distillation teacher reads before the student's reply, ``{"messages": [...],

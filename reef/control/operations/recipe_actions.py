@@ -645,7 +645,8 @@ def called_trajectory(
     """The one trajectory of ``calls`` that ``report``, a report of ``scenario``, gives: the calls in this order, each
     reply of which trains, with the report's score as the reward, or no reward without one. Its metadata is that of a
     scored rollout's sample (``ScoredRolloutSamples``), with ``calls`` as its ``references``. None when the
-    scenario no longer keeps each call; ``ValueError`` for a record that is no call."""
+    scenario no longer keeps each call; ``ValueError`` for a record that is no call, and for calls with different
+    tools."""
     read = records.read_many(scenario, calls)
     if len(read) != len(calls):
         return None
@@ -653,6 +654,13 @@ def called_trajectory(
     for record in inferences:
         if record.request_type is not RequestType.INFERENCE:
             raise ValueError(f"record {record.agent_record_id!r} is no call: a record's calls are inference records")
+    if any(
+        (record.payload.get("tools") or None) != (inferences[-1].payload.get("tools") or None) for record in inferences
+    ):
+        # A trajectory has one list of tools, with which the trainer renders each reply.
+        raise ValueError(
+            f"the calls of record {report.agent_record_id!r} have different tools: one sample has one list"
+        )
     score = report_score(report)
     sample = SampleAssembly(SampleAssemblySettings()).with_report(
         make_trajectory(inferences, score), ReportContext(report, score, inferences)

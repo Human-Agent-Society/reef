@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -775,6 +776,7 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
         return inference(record_id, scenario="s", messages=list(messages), response=reply)
 
     question, answer = {"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "first"}
+    tooled = answered("t1", "with a tool", {"role": "user", "content": "4+4?"})
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -783,6 +785,9 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 answered("a1", "first", question),
                 answered("a2", "second", question, answer, {"role": "user", "content": "Sure?"}),
                 answered("b1", "other", {"role": "user", "content": "3+3?"}),
+                replace(
+                    tooled, payload={**tooled.payload, "tools": [{"type": "function", "function": {"name": "f"}}]}
+                ),
                 # A report of two conversations: a1 then a2, and b1.
                 report("r", "a2", "b1", scenario="s", score=0.5, feedback="close", metadata={"task": {"name": "t"}}),
                 report("last", "a2", scenario="s", score=1.0),
@@ -840,6 +845,8 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 # Only a report names calls, and each is a call.
                 ([{"record": "a2", "calls": ["a1"]}], {}),
                 ([{"record": "r", "calls": ["a1", "unscored"]}], {}),
+                # One sample has one list of tools.
+                ([{"record": "r", "calls": ["a1", "t1"]}], {}),
                 ([{"record": "r", "calls": ["a1", "a2"], "teacher": teacher}], {}),
                 ([{"record": "r", "calls": ["a1", "a2"], "teachers": [{"hint": "", "messages": None}]}], {}),
                 ([{"record": "r", "calls": ["a1"]}], {"samples": scored}),
