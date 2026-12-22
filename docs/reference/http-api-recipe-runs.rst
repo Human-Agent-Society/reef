@@ -606,8 +606,10 @@ attempt that called a model. A script writes feedback from them:
 - ``verifier_calls``: the first 16 model calls that the task's verifier wrote to
   ``/logs/verifier/judge/calls.jsonl``, each ``{"label": "...", "reply": "..."}``.
 
-Each reply has at most its last 32,768 characters, and can arrive some seconds after the rollout ended. Reef does not
-keep the output that a verifier prints. A verifier that explains its reward writes a line to that file.
+Reef replaces what looks like a credential, such as an API key or a private key, in each text of the answer with
+``[redacted credential]``. Each reply has at most its last 32,768 characters, and can arrive some seconds after the
+rollout ended. Reef does not keep the output that a verifier prints. A verifier that explains its reward writes a line to
+that file.
 
 With ``messages=true``, a script also reads what the agent did:
 

@@ -8,7 +8,6 @@ built-in method ``meta_harness``.
 import itertools
 import json
 import math
-import re
 import secrets
 import time
 from collections.abc import Collection, Mapping, Sequence
@@ -21,19 +20,6 @@ from reef_client.recipe import Reef, evaluation_path
 
 SYSTEM_PROMPT = Path(__file__).with_name("system_prompt.md").read_text(encoding="utf-8").strip()
 PROPOSAL_PROMPT = Path(__file__).with_name("proposal_prompt.md").read_text(encoding="utf-8").strip()
-#: Distinctive credential shapes in free text, as Reef's harness checks know them.
-SECRET_TEXT = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{16,}"
-    r"|ghp_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|gho_[A-Za-z0-9]{20,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|AKIA[0-9A-Z]{16}"
-    # The whole key block, or the lines of the key that are left when its end is cut off. The search for
-    # the end stops at the next key, so that a text of many first lines takes no quadratic time.
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\[nr]|\s)+[A-Za-z0-9+/=]{16,})*))"
-)
 #: The seconds that a prompt waits for the texts of the runs that just ended, which can arrive after the evaluation.
 TEXT_WAIT_SECONDS = 60.0
 
@@ -159,10 +145,8 @@ def run_excerpts(
                 "task": f"t{task + 1}",
                 "repeat": repeat,
                 "score": "failed" if score is None else score,
-                "failure": (
-                    None if failure is None else clipped(SECRET_TEXT.sub("[redacted credential]", failure), run_chars)
-                ),
-                "record": clipped(SECRET_TEXT.sub("[redacted credential]", record), run_chars),
+                "failure": None if failure is None else clipped(failure, run_chars),
+                "record": clipped(record, run_chars),
             }
         )
     return excerpts

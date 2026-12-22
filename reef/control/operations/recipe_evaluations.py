@@ -37,6 +37,7 @@ from reef.core.http.auth import RoundCredential, RoundPhase
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.evaluation.service.harnesses import terminus_agent
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
+from reef.harness.tree.checks import redact_secret_shaped
 from reef.protocol.base import JsonValue, ReefError, require_text
 from reef.storage.data.items import ItemNotFoundError, StoredItem
 from reef.storage.data.sets import SetNotFoundError
@@ -307,7 +308,9 @@ def rollout_result(view: Mapping[str, JsonValue], *, ended: bool, stored_score: 
         "state": state,
         "score": score if state == "scored" else None,
         "rewards": rewards if state == "scored" else None,
-        "error": str(error or "the rollout gave no score")[-MAX_ERROR_CHARACTERS:] if state == "failed" else None,
+        "error": (
+            shown_end(str(error or "the rollout gave no score"), MAX_ERROR_CHARACTERS) if state == "failed" else None
+        ),
     }
 
 
@@ -358,14 +361,14 @@ def rollout(
         view = None if call is None else answered_view(scenario, stored.evaluation_id, call)
         if call is None or view is None or is_title_generation_call(call):
             continue
-        reply = reply or str(view["reply"])[-MAX_REPLY_CHARACTERS:]
+        reply = reply or shown_end(str(view["reply"]), MAX_REPLY_CHARACTERS)
         if conversation is None:
             conversation = [*view["messages"], view["reply_message"]]
     judged: list[JsonValue] = []
     for item, summary in [made for made in verifier if made[1].attempt == attempt][:MAX_VERIFIER_CALLS]:
         call = kept_call(place, item)
         view = None if call is None else answered_view(scenario, stored.evaluation_id, call)
-        text = None if view is None else str(view["reply"])[-MAX_REPLY_CHARACTERS:]
+        text = None if view is None else shown_end(str(view["reply"]), MAX_REPLY_CHARACTERS)
         judged.append({"label": summary.label, "reply": text})
     left: dict[str, JsonValue] = {
         "task": request.task_names[task_index],
@@ -393,6 +396,13 @@ def answered_view(scenario: str, evaluation_id: str, call: EvaluationCall) -> di
     return call_view(call_record(scenario, evaluation_id, call)) if call.summary.status == 200 else None
 
 
+def shown_end(text: str, limit: int) -> str:
+    """The last ``limit`` characters of ``text`` without its credentials (``redact_secret_shaped``), as a script reads
+    it, which may show it to a model outside Reef. The cut comes last: a credential that lost its start has no shape.
+    """
+    return redact_secret_shaped(text)[-limit:]
+
+
 def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
     """The newest of ``messages``, in their order: as many as ``MAX_MESSAGES_CHARACTERS`` of JSON hold without a gap.
 
@@ -412,9 +422,10 @@ def newest_messages(messages: Sequence[Mapping[str, Any]]) -> list[JsonValue]:
 
 
 def short_texts(value: Any) -> Any:
-    """The JSON value ``value`` with the last ``MAX_MESSAGE_TEXT_CHARACTERS`` of each text in it, at any depth."""
+    """The JSON value ``value`` with the ``shown_end`` of each text in it, at any depth: at most
+    ``MAX_MESSAGE_TEXT_CHARACTERS``."""
     if isinstance(value, str):
-        return value[-MAX_MESSAGE_TEXT_CHARACTERS:]
+        return shown_end(value, MAX_MESSAGE_TEXT_CHARACTERS)
     if isinstance(value, Mapping):
         return {name: short_texts(item) for name, item in value.items()}
     if isinstance(value, list):

@@ -144,12 +144,17 @@ def test_repo_task_prompts_and_topic_prose_pass() -> None:
         ("\\n" + "A1b/" * 16 + "\\nc3==\\n-----END RSA PRIVATE KEY-----\\nNext line.", "\\nNext line."),
         # An encrypted key has header lines.
         ("\nDEK-Info: AES-128-CBC,0A\n\n" + "A1b/" * 16 + "\n-----END RSA PRIVATE KEY-----", ""),
-        # The end of the key is cut off.
+        # The end of the key is cut off: in its last line, in a JSON string, and after the header lines.
+        ("\n" + "A1b/" * 16 + "\nABCDEFGHIJKLMNO", ""),
+        ("\\n" + "A1b/" * 16 + '\\nABCDEFGHIJKLMNO", "b"', '", "b"'),
+        ("\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n\n" + "A1b/" * 16 + "\n" + "A1b/" * 5, ""),
         ("\n" + "A1b/" * 16 + "\n" + "A1b/" * 5, ""),
         (
             "\n" + "A1b/" * 16 + "\n-----BEGIN PRIVATE " + "KEY-----\n-----END PRIVATE KEY-----",
             "\n[redacted credential]",
         ),
+        ("\n" + "A1b/" * 16 + "\nThe next line.", "\nThe next line."),
+        ("\nis the first line of /usr/share/keys/example.", "\nis the first line of /usr/share/keys/example."),
         (" is the first line of the file.", " is the first line of the file."),
     ],
 )

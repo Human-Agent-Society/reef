@@ -418,6 +418,18 @@ def test_the_messages_of_an_answer_stay_within_their_limit() -> None:
     assert len(asked["reasoning_content"]) == 50_000
 
 
+@pytest.mark.unit
+def test_a_script_reads_no_part_of_a_key_that_the_cut_opens() -> None:
+    # The last characters alone would start inside the key.
+    key = "-----BEGIN PRIVATE " + "KEY-----\n" + "A1b/" * 16 + "\n-----END PRIVATE KEY-----"
+    text = f"The key: {key} and " + "x" * 50
+    assert recipe_evaluations.shown_end(text, 100) == "The key: [redacted credential] and " + "x" * 50
+    call = {"id": "c", "function": {"name": "write", "arguments": {"text": key}}}
+    [shown] = recipe_evaluations.newest_messages([{"role": "assistant", "content": key, "tool_calls": [call]}])
+    assert shown["content"] == "[redacted credential]"
+    assert shown["tool_calls"][0]["function"]["arguments"] == {"text": "[redacted credential]"}
+
+
 def test_src_evaluates_only_benchmarks_whose_tasks_it_reaches(tmp_path: Path) -> None:
     async def check(opened: Round) -> None:
         mixed, tasks = await opened.tasks("mixed", "a")
