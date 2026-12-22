@@ -98,14 +98,14 @@ def serving(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["settings", "delete"])
+@pytest.mark.parametrize("change", ["settings", "delete", "refused"])
 def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change):
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
 
-    def service(role: str) -> Dispatcher:
+    def service(role: str, runtime: StubInferenceRuntime) -> Dispatcher:
         return assemble_dispatcher(
             backends,
-            live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), ScalingRuntime()),
+            live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), runtime),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
             components=frozenset({role}),
@@ -113,17 +113,19 @@ def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change)
             recipes=FixedRecipe(TestPolicyRecipe()),
         )
 
-    control = service("control")
-    reader = service("data")
+    control = service("control", ScalingRuntime())
+    reader = service("data", StubInferenceRuntime() if change == "refused" else ScalingRuntime())
     try:
         assert reader.artifacts.serving_artifacts("missing") is None
         control.lifecycle.create_scenario("math")
+        if change == "refused":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
         before = reader.artifacts.serving_artifacts("math")
         assert before is not None and before[1] == {}
         if change == "settings":
             control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
             assert reader.artifacts.serving_artifacts("math") == (before[0], {"temperature": 0.3})
-        else:
+        elif change == "delete":
             control.lifecycle.delete_scenario("math")
             assert reader.artifacts.serving_artifacts("math") is None
     finally:

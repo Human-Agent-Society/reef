@@ -39,6 +39,8 @@ class ArtifactOperations:
 
         Return None for an unknown or deleted scenario. Check registration before allocating a
         per-name lock. A deletion between the check and the locked read also counts as missing.
+        A reader without a runtime reports the stored override. A runtime that refuses the
+        settings serves with deployment defaults, so its override is empty.
         """
         if not self.registry.directory.has(scenario) or self.registry.was_deleted(scenario):
             return None
@@ -48,10 +50,16 @@ class ArtifactOperations:
                 # its registration until the deletion follower catches up.
                 component = current.components.loaded_component
                 config = self.registry.storage.read_settings(scenario).serving_config
+                override = {} if component is None else config.component(component)
+                if override and current.runtime is not None:
+                    try:
+                        current.effective_serving_config(config)
+                    except ValueError:
+                        override = {}
                 listed = current.artifact_catalog.artifacts()
                 if self.registry.was_deleted(scenario):
                     return None
-                return listed, {} if component is None else config.component(component)
+                return listed, override
         except ScenarioNotFoundError:
             return None
 
