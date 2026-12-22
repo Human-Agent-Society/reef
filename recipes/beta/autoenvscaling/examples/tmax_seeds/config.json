@@ -1,0 +1,66 @@
+{
+  "seeds": "tmax-seeds",
+  "count": 16,
+  "check_concurrency": 16,
+  "job_tasks": 8,
+  "min_job_tasks": 8,
+  "refill_tasks": 16,
+  "objective": "slime_dataset",
+  "job_parameters": {
+    "harbor": {
+      "concurrency": 24,
+      "sandbox": "e2b",
+      "scaffold_tolerance": 8,
+      "agent": {
+        "import_path": "reef.plugins.task_generator:VerifiedTerminus2",
+        "model_name": "openai/{model}",
+        "kwargs": {
+          "api_base": "{base_url}/v1",
+          "record_terminal_session": false,
+          "enable_summarize": false,
+          "model_info": {
+            "max_input_tokens": 48000,
+            "max_output_tokens": 16384,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0
+          },
+          "llm_kwargs": {
+            "api_key": "{api_key}",
+            "max_tokens": 16384,
+            "extra_body": {
+              "chat_template_kwargs": {
+                "enable_thinking": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "options": {
+      "num-rollout": "100000000",
+      "rollout-batch-size": "8",
+      "n-samples-per-prompt": "32",
+      "global-batch-size": "256",
+      "rollout-max-response-len": "16384",
+      "rollout-max-context-len": "65536",
+      "rollout-temperature": "1.0",
+      "optimizer": "adam",
+      "lr": "1e-6",
+      "min-lr": "1e-6",
+      "lr-decay-style": "constant",
+      "weight-decay": "0.1",
+      "clip-grad": "1.0",
+      "adam-beta1": "0.9",
+      "adam-beta2": "0.98",
+      "advantage-estimator": "grpo",
+      "disable-grpo-std-normalization": true,
+      "pg-loss-type": "reinforce",
+      "use-tis": true,
+      "tis-clip": "2",
+      "tis-clip-low": "0",
+      "use-score-centering": true,
+      "score-centering-top-k": "128",
+      "calculate-per-token-loss": true
+    }
+  }
+}

@@ -3,9 +3,11 @@
 import http.client
 import json
 import os
+import signal
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from reef_client.provider_protocol import provider_headers
@@ -36,6 +38,27 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class OutOfTimeError(Exception):
+    """A call took its whole time (``deadline``). It is no ``OSError``: ``socket.create_connection`` catches those, and
+    goes on with the next address of the host."""
+
+
+@contextmanager
+def deadline(seconds: float) -> Iterator[None]:
+    """Raises ``OutOfTimeError`` in its block once that took ``seconds``. A socket's own timeout starts again with each
+    piece of a reply, so it never ends a call whose reply trickles. Only the main thread can use it."""
+
+    def _out_of_time(*_: Any) -> None:
+        raise OutOfTimeError(f"no whole reply in {seconds:g} seconds")
+
+    signal.signal(signal.SIGALRM, _out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
 class Model:
     """One model endpoint.
 
@@ -47,6 +70,8 @@ class Model:
     def __init__(self, url: str, model: str, api_key: str | None, api: str = "openai", timeout_s: float = 600.0):
         if api not in ROUTES:
             raise SystemExit(f"the api of a model is one of {', '.join(ROUTES)}, not {api!r}")
+        if not timeout_s > 0:
+            raise SystemExit("the timeout_s of a model is above 0")
         self.url = url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -74,7 +99,7 @@ class Model:
             method="POST",
         )
         try:
-            with self.opener.open(request, timeout=self.timeout_s) as response:
+            with deadline(self.timeout_s), self.opener.open(request) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
             if exc.code in REFUSED:
@@ -87,7 +112,7 @@ class Model:
             if exc.code in PASSING or exc.code >= 500:
                 raise ModelUnavailableError(f"the model {self.model} answered HTTP {exc.code}") from exc
             raise
-        except (OSError, http.client.HTTPException) as exc:
+        except (OutOfTimeError, OSError, http.client.HTTPException) as exc:
             raise ModelUnavailableError(f"the model {self.model} is not reachable: {exc}") from exc
         try:
             return self.reply_text(json.loads(answer))
