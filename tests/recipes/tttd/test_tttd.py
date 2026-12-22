@@ -12,6 +12,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
@@ -83,7 +84,7 @@ def _report(step: int, group: int, rollout: int, score: float) -> AgentRecord:
     )
 
 
-def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
+def _processor(experiment_logger=None, job_samples=None, stores: PipelineStores | None = None) -> TrainingPipeline:
     # A test asks for job data of the grid's six rollouts, so one job's data is one step.
     context = PipelineContext(
         "discovery",
@@ -93,6 +94,7 @@ def _processor(experiment_logger=None, job_samples=None) -> TrainingPipeline:
     samples = TTTDSamples(context, TTTDSettings(groups_per_step=2, rollouts_per_group=3))
     return TrainingPipeline(
         context,
+        stores=stores,
         samples=samples,
         jobs=TTTDJobData(context, samples, None, job_samples),
     )
@@ -207,7 +209,7 @@ def test_the_trainer_refuses_tttd_job_samples_above_one_grid() -> None:
         return Trainer.build(
             "discovery",
             memory_records("discovery"),
-            pipeline_factory=lambda context: _processor(job_samples=job_samples),
+            pipeline_factory=lambda context, stores: _processor(job_samples=job_samples, stores=stores),
             root=STUB_ROOT,
         )
 

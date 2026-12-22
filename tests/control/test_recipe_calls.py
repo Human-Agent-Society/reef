@@ -57,11 +57,10 @@ class EvaluatingRecipe(RecipeAlgorithm):
 
 @pytest.mark.unit
 def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_recipe_its_end() -> None:
-    pipeline = threshold_pipeline(PipelineContext("s"))
+    calls = RecipeCalls()
+    pipeline = threshold_pipeline(PipelineContext("s"), recipe_calls=calls)
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe
-    calls = RecipeCalls()
-    pipeline.use_recipe_calls(calls)
 
     pipeline.produce()
     call = calls.submitted.get_nowait()
@@ -82,9 +81,8 @@ def test_a_pipeline_keeps_the_evaluation_that_its_recipe_asks_for_and_gives_the_
 @pytest.mark.unit
 @pytest.mark.parametrize("trainer", ["", "a:b"])
 def test_a_job_end_identifies_only_the_receiving_trainers_own_recipe_call(trainer: str) -> None:
-    pipeline = threshold_pipeline(PipelineContext("s"))
-    pipeline.use_stores(PipelineStores(samples=memory_samples("s", memory_data_store()).for_trainer(trainer)))
-    pipeline.use_recipe_calls(RecipeCalls())
+    stores = PipelineStores(samples=memory_samples("s", memory_data_store()).for_trainer(trainer))
+    pipeline = threshold_pipeline(PipelineContext("s"), stores=stores, recipe_calls=RecipeCalls())
     recipe = EvaluatingRecipe(pipeline.recipe)
     pipeline.recipe = recipe
     decision = RequestTraining("train:1", {"text": "round 1"})

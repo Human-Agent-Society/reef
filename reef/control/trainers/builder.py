@@ -138,7 +138,13 @@ def build_trainer(
     return Trainer.build(
         scenario,
         records,
-        pipeline_factory=partial(TrainingPipeline.of, spec.stages, host=spec.recipe_host, data_service=data_service),
+        pipeline_factory=partial(
+            TrainingPipeline.of,
+            spec.stages,
+            host=spec.recipe_host,
+            data_service=data_service,
+            recipe_calls=spec.recipe_calls,
+        ),
         job_loop=job_loop,
         root=root,
         job_parameters=spec.job_parameters,
@@ -268,8 +274,7 @@ def build_trainers(
 
 def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: str, trainer_key: str) -> None:
     """Have the stage of ``trainer``, the trainer ``trainer_key`` of ``component`` in ``scenario``, send its work to
-    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself. The pipeline
-    also gets ``spec.recipe_calls``, where it keeps the calls that control makes for the recipe.
+    the samples service through ``spec.sample_queue``. Without a queue, the stage does all of it itself.
 
     - Its record sets (``TrainingPipeline.use_sample_queue``): the recipe asks for their samples, and the pipeline
       queues them (``QueuedSampleSets``). In a process that runs the samples service, only when its class calls a
@@ -278,8 +283,6 @@ def send_samples(spec: TrainerSpec, trainer: Trainer, scenario: str, component: 
       always: the recipe asks for them, and the pipeline queues them, so the stage owns no thread and no queue.
     """
     pipeline = trainer.pipeline
-    if spec.recipe_calls is not None:
-        pipeline.use_recipe_calls(spec.recipe_calls)
     queue = spec.sample_queue
     if queue is None:
         return

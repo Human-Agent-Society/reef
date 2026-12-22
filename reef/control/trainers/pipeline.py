@@ -144,10 +144,11 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         cls,
         stages: PipelineSettings,
         context: PipelineContext,
-        *,
         stores: PipelineStores | None = None,
+        *,
         host: RecipeHost | None = None,
         data_service: DataServiceReads | None = None,
+        recipe_calls: RecipeCalls | None = None,
     ) -> TrainingPipeline:
         """Start the recipe on the given host or in control's process by default.
 
@@ -156,6 +157,7 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         recipe_host = InProcessHost() if host is None else host
         return cls(
             context,
+            recipe_calls=recipe_calls,
             recipe=recipe_host.start(stages, context, data_service),
             staleness_rule=staleness_rule(stages),
             stores=stores,
@@ -164,13 +166,14 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
     def __init__(
         self,
         context: PipelineContext,
+        stores: PipelineStores | None = None,
         *,
         samples: Samples | None = None,
         jobs: Jobs | None = None,
         staleness_rule: str | None = None,
         max_artifact_lag: int | None = 0,
-        stores: PipelineStores | None = None,
         recipe: RecipeAlgorithm | None = None,
+        recipe_calls: RecipeCalls | None = None,
     ) -> None:
         self.context = context
         self.scenario = context.scenario
@@ -223,19 +226,12 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
         #: no samples queue runs them (``task_generations``); None until first used.
         self.local_generation_runner: GenerationRunner | None = None
         #: Where control keeps the calls that it makes for the recipe outside the trainer's lock (``StartEvaluation``,
-        #: ``RequestTraining``, ``ProcessTrajectories``; ``use_recipe_calls``); None in a process that makes none.
-        self.recipe_calls: RecipeCalls | None = None
+        #: ``RequestTraining``, ``ProcessTrajectories``); None in a process that makes none.
+        self.recipe_calls = recipe_calls
 
-        # The stores.
-        #: The stores that control writes for this pipeline (``use_stores``).
-        self.stores = PipelineStores()
-        #: The scenario's samples as this trainer reads them (``store``); None until ``use_stores`` gives them or the
-        #: first use makes them in memory, for a trainer without a scenario session.
-        self.trainer_samples: TrainerSamples | None = None
-        #: The data store of the memory samples, which the pipeline made and closes; None before their first use.
+        self.stores = PipelineStores() if stores is None else stores
+        #: Only an in-memory store created on first use belongs to the pipeline.
         self.memory_store: DataStore | None = None
-        if stores is not None:
-            self.use_stores(stores)
 
         # The step of the record selection that runs now (``Trainer.produce_samples``).
         #: The selection whose step runs now, which checks that its worker still holds the work before each write;
@@ -487,32 +483,18 @@ class TrainingPipeline(PipelineReadsBase, PipelineDecisionsHost, JobDataPipeline
 
     @property
     def store(self) -> TrainerSamples:
-        """The trainer's samples: those of ``use_stores``, or else samples in a data store of this process, made on
-        the first use."""
-        if self.trainer_samples is None:
+        """The trainer's samples. Without a scenario store, open a memory store on first use."""
+        samples = self.stores.samples
+        if samples is None:
             self.memory_store = memory_data_store()
-            self.trainer_samples = memory_samples(self.scenario, self.memory_store).for_trainer("")
-        return self.trainer_samples
-
-    def use_stores(self, stores: PipelineStores) -> None:
-        """Write ``stores`` for this pipeline, in place of the memory samples that a pipeline starts with. Call it
-        before the pipeline gives a record."""
-        self.stores = stores
-        if stores.samples is not None:
-            self.trainer_samples = stores.samples
-            if self.memory_store is not None:
-                self.memory_store.close()
-                self.memory_store = None
+            samples = memory_samples(self.scenario, self.memory_store).for_trainer("")
+            self.stores = replace(self.stores, samples=samples)
+        return samples
 
     def use_generations(self, generations: GenerationRequests) -> None:
         """Run the generation and delivery jobs that the recipe asks for (``GenerateTasks``) with ``generations``,
         such as ``reef.samples.service.generating.QueuedGenerations``. Call it before the pipeline gives a record."""
         self.generations = generations
-
-    def use_recipe_calls(self, recipe_calls: RecipeCalls) -> None:
-        """Make the calls that the recipe asks control for (``StartEvaluation``, ``RequestTraining``,
-        ``ProcessTrajectories``) through ``recipe_calls``."""
-        self.recipe_calls = recipe_calls
 
     def generated_task_samples(self) -> GeneratedTaskSamples:
         """The recipe's generated-task samples class. Raise ``ValueError`` for a recipe without one, or a pipeline

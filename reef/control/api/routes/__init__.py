@@ -59,8 +59,15 @@ def register_routes(
         register_data_routes(app, request_handling=request_handling, max_task_archive_bytes=max_task_archive_bytes)
         register_scenario_file_routes(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
-    register_sample_reads(app, request_handling=request_handling)
-    register_next_job_route(app, request_handling=request_handling)
+    dispatcher = request_handling.dispatcher
+    register_sample_reads(
+        app,
+        records=dispatcher.records,
+        access=dispatcher.lifecycle.access,
+        queue=dispatcher.coordination.work_queue,
+        retention_seconds=dispatcher.work_retention_seconds,
+    )
+    register_next_job_route(app, access=dispatcher.lifecycle.access)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
     register_evaluation_writes(app, evaluations=evaluations)

@@ -38,17 +38,6 @@ def _reef_section(config: Mapping[str, Any]) -> dict[str, Any]:
     return {key: interpolate_config_values(config, value) for key, value in section.items()}
 
 
-def service_override(key: str, value: str) -> tuple[ConfigArgument, str] | None:
-    """Identify a declared option by its flag."""
-    flag = f"--{key}"
-    for argument in service_config_arguments():
-        if flag in argument.flags:
-            return argument, value
-        if flag in argument.negative_flags:
-            return argument, "false"
-    return None
-
-
 def _argument_value(config: Mapping[str, Any], argument: ConfigArgument) -> Any:
     node: Any = config
     for key in argument.path:

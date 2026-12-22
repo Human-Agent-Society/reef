@@ -40,6 +40,7 @@ from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.plugins import PluginConfigError
 from reef.core.reports.scored_rollout import ScoredRolloutReport
@@ -85,9 +86,12 @@ def single_rollout_recipe() -> WeightTrainingRecipe:
     return sao_recipe({"jobs": {"config": {"job_samples": 1}}})
 
 
-def sao_processor(context: PipelineContext, job_samples: int | None = None) -> TrainingPipeline:
+def sao_processor(
+    context: PipelineContext, job_samples: int | None = None, stores: PipelineStores | None = None
+) -> TrainingPipeline:
     return TrainingPipeline(
         context,
+        stores=stores,
         samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
         jobs=DistillJobData(context, None, job_samples),
     )
@@ -460,7 +464,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
         return Trainer.build(
             "math",
             session.records,
-            pipeline_factory=lambda context: sao_processor(context, job_samples=1),
+            pipeline_factory=lambda context, stores: sao_processor(context, job_samples=1, stores=stores),
             job_loop=JobLoop(store_checkpoints(component, "math", None), scenario="math"),
             job_parameters=sao_recipe().parameters_by_kind("slime"),
             root=STUB_ROOT,

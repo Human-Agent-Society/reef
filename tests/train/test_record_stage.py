@@ -112,10 +112,10 @@ class RecordingJobData(Jobs):
 class RecordingPipeline(TrainingPipeline):
     """Sends records through ``RecordingSamples`` and ``RecordingJobData``. It never becomes ready."""
 
-    def __init__(self, context: PipelineContext) -> None:
+    def __init__(self, context: PipelineContext, stores: PipelineStores | None = None) -> None:
         self.recording = RecordingSamples()
         self.batches = RecordingJobData(context)
-        super().__init__(context, samples=self.recording, jobs=self.batches)
+        super().__init__(context, stores=stores, samples=self.recording, jobs=self.batches)
 
 
 class LaterSamples(Samples):
@@ -161,11 +161,16 @@ class LaterStage(SampleStage):
 class WaitingPipeline(TrainingPipeline):
     """Holds each inference record as one set whose tasks ``LaterSamples`` makes later; jobs of ``job_samples``."""
 
-    def __init__(self, context: PipelineContext | None = None, job_samples: int | None = None) -> None:
+    def __init__(
+        self,
+        context: PipelineContext | None = None,
+        stores: PipelineStores | None = None,
+        job_samples: int | None = None,
+    ) -> None:
         context = PipelineContext("s") if context is None else context
         self.later_tasks = LaterSamples()
         self.batches = RecordingJobData(context, job_samples)
-        super().__init__(context, samples=self.later_tasks, jobs=self.batches)
+        super().__init__(context, stores=stores, samples=self.later_tasks, jobs=self.batches)
 
 
 class DroppingThresholdSamples(ThresholdSamples):
@@ -184,8 +189,8 @@ class DroppingStage(ReportStage):
         super().push(record)
 
 
-def dropping_pipeline(context: PipelineContext) -> TrainingPipeline:
-    return threshold_pipeline(context, job_samples=1, samples=DroppingThresholdSamples(context))
+def dropping_pipeline(context: PipelineContext, stores: PipelineStores | None = None) -> TrainingPipeline:
+    return threshold_pipeline(context, stores=stores, job_samples=1, samples=DroppingThresholdSamples(context))
 
 
 class PairGrouping(ReportGrouping):
@@ -564,8 +569,8 @@ def test_uploaded_trajectories_train_in_store_order_and_count_as_one_sample_each
     assert not processor.ready(1)
 
 
-def upload_pipeline(context: PipelineContext) -> TrainingPipeline:
-    return TrainingPipeline(context, jobs=UploadJobData(context, None, 1))
+def upload_pipeline(context: PipelineContext, stores: PipelineStores | None = None) -> TrainingPipeline:
+    return TrainingPipeline(context, stores=stores, jobs=UploadJobData(context, None, 1))
 
 
 @pytest.mark.unit

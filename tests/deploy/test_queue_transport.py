@@ -199,7 +199,7 @@ def test_dispatcher_captures_remote_queue_before_building_workers(
             dispatcher.coordination.work_queue.max_attempts
             == dispatcher.coordination.work_queue.lock_queue.max_attempts
         )
-        queue_workers = [worker for worker in dispatcher.workers.workers if isinstance(worker, QueueWorker)]
+        queue_workers = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, QueueWorker)]
         assert all(worker.queue is dispatcher.coordination.work_queue for worker in queue_workers)
         if service == "control":
             assert dispatcher.coordination.control_lease.current() is not None

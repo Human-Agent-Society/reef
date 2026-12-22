@@ -343,14 +343,24 @@ def test_sample_processing_counts_the_records_after_the_last_one_that_each_train
         with dispatcher.lifecycle.access.locked("s") as current:
             components = [component.component for component in current.trainers if component.trainer.trains]
             records = current.store.records
-        assert list_processing(dispatcher, "s")["records_waiting"] is None, "no task says what a trainer read"
+        assert (
+            list_processing(
+                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
+            )["records_waiting"]
+            is None
+        ), "no task says what a trainer read"
         for number, component in enumerate(components):
             add_idle_selection(queue, f"read-{number}", component)
             assert take_idle(queue).id == f"read-{number}"
             result = {"changed": True, "background": False, "record_sequences": [1, 1]}
             queue.finish(SAMPLES_QUEUE, f"read-{number}", "w", result)
         expected = records.count("s", after_sequence=1) if components else None
-        assert list_processing(dispatcher, "s")["records_waiting"] == expected
+        assert (
+            list_processing(
+                dispatcher.coordination.work_queue, dispatcher.lifecycle.access, dispatcher.work_retention_seconds, "s"
+            )["records_waiting"]
+            == expected
+        )
     finally:
         dispatcher.close()
 

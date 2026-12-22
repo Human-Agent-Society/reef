@@ -51,7 +51,7 @@ def test_another_scenario_of_the_owner_trains_on_an_item_that_names_it_and_store
         dispatcher.records.accept_record(report("r1"))
         record_item_ids(dispatcher, 1)
         # The test reads the records itself from here on: the samples service must not read them first.
-        samples = [worker for worker in dispatcher.workers.workers if isinstance(worker, SamplesWorker)]
+        samples = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, SamplesWorker)]
         assert samples
         for worker in samples:
             worker.stop()

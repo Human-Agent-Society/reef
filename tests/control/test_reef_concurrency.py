@@ -97,7 +97,7 @@ def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
     Every batch needs samples and a job check before training. Leaving either
     queue at its production interval adds a wait to each of the sequential jobs.
     """
-    for worker in dispatcher.workers.workers:
+    for worker in dispatcher.workers.snapshot():
         if isinstance(worker, (SamplesWorker, TrainingCheckWorker, TrainingJobWorker)):
             worker.poll_seconds = 0.01
 

@@ -108,7 +108,7 @@ class Scenario:
         self.training_commits = TrainingCommits(
             self.commit_artifacts, ScenarioActivation(binding.activation_rule), experiment_observer
         )
-        self.artifact_changes = ArtifactChanges(self.training_commits)
+        self.artifact_changes = ArtifactChanges(self.commit_artifacts)
         self.snapshot_queries = self.commits.snapshot_queries
         #: Artifact catalog, harness history, and served artifacts.
         self.artifact_catalog = ScenarioArtifactCatalog(
@@ -384,7 +384,7 @@ class Scenario:
             )
         artifact_id = request.train_from
         return trainer.jobs.submit_job(
-            data, start=self.training_commits.request_start(artifact_id, component), train_from_artifact_id=artifact_id
+            data, start=self.commit_artifacts.request_start(artifact_id, component), train_from_artifact_id=artifact_id
         )
 
     def served_artifacts(self) -> ServedArtifacts:
@@ -503,11 +503,6 @@ class Scenario:
                 self.repository.require_current_artifact() if ref is None else ref,
                 self.commit_artifacts.component_names(),
             )
-
-    def resume_training_starts(self) -> None:
-        """Give each trainer the training start of a ``train_from`` record that its own training commits do not hold yet."""
-        with self.commits.lock:
-            self.training_commits.resume_training_starts()
 
     def import_target(self, component: str | None) -> str:
         """The component an import into ``component`` lands in; see :meth:`CommitArtifacts.import_target`."""

@@ -16,6 +16,7 @@ from reef.control.recipe.interface.decisions import StartJob
 from reef.control.recipe.interface.events import JobSlotFree, TrainingRequested
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.pipeline_queries import PipelineQueries
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import TaskSample, TrajectorySample
@@ -163,8 +164,7 @@ class RecordingStore:
 
 
 def make_pipeline(store: RecordingStore, *, trains_upload=None, auto_ids: list[str] | None = None) -> TrainingPipeline:
-    pipeline = TrainingPipeline(PipelineContext("s"))
-    pipeline.trainer_samples = store
+    pipeline = TrainingPipeline(PipelineContext("s"), stores=PipelineStores(samples=store))
     pipeline.facts = replace(pipeline.facts, accepts_trajectories=True, accepts_imported_tasks=True, buffer_size=None)
     pipeline.recipe = SimpleNamespace(
         trains_upload=trains_upload or (lambda sample_id, sample: True),

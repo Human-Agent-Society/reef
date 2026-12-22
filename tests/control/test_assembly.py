@@ -336,7 +336,7 @@ def test_assemble_non_control_registers_follower_inference_and_samples() -> None
     types = worker_types(context.workers)
     assert DeletedScenarioFollower in types
     assert ServingWorker in types
-    sample_workers = [worker for worker in context.workers.workers if isinstance(worker, SamplesWorker)]
+    sample_workers = [worker for worker in context.workers.snapshot() if isinstance(worker, SamplesWorker)]
     assert len(sample_workers) == 2
     assert any(worker.slots == GENERATION_SLOTS for worker in sample_workers)
     assert ServedModelsPublisher not in types

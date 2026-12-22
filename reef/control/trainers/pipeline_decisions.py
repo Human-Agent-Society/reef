@@ -253,7 +253,7 @@ class PipelineDecisions:
         - ``GenerateTasks``: the job runs (``task_generations``). The results whose save failed are saved again
           first. A job that the generations refuse ends as failed (``refused_jobs``).
         - ``StartEvaluation``, ``RequestTraining``, ``ProcessTrajectories``: the call waits for the object that makes
-          it (``use_recipe_calls``).
+          it (``recipe_calls``).
 
         Raise ``ValueError`` when no object of this process runs the work.
         """

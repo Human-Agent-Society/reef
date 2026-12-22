@@ -40,11 +40,18 @@ class ArtifactOperations:
         Return None for an unknown or deleted scenario. Check registration before allocating a
         per-name lock. A deletion between the check and the locked read also counts as missing.
         """
-        if not self.registry.directory.has(scenario):
+        if not self.registry.directory.has(scenario) or self.registry.was_deleted(scenario):
             return None
         try:
             with self.work.access.locked(scenario) as current:
-                return current.artifact_catalog.artifacts(), current.served_serving_config()
+                # Serving settings can change without a commit. A remote instance can also outlive
+                # its registration until the deletion follower catches up.
+                component = current.components.loaded_component
+                config = self.registry.storage.read_settings(scenario).serving_config
+                listed = current.artifact_catalog.artifacts()
+                if self.registry.was_deleted(scenario):
+                    return None
+                return listed, {} if component is None else config.component(component)
         except ScenarioNotFoundError:
             return None
 

@@ -33,7 +33,7 @@ def report_trainer():
     trainer = Trainer.build(
         "math",
         records,
-        pipeline_factory=lambda context: threshold_pipeline(context, job_samples=1),
+        pipeline_factory=lambda context, stores: threshold_pipeline(context, stores=stores, job_samples=1),
         job_loop=JobLoop(component, scenario="math"),
         root=STUB_ROOT,
     )
@@ -110,7 +110,9 @@ def test_trainer_dispatches_only_required_data_types() -> None:
     trainer = Trainer.build(
         "math",
         records,
-        pipeline_factory=lambda context: RecordingPipeline(context, jobs=ReportJobs(context, None, 1)),
+        pipeline_factory=lambda context, stores: RecordingPipeline(
+            context, stores=stores, jobs=ReportJobs(context, None, 1)
+        ),
         job_loop=JobLoop(component, scenario="math"),
         root=STUB_ROOT,
     )

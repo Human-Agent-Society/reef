@@ -109,7 +109,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     recipe = LearningRecipe()
     dispatcher = dispatcher_for(tmp_path, recipe, served_live())
-    for worker in dispatcher.workers.workers:
+    for worker in dispatcher.workers.snapshot():
         if isinstance(worker, TrainingJobWorker):
             worker.poll_seconds = 0.01
     handler = EchoHandler()

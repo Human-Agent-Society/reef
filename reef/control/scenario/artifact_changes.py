@@ -9,8 +9,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.artifact.sources import SourceFiles
-from reef.control.scenario.commit_artifacts import ComponentArtifact
-from reef.control.scenario.training_commits import TrainingCommits
+from reef.control.scenario.commit_artifacts import CommitArtifacts, ComponentArtifact
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY
 from reef.core.snapshot import ItemIdentity, SnapshotRef
@@ -25,15 +24,14 @@ logger = logging.getLogger(__name__)
 class ArtifactChanges:
     """Apply nontraining changes in the same sequence as training commits.
 
-    Training supplies one scenario's artifact resolver and commit sequence. Each operation
+    The artifact resolver supplies one scenario's commit sequence. Each operation
     checks its preconditions under the operation lock and publishes under the publication
     lock. A completed change advances the sequence by exactly one record.
     """
 
-    def __init__(self, training: TrainingCommits) -> None:
-        self.training = training
-        self.artifacts = training.artifacts
-        self.commits = training.commits
+    def __init__(self, artifacts: CommitArtifacts) -> None:
+        self.artifacts = artifacts
+        self.commits = artifacts.commits
 
     def activate(self, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Make ``artifact_id`` the active artifact of ``component``; return its component and ID.
@@ -228,7 +226,7 @@ class ArtifactChanges:
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             component_trainer = self.artifacts.component_trainer(selected.component)
             self.artifacts.require_no_pending_commit("set the training start")
-            self.training.start_trainer(component_trainer, snapshot)
+            self.artifacts.start_trainer(component_trainer, snapshot)
             with self.commits.publication_lock:
                 record = self.append_operation_record(
                     "train_from",
@@ -374,7 +372,7 @@ class ArtifactChanges:
                 )
                 # The trainer reads its own component of the snapshot, and no other component's files.
                 published = self.commits.repository.snapshot(published_ref)
-                self.training.start_trainer(component_trainer, published)
+                self.artifacts.start_trainer(component_trainer, published)
                 record = self.append_operation_record(
                     "sync",
                     published_ref,

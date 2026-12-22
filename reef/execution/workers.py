@@ -655,13 +655,20 @@ class ServiceWorkers:
             for worker in self.workers:
                 worker.start()
 
+    def snapshot(self) -> tuple[ServiceWorker, ...]:
+        """Capture the registered workers in addition order under the group lock.
+
+        A caller can inspect or drain the captured workers without holding the lock. Changes
+        to the group after this read leave the returned sequence unchanged.
+        """
+        with self.lock:
+            return tuple(self.workers)
+
     def begin_stop(self) -> None:
         """Let every worker begin to stop (``ServiceWorker.begin_stop``), the last added first, without waiting. A
         process calls it as soon as it begins to stop, before it calls ``stop``. A failure is logged, and the next
         worker still begins to stop; ``stop`` begins each worker again and raises the error."""
-        with self.lock:
-            workers = list(self.workers)
-        for worker in reversed(workers):
+        for worker in reversed(self.snapshot()):
             try:
                 worker.begin_stop()
             except Exception:
@@ -670,9 +677,7 @@ class ServiceWorkers:
 
     def health(self, *, max_poll_age_seconds: float | None = None) -> dict[str, object]:
         """Aggregate worker health for HTTP ``/healthz`` responses."""
-        with self.lock:
-            workers = list(self.workers)
-        snapshots = [worker.health_snapshot(max_poll_age_seconds=max_poll_age_seconds) for worker in workers]
+        snapshots = [worker.health_snapshot(max_poll_age_seconds=max_poll_age_seconds) for worker in self.snapshot()]
         healthy = all(bool(snapshot.get("healthy", True)) for snapshot in snapshots)
         return {"ok": healthy, "workers": snapshots}
 

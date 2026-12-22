@@ -1,4 +1,4 @@
-"""Settle training jobs and recover training starts for one scenario."""
+"""Settle training jobs for one scenario."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
 
-from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactError, ArtifactPublicationError
+from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactPublicationError
 from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.interface.decisions import Activate
 from reef.control.recipe.interface.events import ArtifactMade
@@ -27,7 +27,7 @@ logger = logging.getLogger("reef.control.scenario.training_commits")
 
 
 class TrainingCommits:
-    """Commit one pending job at a time and recover starts after a restart.
+    """Commit one pending job at a time and reconcile a lost acknowledgement.
 
     Artifacts supplies the scenario's trainers and commit sequence. Activation determines
     whether a new training artifact serves. An optional observer supplies experiment fields.
@@ -79,50 +79,6 @@ class TrainingCommits:
             with self.commits.publication_lock:
                 self.settle(component_trainer, result, correlation_metrics)
                 return result.state
-
-    def resume_training_starts(self) -> None:
-        """After a restart, give each trainer its newest ``"train_from"`` or ``"sync"`` start that its training
-        records do not hold.
-
-        The trainer's next training commit records the start in its state;
-        a restart before that commit recovers the state of the earlier
-        commit, so the start is taken again here.
-        """
-        records = self.commits.store.history() if self.commits.store.durable else ()
-        for component_trainer in self.artifacts.trainers:
-            last = self.artifacts.last_record_for(component_trainer.component)
-            last_commit_number = 0 if last is None else last.commit_number
-            start = next(
-                (
-                    record
-                    for record in reversed(records)
-                    if record.commit_number > last_commit_number
-                    and record.operation in ("train_from", "sync")
-                    and self.artifacts.starts_trainer(record, component_trainer.component)
-                ),
-                None,
-            )
-            if start is not None:
-                self.start_trainer(component_trainer, self.commits.repository.snapshot(start.snapshot))
-
-    def training_start(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> str:
-        """The start of a job of ``component_trainer`` that trains from its component of ``snapshot``: the name of
-        the snapshot, after the backend's facts checked the component (``Trainer.import_start``). Only the files
-        that the check reads are made local (``Trainer.start_files``). The training service imports it when it
-        takes the job. Raise ``TrainingStartRefusedError`` when the trainer cannot start from it."""
-        trainer = component_trainer.trainer
-        name = None if self.artifacts.binding.components.single else component_trainer.component
-        return trainer.data.import_start(snapshot.component_files(name, trainer.data.start_files))
-
-    def request_start(self, artifact_id: str, component: str) -> str:
-        """The start of a job of ``component``'s trainer that trains from ``artifact_id`` (``training_start``). Raise
-        as :meth:`CommitArtifacts.resolve_artifact` does, and ``TrainingStartRefusedError``."""
-        selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
-        return self.training_start(self.artifacts.component_trainer(selected.component), snapshot)
-
-    def start_trainer(self, component_trainer: ComponentTrainer, snapshot: Artifact) -> None:
-        """Start ``component_trainer`` from its component of ``snapshot``."""
-        component_trainer.trainer.data.start_from(self.training_start(component_trainer, snapshot))
 
     def settle(
         self,

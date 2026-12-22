@@ -81,7 +81,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         scenario: str,
         records: RecordStore,
         *,
-        pipeline_factory: Callable[[PipelineContext], TrainingPipeline],
+        pipeline_factory: Callable[[PipelineContext, PipelineStores], TrainingPipeline],
         job_loop: JobLoop | None = None,
         root: ScenarioRoot | None = None,
         algorithm_state: Mapping[str, Any] | None = None,
@@ -104,9 +104,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         ``job_samples``: the stage config's value, or the stage's own default,
         and the stage checks its own size rules. A trainer that trains with no
         ``job_samples`` is a ``PluginConfigError``.
-        ``pipeline_factory`` builds the pipeline from the context, which holds no store. The trainer then gives the
-        pipeline ``task_storage`` and ``samples`` (``TrainingPipeline.use_stores``), so a factory that opens a store
-        builds its pipeline with the same stores.
+        ``pipeline_factory`` receives the recipe's read context and the trainer's writable stores separately.
+        The pipeline uses the same stores from construction through recovery and settlement.
         ``task_reads`` opens the reads of the task stores that the stages read, such as the data service's
         (``reef.storage.scenario.data_service.ServiceTaskReads``); None reads them through ``task_storage``.
         ``record_reader`` reads records again for the stages, such as ``reef.samples.service.records.ServiceRecordReader``;
@@ -151,10 +150,9 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                     # A stage can read again a record that the trainer gives from these stores (push_retained), instead of
                     # keeping every body of a long replay.
                     records=stored_records if record_reader is None or stored_records is None else record_reader,
-                )
+                ),
+                PipelineStores(task_storage, samples),
             )
-            # Control writes the stores; the recipe reads only through the context.
-            pipeline.use_stores(PipelineStores(task_storage, samples))
             try:
                 if pipeline.context.training_mode != training_mode:
                     raise ValueError("pipeline_factory must preserve the requested training_mode")

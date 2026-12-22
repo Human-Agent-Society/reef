@@ -404,8 +404,8 @@ def test_manual_runs_the_request_of_a_stage_that_reads_requests(records, build, 
         def make_job_data(self, samples, data_id):
             return JobData(data_id, tuple(samples))
 
-    def request_pipeline(context, job_samples=None):
-        return TrainingPipeline(context, jobs=RequestJobData(context, None, job_samples))
+    def request_pipeline(context, stores=None, job_samples=None):
+        return TrainingPipeline(context, stores=stores, jobs=RequestJobData(context, None, job_samples))
 
     with pytest.raises(NotImplementedError, match="training_mode='auto'"):
         request_pipeline(PipelineContext("s"))
@@ -543,9 +543,10 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
         def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
             return JobData(data_id, tuple(samples))
 
-    def trajectory_pipeline(context, job_samples=None):
+    def trajectory_pipeline(context, stores=None, job_samples=None):
         return TrainingPipeline(
             context,
+            stores=stores,
             samples=InferenceSamples(context),
             jobs=TrajectoryJobData(context, None, job_samples),
         )
@@ -582,7 +583,10 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
 
 def test_factory_cannot_silently_change_the_processor_mode(build):
     with pytest.raises(ValueError, match="preserve the requested training_mode"):
-        build(RecordingComponent(), lambda ctx, job_samples: TrainingPipeline(replace(ctx, training_mode="auto")))
+        build(
+            RecordingComponent(),
+            lambda ctx, stores, job_samples: TrainingPipeline(replace(ctx, training_mode="auto"), stores),
+        )
 
 
 @pytest.mark.parametrize("mode", ["auto", "manual"])

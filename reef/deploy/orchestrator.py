@@ -37,7 +37,7 @@ from reef.config.layout import (
     translate_references,
 )
 from reef.config.loading import interpolate_environment, load_config, recipe_source_root
-from reef.config.parsing import normalize_service_config, service_config_from_mapping, service_override
+from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
 from reef.control.recipe.errors import RecipeConfigError
 from reef.core.config import config_value, interpolate_config
@@ -50,6 +50,7 @@ from reef.deploy.cli import (
     build_serve_parser,
     native_override,
     object_override_path,
+    override_argument,
 )
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_selection, validate_processes
@@ -141,12 +142,12 @@ def resolve_config(config: Mapping[str, Any], overrides: dict[str, str] | None, 
     try:
         arguments = component_config_arguments(selected)
         config = normalize_component_layout(config, arguments)
-        for key, value in (overrides or {}).items():
+        options = (*service_config_arguments(), *arguments)
+        for key in overrides or {}:
             if (
-                service_override(key, value) is None
+                override_argument(key, options) is None
                 and native_override(key) is None
-                and object_override_path(key, (*service_config_arguments(), *arguments)) is None
-                and not any(f"--{key}" in (*argument.flags, *argument.negative_flags) for argument in arguments)
+                and object_override_path(key, options) is None
             ):
                 raise DeployConfigError(f"unknown configuration flag --{key}")
         config = _apply_overrides(config, overrides or {}, arguments=arguments)
@@ -493,8 +494,8 @@ def provider_overrides(
     if key is None:
         key = environ.get("REEF_UPSTREAM_API_KEY", "").strip()
         for name, value in (overrides or {}).items():
-            declared = service_override(name, value)
-            if declared is not None and declared[0].name == "upstream_api_key":
+            declared = override_argument(name, service_config_arguments())
+            if declared is not None and declared.name == "upstream_api_key":
                 key = value.strip()
         if not key:
             raise DeployConfigError(

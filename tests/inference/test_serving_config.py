@@ -98,6 +98,40 @@ def serving(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("change", ["settings", "delete"])
+def test_serving_artifacts_follow_control_without_a_new_commit(tmp_path, change):
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def service(role: str) -> Dispatcher:
+        return assemble_dispatcher(
+            backends,
+            live=live_objects(StubTrainingComponent(tmp_path / role / "checkpoints"), ScalingRuntime()),
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+            components=frozenset({role}),
+            local_artifact_dir=tmp_path / role,
+            recipes=FixedRecipe(TestPolicyRecipe()),
+        )
+
+    control = service("control")
+    reader = service("data")
+    try:
+        assert reader.artifacts.serving_artifacts("missing") is None
+        control.lifecycle.create_scenario("math")
+        before = reader.artifacts.serving_artifacts("math")
+        assert before is not None and before[1] == {}
+        if change == "settings":
+            control.settings.set_serving_config("math", {"weights": {"temperature": 0.3}})
+            assert reader.artifacts.serving_artifacts("math") == (before[0], {"temperature": 0.3})
+        else:
+            control.lifecycle.delete_scenario("math")
+            assert reader.artifacts.serving_artifacts("math") is None
+    finally:
+        reader.close()
+        control.close()
+
+
+@pytest.mark.unit
 def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an_activation(serving, tmp_path):
     control_of, worker, runtime, handler, inference_app = serving
     control = control_of()

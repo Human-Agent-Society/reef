@@ -569,7 +569,7 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
 
 @pytest.mark.unit
 def test_the_stage_config_sets_the_trainer_job_samples() -> None:
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         return TrainingPipeline.of(
             PipelineSettings.from_setting(
                 {"jobs": {"config": {"job_samples": 3}}},
@@ -577,6 +577,7 @@ def test_the_stage_config_sets_the_trainer_job_samples() -> None:
                 environ={},
             ),
             context,
+            stores=stores,
         )
 
     trainer = preparing_trainer(memory_records("math"), pipeline_factory=pipeline)
@@ -633,9 +634,9 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
 def test_trainer_refuses_job_samples_that_its_task_to_job_stage_cannot_hold(
     buffer_size, max_job_samples, message
 ) -> None:
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         stage = ThresholdJobData(context, buffer_size, 3, max_job_samples=max_job_samples)
-        return threshold_pipeline(context, jobs=stage)
+        return threshold_pipeline(context, stores=stores, jobs=stage)
 
     with pytest.raises(PluginConfigError, match=message):
         preparing_trainer(memory_records("math"), pipeline_factory=pipeline)
@@ -654,7 +655,7 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     ):
         records.append(item)
 
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         return threshold_pipeline(
             PipelineContext(
                 context.scenario,
@@ -662,6 +663,7 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
                 trainer=context.trainer,
                 job_parameters=context.job_parameters,
             ),
+            stores=stores,
             job_samples=1,
         )
 
@@ -918,9 +920,9 @@ def test_the_trainer_gives_the_stores_to_its_pipeline_and_only_their_reads_to_th
     trainer_samples = samples.for_trainer("agent")
     contexts: list[PipelineContext] = []
 
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         contexts.append(context)
-        return threshold_pipeline(context, job_samples=1)
+        return threshold_pipeline(context, stores=stores, job_samples=1)
 
     trainer = Trainer.build(
         "math", memory_records("math"), pipeline_factory=pipeline, task_storage=session.tasks, samples=trainer_samples

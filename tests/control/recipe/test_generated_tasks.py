@@ -858,14 +858,13 @@ def replaying_trainer(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
 
-    def stages(context: PipelineContext) -> TrainingPipeline:
+    def stages(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         generation = GeneratedTaskSamples(
             context,
             sample_settings,
             task_generator=task_generator,
             generator_client=StandInGenerator(tmp_path / "tasks"),
         )
-        # The runner below opens the task store, so the pipeline needs its stores before Trainer.build gives them.
         pipeline = TrainingPipeline(
             context, samples=generation, jobs=job_data_stage(batch_settings, context), stores=stores
         )

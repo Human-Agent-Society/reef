@@ -122,7 +122,7 @@ class PipelineStores:
 
     Values: ``task_storage`` opens the trainer's generated task stores, or is None without a scenario session.
     ``samples`` is the trainer's samples, or None: the pipeline then keeps its samples in memory.
-    Purpose: ``Trainer.build`` gives them to the pipeline (``TrainingPipeline.use_stores``). The recipe never gets
+    Purpose: ``Trainer.build`` passes them to the pipeline factory. The recipe never gets
     them: its stages read through ``PipelineContext``, and control carries out the decisions that write the stores.
     """
 

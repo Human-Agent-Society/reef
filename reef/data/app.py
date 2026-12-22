@@ -79,5 +79,12 @@ def register_data_service_routes(
     register_scenario_file_routes(app, request_handling=request_handling)
     register_scenario_reads(app, request_handling=request_handling)
     register_task_routes(app, request_handling=request_handling)
-    register_sample_reads(app, request_handling=request_handling)
+    dispatcher = request_handling.dispatcher
+    register_sample_reads(
+        app,
+        records=dispatcher.records,
+        access=dispatcher.lifecycle.access,
+        queue=dispatcher.coordination.work_queue,
+        retention_seconds=dispatcher.work_retention_seconds,
+    )
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)

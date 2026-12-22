@@ -121,7 +121,7 @@ def settings(tmp_path: Path) -> ServiceSettings:
 def worker_types(tmp_path: Path, components: frozenset[str]) -> set[type]:
     dispatcher = assembly.build_dispatcher(settings(tmp_path), environ={}, components=components)
     try:
-        return {type(worker) for worker in dispatcher.workers.workers}
+        return {type(worker) for worker in dispatcher.workers.snapshot()}
     finally:
         dispatcher.close()
 
@@ -363,7 +363,7 @@ def test_failed_assembly_stops_workers_before_closing_their_stores(
 
     def observe_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
         dispatchers.append(dispatcher)
-        workers.extend(dispatcher.workers.workers)
+        workers.extend(dispatcher.workers.snapshot())
         publisher = dispatcher.lifecycle.publisher
         assert publisher is not None and publisher.thread is None
         close_storage = dispatcher.storage.close
@@ -755,7 +755,7 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
     config = replace(settings(tmp_path), evaluation_on_stop="finish", evaluation_finish_timeout_s=600.0)
     app = build_service_app("evaluation", config)
     [dispatcher] = built
-    [worker] = [worker for worker in dispatcher.workers.workers if isinstance(worker, EvaluationRolloutWorker)]
+    [worker] = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, EvaluationRolloutWorker)]
     assert (worker.on_stop, worker.finish_timeout_s) == ("finish", 600.0)
     at_shutdown: list[bool] = []
 
@@ -774,7 +774,7 @@ def test_the_evaluation_service_starts_the_finish_timeout_of_its_rollouts_when_i
     assert at_shutdown == [True]
     # The cleanup stopped the worker and its timer, though the timeout had not ended.
     assert worker.cancel_timer is None and not worker.rollouts_cancelled.is_set()
-    assert dispatcher.workers.workers == []
+    assert dispatcher.workers.snapshot() == ()
 
 
 @pytest.mark.unit
@@ -782,7 +782,7 @@ def test_the_one_process_app_begins_to_stop_its_workers_in_its_first_shutdown_ho
     # A later shutdown hook can wait, such as the finalization of managed requests: the workers' stop starts first.
     app = assembly.build_app(settings(tmp_path), environ={})
     dispatcher = get_dispatcher(app)
-    [worker] = [worker for worker in dispatcher.workers.workers if isinstance(worker, EvaluationRolloutWorker)]
+    [worker] = [worker for worker in dispatcher.workers.snapshot() if isinstance(worker, EvaluationRolloutWorker)]
     try:
         asyncio.run(app.on_shutdown[0](app))
         assert worker.stopped.is_set()

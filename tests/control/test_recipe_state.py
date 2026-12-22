@@ -14,9 +14,7 @@ from reef.storage.data.tasks import ComponentTaskStorage, TaskStorage
 
 
 def pipeline_on(task_storage: TaskStorage) -> TrainingPipeline:
-    pipeline = threshold_pipeline(PipelineContext("s"))
-    pipeline.use_stores(PipelineStores(task_storage, None))
-    return pipeline
+    return threshold_pipeline(PipelineContext("s"), stores=PipelineStores(task_storage, None))
 
 
 @pytest.mark.unit

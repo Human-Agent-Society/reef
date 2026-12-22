@@ -73,6 +73,9 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         *control.glob("evaluation_*.py"),
         control / "data_access.py",
         control / "operations/samples.py",
+        control / "operations/sample_processing.py",
+        control / "operations/data.py",
+        control / "api/routes/samples.py",
         *(control / "operations").glob("evaluation_*.py"),
         control / "operations/automatic_evaluations.py",
     ]
@@ -93,6 +96,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.sample_selection", "control.trainers.pipeline"),
         ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
+        ("control.scenario.artifact_changes", "control.scenario.training_commits"),
         ("control.evaluation_reads", "control.operations.evaluation_results"),
         ("control.evaluation_reads_calls", "control.operations.evaluation_results"),
         ("control.operations.evaluation_settlement", "control.operations.evaluation_results"),
