@@ -579,16 +579,28 @@ Read an evaluation
 ``src`` reads its own alone: ``script=tests`` returns 403 for every key. ``after`` (from 0, default 0) and ``limit`` (1
 to 100, default 100) select a page of tasks.
 
-**Response:** 200 with ``evaluation_id``, ``state``, ``error``, ``mean_score``, ``tasks`` and ``next``. ``state`` is
-``running``, ``finished`` or ``failed``. ``error`` says why an evaluation failed. ``mean_score`` is null until it
-finished. ``next`` is the ``after`` of the next page, or null after the last task. Each task is ``{"task": "<item ID>",
-"task_index": 0, "rollouts": [...]}``, and each rollout:
+**Response:** 200 with ``evaluation_id``, ``state``, ``error``, ``mean_score``, ``model``, ``model_artifact_id``,
+``tasks`` and ``next``. ``state`` is ``running``, ``finished`` or ``failed``. ``error`` says why an evaluation failed.
+``mean_score`` is null until it finished. ``next`` is the ``after`` of the next page, or null after the last task.
+Each task is ``{"task": "<item ID>", "task_index": 0, "rollouts": [...]}``, and each rollout:
 
 - ``repeat``: its number among the rollouts of the task, from 0.
 - ``state``: ``waiting``, ``running``, ``scored`` or ``failed``.
 - ``score``: a number for a scored rollout, else null.
 - ``rewards``: all rewards that the task's verifier wrote, by name, at most 64. Null without a score.
 - ``error``: why a rollout failed, at most its last 2000 characters. Else null.
+
+``model_artifact_id`` and ``model`` say which model answered the calls. They stay the same for the whole evaluation, so
+a script knows from them whether two evaluations ran on the same model:
+
+- ``model_artifact_id``: the artifact with the weights. It is the evaluated artifact when that is a model, and else the
+  one that the scenario served when the evaluation started. It is null for a model that is no artifact of the scenario,
+  such as a provider's, for ``oracle`` and ``nop``, and for an evaluation that an older release started.
+- ``model``: the name of the served model that the evaluation called. It is null for an evaluation that names no
+  ``"model": "active"``. The same weights can get another name when an engine starts again, so compare the names only
+  when neither evaluation has a ``model_artifact_id``.
+
+Neither shows a change of the serving config, or of what a provider serves under a name.
 
 Reef removes the rollouts of an ended evaluation after ``storage.work-retention-s``. A finished evaluation then still
 gives each ``score``, with ``rewards`` null. An unknown key returns 404.

@@ -883,6 +883,24 @@ def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(
 
 
 @pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    # The base rules, the parent on the minibatch, and the reflection on it.
+    for _ in range(3):
+        run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert run.state()["scored_model"] == {"artifact_id": None, "name": "qwen"}
+    evaluation = recipe_evaluations.evaluation
+    monkeypatch.setattr(
+        recipe_evaluations, "evaluation", lambda *given, **page: {**evaluation(*given, **page), "model": "another"}
+    )
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    # The child has no score, and the seed still serves.
+    assert run.state()["step"]["phase"] == "compare" and len(run.candidates()) == 1
+
+
+@pytest.mark.integration
 def test_a_model_that_does_not_load_ends_the_run_with_its_reason(rounds, monkeypatch) -> None:
     refusal: RequestStatusError = ModelNotReadyError("the model loads")
 

@@ -749,6 +749,75 @@ def test_an_evaluation_waits_until_the_model_of_the_scenario_serves(rounds, endp
     assert run.members()[1]["selected"] is True and len(endpoint.prompts) == 1
 
 
+def evaluation_on(name: str | None, artifact: str | None) -> Callable[..., dict[str, Any]]:
+    """The read of an evaluation of a round, whose model is ``name`` with the weights ``artifact``."""
+    evaluation = recipe_evaluations.evaluation
+    return lambda *given, **page: {**evaluation(*given, **page), "model": name, "model_artifact_id": artifact}
+
+
+@pytest.mark.integration
+def test_the_run_ends_before_it_compares_the_scores_of_two_models(rounds, endpoint: Endpoint, monkeypatch) -> None:
+    run = rounds()
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    # The real answer: a provider's model has a name, and no artifact.
+    assert run.state()["scored_model"] == {"artifact_id": None, "name": "qwen"}
+    run.passed(proposal_reply(tree(1), tree(2)))
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on("another", None))
+    assert "the scenario's model changed from qwen to another" in run.finished()
+    assert run.members()[2]["runs"] is None and run.serving().files == tree(1).files
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_names_no_model_ends_no_run(rounds, monkeypatch) -> None:
+    run = rounds()
+    named = recipe_evaluations.evaluation
+    monkeypatch.setattr(recipe_evaluations, "evaluation", evaluation_on(None, None))
+    run.passed(proposal_reply(SEED, tree(1)))
+    run.passed()
+    assert run.state()["scored_model"] == {"artifact_id": None, "name": None}
+    # The first model that Reef names is the one that the later scores must have.
+    monkeypatch.setattr(recipe_evaluations, "evaluation", named)
+    run.passed(proposal_reply(tree(1), tree(2)))
+    run.passed()
+    assert run.state()["scored_model"]["name"] == "qwen" and run.members()[2]["selected"] is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ["meta_harness", "gepa"])
+def test_two_scores_come_from_one_model_as_far_as_both_name_it(recipe: str) -> None:
+    script = f"""
+import json, sys
+sys.path.insert(0, {str(RECIPE.parents[1] / recipe / "recipe" / "src")!r})
+from evaluations import SettingsError, same_model
+
+def said(known, found):
+    one, two = ({{"artifact_id": each[0], "name": each[1]}} for each in (known, found))
+    try:
+        return list(same_model(one, two).values())
+    except SettingsError as exc:
+        return str(exc)
+
+print(json.dumps([
+    said(("v1", "a"), ("v1", "b")),
+    said(("v1", "a"), ("v2", "a")),
+    said((None, "a"), (None, "a")),
+    said((None, "a"), (None, "b")),
+    said((None, "a"), ("v1", "b")),
+    said(("v1", "a"), (None, None)),
+    said((None, None), (None, None)),
+    list(same_model(None, {{"artifact_id": None, "name": "a"}}).values()),
+]))
+"""
+    ran = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    same, versions, name, names, *partly, unknown, first = json.loads(ran.stdout)
+    # An engine that starts again can serve the same weights under another name.
+    assert same == ["v1", "b"] and "changed from v1 to v2" in versions
+    assert name == [None, "a"] and "changed from a to b" in names
+    assert partly == [["v1", "b"], ["v1", "a"]] and unknown == [None, None] and first == [None, "a"]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("late", ["head", "candidate"])
 def test_an_evaluation_that_waits_for_the_model_does_not_wait_for_the_other_one(

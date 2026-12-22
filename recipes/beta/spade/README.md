@@ -70,8 +70,7 @@ The versions of the model differ, as with the recipe classes. The rewards withou
 the job trains from, and the plays with it run on the version that serves after the last job of the generation. So the
 regret also holds what the training changed. With several jobs in a generation, or a version that Reef did not put in
 service, the two can be further apart. `artifacts` of each proposal in the report names both versions: the training start
-of the job, and the version that was active when the round that started the plays opened. The report does not see a
-version that a person activates in the moment between.
+of the job, and the version that the plays ran on. Null means that Reef does not name the version.
 
 ## Run the example
 

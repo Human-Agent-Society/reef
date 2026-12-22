@@ -474,6 +474,10 @@ class EvaluationAdmission:
                 )
             if checked.served is not None:
                 self.check_model_stays(current, checked.served, checked.serving_config)
+            served_artifact_id = None
+            if checked.served is not None and current.components.loaded_component is not None:
+                # Without a weight component, the artifact of the route is no model.
+                served_artifact_id = checked.served.artifact_id
             request = checked.request
             owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             samples = (
@@ -555,11 +559,18 @@ class EvaluationAdmission:
                 first,
                 state=state,
                 recipe_call=recipe_call,
+                served_artifact_id=served_artifact_id,
                 start=start,
                 dedicated=dedicated,
             )
         return self.store_after_initial_work(
-            scenario, evaluation_id, request, [first, *planned_rollouts], state=state, recipe_call=recipe_call
+            scenario,
+            evaluation_id,
+            request,
+            [first, *planned_rollouts],
+            state=state,
+            recipe_call=recipe_call,
+            served_artifact_id=served_artifact_id,
         )
 
     def evaluated_tasks(
@@ -619,6 +630,7 @@ class EvaluationAdmission:
         *,
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
+        served_artifact_id: str | None,
         start: tuple[str, str] | None,
         dedicated: bool,
     ) -> StoredEvaluation:
@@ -649,6 +661,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                 )
                 try:
                     self.queue.append(first_work)
@@ -667,6 +680,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
@@ -684,6 +698,7 @@ class EvaluationAdmission:
         *,
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
+        served_artifact_id: str | None,
     ) -> StoredEvaluation:
         """Queue the initial work of the planned ``rollouts`` of ``request``, then store the evaluation
         ``evaluation_id`` and return it.
@@ -715,6 +730,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"

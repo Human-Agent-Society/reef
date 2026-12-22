@@ -80,3 +80,28 @@ def ended_evaluation(
             print(f"the evaluation {key} failed: {evaluation.error}")
         entry.update(tries=entry["tries"] + 1, started=False, first_wait=None)
     raise NoScoresError(f"{TRIES} evaluations of the tree failed")
+
+
+def evaluated_model(reef: Reef, key: str) -> dict:
+    """The model that answered the evaluation ``key``: ``{"artifact_id", "name"}``. ``artifact_id`` is the artifact with
+    its weights, None for a provider's model, and ``name`` the name that it was served under. An older Reef gives
+    neither."""
+    value = reef.request("GET", f"/evaluations/{key}?limit=1")
+    return {"artifact_id": value.get("model_artifact_id"), "name": value.get("model")}
+
+
+def same_model(known: dict | None, found: dict) -> dict:
+    """The model of scores on ``known`` (None without a score) and on ``found``, with what either one says.
+    ``SettingsError`` when they are two models: their scores do not compare.
+
+    Two artifacts decide when both are known. The names decide only when neither side has an artifact, since the same
+    weights can get another name when an engine starts again."""
+    if known is None:
+        return found
+    field = "artifact_id" if known["artifact_id"] or found["artifact_id"] else "name"
+    if known[field] and found[field] and known[field] != found[field]:
+        raise SettingsError(
+            f"the scenario's model changed from {known[field]} to {found[field]}, so the new scores do not compare with "
+            "the earlier ones: start a new run"
+        )
+    return {name: found[name] or known[name] for name in found}

@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from evaluations import NoScoresError, ended_evaluation, new_entry
+from evaluations import NoScoresError, ended_evaluation, evaluated_model, new_entry, same_model
 from models import Model, ModelUnavailableError, NoReplyError, SettingsError
 from population import SYSTEM_PROMPT, Member, clipped, member_json, paired_means, proposal_prompt, run_excerpts
 from proposal import check_files, checksum, parse_proposal
@@ -121,9 +121,10 @@ class Search:
     the numbers of its ``candidate`` and its ``head`` in ``members``, the artifact ``serving`` that served, and the
     entries ``evaluations`` (``evaluations``). ``attempts`` holds the latest refused replies. ``proposed`` is the last
     ``{round, artifact, head}`` that a round proposed, where ``head`` is the artifact that served and that the tree was
-    compared with, and ``first_wait`` the first of the rounds in a row that got no answer
-    of the proposer, or None. ``new`` holds the keys of the evaluations that ended in this round. ``changed`` holds the
-    numbers of the members that the state does not hold yet.
+    compared with, and ``first_wait`` the first of the rounds in a row that got no answer of the proposer, or None.
+    ``scored_model`` is the model that every score of the state comes from (``same_model``), or None before the first
+    one. ``new`` holds the keys of the evaluations that ended in this round. ``changed`` holds the numbers of the
+    members that the state does not hold yet.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -137,6 +138,7 @@ class Search:
                 "attempts": [],
                 "proposed": None,
                 "first_wait": None,
+                "scored_model": None,
             }
         self.tasks: list[list[str]] = reef.state.get(TASKS)
         self.members = [Member(**reef.state.get(f"member-{number}")) for number in range(index["members"])]
@@ -145,6 +147,7 @@ class Search:
         self.attempts: list[dict[str, Any]] = index["attempts"]
         self.proposed: dict[str, Any] | None = index["proposed"]
         self.first_wait: int | None = index["first_wait"]
+        self.scored_model: dict[str, Any] | None = index["scored_model"]
         self.new: set[str] = set()
         self.changed: set[int] = set()
 
@@ -160,6 +163,7 @@ class Search:
             "attempts": self.attempts,
             "proposed": self.proposed,
             "first_wait": self.first_wait,
+            "scored_model": self.scored_model,
         }
         reef.state.set(INDEX, index)
 
@@ -353,7 +357,8 @@ def propose_tree(search: Search, settings: Settings) -> bool:
 
 def compare_trees(search: Search, settings: Settings) -> bool:
     """Keep the scores of the proposed tree, and propose it when its mean is above that of the harness that served when
-    the iteration began. Answers whether the round goes on."""
+    the iteration began. Answers whether the round goes on. ``SettingsError`` when they come from another model than the
+    earlier scores."""
     step = search.step
     waiting = None
     for name in ("head", "candidate"):
@@ -381,6 +386,8 @@ def compare_trees(search: Search, settings: Settings) -> bool:
                     # A time stays when the other evaluation runs: the one that waits for the model must not wait for it.
                     waiting = found
                 continue
+            # Saved with the scores, so an attempt that runs again finds the same model with them.
+            search.scored_model = same_model(search.scored_model, evaluated_model(reef, found.key))
             scores = {task["task"]: [rollout["score"] for rollout in task["rollouts"]] for task in found.tasks}
             member.runs = [
                 [None if score is None else float(score) for score in scores[task_id]] for task_id, _ in search.tasks
