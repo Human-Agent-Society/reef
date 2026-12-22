@@ -95,7 +95,7 @@ RESULT_WORDS = {
     "skipped": "No candidate reached the evaluation, so nothing changed.",
     "failed": "The step failed before evaluation. Nothing was published; see the error below before retrying.",
     "creation": "The tree this scenario started from, before any step ran.",
-    "import": "A person imported an artifact beside the chain. It does not serve until a person activates it.",
+    "import": "An artifact imported beside the chain, by a person or a recipe round. It does not serve until it is activated.",
     "sync": "A person synced the harness from their machine. It serves now, and the next step trains from it. "
     "Reef did not evaluate it.",
     "recovery": "The snapshot this process recovered at boot.",
@@ -305,7 +305,7 @@ def why_html(row: Mapping[str, Any], metrics: Mapping[str, Any]) -> str:
     if operation != "training":
         words = {
             "creation": "The tree this scenario started from; no step made it.",
-            "import": "A person imported this artifact; Reef checked its files and did not evaluate it.",
+            "import": "A person or a recipe round imported this artifact; Reef checked its files and did not evaluate it.",
             "sync": "A person synced the harness from their machine; Reef checked its files and did not "
             "evaluate it. It serves, and the next step trains from it.",
             "recovery": "The snapshot this process recovered at boot.",

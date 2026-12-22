@@ -407,12 +407,7 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
     """What a method needs to know about the adapter: the parts of its tree, its config targets, and whether the
     tasks are Harbor task directories."""
-    return {
-        "adapter": descriptor.name,
-        "parts": {name: part.to_json() for name, part in descriptor.layout.parts.items()},
-        "config_targets": sorted(descriptor.config_targets),
-        "tasks_are_directories": task_directories,
-    }
+    return {**descriptor.tree_facts(), "tasks_are_directories": task_directories}
 
 
 __all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts"]

@@ -117,12 +117,13 @@ stage that ended gets 403 ``round_closed``.
 ``state/tests``, which ``src`` cannot see. Both states carry over from one round of a run to the next. A request that
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
-Both scripts read the scenario's records, its tasks and where a training stands, and set when the next round opens.
-``src`` alone registers trajectory sets (``register_set``) and tasks (``register_tasks``) and trains (``train``), and
-only when ``permissions.actions`` of ``recipe.yml`` lists the action (else 403 ``round_forbidden``). Each of these
-actions takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or
-``-`` that starts with a letter or a digit. The key names what the action writes for the whole run: the trajectory
-set, the benchmark, or the training request. The same key with the same request finds it and writes the same again, also in a later
+Both scripts read the scenario's records, its tasks, the files of an artifact and where a training stands, and set
+when the next round opens. ``src`` alone registers trajectory sets (``register_set``) and tasks (``register_tasks``),
+trains (``train``) and imports artifacts (``import_artifact``), and only when ``permissions.actions`` of
+``recipe.yml`` lists the action (else 403 ``round_forbidden``). Each of these actions takes a ``key``, 1 to 128
+letters, digits, ``.``, ``_`` or ``-`` that starts with a letter or a digit. The key names what the action writes for
+the whole run: the trajectory set, the benchmark, the training request, or the imported artifact. The same key with
+the same request finds it and writes the same again, also in a later
 attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
 is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
 same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
@@ -243,6 +244,13 @@ candidates.
 
 **Response:** 200 with the round, as `Read the round`_ gives it. A repeated proposal changes nothing. An artifact that
 the scenario does not have returns 404.
+
+Some changes of a harness wait for a person's review: a change of a part with ``review: true`` (`Read the files of an
+artifact`_), or of a part that ``review_kinds`` of the scenario's ``always`` activation rule names. A round cannot ask
+for a review yet. So a harness artifact that adds, changes or removes a file of such a part returns 400, and the
+message names the parts. Reef compares the artifact with the active harness artifact, once, when ``src`` proposes it.
+It does not matter how the artifact was made: by an import or by a training. Without an active one, Reef compares with
+an empty harness.
 
 List the scenario's records
 ---------------------------
@@ -503,6 +511,64 @@ in success or failure, it is an object with what the training backend reported f
 
 The backend's other lists and objects are not in the answer, since nothing limits their size: for example the advantage
 of each sample or the token counts of each rollout.
+
+Read the files of an artifact
+-----------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/artifacts/{artifact_id}/tree``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``artifact_id`` names a harness artifact of the scenario, such as the round's
+``serving_artifact``.
+
+**Response:** 200 with ``{"artifact_id": ..., "files": {...}, "adapter": ..., "parts": {...}, "config_targets":
+[...]}``:
+
+- ``files`` maps the path of each file to its text, as the artifact stores it.
+- ``adapter`` is the name of the harness adapter of the deployment, such as ``pi``.
+- ``parts`` maps the name of each part that a tree of the adapter takes, such as ``rules`` or ``skill``, to ``{"path":
+  ..., "format": ..., "renders": ..., "holds": ..., "review": ...}``. ``path`` is the path of the part's files, such
+  as ``rules.md`` or ``skills/{name}/SKILL.md``. ``format`` is what Reef checks a file as, and ``holds`` says what a
+  file holds. ``renders`` is where the harness reads the file, or null for a config file.
+- ``config_targets`` lists the names that ``{name}`` takes in the path of the ``config`` part.
+
+An artifact that the scenario does not list, or a scenario without a harness, returns 404.
+
+Import an artifact
+------------------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/artifacts``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "files": {...}, "parent_artifact_id": "..."}``, all required. ``files`` maps the path of
+each file of the whole tree to its text, as `Read the files of an artifact`_ gives them: a file that it leaves out is
+not in the new artifact. The paths and the texts hold at most 16 MiB of UTF-8 in all (else 413).
+``parent_artifact_id`` is the harness artifact that the files were edited from. Only ``src`` imports, and the recipe's
+``target`` must be ``harness``.
+
+**Response:** 200 with ``{"artifact_id": ...}``, a new harness artifact. The artifact list has it with the
+``operation`` ``import`` and its parent, and what the parent needs on a person's machine, the new artifact needs too.
+The artifacts of the other components stay.
+
+An import changes neither what serves nor the training start. ``src`` proposes the artifact (`Propose a candidate`_),
+and it serves when the round is decided for it. An imported artifact stays in the
+artifact list when the round keeps another one, when its attempt fails and when the run ends.
+
+An import may change a part that waits for a review, which ``src`` cannot propose: a person reads the artifact and
+activates it with ``served`` of `Update settings <http-api-scenarios.rst#update-settings>`__.
+
+An attempt that runs again may write other files, for example from the reply of a model. Such a script puts the
+``attempt`` of the round in the key, or keeps the files in its state before it imports them.
+
+**Errors:** a tree that the adapter refuses returns 400, and the message names each problem, such as an unknown path,
+an empty file, a text with the shape of a credential, or a text that UTF-8 cannot encode. A parent that the scenario
+does not list returns 404. While a training result waits for its commit, the import returns 409; send it again later.
 
 Set when the next round opens
 -----------------------------

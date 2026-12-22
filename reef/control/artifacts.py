@@ -101,6 +101,24 @@ class ArtifactOperations:
         self.work.request_artifact_copy(scenario, artifact_ids=(imported.artifact_id,))
         return imported
 
+    def publish_import(
+        self,
+        scenario: str,
+        imported: Artifact,
+        component: str,
+        *,
+        source: Mapping[str, str],
+        parent_artifact_id: str,
+    ) -> ComponentArtifact:
+        """Publish ``imported``, files that were edited from ``component``'s artifact ``parent_artifact_id`` and that
+        the caller checked and wrote to a local directory; see :meth:`ArtifactChanges.publish_import`."""
+        with self.registry.lock_for(scenario):
+            published = self.registry.require(scenario).artifact_changes.publish_import(
+                imported, component, source=source, parent_artifact_id=parent_artifact_id
+            )
+        self.work.request_artifact_copy(scenario, artifact_ids=(published.artifact_id,))
+        return published
+
     def sync_artifact(
         self,
         scenario: str,

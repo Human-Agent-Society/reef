@@ -182,7 +182,8 @@ class ScenarioSnapshots:
     def artifact_parents(self, commit_number: int, components: tuple[str, ...]) -> dict[str, str | None]:
         """The parent artifact of each output, derived from that component's training start or synced active tree.
 
-        Creation and external imports have no local parent. Training follows the start that its job named
+        Creation and external imports have no local parent. An import of an edited artifact follows the artifact that
+        its record names (``metrics.parent_artifact_id``). Training follows the start that its job named
         (``CommitRecord.train_from``), or else its component's training start, including explicit ``train_from``
         operations. A sync follows its previously active artifact. Storage
         commit ancestry never substitutes for these component relationships.
@@ -203,7 +204,7 @@ class ScenarioSnapshots:
                     elif record.operation == "sync":
                         parent = active.get(name)
                     else:
-                        parent = None
+                        parent = (record.metrics or {}).get("parent_artifact_id")
                     parents[artifact_id] = parent
             if record.sets_training_start:
                 starts.update({name: bound[name] for name in changed if name in bound})
@@ -347,7 +348,7 @@ class ScenarioSnapshots:
             if row.get("isolated") and row.get("component") in (None, component):
                 listed["isolated"] = True
         if row["operation"] == "import":
-            # An import's metrics hold only where its content was read from.
+            # An import's metrics hold where its content was read from, and the parent that ``artifact_parents`` gives.
             listed["source"] = row["metrics"]["source"]
         elif row["operation"] == "creation":
             listed["source"] = row["source"]

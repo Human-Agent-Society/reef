@@ -276,8 +276,30 @@ class ArtifactChanges:
                 )
             if any((row["artifact_id"], row["component"]) == (artifact_id, component) for row in listed):
                 return ComponentArtifact(component, artifact_id)
-        components = self.artifacts.binding.components
         imported = layout.stored(files, directory, artifact_id=artifact_id)
+        return self.publish_import(imported, component, source=source)
+
+    def publish_import(
+        self,
+        imported: Artifact,
+        component: str,
+        *,
+        source: Mapping[str, str],
+        parent_artifact_id: str | None = None,
+    ) -> ComponentArtifact:
+        """Publish ``imported``, an unpublished artifact that ``component``'s layout checked, beside the chain; return
+        it as ``component``'s artifact, with the ID that ``imported`` has.
+
+        The snapshot, the ``"import"`` record and the errors are those of ``import_artifact``, which publishes with
+        this method. ``source`` says where the files come from, ``{"uri", "version"}``. ``parent_artifact_id`` is the
+        artifact of ``component`` that the files were edited from, or None for files from outside the scenario: the
+        record keeps it, and the artifact list names it as the artifact's parent. The caller checks that the scenario
+        lists the parent, and that it does not list the ID of ``imported``.
+        """
+        directory = imported.local_path
+        if directory is None:
+            raise ReefError(f"scenario {self.commits.name!r}: an import needs its local files")
+        components = self.artifacts.binding.components
         with self.commits.lock, self.commits.publication_lock:
             self.artifacts.require_no_pending_commit("import an artifact")
             next_commit_number = self.commits.commit_number + 1
@@ -307,7 +329,10 @@ class ArtifactChanges:
                 published_ref,
                 component=None if components.single else component,
                 components=self.artifacts.recorded_components(published, published_ref.revision),
-                metrics={"source": dict(source)},
+                metrics={
+                    "source": dict(source),
+                    **({} if parent_artifact_id is None else {"parent_artifact_id": parent_artifact_id}),
+                },
             )
             self.commits.advance_to(record)
             return ComponentArtifact(

@@ -430,6 +430,16 @@ class AdapterDescriptor:
     #: Commands the agent needs on its PATH in a Harbor trial, regardless of how the agent installs.
     deps: tuple[str, ...] = ()
 
+    def tree_facts(self) -> dict[str, Any]:
+        """What code that edits a tree of the adapter needs to know, as JSON: ``adapter``, the adapter's name;
+        ``parts``, each part of the tree by its name (``Part.to_json``); and ``config_targets``, the names that the
+        config part's ``{name}`` takes, sorted."""
+        return {
+            "adapter": self.name,
+            "parts": {name: part.to_json() for name, part in self.layout.parts.items()},
+            "config_targets": sorted(self.config_targets),
+        }
+
     def place_root(self, files: Mapping[str, str], root: str) -> dict[str, str]:
         """``files`` with ``{root}`` in each config file replaced by ``root``, the directory that holds the render
         roots: the run root, or a client's install. The root is escaped as a JSON string's content."""
