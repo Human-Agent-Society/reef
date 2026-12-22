@@ -153,7 +153,9 @@ finally:
     manager.stop_all()
     stop.set()
     reporting.join(timeout=60)  # the watcher reports once more after the stop
-    if not reporting.is_alive():
+    if reporting.is_alive():
+        print("Reef did not take the last reports in time: those attempts do not train")
+    else:
         watcher.poll_once()  # what an error in the thread left unreported
 ```
 
