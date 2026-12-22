@@ -153,6 +153,13 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         body = await read_object(request, strict=True)
         return web.json_response(await asyncio.to_thread(recipe_actions.register_set, dispatcher, credential, body))
 
+    async def get_set(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        made = await asyncio.to_thread(
+            recipe_actions.registered_set, dispatcher, credential, request.match_info["key"]
+        )
+        return web.json_response(made, headers={"Cache-Control": "no-store"})
+
     async def post_tasks(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
@@ -251,6 +258,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
     add_public_route(app, "recipe_rounds.get_records", get_records)
     add_public_route(app, "recipe_rounds.get_record", get_record)
     add_public_route(app, "recipe_rounds.post_set", post_set)
+    add_public_route(app, "recipe_rounds.get_set", get_set)
     add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
     add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
     add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)

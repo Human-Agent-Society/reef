@@ -87,7 +87,7 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
 .. code:: python
 
    from reef_client import ReefClientError
-   from reef_client.recipe import Reef
+   from reef_client.recipe import Reef, TrajectorySet
 
    #: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
    #: d77573212fa0, main.py).
@@ -133,19 +133,24 @@ with the parameters of the config:
 .. code:: python
 
    if plan["train"] is not None and "sets" not in plan:
-       plan["sets"] = []
+       # The key of each set, kept before its registration: an attempt that stopped after it finds the set by the key.
+       keys = plan.setdefault("keys", [])
+       sets = []
        # register_set takes at most SET_RECORDS records: a larger job registers several sets.
-       for start in range(0, len(plan["train"]), SET_RECORDS):
-           records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
-           if not records:
-               continue
-           # A key names one request. An attempt that finds fewer reports than the one before makes another request: when
-           # an attempt stopped after this call and before the plan was kept, the job trains the reports that are left.
-           key = f"round-{number}-reports-{start // SET_RECORDS}" + (f"-without-{gone}" if gone else "")
-           made = reef.register_set(records, key=key)
+       for index, start in enumerate(range(0, len(plan["train"]), SET_RECORDS)):
+           made = registered_set(keys[index]) if index < len(keys) else None
+           if made is None:
+               records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
+               # A key names one request. An attempt that finds fewer reports than the one before makes another request.
+               keys[index:] = [f"round-{number}-reports-{index}" + (f"-without-{gone}" if gone else "")]
+               reef.state.set(f"round-{number}", plan)
+               if not records:
+                   continue
+               made = reef.register_set(records, key=keys[index])
            if made.trajectory_count > 0:
-               plan["sets"].append(made.name)
+               sets.append(made.name)
        # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
+       plan["sets"] = sets
        reef.state.set(f"round-{number}", plan)
    if plan["train"] is None:
        reef.state.update(training=None, through=plan["through"])
@@ -164,8 +169,10 @@ with the parameters of the config:
 
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
 came after the last one read for each report that is missing, and reads again from the cursor. A round that fails
-runs again, and repeats the same calls with the same keys, as in ``minimal``. The script also keeps the names of the
-sets, so the round trains the same sets when retention removed a report in between.
+runs again, and repeats the same calls with the same keys, as in ``minimal``. The script also keeps the key and
+the name of each set: ``registered_set`` reads a set by its key (`Read a trajectory set
+<../reference/http-api-recipe-runs.rst#read-a-trajectory-set>`__). So the round trains the same sets when retention
+removed a report in between.
 
 The report: the demonstration
 -----------------------------

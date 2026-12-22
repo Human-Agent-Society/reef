@@ -355,6 +355,23 @@ call stopped before any item was written, the request makes the set again of the
 and answers with what it wrote. A record with ``calls`` that is no report, a record of ``calls`` that is no inference
 record, and a record object of another key or value return 400.
 
+Read a trajectory set
+---------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/sets/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. Only ``src`` reads a set.
+
+An attempt that stopped after `Register a trajectory set`_ finds its set here, also when retention removed the records
+that the same request would need again.
+
+**Response:** 200 with the answer that the registration with ``key`` gave. A key with which the run made no set
+returns 404.
+
 Register tasks
 --------------
 

@@ -96,6 +96,8 @@ def test_src_registers_records_as_a_set_trains_it_and_proposes_the_artifact(tmp_
             registered = await made.json()
             assert (registered["records"], registered["trajectory_count"]) == (2, 2)
             assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == registered
+            assert await (await client.get(f"{ROUND}/sets/{body['key']}", headers=src)).json() == registered
+            assert (await client.get(f"{ROUND}/sets/other", headers=src)).status == 404
             other = await client.post(f"{ROUND}/sets", headers=src, json={**body, "records": ["i1"]})
             assert other.status == 409 and "another register_set request" in await other.text()
 
@@ -320,6 +322,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
 
             monkeypatch.setattr(sets, "create", stopped)
             interrupted = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i3"]})
+            assert (await client.get(f"{ROUND}/sets/k2", headers=src)).status == 404
             assert interrupted.status == 500
             monkeypatch.setattr(sets, "create", create)
             with dispatcher.lifecycle.registry.lock_for("s"):

@@ -20,7 +20,7 @@ with the same keys, and Reef answers each repeat with what the first call did.
 """
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef
+from reef_client.recipe import Reef, TrajectorySet
 
 #: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
 #: d77573212fa0, main.py).
@@ -47,6 +47,17 @@ def kept_record(record_id: str) -> dict | None:
         if exc.status == 404:
             return None
         raise
+
+
+def registered_set(key: str) -> TrajectorySet | None:
+    """The set that an attempt before this one registered with ``key``, or None when it registered none."""
+    try:
+        made = reef.request("GET", f"/sets/{key}")
+    except ReefClientError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    return TrajectorySet(made["set"], made["records"], made["trajectory_count"])
 
 
 def teacher_messages(messages: list[dict], demonstration: str) -> list[dict]:
@@ -131,19 +142,24 @@ if plan.get("wait") is not None:
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
 if plan["train"] is not None and "sets" not in plan:
-    plan["sets"] = []
+    # The key of each set, kept before its registration: an attempt that stopped after it finds the set by the key.
+    keys = plan.setdefault("keys", [])
+    sets = []
     # register_set takes at most SET_RECORDS records: a larger job registers several sets.
-    for start in range(0, len(plan["train"]), SET_RECORDS):
-        records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
-        if not records:
-            continue
-        # A key names one request. An attempt that finds fewer reports than the one before makes another request: when
-        # an attempt stopped after this call and before the plan was kept, the job trains the reports that are left.
-        key = f"round-{number}-reports-{start // SET_RECORDS}" + (f"-without-{gone}" if gone else "")
-        made = reef.register_set(records, key=key)
+    for index, start in enumerate(range(0, len(plan["train"]), SET_RECORDS)):
+        made = registered_set(keys[index]) if index < len(keys) else None
+        if made is None:
+            records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
+            # A key names one request. An attempt that finds fewer reports than the one before makes another request.
+            keys[index:] = [f"round-{number}-reports-{index}" + (f"-without-{gone}" if gone else "")]
+            reef.state.set(f"round-{number}", plan)
+            if not records:
+                continue
+            made = reef.register_set(records, key=keys[index])
         if made.trajectory_count > 0:
-            plan["sets"].append(made.name)
+            sets.append(made.name)
     # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
+    plan["sets"] = sets
     reef.state.set(f"round-{number}", plan)
 if plan["train"] is None:
     reef.state.update(training=None, through=plan["through"])

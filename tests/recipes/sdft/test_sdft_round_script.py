@@ -160,7 +160,7 @@ def test_a_round_whose_reports_all_lost_their_calls_starts_no_job_and_moves_on(
 
 
 @pytest.mark.integration
-def test_an_attempt_after_retention_removed_a_call_trains_the_others(
+def test_an_attempt_after_retention_removed_a_call_trains_the_registered_set(
     reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     accept_reports(reef.dispatcher, 3, metadata=DEMONSTRATION)
@@ -181,7 +181,8 @@ def test_an_attempt_after_retention_removed_a_call_trains_the_others(
 
     remove(reef, monkeypatch, "i0")
     run_round(tmp_path, reef, "sdft", {"job_samples": 3}, run_id=run_id)
-    assert len(reef.wait_for_job().samples) == 2
+    # The second attempt finds the set by its key.
+    assert len(reef.wait_for_job().samples) == 3
 
     # A later attempt trains the same sets, whatever retention removed since.
     remove(reef, monkeypatch, "i1", "i2")

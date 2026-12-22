@@ -47,7 +47,7 @@ from reef.control.recipe.round_store import (
     fingerprint_of,
 )
 from reef.control.recipe.round_training import round_request_id, train_action_progress
-from reef.core.errors import RequestStatusError
+from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest
@@ -444,6 +444,28 @@ def candidate_documents(candidates: tuple[tuple[str, TeacherRequest], ...]) -> l
     """The teacher candidates as ``extra.reef.teacher_candidates`` holds them: ``{hint, **TeacherRequest.as_json()}``
     (``reef.core.trajectory.rendering.teacher_candidates``)."""
     return [{"hint": hint, **request.as_json()} for hint, request in candidates]
+
+
+def registered_set(dispatcher: Dispatcher, credential: RoundCredential, key: str) -> dict[str, JsonValue]:
+    """The result of the ``register_set`` action ``key`` of the run, as its call answered it. It needs no record, so a
+    script that stopped after the call finds the set again when the scenario no longer keeps the records.
+    ``MissingResourceError`` when the run made no set with the key."""
+    scenario, run_id = credential.scenario, credential.run_id
+    permitted_run(dispatcher, credential, "register_set")
+    data = dispatcher.data.store
+    owner = dispatcher.settings.scenario_owner(scenario)
+    with dispatcher.lifecycle.registry.lock_for(scenario):
+        plan = scenario_rounds(dispatcher, scenario, run_id).set_plan(action_key(key))
+    # The set is made last: with it, its plan holds.
+    source_key = f"recipe-round:{scenario}:{run_id}:{key}"
+    if (
+        data is None
+        or owner is None
+        or plan is None
+        or not data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
+    ):
+        raise MissingResourceError(f"the run registered no set with the key {key!r}")
+    return plan.result()
 
 
 def set_records(listed: JsonValue) -> tuple[list[str], dict[str, RecordChoice]]:
