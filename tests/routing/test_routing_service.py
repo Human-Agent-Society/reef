@@ -155,7 +155,12 @@ def test_routed_upstream_failure_is_diagnostic_and_has_no_success_receipt(
             return web.json_response({"error": "temporarily unavailable"}, status=503)
 
         async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
-            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            provider_url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, provider_url)
+            if failure == "timeout":
+                # Only the call to the provider ends early, and not the readiness check of a slow runner.
+                handlers = {"student": HttpInferenceHandler(provider_url, timeout_s=2.0)}
+                adapter = replace(adapter, handlers=handlers)
             dispatcher = routing_dispatcher(tmp_path)
             try:
                 async with running_router(adapter.snapshot) as router:

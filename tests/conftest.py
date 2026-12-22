@@ -26,7 +26,11 @@ def freeze_heap() -> None:
 
     A worker of the full suite holds the 12,000 collected tests, and what earlier tests left. A full collection of that
     heap stops every thread of the worker, for seconds on a CI runner. In a test, that is longer than a lease or a
-    timeout of one or two seconds. After this call, a collection in a test looks only at the newer objects."""
+    timeout of one or two seconds. After this call, a collection in a test looks only at the newer objects.
+
+    It takes the heap back in first: the fixtures of the test that ends are still in use here, and a later call frees
+    them."""
+    gc.unfreeze()
     gc.collect()
     gc.freeze()
 
