@@ -391,7 +391,7 @@ def write_variants() -> None:
         save()
     for slot in (progress["batch"] or {"variants": []})["variants"]:
         # The state has what the sandbox left.
-        if slot["is_open"] and slot["stage"] in ("last", "ended"):
+        if slot["is_open"] and slot["stage"] in ("last", "calibrates", "ended"):
             variants.designer.stop(variants.name(slot))
             slot["is_open"] = False
             save()

@@ -206,6 +206,8 @@ class Variants:
             rollouts = rows[0]["rollouts"] if rows else [{"score": None, "error": evaluation.error}]
             if not self.calibration.take(calibration, rollouts):
                 break
+            # Rollouts that ended late still count, and no more start.
+            self.check_time(slot)
         rewards = ", ".join(f"{reward:.2f}" for reward in calibration["rewards"])
         print(f"the rewards of the calibration of {self.name(slot)}: {rewards or 'none'}")
         defect = self.calibration.defect(calibration)
@@ -216,10 +218,14 @@ class Variants:
         self.accept(slot)
 
     def wait_for_calibration(self, slot: dict[str, Any]) -> None:
-        """Set the next look at a calibration, whose time must not be up: the artifact of a job can wait for it."""
+        """Set the next look at a calibration, whose time must not be up."""
+        self.check_time(slot)
+        self.wait(slot, is_change=False)
+
+    def check_time(self, slot: Mapping[str, Any]) -> None:
+        """Refuse the variant once the time of its calibration is up: the artifact of a job can wait for it."""
         if time.time() >= slot["calibration"]["until"]:
             raise AdmissionError("the policy's rollouts did not end in time, so its pass rate is not known")
-        self.wait(slot, is_change=False)
 
     def accept(self, slot: dict[str, Any]) -> None:
         """End ``slot`` with the task that passed last."""

@@ -532,6 +532,8 @@ def test_the_artifact_of_a_job_waits_for_the_calibration_that_runs(start: Callab
     rounds.step()
     [slot] = slots(rounds)
     assert slot["calibration"]["rewards"] == policy[:4] and slot["calibration"]["count"] == 4
+    # The policy runs the registered task, so the sandbox of the Designer is gone.
+    assert not slot["is_open"]
     assert rounds.serving() == first and rounds.progress()["proposal"]["round"] is None
     # The next job trains meanwhile.
     assert has_job(rounds)
@@ -716,6 +718,19 @@ def test_a_calibration_without_an_end_ends_at_its_time(calibrating: Callable[...
     assert step() == "calibrates"
     slot["calibration"]["until"] = time.time()
     assert step() == "ended" and slot["result"] == "variant_refused" and "did not end in time" in slot["reason"]
+
+
+@pytest.mark.unit
+def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..., Any]) -> None:
+    _, slot, step = calibrating(None, [1.0, 1.0, 0.0, 0.0])
+    assert step() == "calibrates"
+    slot["calibration"]["until"] = time.time()
+    assert step() == "ended" and slot["result"] == "variant"
+    # A mean on the edge of the band asks for more.
+    reef, slot, step = calibrating(None, [1.0, 0.0, 0.0, 0.0], [1.0] * 4)
+    assert step() == "calibrates"
+    slot["calibration"]["until"] = time.time()
+    assert step() == "ended" and "did not end in time" in slot["reason"] and len(set(reef.keys)) == 1
 
 
 @pytest.mark.unit
