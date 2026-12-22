@@ -1,0 +1,27 @@
+{
+  "description": "shell tasks with hidden state under /var and /etc",
+  "generations": 20,
+  "count": 8,
+  "skills": ["inspection", "repair"],
+  "hint_plays": 2,
+  "job_tasks": 2,
+  "job_parameters": {
+    "rollout": {
+      "rollouts_per_task": 4,
+      "concurrency": 2,
+      "sandbox": "docker",
+      "scaffold_tolerance": 8,
+      "agent": {
+        "name": "terminus-2",
+        "model_name": "openai/{model}",
+        "kwargs": {
+          "api_base": "{base_url}/v1",
+          "llm_kwargs": {
+            "api_key": "{api_key}",
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}
+          }
+        }
+      }
+    }
+  }
+}

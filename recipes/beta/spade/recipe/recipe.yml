@@ -1,0 +1,55 @@
+# The SPADE recipe: self play for task generation (arXiv:2608.19197). One policy writes Harbor tasks as the Environment
+# Designer and learns in them as the Reasoning Agent. Each generation asks the Designer for a number of tasks, checks
+# them with Harbor's oracle and nop agents, trains the policy on them, and plays each one again with its hint. What the
+# hint changed goes into the prompts of the next generation. A round waits for no evaluation or job: a generation
+# takes several rounds. A recipe without tests serves each trained version. See ../README.md.
+schema: reef.recipe/1
+name: spade
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round starts Designer calls for one hour at most, and the last one can take model_timeout_seconds more.
+  timeout_sec: 7200
+  # The host of model_url, for a Designer outside Reef.
+  egress: []
+  # The variable that model_api_key_env names, for a Designer outside Reef.
+  secrets: []
+config:
+  # What the tasks are about; every Designer call carries it. Required.
+  description: ""
+  # The generations of the run, and the Designer's proposals of each one (1 to 64), which cycle through the skills.
+  generations: 20
+  count: 8
+  skills: []
+  # The difficulty that the Designer aims for (easy, medium or hard), the turns that the agent has, and the text of a
+  # document that the tasks build on: its first 6000 characters go into the prompt.
+  difficulty: medium
+  turn_limit: 12
+  grounding: ""
+  # The Designer: a name that the scenario's model routes answer to, the API (openai or responses), and more fields of
+  # each request. model_url names a model outside Reef in place of the served one, without /v1.
+  model: active
+  model_api: openai
+  model_options: {}
+  model_timeout_seconds: 1800
+  model_url: ""
+  model_api_key_env: ""
+  # The most sandboxes of one check of the tasks.
+  check_concurrency: 1
+  # The fraction of the accepted tasks that goes to the scenario's eval split and does not train, and the seed of the
+  # split. Keep both for the life of a run.
+  eval_fraction: 0.0
+  split_seed: 0
+  # One training job trains at most job_tasks tasks. objective is one of permissions.objectives: a built-in of the
+  # training backend that takes tasks. job_parameters are the other parameters of each job, which the backend checks,
+  # such as Tinker's rollout. ../examples/tinker/config.json has those of the example.
+  job_tasks: 4
+  objective: group_mean_baseline
+  job_parameters: {}
+  # The rollouts of each trained task with its hint (0 to 64; 0 for none), and the most of them that run at once.
+  hint_plays: 2
+  hint_concurrency: 2
+permissions:
+  actions: [register_tasks, evaluate, train]
+  objectives: [group_mean_baseline]
