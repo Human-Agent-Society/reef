@@ -3,22 +3,20 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "reef-meta-harness-terminal-bench"
+name = "reef-terminus"
 version = "0.1.0"
-description = "Terminal-Bench campaign of Reef's meta_harness method"
+description = "Harbor's Terminus 2 as a Reef harness adapter"
 requires-python = ">=3.12"
 dependencies = [
-    "reef-client>=0.4.4",
     # Reef supplies Harbor in this environment. The "harbor" extra of reef-eval pins a version that Reef refuses.
     "reef-eval>=0.1.1",
     "harbor[e2b]",
     "litellm==1.100.4",
     "openai==2.54.0",
     "e2b==2.46.4",
-    "pyyaml",
 ]
 
-# The campaign's own harness adapter: Harbor's Terminus 2, which Reef does not bundle.
+# The adapter, which Reef does not bundle.
 [project.entry-points."reef.harness_adapters"]
 terminus = "reef_terminus:descriptor"
 
@@ -27,8 +25,7 @@ reef-terminus = "reef_terminus:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["harness*", "reef_terminus*"]
+include = ["reef_terminus*"]
 
 [tool.setuptools.package-data]
-harness = ["tasks.json"]
 reef_terminus = ["adapter.yaml"]

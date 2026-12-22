@@ -66,7 +66,7 @@ Queues a training request. A training commit uses it and stores ``training_reque
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
 
-       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``, ``meta_harness``,
+       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``,
        ``reasoning_bank`` or ``reefine``) or a ``package.module:Name`` reference; ``algorithm_options`` is the
        method's config. It replaces the method of a harness recipe. The parameters choose the method only: the
        job's evaluation and its tasks come from a harness recipe, and ``evaluation`` is refused. A scenario that runs

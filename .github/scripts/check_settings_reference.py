@@ -49,7 +49,6 @@ from reef.samples.trajectories import TrajectorySettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
 from reef.train.harness_backend.methods.ace.algorithm import ACESettings
 from reef.train.harness_backend.methods.gepa.algorithm import GEPASettings
-from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarnessSettings
 from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBankSettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
@@ -286,11 +285,6 @@ RECIPE_FILE_SECTIONS = (
             ),
             Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
             Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
-            Table(
-                "recipe.config.evolution.method.config",
-                MetaHarnessSettings,
-                "With the built-in ``method.module: meta_harness``.",
-            ),
             Table(
                 "recipe.config.evolution.method.config",
                 ReasoningBankSettings,

@@ -171,10 +171,6 @@ const preservedModelPrompts = new Map([
     "recipes/openclawrl/recipe/src/prm.py",
     /(^JUDGE_SYSTEM_PROMPT = \(\n)((?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')[ \t]*\n)+)(\))/gm,
   ],
-  [
-    "recipes/meta_harness/results/reef_harness.py",
-    /(^[ \t]+_REVIEW_GATE = """)([\s\S]*?)(""")/gm,
-  ],
 ]);
 
 function terminologySource(path, source) {

@@ -1,7 +1,7 @@
 """The proposer's reply: its fields, and the checks of its tree that need no Reef.
 
-``parse_proposal`` and the checks are those of Reef's built-in method ``meta_harness``, with the same messages. Reef
-checks the rest when the tree is imported.
+``parse_proposal`` and the checks are those of Reef's earlier built-in method ``meta_harness``, with the same messages.
+Reef checks the rest when the tree is imported.
 """
 
 import hashlib

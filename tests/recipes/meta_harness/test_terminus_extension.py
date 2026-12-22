@@ -1,23 +1,37 @@
-"""The Meta-Harness package's own material: the Terminal-Bench search's selected harness on the terminus adapter,
-and the agent folder that runs the upstream proposer as a method made of prompts."""
+"""An extension of the terminus adapter, a subclass of Terminus 2, from a method's proposal to its publication."""
 
 from __future__ import annotations
 
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.support.harness_jobs import configured_live, rebuilt_recipe
-from tests.support.harness_methods import SEED, QueueChat, meta_harness_sections, proposal_reply, served_runtime
+from tests.support.harness_methods import served_runtime
 from tests.support.harness_service import drive_job, harness_dispatcher, report_once
 from tests.support.strategies import resolve_task_scorer
 
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.core.plugins import class_reference
 from reef.harness.tree.tree import HarnessTree
-from reef.train.harness_backend.agent.method import AgentMethod
+from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 
-#: The Meta-Harness package of the cookbook: its README, the agent folder, the example and the results.
-RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "meta_harness"
+SEED = HarnessTree({"rules.md": "Answer carefully.\n"})
+EXTENSION = """\
+from harbor.agents.terminus_2 import Terminus2
+
+
+class Agent(Terminus2):
+    def _get_completion_confirmation_message(self, terminal_output: str) -> str:
+        return super()._get_completion_confirmation_message(terminal_output) + " Check the result first."
+"""
+
+
+class ProposeExtension(HarnessAlgorithm):
+    """A method that proposes the seed with ``EXTENSION``."""
+
+    def run(self, job: HarnessJob) -> None:
+        job.workspace.write_tree(HarnessTree({**SEED.files, "extensions/agent.py": EXTENSION}))
 
 
 def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_path, monkeypatch) -> None:
@@ -25,8 +39,6 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     # binding, Harbor's agent contract, scoring, selection and commit are real.
     pytest.importorskip("reef_eval")
     pytest.importorskip("harbor")
-    from types import SimpleNamespace
-
     from harbor.agents.terminus_2 import Terminus2
     from harbor.models.trial.config import TrialConfig
     from harbor.utils.import_path import import_class
@@ -35,8 +47,6 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     from reef.execution.sandbox.bwrap import BwrapExecutor
     from reef.execution.sandbox.process import ISOLATION_ENV, ProcessOutcome
 
-    code = (RECIPE / "results" / "reef_harness.py").read_text()
-    proposed = HarnessTree({**SEED.files, "extensions/agent.py": code})
     launches, agents = [], []
     monkeypatch.setattr(Terminus2, "_get_completion_confirmation_message", lambda self, output: "stock")
 
@@ -56,9 +66,8 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
             if config.agent.import_path:
                 cls = import_class(config.agent.import_path)
                 assert issubclass(cls, Terminus2)
-                assert "MANDATORY FALSIFICATION CHECKPOINT" in cls._get_completion_confirmation_message(
-                    object.__new__(cls), "output"
-                )
+                message = cls._get_completion_confirmation_message(object.__new__(cls), "output")
+                assert message == "stock Check the result first."
             return SimpleNamespace(rewards={"accuracy": float(bool(config.agent.import_path))}, tags={}, uri=None)
 
     def launch(self, argv, *, root, workspace, env, timeout, writable_paths, readonly_paths):
@@ -75,15 +84,29 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     monkeypatch.setattr("reef.execution.sandbox.config.host_sandbox", lambda: BwrapExecutor)
     monkeypatch.setattr(BwrapExecutor, "preflight", lambda self: None)
     monkeypatch.setattr(BwrapExecutor, "launch", launch)
-    config = meta_harness_sections(tmp_path, adapter="terminus")
-    evolution = config["evolution"]
-    config["harness"].pop("binary")
+    SEED.write(tmp_path / "seed")
+    config = {
+        "implementation": "reef.control.recipe.harness:HarnessEvolutionRecipe",
+        "model": {"path": "served-model"},
+        "harness": {"adapter": "terminus", "state_dir": str(tmp_path / "harness")},
+        "evolution": {
+            "seed": str(tmp_path / "seed"),
+            "method": {"module": class_reference(ProposeExtension)},
+            "evaluation": {
+                "tasks": ["test/hello-world"],
+                "scorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
+                "policy": "compare",
+                "statistic": "mean",
+                "task_timeout_s": 17,
+                "forbid_residue": True,
+            },
+        },
+    }
     run_sandbox = {
         "provider": "host",
         "egress_hosts": ["api.e2b.dev"],
         "env_from": ["REEF_TERMINUS_ENVIRONMENT", "E2B_API_KEY"],
     }
-    evolution["evaluation"].update(task_timeout_s=17, forbid_residue=True, tasks=["test/hello-world"])
     environ = {"REEF_TERMINUS_ENVIRONMENT": "e2b", "E2B_API_KEY": "test-only"}
     recipe = build_recipe(config["implementation"], environ, config=config)
     recipe, live = rebuilt_recipe(
@@ -96,23 +119,15 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
             sandbox={"harness_runs": run_sandbox},
         ),
         scorer=resolve_task_scorer(lambda task, result: result.trajectory[0]["reward"]),
-        models={"proposer": QueueChat(proposal_reply(SEED, proposed))},
     )
     dispatcher = harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)
     try:
-        scenario = dispatcher.lifecycle.registry.get_or_create("terminus-meta")
+        scenario = dispatcher.lifecycle.registry.get_or_create("terminus")
         report_once(scenario, "1")
         assert drive_job(scenario).metrics["selected"] is True
-        assert next((tmp_path / "repository").rglob("extensions/agent.py")).read_text() == code
+        assert next((tmp_path / "repository").rglob("extensions/agent.py")).read_text() == EXTENSION
     finally:
         dispatcher.close()
     assert len(agents) == len(launches) == 2
     assert sum(bool(agent.import_path) for agent in agents) == 1
     assert all(not root.exists() for root in launches)
-
-
-def test_the_agent_folder_is_the_upstream_proposer_as_a_method_made_of_prompts() -> None:
-    """agent/ holds a prompt for the deployment's coding agent and no tree of its own: the search is the history."""
-    folder = RECIPE / "agent"
-    method = AgentMethod.from_config({"prompts": str(folder), "model": "proposer"})
-    assert "{history}" in method.start and method.resume is None and method.tree == HarnessTree({})
