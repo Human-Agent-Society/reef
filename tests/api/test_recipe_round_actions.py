@@ -538,7 +538,10 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
             assert by_name["r0.0"]["teacher"] == {**teacher, "tools": None, "max_prompt_tokens": 0}
             # Each trajectory has the time of its last call.
-            created = {number: dispatcher.lifecycle.registry.require("s").records.read("s", f"i{number}") for number in range(2)}
+            created = {
+                number: dispatcher.lifecycle.registry.require("s").records.read("s", f"i{number}")
+                for number in range(2)
+            }
             for number, weight in ((0, 1.0), (1, 0.0)):
                 assert by_name[f"r{number}.0"]["training"] == {
                     "distill_sample_weight": weight,
