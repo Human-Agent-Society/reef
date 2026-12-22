@@ -88,8 +88,8 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `prm_m`, `prm_temperature`, `prm_max_tokens`, `prm_timeout_s` (3600, as the example), `prm_concurrency` and
   `prm_max_hint_candidates`: the votes of each judge, their sampling and time, the turns judged at once, and the
   hints that a turn keeps.
-- `session_ttl_s` (900) and `max_open_sessions` (4096, which is also the limit): how long a turn waits for its next
-  state, and the most open tagged sessions.
+- `session_ttl_s` (900) and `max_open_sessions` (4096): how long a turn waits for its next state, and the most open
+  tagged sessions. At very high traffic, the script forgets the oldest of both, so that its state stays below 1 MiB.
 - `judge_budget_s` (1800): the seconds that a round reads and judges. Keep `judge_budget_s` plus `prm_timeout_s` below
   `src.timeout_sec` (7200).
 - `job_samples` (16): the judged turns of one job, equal to Slime's `global-batch-size`.

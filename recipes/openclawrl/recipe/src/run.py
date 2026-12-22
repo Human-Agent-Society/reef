@@ -50,9 +50,8 @@ from reef_client.recipe import Reef
 
 #: The most teacher candidates of one record of register_set.
 MAX_TEACHERS = 16
-#: The most turns that wait for their next state, and the most open sessions: ``progress`` holds both, and a state value
-#: holds at most 1 MiB.
-MAX_OPEN = 4096
+#: The most bytes of ``progress`` as JSON, below the 1 MiB that a state value holds. Above it, the oldest links go.
+MAX_PROGRESS_BYTES = 900_000
 #: The most calls that one batch links: one page of the records route.
 PAGE_CALLS = 100
 
@@ -77,7 +76,7 @@ if not (
     job_samples >= 1
     and max_artifact_lag >= 0
     and session_ttl_s > 0
-    and 1 <= max_open_sessions <= MAX_OPEN
+    and max_open_sessions >= 1
     and judge_budget_s > 0
     and prm_m >= 1
     and prm_temperature >= 0
@@ -87,8 +86,8 @@ if not (
     and 1 <= prm_max_hint_candidates <= MAX_TEACHERS
 ):
     raise SystemExit(
-        "job_samples, prm_m, prm_max_tokens and prm_concurrency are from 1; session_ttl_s, judge_budget_s and "
-        f"prm_timeout_s above 0; max_artifact_lag and prm_temperature from 0; max_open_sessions from 1 to {MAX_OPEN}; "
+        "job_samples, max_open_sessions, prm_m, prm_max_tokens and prm_concurrency are from 1; session_ttl_s, "
+        "judge_budget_s and prm_timeout_s above 0; max_artifact_lag and prm_temperature from 0; "
         f"prm_max_hint_candidates from 1 to {MAX_TEACHERS}"
     )
 if prm_url and not prm_tokenizer_path:
@@ -141,7 +140,7 @@ class Links:
 
     Values: ``sessions`` maps the hash of each open tag to ``[turn, request hash, created_at]`` of its newest turn,
     least recently active first, at most ``max_open_sessions``. ``waiting`` maps each turn that may still get its next
-    state to ``[created_at, request hash]``, oldest first, at most ``MAX_OPEN``. ``counts`` counts what linking and
+    state to ``[created_at, request hash]``, oldest first. ``counts`` counts what linking and
     judging did.
     Purpose: ``link`` reads each call in order and answers the turn that it is the next state of.
     """
@@ -161,6 +160,13 @@ class Links:
 
     def count(self, name: str) -> None:
         self.counts[name] = self.counts.get(name, 0) + 1
+
+    def forget_oldest(self) -> None:
+        """Forget the oldest tenth of the open sessions and of the waiting turns, and at least one of each."""
+        for links in (self.sessions, self.waiting):
+            for name in list(links)[: len(links) // 10 + 1]:
+                links.pop(name)
+                self.count("forgotten")
 
     def link(self, row: Mapping[str, Any], record: Mapping[str, Any]) -> str | None:
         """The turn whose next state is the call ``record`` (listed as ``row``), or None. That turn waits no more; the
@@ -206,9 +212,6 @@ class Links:
             self.waiting.pop(followed)
             self.count("bound")
         self.waiting[record_id] = [created_at, key]
-        if len(self.waiting) > MAX_OPEN:
-            self.waiting.pop(next(iter(self.waiting)))
-            self.count("evicted_turns")
         return followed if is_next_state else None
 
 
@@ -338,6 +341,10 @@ stopped = False
 def save(training: str | None = None) -> None:
     """Keep the progress of the round in one write. ``training`` is the key of the job that it started, or None."""
     values = {"cursor": cursor, "pending": pending, "versions": versions, "jobs": jobs, "training": training}
+    while len(json.dumps(links.document())) > MAX_PROGRESS_BYTES - len(json.dumps(values)) and (
+        links.sessions or links.waiting
+    ):
+        links.forget_oldest()
     reef.state.set("progress", {**values, **links.document()})
 
 
@@ -345,7 +352,11 @@ save()
 if plan["propose"] is not None:
     # The candidate serves once Reef decides this round: end it now, and read on in the next one.
     reef.propose(plan["propose"])
-    reef.resume_when(new_records=1, after_sequence=cursor, request_type="inference")
+    if len(pending) >= job_samples:
+        # The turns that wait can fill the next job without another call.
+        reef.resume_when(at=time.time())
+    else:
+        reef.resume_when(new_records=1, after_sequence=cursor, request_type="inference")
     raise SystemExit(0)
 while True:
     # 4. Train once job_samples pending turns are fresh. A repeat of the round repeats the same train call.
