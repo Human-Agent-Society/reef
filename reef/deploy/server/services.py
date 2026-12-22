@@ -64,7 +64,6 @@ from reef.observability.factory import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 
 
@@ -104,14 +103,14 @@ class InferenceApp(ServiceApp):
             backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
-            storage, data_store = open_scenario_storage(settings)
-            # Data shares the task file store with scenario storage and must close first.
-            # Close the final wrapper, which also closes the record observer.
-            resources.callback(lambda: storage.close())
-            resources.callback(data_store.close)
             record_observer = build_record_observer(settings.tracing_config, environ=environ)
-            if record_observer is not None:
-                storage = ObservedScenarioStorage(storage, record_observer)
+            storage, data_store = open_scenario_storage(
+                settings, () if record_observer is None else (record_observer,)
+            )
+            # Data shares the task file store with scenario storage and must close first. The storage closes the
+            # record observer with itself.
+            resources.callback(storage.close)
+            resources.callback(data_store.close)
             app = service_application(settings.tokens, evaluation_tokens=evaluation_token_for(settings.tokens))
             add_inference_routes(
                 app,

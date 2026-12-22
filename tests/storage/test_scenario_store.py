@@ -504,12 +504,11 @@ def test_a_record_that_lands_after_the_archive_makes_no_new_store_of_the_deleted
 ) -> None:
     """An agent call in flight at a delete finishes after the cleanup archived the scenario's storage. Its record
     is refused: no new database and no new data-store generation of the deleted ID (review of the soft delete)."""
-    from tests.support.samples import data_storage
 
     from reef.inference.api.routed import ReplicaRecords
 
     directory = tmp_path if on_disk else None
-    storage = data_storage(directory)
+    storage = SQLiteScenarioStorage(directory)
     session = storage.open("math")
     session.records.append_result(
         AgentRecord.create(scenario="math", request_type=RequestType.INFERENCE, payload={}, agent_record_id="i1")

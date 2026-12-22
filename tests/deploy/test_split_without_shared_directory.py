@@ -36,7 +36,6 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true, wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import VERSION_FILE, StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.samples import data_storage
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
 from reef.artifact.backend import ArtifactBackend
@@ -62,6 +61,7 @@ from reef.execution.workers import SERVICE_NAMES
 from reef.harness.tree.tree import TreePatch
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import TrainingComponent
 from reef.train.service.job_queue import scenario_jobs
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
@@ -183,7 +183,7 @@ def split(
     ``inference_apart``, ``data_apart``, ``harness_apart`` or ``samples_apart``, that service is a dispatcher of its
     own, with its own directory ``tmp_path / <service>``; with ``inference_apart`` it has its own runtime, so the weights that it
     loads are not under control's. ``services`` gets each dispatcher that runs apart, by its service name."""
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     # The work queues live beside the records, so each service opens the coordination store itself.
     coordination = open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None)
     names = {
@@ -201,14 +201,13 @@ def split(
         live=replace(live, training=live.training_facts, harness=live.harness_facts, data_store=storage.data),
         local_artifact_dir=tmp_path / "control" / "staged",
         scenario_storage=storage,
-        record_storage=storage.inner,
         coordination=coordination,
         components=frozenset(SERVICE_NAMES) - {"training"} - names,
         recipes=FixedRecipe(recipe),
     ).start()
     apart: dict[str, Dispatcher] = {} if services is None else services
     for name in sorted(names):
-        service_storage = data_storage(tmp_path / "records")
+        service_storage = SQLiteScenarioStorage(tmp_path / "records")
         apart[name] = assemble_dispatcher(
             git_backends(tmp_path / name),
             live=replace(
@@ -216,7 +215,6 @@ def split(
             ),
             local_artifact_dir=tmp_path / name / "staged",
             scenario_storage=service_storage,
-            record_storage=service_storage.inner,
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
@@ -774,12 +772,11 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
     """The cleanup item of a delete goes after the work retention. A service that was down meanwhile still drops
     its clone and cached snapshots of the scenario when it starts: it checks the mark of what it keeps."""
     recipe = Recipe()
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     control = assemble_dispatcher(
         git_backends(tmp_path / "control"),
         live=LiveObjects(data_store=storage.data),
         scenario_storage=storage,
-        record_storage=storage.inner,
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None),
         recipes=FixedRecipe(recipe),
     ).start()
@@ -795,12 +792,11 @@ def test_a_service_that_was_down_past_the_work_retention_drops_a_deleted_scenari
         control.coordination.work_queue.maintenance.delete_final(finished_before=time.time() + 1)
         assert control.coordination.work_queue.items(DELETES_QUEUE) == ()
 
-        service_storage = data_storage(tmp_path / "records")
+        service_storage = SQLiteScenarioStorage(tmp_path / "records")
         service = assemble_dispatcher(
             git_backends(tmp_path / "data"),
             live=LiveObjects(data_store=service_storage.data),
             scenario_storage=service_storage,
-            record_storage=service_storage.inner,
             coordination=open_coordination(
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),

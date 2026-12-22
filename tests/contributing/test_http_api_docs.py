@@ -114,7 +114,7 @@ def test_each_section_names_the_split_services_that_answer_its_route(dispatcher_
             "data": create_data_app(data),
             "inference": build_inference_app(
                 control.coordination,
-                control.record_storage,
+                control.storage,
                 FixedEngineClients(NullInferenceHandler()),
                 tokens=None,
             ),

@@ -22,7 +22,7 @@ from tests.support.conversations import conversation
 from tests.support.polling import became_true
 from tests.support.records import report
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
@@ -472,7 +472,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
             samples=sample_store(storage, "math", session).for_trainer(""),
         )
 
-    first_storage = data_storage(tmp_path / "records")
+    first_storage = SQLiteScenarioStorage(tmp_path / "records")
     first_session = first_storage.open("math")
     for item in (
         _sao_inference("i1"),
@@ -509,7 +509,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     first_session.close()
     first_storage.close()
 
-    second_storage = data_storage(tmp_path / "records")
+    second_storage = SQLiteScenarioStorage(tmp_path / "records")
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)

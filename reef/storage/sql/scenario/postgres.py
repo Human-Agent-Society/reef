@@ -27,8 +27,11 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.item_storage import ItemScenarioStorage
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
+from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_recipes, move_older_samples_config
@@ -319,7 +322,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
                     self._database.close()
 
 
-class PostgresScenarioStorage(ScenarioStorage):
+class PostgresScenarioStorage(ItemScenarioStorage):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
 
@@ -340,6 +343,8 @@ class PostgresScenarioStorage(ScenarioStorage):
         schema: str = "reef_records",
         task_files: TaskFileStore | None = None,
         data: DataStore | None = None,
+        observers: tuple[CommitObserver, ...] = (),
+        task_import: TaskImport | None = None,
     ) -> None:
         self._directory = Path(directory)
         self._directory.mkdir(parents=True, exist_ok=True)
@@ -352,8 +357,10 @@ class PostgresScenarioStorage(ScenarioStorage):
         self.task_files = LocalTaskFileStore(self._directory / "task-files") if task_files is None else task_files
         self._owns_data = data is None
         try:
-            self.data = (
-                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data
+            super().__init__(
+                PostgresDataStore(database_url, self.task_files, schema=f"{schema}_data") if data is None else data,
+                observers,
+                task_import,
             )
         except BaseException:
             self._database.close()
@@ -384,7 +391,8 @@ class PostgresScenarioStorage(ScenarioStorage):
             database = PostgresScenarioDatabase(self._database, name=scenario)
             try:
                 owner = database.read_settings().owner or scenario
-                records = ItemRecordStore(self.data, owner, scenario, self.data.scenario_generation(owner, scenario))
+                generation = self.data.scenario_generation(owner, scenario)
+                records = ItemRecordStore(self.data, owner, scenario, generation, self.record_observers)
                 return CommitHistoryScenarioStore(
                     scenario,
                     records,
@@ -393,6 +401,7 @@ class PostgresScenarioStorage(ScenarioStorage):
                     training_state=database.training_state(),
                     evaluations=database.evaluation_store(),
                     database=database,
+                    observers=self.observers,
                 )
             except BaseException:
                 database.close()
@@ -438,4 +447,7 @@ class PostgresScenarioStorage(ScenarioStorage):
                         # The data store shares the task file store, so it closes first.
                         self.data.close()
                 finally:
-                    self.task_files.close()
+                    try:
+                        self.task_files.close()
+                    finally:
+                        self.close_observers()

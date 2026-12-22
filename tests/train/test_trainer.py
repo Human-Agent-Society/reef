@@ -21,7 +21,7 @@ from tests.support.runtime_stubs import (
     job_sized_stages,
     live_objects,
 )
-from tests.support.samples import data_storage, open_sample_store, sample_store
+from tests.support.samples import open_sample_store, sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
@@ -700,7 +700,7 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
 
 @pytest.mark.unit
 def test_commit_retains_readable_records_and_recovery_skips_committed_consumption(tmp_path) -> None:
-    storage = data_storage(tmp_path)
+    storage = SQLiteScenarioStorage(tmp_path)
     first_inference = positioned_inference(1)
     first_report = positioned_report(2, first_inference.agent_record_id, 1.0)
     second_inference = positioned_inference(3)

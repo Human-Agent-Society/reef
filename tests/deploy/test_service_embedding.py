@@ -255,8 +255,8 @@ def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch
         def close(self):
             events.append("observer")
 
-    def track_stores(settings):
-        storage, data = open_stores(settings)
+    def track_stores(settings, observers=()):
+        storage, data = open_stores(settings, observers)
         close_storage, close_data = storage.close, data.close
 
         def close_scenarios():

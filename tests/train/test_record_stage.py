@@ -13,7 +13,7 @@ from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import EachRecordSamples, EachRecordStage
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
-from tests.support.samples import data_storage, made_task, open_sample_store, sample_store
+from tests.support.samples import made_task, open_sample_store, sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipeline
@@ -49,6 +49,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.job_data import JobDataRef, LocalJobData, StoredJobData, WrittenSamples, job_data_key
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import Jobs, JobsSettings
 
 
@@ -575,7 +576,7 @@ def upload_pipeline(context: PipelineContext, stores: PipelineStores | None = No
 
 @pytest.mark.unit
 def test_each_trainer_skips_only_the_samples_that_its_own_component_trained() -> None:
-    storage = data_storage()
+    storage = SQLiteScenarioStorage()
     session = storage.open("s")
     samples = sample_store(storage, "s", session)
     upload(samples, "t1", "t2")

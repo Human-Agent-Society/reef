@@ -65,7 +65,6 @@ class Dispatcher:
     coordination: Coordination
     workers: ServiceWorkers
     storage: ScenarioStorage
-    record_storage: ScenarioStorage
     job_directory_store: DataStore
     job_components: tuple[TrainingComponent, ...]
     live: LiveObjects

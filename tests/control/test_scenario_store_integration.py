@@ -28,6 +28,7 @@ from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskFileStore, TaskStorage
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import RecordRetention, RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
@@ -72,6 +73,9 @@ class OpaqueStore(ScenarioStore):
 
     def training_run_position(self) -> tuple[int, int]:
         return self._inner.training_run_position()
+
+    def observe(self, observer: CommitObserver) -> None:
+        self._inner.observe(observer)
 
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         self._events.append(("commit", self.scenario))

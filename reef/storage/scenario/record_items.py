@@ -57,6 +57,7 @@ from reef.storage.data.item_kinds import (
 from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
 from reef.storage.data.store import DataStore
+from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
 #: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
@@ -460,16 +461,20 @@ class ItemRecordStore(RecordStore):
     records that it stored. An append sequence is the item's sequence. A
     read of another scenario gives nothing.
 
-    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again.
+    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again. ``observers`` is a tuple of
+    record observers: each append gives them the records that it inserted for the first time (``notify_accepted``).
 
     Purpose: ``SQLiteScenarioStorage`` and ``PostgresScenarioStorage`` give one to each session.
     """
 
-    def __init__(self, data: DataStore, owner: str, scenario: str, generation: str) -> None:
+    def __init__(
+        self, data: DataStore, owner: str, scenario: str, generation: str, observers: tuple[RecordObserver, ...] = ()
+    ) -> None:
         self.data = data
         self.owner = owner
         self.scenario = scenario
         self.generation = generation
+        self.observers = observers
 
     def record(self, item: StoredItem) -> AgentRecord:
         """The record of the record item ``item`` that this scenario made: the record that ``record_item`` stored,
@@ -549,6 +554,7 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
+        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:
