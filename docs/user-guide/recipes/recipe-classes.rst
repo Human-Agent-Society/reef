@@ -261,6 +261,10 @@ runs. ``recipe.algorithm`` of the recipe file sets its options, which each job c
   samples come with it.
 - ``tttd`` on both backends: TTT-Discover's adaptive-entropic advantages of each comparison set, with a KL penalty
   to the frozen base model (`TTT-Discover <../../../recipes/tttd/README.md>`__ and CORAL name it).
+- ``group_mean_baseline`` on Tinker: each trajectory's advantage is its reward minus the mean reward of its group, on
+  Tinker's importance-sampling loss. In a task job, the rollouts of one task form one group. The advantage is not
+  divided by the group's standard deviation, so rewards that differ a little give small advantages. A job whose
+  groups each have equal rewards trains nothing. The algorithm has no options.
 - ``openclawrl`` on Slime: OpenClaw-RL's judged reward and distillation toward a frozen teacher that reads a hint
   (`OpenClaw-RL <../../../recipes/openclawrl/README.md>`__ names it).
 - ``sao`` on Slime: SAO's critic beside the policy, which trains on single scored rollouts
