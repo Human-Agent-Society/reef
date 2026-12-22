@@ -61,7 +61,7 @@ results. Their integration and smoke tests check the wiring, not the learning pe
 | [Reefine](beta/reefine/README.md) (beta) | Requests in plain language | Each request starts one job. A person activates a tree that changes a code extension. | `reefine` | [Example](beta/reefine/examples/README.md) |
 | [AutoEnvScaling](beta/autoenvscaling/README.md) (beta) | Generated tasks | A pi coding agent rebuilds recorded coding-agent sessions as Harbor tasks, and revises each task until its oracle and nop checks pass. | `slime_dataset` on Slime; its own algorithm on Tinker | [Recorded sessions and TMax seeds](beta/autoenvscaling/examples/) |
 | [Continual environments](beta/continual_envs/README.md) (beta) | Generated tasks | The failed sessions of each window of live traffic become Harbor tasks. The next window is the traffic of the trained policy. | `slime_dataset` | [TerminalWorld](beta/continual_envs/examples/terminalworld/) |
-| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | A Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
+| [SPADE](beta/spade/README.md) (beta) | Generated tasks | One policy writes Harbor tasks and learns in them ([arXiv:2608.19197](https://arxiv.org/abs/2608.19197)). | The recipe directory trains `group_mean_baseline`; the example needs a Tinker algorithm of your own | [Tinker](beta/spade/examples/tinker/) |
 
 AutoEnvScaling, Continual environments and SPADE are task generators: each names Reef's generated-task classes and its
 generator in `recipe.samples.generator` ([Generated tasks](../docs/user-guide/recipes/generated-tasks.rst)).
