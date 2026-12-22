@@ -803,6 +803,7 @@ def test_reef_serve_names_one_service_with_service() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.usefixtures("clean_environment")
 def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monkeypatch) -> None:
     from aiohttp import web
 
@@ -811,8 +812,6 @@ def test_one_service_on_port_zero_builds_its_app_for_the_port_it_serves_on(monke
     built: dict[str, object] = {}
     monkeypatch.setattr(service_apps, "build_service_app", lambda service, settings: built.update(settings=settings))
     monkeypatch.setattr(web, "run_app", lambda app, **options: built.update(options))
-    for key in [key for key in os.environ if key.startswith("REEF_")]:
-        monkeypatch.delenv(key)
     overrides = {
         "inference.upstream-url": "http://127.0.0.1:9",
         "reef.host": "127.0.0.1",

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from tests.support.artifact_evaluations import ArtifactHandler, ArtifactRuntime
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.held_jobs import HeldComponent, task_name
+from tests.support.runtime_stubs import live_objects
 from tests.support.served_app import Served
 from tests.support.serving import wait_for_serving
 from tests.support.task_service_stubs import DOCUMENT
@@ -33,7 +34,6 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.training_jobs import JobStatus
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
@@ -41,7 +41,6 @@ from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.samples.generator.designer import SYSTEM_PROMPT
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "spade" / "recipe"
@@ -138,41 +137,6 @@ class ScoringLab(TaskLab):
         return ""
 
 
-def task_name(item_id: str) -> str:
-    """The name of the task that a round registered as ``item_id``: the ID begins with a digest."""
-    return item_id.split("-", 1)[1]
-
-
-class HeldComponent(StubTrainingComponent):
-    """A training component whose task jobs run until a test ends them. ``tasks`` holds the tasks of each job."""
-
-    def __init__(self, checkpoint_root: Path) -> None:
-        super().__init__(checkpoint_root, shares_scenarios=True)
-        self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
-
-    def submit(self, job: TrainingJob) -> None:
-        if job.job_id in self.statuses:
-            return
-        self.tasks.append([sample.metadata["task"]["name"] for sample in job.data.read().samples])
-        self.submitted.append(job)
-        self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-    def end(
-        self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None, saves_artifact: bool = True
-    ) -> None:
-        """End the last job: ``rewards`` maps the name of each task to the rewards of its rollouts."""
-        job = self.submitted[-1]
-        found = {task: list(rewards[task_name(task)]) for task in self.tasks[-1] if task_name(task) in rewards}
-        saved = self.train(job) if error is None and saves_artifact else ()
-        state = "finished" if error is None else "failed"
-        self.statuses[job.job_id] = JobStatus(
-            job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
-        )
-
-
 class Rounds:
     """A run of the recipe directory on the scenario ``spade``, whose rounds a test steps.
 
@@ -189,7 +153,7 @@ class Rounds:
         #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
         self.stop_call: list[str] = []
         self.stops = 0
-        self.component = HeldComponent(tmp_path / "checkpoints")
+        self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
         # The runtime serves no other version on request: a play with the hint calls the model that the scenario serves.
         runtime = ArtifactRuntime(any_artifact=False)
         self.designer = runtime.handler = DesignerHandler(replies)

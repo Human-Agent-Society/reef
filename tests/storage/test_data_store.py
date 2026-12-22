@@ -15,7 +15,7 @@ import pytest
 import sqlalchemy
 import sqlalchemy.event
 from sqlalchemy import func, select
-from tests.support.conversations import conversation
+from tests.support.conversations import calls, conversation
 from tests.support.job_data import FixedBatches
 from tests.support.records import item_records
 from tests.support.trajectories import policy_trajectory
@@ -841,11 +841,6 @@ def test_a_prefix_query_keeps_the_ids_at_the_edges_of_its_range(store):
 )
 def test_the_upper_bound_of_a_prefix_is_the_next_string_after_its_strings(prefix, bound):
     assert prefix_upper_bound(prefix) == bound
-
-
-def calls(*turns: int) -> list[NewItem]:
-    """The record items of calls of one conversation of the scenario ``coding``, with ``turns`` turns each."""
-    return [record_item(conversation(f"call-{count}", count, scenario="coding")) for count in turns]
 
 
 def test_record_items_that_share_messages_read_back_exactly(store):

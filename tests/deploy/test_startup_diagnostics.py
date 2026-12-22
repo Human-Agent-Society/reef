@@ -23,7 +23,7 @@ from reef.inference.registry import RuntimeFactory
 
 
 @pytest.fixture
-def idle_stack(monkeypatch):
+def idle_stack(monkeypatch, clean_environment):
     class Stack:
         exit_code = 0
 
@@ -41,9 +41,6 @@ def idle_stack(monkeypatch):
 
     monkeypatch.setattr(orchestrator, "_Stack", Stack)
     monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
-    for key in list(os.environ):
-        if key.startswith("REEF_"):
-            monkeypatch.delenv(key)
 
 
 def _report(raw, overrides, path):

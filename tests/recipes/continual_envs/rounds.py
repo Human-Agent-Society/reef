@@ -3,7 +3,6 @@ lab that gives each check its score, and a trainer whose jobs a test ends."""
 
 from __future__ import annotations
 
-
 import io
 import json
 import os
@@ -21,7 +20,8 @@ from aiohttp import web
 from reef_client.recipe import ScriptState
 from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationService
 from tests.support.artifact_evaluations import ArtifactRuntime
-from tests.support.runtime_stubs import StubTrainingComponent, live_objects
+from tests.support.held_jobs import HeldComponent, task_name
+from tests.support.runtime_stubs import live_objects
 from tests.support.served_app import Served
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -37,7 +37,6 @@ from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
-from reef.core.training_jobs import JobStatus
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
 from reef.deploy.recipe_cli import pack_recipe_directory
@@ -46,7 +45,6 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.protocol.records import AgentRecord
 from reef.storage.data.local_tasks import task_directory_digest
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "continual_envs" / "recipe"
@@ -193,39 +191,6 @@ class CheckLab(TaskLab):
         return ""
 
 
-def task_name(item_id: str) -> str:
-    """The name of the task that a round registered as ``item_id``: the ID begins with a digest."""
-    return item_id.split("-", 1)[1]
-
-
-class HeldComponent(StubTrainingComponent):
-    """A training component whose task jobs run until a test ends them."""
-
-    def __init__(self, checkpoint_root: Path) -> None:
-        super().__init__(checkpoint_root, shares_scenarios=True)
-        self.tasks: list[list[str]] = []
-
-    def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
-        """Take every task job."""
-
-    def submit(self, job: TrainingJob) -> None:
-        if job.job_id in self.statuses:
-            return
-        self.tasks.append([sample.metadata["task"]["name"] for sample in job.data.read().samples])
-        self.submitted.append(job)
-        self.statuses[job.job_id] = JobStatus(job.job_id, "running")
-
-    def end(self, rewards: Mapping[str, Sequence[float]], *, error: str | None = None) -> None:
-        """End the last job: ``rewards`` maps the name of each task to the rewards of its rollouts."""
-        job = self.submitted[-1]
-        found = {task: list(rewards[task_name(task)]) for task in self.tasks[-1] if task_name(task) in rewards}
-        saved = () if error is not None else self.train(job)
-        state = "finished" if error is None else "failed"
-        self.statuses[job.job_id] = JobStatus(
-            job.job_id, state, saved, metrics={"rollout_rewards": found}, error=error
-        )
-
-
 class Rounds:
     """A run of the recipe directory on the scenario of the traffic, whose rounds a test steps.
 
@@ -240,7 +205,7 @@ class Rounds:
         #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
         self.stop_call: list[str] = []
         self.stops = 0
-        self.component = HeldComponent(tmp_path / "checkpoints")
+        self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
         self.dispatcher.lifecycle.round_loop.stop()
         evaluations = assemble_evaluations(self.dispatcher)
