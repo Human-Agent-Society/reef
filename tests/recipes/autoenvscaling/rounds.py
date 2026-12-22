@@ -40,6 +40,7 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.execution.workers import QueueWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.storage.data.items import NewItem
 from reef.storage.data.training_job import TrainingJob
@@ -238,6 +239,10 @@ class Rounds:
                 lab=lab,
             )
         )
+        for worker in self.dispatcher.workers.snapshot():
+            if isinstance(worker, QueueWorker):
+                # A test ends many jobs and evaluations, and a deployment looks at each once in half a second.
+                worker.poll_seconds = 0.02
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
         current = self.dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         assert current is not None
