@@ -23,7 +23,7 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
     SnapshotNotRestorableError,
 )
-from reef.control.operations.data import DataStoreUnavailableError
+from reef.control.data_access import DataStoreUnavailableError
 from reef.core.errors import (
     CommitPendingError,
     InferenceUnavailableError,

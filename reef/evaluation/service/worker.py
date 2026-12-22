@@ -440,12 +440,15 @@ class EvaluationRolloutWorker(QueueWorker):
         self, rollout: EvaluationRollout, lease_lost: threading.Event, attempt: int
     ) -> ServedArtifact | None:
         """Use the dedicated server that control prepared or ask inference to serve the candidate. Return the value that
-        reaches it: None for a runtime with no address. Raise ``ReefError`` when inference fails or takes too long, so
+        reaches it: None for a runtime with no address. A rollout that calls the model that the scenario serves gives
+        that route at once (``EvaluationRollout.served``), and nothing starts. Raise ``ReefError`` when inference fails or takes too long, so
         that the rollout fails and does not score 0.
 
         The serve items for one server run in order. The rollouts of an evaluation wait for one start
         and do not fill each serving slot of inference with the same start. A rollout that stops waiting cancels its
         item, so that inference does not start the candidate for a rollout that is gone."""
+        if rollout.served is not None:
+            return rollout.served
         if rollout.dedicated:
             # Control admits these rollouts only after the evaluation's serving item has finished.
             # Evaluations accepted before this protocol have no such item.
@@ -506,6 +509,9 @@ class EvaluationRolloutWorker(QueueWorker):
         On e2b, the trial starts the prepared images of the finished template item (``prepared_task_images``). The
         endpoints hold the task directory from the start of the trial to the end of its verifier (``held_task_version``).
 
+        A rollout without a model (``rollout.model`` is None) has no candidate: no serving starts, no endpoint opens, and
+        its score needs no model call.
+
         A sandbox capacity refusal raises ``ItemDeferredError``. An invalid sandbox request fails the rollout.
         Both leave the score unset, even if the agent already called the model.
 
@@ -558,11 +564,13 @@ class EvaluationRolloutWorker(QueueWorker):
                         f"task {rollout.task_name!r} needs {', '.join(tools)}, which adapter {rollout.tree.adapter!r} "
                         "does not give its agent"
                     )
-            served = self.served_candidate(rollout, lease_lost, attempt)
+            served = None if rollout.model is None else self.served_candidate(rollout, lease_lost, attempt)
             calls = RolloutCalls(self.endpoints, rollout, attempt, self.pending_calls)
             with (
                 tempfile.TemporaryDirectory(prefix="reef-evaluation-") as work,
-                self.endpoints.open(rollout, served) as endpoint,
+                (
+                    contextlib.nullcontext() if rollout.model is None else self.endpoints.open(rollout, served)
+                ) as endpoint,
             ):
                 runner = self.rollout_runner(effective, endpoint, Path(work), task_directory, prepared_images, calls)
                 if services is not None:
@@ -624,13 +632,14 @@ class EvaluationRolloutWorker(QueueWorker):
     def rollout_runner(
         self,
         rollout: EvaluationRollout,
-        endpoint: CandidateEndpoint,
+        endpoint: CandidateEndpoint | None,
         work_dir: Path,
         task_directory: Path,
         prepared_images: tuple[PreparedImage, ...],
         calls: RolloutCalls,
     ) -> TaskRolloutRunner:
-        """The runner of one trial of ``rollout`` in ``work_dir``, whose agent calls the candidate at ``endpoint``.
+        """The runner of one trial of ``rollout`` in ``work_dir``, whose agent calls the candidate at ``endpoint``;
+        ``endpoint`` is None for a rollout without a model.
 
         The agent is the rollout's own, or the agent of its harness tree, which reaches the capture proxy through the
         bridge in a remote sandbox and at ``agent_host`` on Docker. ``calls`` keeps each call as it ends, so the runner
@@ -639,11 +648,11 @@ class EvaluationRolloutWorker(QueueWorker):
         # A tree in a remote environment reaches the capture proxy through the bridge, on loopback (RFC #986).
         bridged = rollout.tree is not None and rollout.sandbox != "docker"
         return TaskRolloutRunner(
-            reef_url=endpoint.url,
+            reef_url=None if endpoint is None else endpoint.url,
             scenario=rollout.scenario,
-            model=rollout.model.name,
-            model_adapter=rollout.model.adapter,
-            token=endpoint.token,
+            model=None if rollout.model is None else rollout.model.name,
+            model_adapter=None if rollout.model is None else rollout.model.adapter,
+            token=None if endpoint is None else endpoint.token,
             work_dir=work_dir,
             agent=(
                 TreeHarness.from_spec(rollout.tree).agent(work_dir, bridge=bridged, task_directory=task_directory)

@@ -53,6 +53,9 @@ DEFAULT_AGENT: Mapping[str, object] = {
     "model_name": "openai/{model}",
     "kwargs": {"api_base": "{base_url}/v1", "llm_kwargs": {"api_key": "{api_key}"}},
 }
+#: The import path of Terminus 2 whose run ends for the verifier when its context is full, instead of failing
+#: (``ContextEndedTerminus2``). It takes the configuration of ``DEFAULT_AGENT``.
+CONTEXT_ENDED_TERMINUS = "reef.harness.harbor.terminus:ContextEndedTerminus2"
 #: What the agent presents as its key: the proxy replaces it with Reef's bearer, so no trial directory holds the token.
 PLACEHOLDER_API_KEY = "reef"
 #: The file of a task directory that holds the task's own extra instructions.
@@ -296,6 +299,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     ``concurrency`` rollouts at a time. ``capture_observer``, when set, gets each model call of each rollout as it
     lands, failed calls too (``CaptureObserver``).
 
+    ``reef_url`` and ``model`` are None together, for an agent that calls no model, such as Harbor's ``oracle`` and
+    ``nop``. Then the runner starts no capture proxy, a rollout without a model call is no failure, and
+    ``is_unrecorded`` must be True: no record exists that a report could name.
+
     An unrecorded rollout (``is_unrecorded``) keeps the bodies of its answered calls as its ``turns`` while
     ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, and its
     ``turns`` are empty. ``keeps_turns`` changes nothing for a recorded rollout. In every mode, a call is answered
@@ -316,9 +323,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     def __init__(
         self,
         *,
-        reef_url: str,
+        reef_url: str | None,
         scenario: str,
-        model: str,
+        model: str | None,
         work_dir: Path,
         model_adapter: str | None = None,
         token: str | None = None,
@@ -337,11 +344,11 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         builds_templates: bool = True,
         task_images: TaskImages | None = None,
     ) -> None:
+        calls_model = reef_url is not None or model is not None
         for label, value in (
-            ("reef_url", reef_url),
             ("scenario", scenario),
-            ("model", model),
             ("environment", environment),
+            *((("reef_url", reef_url), ("model", model)) if calls_model else ()),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise TaskRolloutError(f"{label} must be a non-empty string")
@@ -349,17 +356,19 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError("concurrency must be an integer of at least 1")
         if is_unrecorded and is_reporting:
             raise TaskRolloutError("an unrecorded rollout reports nothing")
+        if not calls_model and (not is_unrecorded or model_adapter is not None):
+            raise TaskRolloutError("a rollout without a model is unrecorded and names no model adapter")
         if agent_host is not None and (not isinstance(agent_host, str) or not agent_host.strip()):
             raise TaskRolloutError("agent_host must be a non-empty host name or address")
         if not builds_templates and environment != "e2b":
             raise TaskRolloutError(f"only an e2b runner can refuse to build templates, not a {environment!r} runner")
         if task_images is not None and environment != "e2b":
             raise TaskRolloutError(f"only an e2b runner starts prepared images, not a {environment!r} runner")
-        self.reef_url = reef_url.rstrip("/")
+        self.reef_url = "" if reef_url is None else reef_url.rstrip("/")
         self.scenario = scenario
         self.model = model
-        # The model that reef_url serves, which every request must name.
-        self.policy_model = PolicyModel(model, model_adapter)
+        # The model that reef_url serves, which every request must name; None for an agent that calls no model.
+        self.policy_model = None if model is None else PolicyModel(model, model_adapter)
         self.token = token
         self.work_dir = Path(work_dir)
         self.agent: dict[str, object] = dict(agent) if agent is not None else dict(DEFAULT_AGENT)
@@ -437,7 +446,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if request.harness != self.harness:
                 raise ValueError(f"this runner runs the Harbor agent {self.agent_name!r} with no plugin")
             if request.model != self.policy_model:
-                raise ValueError(f"this runner serves {self.policy_model}, not {request.model}")
+                raise ValueError(f"this runner serves {self.policy_model or 'no model'}, not {request.model}")
             if request.record_dir is not None:
                 raise ValueError("this runner keeps each trial under its work_dir, not in a request's record_dir")
             if not (Path(request.task) / "task.toml").is_file():
@@ -552,38 +561,28 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError(f"an extra instruction file of {task_path.name} is empty")
         rollout_id = uuid.uuid4().hex
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
-        listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
-        proxy = CaptureProxy(
-            inference_url if inference_url is not None else self.reef_url,
-            self.scenario,
-            self.token,
-            tags=tags,
-            listen_host=listen_host,
-            is_unrecorded=self.is_unrecorded,
-            observer=self.capture_observer,
-            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
-        )
-        proxy.start()
-        try:
-            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
-            agent = bound_agent(self.agent, model=self.model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
-            # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
-            # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
-            environment = self.trial_environment(task_path)
-            overrides: dict[str, object] = {"environment": environment}
-            if self.application_overlay is not None:
-                overrides["environment"] = {**environment, "extra_docker_compose": [str(self.application_overlay)]}
-            # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
-            # when a file changes after the read.
-            if extra_instructions:
-                overrides["extra_instructions"] = list(extra_instructions)
-            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
-        finally:
-            turns = proxy.drain()
-            proxy.stop()
+        # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
+        # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
+        environment = self.trial_environment(task_path)
+        overrides: dict[str, object] = {"environment": environment}
+        if self.application_overlay is not None:
+            overrides["environment"] = {**environment, "extra_docker_compose": [str(self.application_overlay)]}
+        # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
+        # when a file changes after the read.
+        if extra_instructions:
+            overrides["extra_instructions"] = list(extra_instructions)
+        if self.policy_model is None:
+            row = await self.lab.run(task_path, self.agent, key=rollout_id, tags=tags, overrides=overrides)
+            turns: list[dict[str, Any]] = []
+        else:
+            row, turns = await self.captured_trial(
+                task_path, self.policy_model.name, rollout_id, tags, overrides, inference_url
+            )
         receipts: tuple[str, ...] = ()
         answered: tuple[RolloutTurn, ...] = ()
-        if self.is_unrecorded and self.keeps_turns:
+        if self.policy_model is None:
+            failed_calls, error = 0, row.error
+        elif self.is_unrecorded and self.keeps_turns:
             answered = tuple(
                 RolloutTurn(turn["request"], turn["response"])
                 for turn in turns
@@ -600,7 +599,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             receipts = tuple(str(turn["receipt"]) for turn in turns if turn.get("receipt") and turn["answered"])
             failed_calls = len(turns) - len(receipts)
             error = row.error or ("" if receipts else call_failure(turns))
-        if not turns and not row.error:
+        if self.policy_model is not None and not turns and not row.error:
             # An agent that ends before its first call leaves the reason in its own output.
             exited = agent_command_exit(row.trial_uri)
             if exited:
@@ -648,6 +647,37 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             aborted_calls=aborted_calls,
             extra_instructions=extra_instructions,
         )
+
+    async def captured_trial(
+        self,
+        task_path: Path,
+        model: str,
+        rollout_id: str,
+        tags: Mapping[str, str],
+        overrides: Mapping[str, object],
+        inference_url: str | None,
+    ) -> tuple[RolloutRow, list[dict[str, Any]]]:
+        """Run the trial ``rollout_id`` with a capture proxy that sends the agent's calls to ``model`` on to
+        ``inference_url``, or to ``reef_url`` when it is None; return its row and the captured calls."""
+        proxy = CaptureProxy(
+            inference_url if inference_url is not None else self.reef_url,
+            self.scenario,
+            self.token,
+            tags=tags,
+            listen_host="0.0.0.0" if self.agent_host else "127.0.0.1",
+            is_unrecorded=self.is_unrecorded,
+            observer=self.capture_observer,
+            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
+        )
+        proxy.start()
+        try:
+            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
+            agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
+            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
+        finally:
+            turns = proxy.drain()
+            proxy.stop()
+        return row, turns
 
     def report(
         self,

@@ -98,14 +98,14 @@ def _dispatcher(tmp_path: Path) -> Dispatcher:
 def _chain(tmp_path: Path) -> Dispatcher:
     """Steps 1 to 4 on one scenario: published, rejected, rejected without a request, inactive extension."""
     dispatcher = _dispatcher(tmp_path)
-    scenario = dispatcher.registry.get_or_create(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     assert scenario is not None
 
     def select_mode(training_mode: str) -> None:
         # The pipeline's own switch, as a mount of a recipe with another mode gives the new instance.
-        with dispatcher.registry.lock_for(SCENARIO):
+        with dispatcher.lifecycle.registry.lock_for(SCENARIO):
             scenario.trainer.set_training_mode(training_mode)
-        dispatcher.local_workers.wake(scenario)
+        dispatcher.lifecycle.local_workers.wake(scenario)
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -204,7 +204,7 @@ def _hero(page: str) -> str:
 
 def test_artifact_pages_show_the_chain_active_artifact_and_unknown_steps(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.registry.get_or_create(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 1)
     assert page.startswith("<!doctype html>") and "<title>Harness v1</title>" in page
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
@@ -277,7 +277,7 @@ def test_artifact_pages_show_the_chain_active_artifact_and_unknown_steps(chain_d
 
 def test_the_page_for_an_inactive_extension_step_diffs_the_file_against_the_head(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.registry.get_or_create(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 4)
     assert "<title>Harness v4</title>" in page
     assert FOURTH.replace("<", "&lt;") in _section(page, "Why")
@@ -302,7 +302,7 @@ def test_the_page_for_an_inactive_extension_step_diffs_the_file_against_the_head
 
 def test_the_page_for_a_rejected_step_names_the_head_it_ran_on_and_the_candidate(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.registry.get_or_create(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 2)
     assert SECOND in _section(page, "Why") and "s2" in _section(page, "Why")
     # A rejected step ran on the head, so its patch reads against the head's files.
@@ -629,7 +629,7 @@ def test_each_file_of_the_patch_reads_against_the_artifact_the_step_ran_on() -> 
 def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> None:
     dispatcher = _chain(tmp_path)
     try:
-        scenario = dispatcher.registry.get_or_create(SCENARIO)
+        scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         artifact_id = list(reversed(catalog(scenario)))[4]["artifact_id"]
         assert dispatcher.serving.activate(SCENARIO, artifact_id).artifact_id == artifact_id
         rows = list(reversed(catalog(scenario)))

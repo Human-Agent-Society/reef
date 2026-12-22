@@ -70,15 +70,20 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     paths = [
         *(control / name for name in ("artifacts.py", "candidates.py", "serving.py")),
         *control.glob("dispatcher_*.py"),
+        *control.glob("evaluation_*.py"),
+        control / "data_access.py",
+        REPO_ROOT / "reef/data/worker.py",
+        control / "operations/samples.py",
+        control / "operations/sample_processing.py",
+        control / "operations/recipe_rounds.py",
+        control / "operations/data.py",
+        control / "api/routes/samples.py",
         *(control / "operations").glob("evaluation_*.py"),
         control / "operations/automatic_evaluations.py",
     ]
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
     for path in paths:
-        if path == control / "operations/evaluation_results.py":
-            # EvaluationResults(dispatcher) is a public plugin constructor.
-            continue
         package = ".".join(path.parent.relative_to(REPO_ROOT).parts)
         imports = _imported_modules(ast.parse(path.read_text(encoding="utf-8")), package=package)
         assert not _imports_of(imports, "reef.control.dispatcher"), path
@@ -93,6 +98,12 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.sample_selection", "control.trainers.pipeline"),
         ("control.trainers.pipeline_job_data", "control.trainers.pipeline"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
+        ("control.scenario.artifact_changes", "control.scenario.training_commits"),
+        ("control.evaluation_reads", "control.scenario"),
+        ("control.operations.artifact_evaluations", "control.dispatcher"),
+        ("control.evaluation_reads_calls", "control.scenario"),
+        ("control.evaluation_reads", "control.operations.evaluation_results"),
+        ("control.evaluation_reads_calls", "control.operations.evaluation_results"),
         ("control.operations.evaluation_settlement", "control.operations.evaluation_results"),
         ("control.operations.evaluation_retries", "control.operations.artifact_evaluations"),
         ("storage.data.item_writes", "storage.data.store"),
@@ -298,6 +309,8 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
             target == contract or target.startswith(contract + ".")
             for contract in (
                 "reef.storage.data.artifact_items",
+                "reef.storage.data.item_kinds",
+                "reef.storage.scenario.evaluations",
                 "reef.storage.coordination.control_lease",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",
@@ -1272,3 +1285,24 @@ def test_package_exports_only_the_version_without_loading_services() -> None:
         "assert reef.__all__ == ['__version__']; assert isinstance(reef.__version__, str); "
         "assert not any(name in sys.modules for name in ('reef.control', 'reef.train', 'reef.storage'))"
     )
+
+
+@pytest.mark.unit
+def test_dispatcher_callers_use_the_owning_services() -> None:
+    """Reject removed dispatcher attributes in production and in tests that assemble a real deployment."""
+    retired = {"registry", "access", "data_store", "candidates", "errors", "local_workers"}
+    violations = []
+    for directory in ("reef", "tests", "recipes"):
+        for path in (REPO_ROOT / directory).rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if "dispatcher" not in source or not any(f".{name}" in source for name in retired):
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if not isinstance(node, ast.Attribute) or node.attr not in retired:
+                    continue
+                obj = node.value
+                if (isinstance(obj, ast.Name) and obj.id == "dispatcher") or (
+                    isinstance(obj, ast.Attribute) and obj.attr == "dispatcher"
+                ):
+                    violations.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno} {ast.unparse(node)}")
+    assert not violations, "\n".join(violations)

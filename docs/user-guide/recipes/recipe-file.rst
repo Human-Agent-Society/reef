@@ -321,8 +321,7 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
 
 Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
 or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name (``ace``, ``gepa``,
-``meta_harness``, ``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its
-``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
+``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its ``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
 policy than ``compare`` on the ``mean``.
 
 - A relative ``seed`` resolves against the working directory of the Reef process.
@@ -351,6 +350,9 @@ Without this section:
 - The ``evaluation`` class of a weight recipe, an ``Evaluation``, decides
   (`Recipe classes <recipe-classes.rst#evaluation>`__). Its default is ``always``.
 - Every other recipe activates each new artifact at once.
+
+The rule does not apply to an artifact that a recipe directory trained or imported: it serves when its `round
+<../../reference/http-api-recipe-runs.rst#how-a-run-runs>`__ is decided for it.
 
 An activation rule (``ActivationRule``) subclasses ``Evaluation`` and gets its config from this section. The section
 replaces the weight recipe's ``evaluation`` class. Control asks a rule with other methods than a plain

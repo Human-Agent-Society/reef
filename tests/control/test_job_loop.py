@@ -23,6 +23,7 @@ from tests.support.trajectories import policy_trajectory
 from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
 from reef.core.tasks.harbor import write_harbor_task
@@ -403,7 +404,10 @@ def test_the_committed_state_round_trips_and_checks_its_values():
             JobLoopState.from_dict(unreadable)
     with pytest.raises(ValueError, match="jobs each have the keys"):
         JobLoopState.from_dict({**state.to_dict(), "jobs": [{"job_id": "j"}]})
-    for start in ("", None):
+    assert JobLoopState.from_dict(JobLoopState(None).to_dict()) == JobLoopState(None)
+    with pytest.raises(ValueError, match="continuing job"):
+        JobLoopState(None, (RunningJob("j", "/s"),))
+    for start in ("", 0):
         with pytest.raises(ValueError, match="start"):
             JobLoopState(start=start)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="RunningJob"):
@@ -595,10 +599,11 @@ class EndedJobsStage(ReportStage):
 def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_settles(component, tmp_path):
     stages: list[EndedJobs] = []
 
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         stages.append(EndedJobs(context))
         return TrainingPipeline(
             context,
+            stores=stores,
             samples=stages[-1],
             jobs=ThresholdJobData(context, None, 1),
         )
@@ -679,7 +684,9 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
+        pipeline_factory=lambda context, stores: TrainingPipeline(
+            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
+        ),
         # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
         job_loop=JobLoop(component, scenario="math", data_store=samples.data),
         training_mode="manual",
@@ -718,7 +725,9 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
+        pipeline_factory=lambda context, stores: TrainingPipeline(
+            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
+        ),
         job_loop=JobLoop(component, scenario="math", data_store=data),
         samples=samples.for_trainer(""),
         job_parameters={"task": {"objective": "provided:Objective"}},

@@ -5,7 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from tests.support.round_scripts import ServedReef, accept_reports, current_resume, run_round, set_plan_sizes
+from tests.support.round_scripts import (
+    ServedReef,
+    accept_reports,
+    current_resume,
+    recipe_with_small_sets,
+    run_round,
+    set_plan_sizes,
+)
 
 
 @pytest.fixture
@@ -19,12 +26,13 @@ def reef(tmp_path: Path):
 
 @pytest.mark.integration
 def test_a_job_of_more_records_than_one_set_takes_registers_several_sets(reef: ServedReef, tmp_path: Path) -> None:
-    accept_reports(reef.dispatcher, 1001, score=1.0)
-    run_id = run_round(tmp_path, reef, "minimal", {"job_samples": 1001})
+    accept_reports(reef.dispatcher, 5, score=1.0)
+    recipe = recipe_with_small_sets(tmp_path, "minimal", 4)
+    run_id = run_round(tmp_path, reef, recipe, {"job_samples": 5})
 
-    # register_set takes at most 1000 records: the round registers two sets, and one job trains both.
-    assert set_plan_sizes(reef, run_id, "round-0-runs", 3) == [1000, 1, None]
-    assert len(reef.wait_for_job().samples) == 1001
+    # A set of the copy takes at most 4 records: the round registers two sets, and one job trains both.
+    assert set_plan_sizes(reef, run_id, "round-0-runs", 3) == [4, 1, None]
+    assert len(reef.wait_for_job().samples) == 5
 
 
 @pytest.mark.integration
@@ -32,7 +40,7 @@ def test_a_round_with_too_few_reports_waits_for_the_missing_ones_after_the_last_
     reef: ServedReef, tmp_path: Path
 ) -> None:
     accept_reports(reef.dispatcher, 3, score=1.0)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "minimal", {"job_samples": 4})
 
     resume = current_resume(reef, run_id)

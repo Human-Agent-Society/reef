@@ -52,6 +52,7 @@ from reef.control.recipe.interface.events import (
     event_from_json,
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
+from reef.control.recipe.round_training import round_request_id
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest
@@ -105,6 +106,9 @@ EVENTS = [
     ArtifactMade("artifact-2", MadeArtifact("harness", frozenset({"skill"}))),
     ArtifactEvaluated("artifact-2", EVALUATION),
     ArtifactEvaluated("artifact-3", EVALUATION, 0.5),
+    ArtifactMade("artifact-4", MadeArtifact("weights"), "request-1"),
+    ArtifactEvaluated("artifact-4", EVALUATION, 0.5, "request-1"),
+    ArtifactEvaluated("artifact-5", EVALUATION, 0.5, source_uri="s3://bucket/tree"),
     TrainingRequested(TrainingRequest("make it shorter", "session-1", "artifact-1", id="request-1")),
     RecordsConsumed(("report-3", "call-4")),
     JobSlotFree("scenario:data:3", 8),
@@ -329,6 +333,12 @@ def test_the_scenario_activation_answers_each_artifact_event_as_its_rule_decides
     event = ArtifactEvaluated("a1", EVALUATION, 0.7)
     assert ScenarioActivation(EvaluatedActivation(0.6, 0.5)).handle(event) == Activate("a1")
     assert ScenarioActivation(EvaluatedActivation(0.6, 0.75)).handle(event) == KeepInactive("a1")
+    # The rule has no say in what a recipe round trained; it decides on the artifact of any other request.
+    for request_id, decision in ((round_request_id("0" * 32, "job"), KeepInactive), ("request-1", Activate)):
+        assert ScenarioActivation(AlwaysActivate()).handle(replace(made, request_id=request_id)) == decision(
+            "s:commit:3"
+        )
+        assert evaluated.handle(replace(event, request_id=request_id)) == decision("a1")
     with pytest.raises(ValueError, match="mean_score is a finite number or None"):
         ArtifactEvaluated("a1", EVALUATION, float("nan"))
 

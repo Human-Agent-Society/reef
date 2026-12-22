@@ -7,8 +7,8 @@ import queue
 import threading
 from dataclasses import dataclass, replace
 
-from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
+from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
+from reef.control.operations.evaluation_admission import EvaluationAdmission, ModelNotReadyError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE
@@ -17,6 +17,9 @@ from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.storage.scenario.observer import CommitObserver
 
 logger = logging.getLogger(__name__)
+
+#: The wait before a new artifact whose scenario has not loaded its model yet is tried again, in seconds.
+MODEL_RETRY_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -90,12 +93,40 @@ class AutomaticEvaluations:
         self.unresolved_cancels: dict[tuple[str, str], set[str]] = {}
 
     def read_new_artifacts(self, new_artifacts: NewArtifacts) -> None:
-        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None."""
-        while (new := new_artifacts.queue.get()) is not None:
+        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None. An artifact
+        whose scenario has not loaded its model yet (``ModelNotReadyError``) waits, and is tried again every
+        ``MODEL_RETRY_SECONDS`` and with each new artifact. The later artifacts of the same component wait behind it, so
+        that their evaluations start in commit order: ``supersede_older_automatic`` cancels the ones that started first.
+        Those that still wait at the end are not evaluated, and the log names each."""
+        waiting: list[NewArtifact] = []
+        while True:
             try:
-                self.evaluate_new(new)
-            except Exception:
-                logger.exception("could not queue the evaluation of artifact %s of %s", new.artifact_id, new.scenario)
+                new = new_artifacts.queue.get(timeout=MODEL_RETRY_SECONDS if waiting else None)
+            except queue.Empty:
+                due = waiting
+            else:
+                if new is None:
+                    for artifact in waiting:
+                        logger.warning(
+                            "artifact %s of %s gets no automatic evaluation: control stopped before its model loaded",
+                            artifact.artifact_id,
+                            artifact.scenario,
+                        )
+                    return
+                due = [*waiting, new]
+            waiting = []
+            for artifact in due:
+                if any((each.scenario, each.component) == (artifact.scenario, artifact.component) for each in waiting):
+                    waiting.append(artifact)
+                    continue
+                try:
+                    self.evaluate_new(artifact)
+                except ModelNotReadyError:
+                    waiting.append(artifact)
+                except Exception:
+                    logger.exception(
+                        "could not queue the evaluation of artifact %s of %s", artifact.artifact_id, artifact.scenario
+                    )
 
     def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
         """Queue the evaluation of ``new`` with its scenario's settings.
@@ -122,7 +153,8 @@ class AutomaticEvaluations:
         accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
         if accepted is None:
             return None
-        key = (new.scenario, accepted.request.component)
+        _, component = accepted.request.evaluated_artifact()
+        key = (new.scenario, component)
         with self.automatic_lock:
             self.automatic_evaluations.setdefault(key, set()).add(accepted.evaluation_id)
         if settings.supersede_older:
@@ -132,8 +164,8 @@ class AutomaticEvaluations:
                 logger.exception("could not supersede older automatic evaluations of %s", new.scenario)
         else:
             try:
-                self.retry_pending_cancel_cleanup(new.scenario, accepted.request.component)
-                self.prune_automatic_evaluations(new.scenario, accepted.request.component)
+                self.retry_pending_cancel_cleanup(new.scenario, component)
+                self.prune_automatic_evaluations(new.scenario, component)
             except Exception:
                 logger.exception("could not prune tracked automatic evaluations of %s", new.scenario)
         return accepted
@@ -168,7 +200,7 @@ class AutomaticEvaluations:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state != "failed" or evaluation_stop_reason(stored) != "cancelled":
                 return
-            self.admission.results.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
+            self.admission.queue.cancel(SERVING_QUEUE, preparation_id(evaluation_id), CANCELLED_ERROR)
             self.admission.results.cancel_rollouts(scenario, current.store.evaluations, stored)
 
     def retry_pending_cancel_cleanup(self, scenario: str, component: str) -> tuple[set[str], set[str]]:
@@ -240,10 +272,11 @@ class AutomaticEvaluations:
 
     def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
-        key = (scenario, accepted.request.component)
+        _, component = accepted.request.evaluated_artifact()
+        key = (scenario, component)
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
-        pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, accepted.request.component)
+        pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, component)
         with self.access.locked(scenario) as current:
             active = current.store.evaluations.active()
         active_tracked: set[str] = {accepted.evaluation_id}
@@ -258,7 +291,7 @@ class AutomaticEvaluations:
                 active_tracked.add(other.evaluation_id)
             if other.recipe_call is not None:
                 continue
-            if other.request.component != accepted.request.component:
+            if other.request.component != component:
                 continue
             if other.created_at > accepted.created_at:
                 continue
@@ -279,7 +312,7 @@ class AutomaticEvaluations:
                     candidate = current.store.evaluations.read(evaluation_id)
                     if candidate is None or candidate.state not in ("queued", "running"):
                         continue
-                    if candidate.recipe_call is not None or candidate.request.component != accepted.request.component:
+                    if candidate.recipe_call is not None or candidate.request.component != component:
                         continue
                     if candidate.created_at > accepted.created_at:
                         continue

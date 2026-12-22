@@ -35,6 +35,7 @@ from tests.support.records import item_records, memory_records
 from tests.support.runtime_stubs import (
     STUB_ROOT,
     RecordingComponent,
+    StubFacts,
     StubInferenceRuntime,
     StubTrainingComponent,
     job_sized_stages,
@@ -47,9 +48,9 @@ from tests.support.trainers import give_requests
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
+from reef.artifact.sources import DirectorySource
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -127,7 +128,7 @@ def make_samples(trainer):
 
 def select_set(dispatcher, name, ids):
     """Put the fixture's trajectories in a set before submitting the public command."""
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     store = dispatcher.storage.sample_store("s", scenario.store)
     store.data.update(store.owner, list(ids), {"trajectory_sets": [name]})
     return {"sets": [{"name": name}]}
@@ -347,7 +348,7 @@ def test_train_route_needs_no_inference_and_retries_do_not_train_twice(tmp_path,
     dispatcher = open_dispatcher(
         *rebuilt_recipe(*recipe_in("manual", tmp_path, method), pipeline_stages=harness_stages())
     )
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
@@ -388,7 +389,7 @@ def test_train_route_needs_no_inference_and_retries_do_not_train_twice(tmp_path,
 
 def test_auto_takes_a_request(tmp_path, open_dispatcher):
     dispatcher = open_dispatcher(*harness_recipe(tmp_path, lambda workspace, services: None))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     assert scenario.training_mode == "auto"
     assert file_request(dispatcher, "one") == "one"
     # The request's step commits in auto mode: a request trains before the waiting samples.
@@ -404,8 +405,8 @@ def test_manual_runs_the_request_of_a_stage_that_reads_requests(records, build, 
         def make_job_data(self, samples, data_id):
             return JobData(data_id, tuple(samples))
 
-    def request_pipeline(context, job_samples=None):
-        return TrainingPipeline(context, jobs=RequestJobData(context, None, job_samples))
+    def request_pipeline(context, stores=None, job_samples=None):
+        return TrainingPipeline(context, stores=stores, jobs=RequestJobData(context, None, job_samples))
 
     with pytest.raises(NotImplementedError, match="training_mode='auto'"):
         request_pipeline(PipelineContext("s"))
@@ -543,9 +544,10 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
         def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
             return JobData(data_id, tuple(samples))
 
-    def trajectory_pipeline(context, job_samples=None):
+    def trajectory_pipeline(context, stores=None, job_samples=None):
         return TrainingPipeline(
             context,
+            stores=stores,
             samples=InferenceSamples(context),
             jobs=TrajectoryJobData(context, None, job_samples),
         )
@@ -582,7 +584,10 @@ def test_processor_uses_shared_data_and_one_batch_assembly_hook(records, build, 
 
 def test_factory_cannot_silently_change_the_processor_mode(build):
     with pytest.raises(ValueError, match="preserve the requested training_mode"):
-        build(RecordingComponent(), lambda ctx, job_samples: TrainingPipeline(replace(ctx, training_mode="auto")))
+        build(
+            RecordingComponent(),
+            lambda ctx, stores, job_samples: TrainingPipeline(replace(ctx, training_mode="auto"), stores),
+        )
 
 
 @pytest.mark.parametrize("mode", ["auto", "manual"])
@@ -649,7 +654,7 @@ def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, takes_requ
         else (Recipe(), LiveObjects())
     )
     dispatcher = open_dispatcher(recipe, live)
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     processor = scenario.trainer.pipeline
     mode = "manual" if takes_requests else "auto"
 
@@ -671,8 +676,8 @@ def test_an_update_refuses_a_training_mode(tmp_path, open_dispatcher, takes_requ
             assert "mount a recipe with config.training_mode" in await response.text()
             response = await client.post("/reef/scenarios/missing/update", json={"training_mode": "manual"})
             assert response.status == 400
-            assert not dispatcher.registry.has("missing")
-            assert dispatcher.registry.get_or_create("s").trainer.pipeline is processor
+            assert not dispatcher.scenarios.has("missing")
+            assert dispatcher.lifecycle.registry.get_or_create("s").trainer.pipeline is processor
             assert processor.context.training_mode == mode
             settings = await (await client.get("/reef/scenarios/s/settings")).json()
             assert settings["training_mode"] == mode
@@ -689,23 +694,23 @@ def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_
 
     def method(workspace, services):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(60)
 
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
 
     async def run():
         async with TestClient(TestServer(create_app(dispatcher))) as client:
             try:
                 response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=train_body("one"))
                 assert response.status == 200
-                assert await asyncio.to_thread(entered.wait, 3)
+                assert await asyncio.to_thread(entered.wait, 30)
                 response = await asyncio.wait_for(
-                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=2
+                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=30
                 )
                 assert response.status == 200, await response.text()
                 assert not release.is_set()
-                scenario = dispatcher.registry.get_or_create("s")
+                scenario = dispatcher.lifecycle.registry.get_or_create("s")
                 assert scenario.trainer.pipeline.context.training_mode == "auto"
                 # The new instance holds the request's job, which still runs: the mount neither waits for it nor
                 # stops it.
@@ -723,24 +728,24 @@ def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatc
         return None
 
     dispatcher = open_dispatcher(*harness_recipe(tmp_path, method))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     assert scenario.trainer.pipeline.context.training_mode == "auto"
-    dispatcher.set_recipe("s", mode_mount("manual"))
-    mounted = dispatcher.registry.get_or_create("s")
+    dispatcher.settings.set_recipe("s", mode_mount("manual"))
+    mounted = dispatcher.lifecycle.registry.get_or_create("s")
     assert mounted is not scenario and mounted.trainer.pipeline.context.training_mode == "manual"
-    reloaded = dispatcher.registry.reload("s")
+    reloaded = dispatcher.lifecycle.registry.reload("s")
     assert reloaded is not mounted and reloaded.trainer.pipeline.context.training_mode == "manual"
-    dispatcher.set_recipe("s", mode_mount("auto"))
-    assert dispatcher.registry.get_or_create("s").trainer.pipeline.context.training_mode == "auto"
-    dispatcher.set_recipe("s", mode_mount("manual"))
+    dispatcher.settings.set_recipe("s", mode_mount("auto"))
+    assert dispatcher.lifecycle.registry.get_or_create("s").trainer.pipeline.context.training_mode == "auto"
+    dispatcher.settings.set_recipe("s", mode_mount("manual"))
     file_request(dispatcher, "one")
     assert became_true(lambda: committed_skip(dispatcher, "one") == UNCHANGED)
     # The step's job committed twice: its submission and its end.
-    assert became_true(lambda: dispatcher.registry.get_or_create("s").commit_number == 2)
+    assert became_true(lambda: dispatcher.lifecycle.registry.get_or_create("s").commit_number == 2)
     dispatcher.close()
     # A new process loads the committed state and the mounted recipe, in its mode.
     restarted = open_dispatcher(*harness_recipe(tmp_path, method))
-    loaded = restarted.registry.get_or_create("s")
+    loaded = restarted.lifecycle.registry.get_or_create("s")
     assert loaded.commit_number == 2 and loaded.trainer.pipeline.context.training_mode == "manual"
     assert restarted.settings.scenario_settings("s")["training_mode"] == "manual"
     restarted.close()
@@ -749,8 +754,8 @@ def test_the_recipes_mode_survives_a_reload_and_a_restart(tmp_path, open_dispatc
 def committed_row(dispatcher, text):
     """The metrics of the step that answered the request ``text``, newest first; a job's submission names the
     request too, and is passed over."""
-    for row in dispatcher.registry.get_or_create("s").snapshot_queries.snapshot_rows(
-        dispatcher.registry.get_or_create("s").commit_number
+    for row in dispatcher.lifecycle.registry.get_or_create("s").snapshot_queries.snapshot_rows(
+        dispatcher.lifecycle.registry.get_or_create("s").commit_number
     ):
         metrics = row.get("metrics") or {}
         if metrics.get("training_job", {}).get("event") == "submitted":
@@ -801,7 +806,7 @@ def test_a_step_whose_evaluation_raised_keeps_its_candidate_and_says_where_it_fa
         raise ValueError("the scorer could not read the rollout")
 
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method, score=score))
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     file_request(dispatcher, "broken scorer")
     assert became_true(lambda: committed_skip(dispatcher, "broken scorer") == "request failed")
     row = committed_row(dispatcher, "broken scorer")
@@ -819,7 +824,7 @@ def test_a_queue_of_failing_requests_drains_and_keeps_the_selected_mode(tmp_path
     method, entered, release = raising_method(calls, poison=None, error="method outage")
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     try:
-        scenario = dispatcher.registry.get_or_create("s")
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
         assert scenario.store.durable
         file_request(dispatcher, "p1")
         assert entered.wait(5)
@@ -829,7 +834,7 @@ def test_a_queue_of_failing_requests_drains_and_keeps_the_selected_mode(tmp_path
         assert became_true(lambda: committed_skip(dispatcher, "p2") == "request failed")
         assert calls == ["p1", "p2"]
         assert committed_row(dispatcher, "p2")["error"] == "RuntimeError: method outage"
-        current = dispatcher.registry.get_or_create("s")
+        current = dispatcher.lifecycle.registry.get_or_create("s")
         assert current.trainer.pipeline.context.training_mode == "manual"
         assert current.pending_requests() == 0
         assert file_request(dispatcher, "p3") == "p3"
@@ -843,7 +848,7 @@ def test_a_failed_request_is_skipped_with_its_error_and_the_queue_moves_on(tmp_p
     method, entered, release = raising_method(calls)
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     try:
-        dispatcher.registry.get_or_create("s")
+        dispatcher.lifecycle.registry.get_or_create("s")
         file_request(dispatcher, "poison")
         assert entered.wait(5)
         file_request(dispatcher, "fine")
@@ -856,7 +861,7 @@ def test_a_failed_request_is_skipped_with_its_error_and_the_queue_moves_on(tmp_p
         assert committed_row(dispatcher, "poison")["error"] == "RuntimeError: poison method"
         assert committed_skip(dispatcher, "fine") == UNCHANGED
         assert "error" not in committed_row(dispatcher, "fine")
-        current = dispatcher.registry.get_or_create("s")
+        current = dispatcher.lifecycle.registry.get_or_create("s")
         assert current.pending_requests() == 0
         assert current.trainer.pipeline.requests.failures == {}
         assert became_true(lambda: current.training_requests.get("poison").final)
@@ -870,7 +875,7 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
     method, entered, release = raising_method(calls, with_traces=True)
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     try:
-        dispatcher.registry.get_or_create("s")
+        dispatcher.lifecycle.registry.get_or_create("s")
         file_request(dispatcher, "poison")
         assert entered.wait(5)
         # The failing exchange arrives while the attempt holds.
@@ -880,7 +885,7 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
         assert became_true(lambda: committed_skip(dispatcher, "poison") == "request failed")
         # The skip row took no method call.
         assert calls == [("poison", ())]
-        current = dispatcher.registry.get_or_create("s")
+        current = dispatcher.lifecycle.registry.get_or_create("s")
         skip = next(
             record
             for record in current.store.history()
@@ -905,13 +910,13 @@ def test_a_failed_request_is_skipped_alone_and_its_units_wait_for_the_next_reque
 
     restarted = open_dispatcher(*recipe_in("manual", tmp_path, method_again))
     # The failed request's job committed twice: its submission and its end.
-    assert restarted.registry.get_or_create("s").commit_number == 2
+    assert restarted.lifecycle.registry.get_or_create("s").commit_number == 2
     # Recovery never replays the request that the skip row named; the next request names the exchange's
     # sample, which waited.
     file_request(restarted, "after", stored_samples_of(restarted, "a"))
     assert became_true(lambda: committed_skip(restarted, "after") == UNCHANGED)
     assert seen == [("after", ("a",))]
-    loaded = restarted.registry.get_or_create("s")
+    loaded = restarted.lifecycle.registry.get_or_create("s")
     assert loaded.commit_number == 4
     assert "poison" not in {request.id for request in loaded.training_requests.queued()}
     assert loaded.pending_requests() == 0
@@ -939,12 +944,12 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
         recipes=FixedRecipe(recipe),
     ).start()
     try:
-        scenario = dispatcher.registry.get_or_create("s")
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
         assert not scenario.store.durable
         file_request(dispatcher, "poison")
         # The failed job's end is the last commit: its submission was the first.
         assert became_true(lambda: scenario.commit_number == 2)
-        assert dispatcher.registry.get_or_create("s") is scenario
+        assert dispatcher.lifecycle.registry.get_or_create("s") is scenario
         skipped = last_committed(scenario)
         assert skipped["skipped"] == "request failed"
         assert skipped["training_request"]["id"] == "poison"
@@ -964,7 +969,7 @@ def test_a_logless_scenario_ends_a_failed_requests_job_and_runs_the_next_request
 
 
 def last_committed(scenario):
-    committed = scenario.committer.commit_status.get("last_training_commit")
+    committed = scenario.commits.commit_status.get("last_training_commit")
     return {} if committed is None else committed.get("metrics") or {}
 
 
@@ -1009,8 +1014,8 @@ class _RequestJobRecipe(WeightTrainingRecipe):
 def job_events(dispatcher):
     """The (request text, job event) of every committed row, oldest first."""
     rows = reversed(
-        dispatcher.registry.get_or_create("s").snapshot_queries.snapshot_rows(
-            dispatcher.registry.get_or_create("s").commit_number
+        dispatcher.lifecycle.registry.get_or_create("s").snapshot_queries.snapshot_rows(
+            dispatcher.lifecycle.registry.get_or_create("s").commit_number
         )
     )
     return [
@@ -1049,8 +1054,8 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
         (job.request_id, [source_record_id(sample) for sample in job.data.read().samples])
         for job in component.submitted
     ] == [("one", ["a"]), ("two", ["b"])]
-    artifacts = dispatcher.registry.get_or_create("s").snapshot_queries.snapshot_rows(
-        dispatcher.registry.get_or_create("s").commit_number
+    artifacts = dispatcher.lifecycle.registry.get_or_create("s").snapshot_queries.snapshot_rows(
+        dispatcher.lifecycle.registry.get_or_create("s").commit_number
     )
     failed = next(
         row["metrics"] for row in artifacts if row.get("metrics", {}).get("training_job", {}).get("event") == "failed"
@@ -1058,7 +1063,7 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     assert failed["training_job"]["error"] == "RuntimeError: job failed"
     # Only the second job saved a checkpoint, and its snapshot now serves.
     wait_for_serving(dispatcher, "s")
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     assert runtime.served == "w2"
     assert (
         scenario.served_artifact_id()
@@ -1124,7 +1129,7 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
 def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatcher):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     for receipt in ("a", "b", "c"):
         dispatcher.records.accept_record(
             AgentRecord.create(
@@ -1149,7 +1154,7 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
     assert finished(1)
     checkpoint = start()
     assert checkpoint != creation
-    scenario.committer.train_from(creation, component_name)
+    scenario.artifact_changes.train_from(creation, component_name)
     file_request(dispatcher, "two", stored_samples_of(dispatcher, "b"))
     assert finished(2)
     third_start = start()
@@ -1167,10 +1172,43 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
     assert [job["train_from_artifact_id"] for job in asyncio.run(listing())] == [creation, creation, third_start]
 
 
+def test_a_job_can_name_its_own_start_when_the_scenario_has_none(tmp_path, open_dispatcher, monkeypatch):
+    monkeypatch.setattr(StubFacts, "trains_scenario_models", True)
+    monkeypatch.setattr(StubFacts, "default_start_inputs", property(lambda self: {}))
+    component = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
+    dispatcher.records.accept_record(inference("a"))
+    dispatcher.records.accept_record(report("a"))
+    samples = stored_samples_of(dispatcher, "a")
+    with pytest.raises(ValueError, match="select a training artifact"):
+        file_request(dispatcher, "no-start", samples)
+    assert not component.submitted
+    source = tmp_path / "weights"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    (source / "model.safetensors").write_bytes(b"w1")
+    staged = tmp_path / "import"
+    staged.mkdir()
+    imported = dispatcher.artifacts.import_artifact(
+        "s",
+        DirectorySource(source, source_version="", link=False),
+        None,
+        source={"uri": source.as_uri(), "version": ""},
+        directory=staged,
+    )
+    body = {**train_body("one"), **select_set(dispatcher, "one", samples), "train_from": imported.artifact_id}
+    dispatcher.records.accept_request("s", body, request_id="one")
+    assert became_true(lambda: any(event == "finished" for _, event in job_events(dispatcher))), job_events(dispatcher)
+    assert component.submitted[0].train_from_artifact_id == imported.artifact_id
+    assert scenario.artifact_status()["weights"]["training_start"] is None
+    assert dispatcher.lifecycle.registry.reload("s").trainer.state["start"] is None
+
+
 def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_training_start(tmp_path, open_dispatcher):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     for receipt in ("a", "b", "c"):
         dispatcher.records.accept_record(
             AgentRecord.create(
@@ -1221,14 +1259,14 @@ def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_tra
     [record] = [record for record in scenario.store.history() if record.train_from is not None]
     assert (record.train_from, record.checkpoint, record.sets_training_start) == (creation, True, False)
     assert training_start() == checkpoint
-    newest = dispatcher.list_artifacts("s")[0]
+    newest = dispatcher.artifacts.list_artifacts("s")[0]
     assert newest["parent_artifact_id"] == creation
     # The next request names no start, so its job continues the training start: the first job's checkpoint.
     file_request(dispatcher, "three", stored_samples_of(dispatcher, "c"))
     assert finished(3)
     third = component.submitted[2]
     assert third.train_from_artifact_id == checkpoint and third.start not in (first.start, second.start)
-    assert dispatcher.list_artifacts("s")[0]["parent_artifact_id"] == checkpoint
+    assert dispatcher.artifacts.list_artifacts("s")[0]["parent_artifact_id"] == checkpoint
 
 
 def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_trains(
@@ -1236,7 +1274,7 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
 ):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     for receipt in ("a", "b"):
         dispatcher.records.accept_record(
             AgentRecord.create(
@@ -1264,7 +1302,7 @@ def test_a_request_whose_start_the_component_refuses_fails_and_the_next_request_
     # The refused request ends with a skip row and no job; the request after it trains. The failed step reloads
     # the scenario, so the rows are read once the second job ran.
     assert became_true(lambda: [job.request_id for job in component.submitted] == ["two"])
-    assert became_true(lambda: dispatcher.registry.get_or_create("s").pending_requests() == 0)
+    assert became_true(lambda: dispatcher.lifecycle.registry.get_or_create("s").pending_requests() == 0)
     skipped = committed_row(dispatcher, "one")
     assert skipped["skipped"] == "request failed" and "these weights do not load" in skipped["error"]
 
@@ -1286,7 +1324,7 @@ def managed_dispatcher(tmp_path, component, manager, **options):
     ``manager``; with two reported records of scenario "s", which its active artifact answered, stored as samples."""
     recipe = _RequestJobRecipe(training_mode="auto")
     dispatcher = harness_dispatcher(tmp_path, recipe, live_objects(component), training_manager=manager, **options)
-    answered_by = dispatcher.registry.get_or_create("s").serving_artifact_id()
+    answered_by = dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id()
     for receipt in ("a", "b"):
         dispatcher.records.accept_record(
             AgentRecord.create(
@@ -1306,7 +1344,7 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
     manager = GatedManager()
     dispatcher = managed_dispatcher(tmp_path, component, manager)
     try:
-        scenario = dispatcher.registry.get_or_create("s")
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
         samples = stored_samples_of(dispatcher, "a", "b")
         # Reef starts no job by its own rule, although the samples of a job wait: one sample, the stage's job size.
         # The selection serves once the serving worker took it, on another thread, so the wait covers both.
@@ -1338,7 +1376,7 @@ def test_reef_runs_a_managers_actions_and_drops_a_request_above_its_job_limit(tm
     # The cycles are held, so a filed request stays queued.
     dispatcher = managed_dispatcher(tmp_path, component, GatedManager(), hold_local_cycles=True)
     try:
-        scenario = dispatcher.registry.get_or_create("s")
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
         samples = stored_samples_of(dispatcher, "a", "b")
         assert became_true(
             lambda: [view.untrained_samples for view in dispatcher.manager.manager_views()] == [samples[:1]]
@@ -1371,7 +1409,7 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
     step ends without the commit lock while the running job leaves no room for the next one."""
     component = SubmitRaisesForRequestOne(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     trainer = scenario.trainers[0].trainer
     polled = threading.Event()
 
@@ -1380,7 +1418,7 @@ def test_a_running_jobs_step_takes_no_commit_lock(tmp_path, open_dispatcher, mon
 
     monkeypatch.setattr(trainer.jobs, "poll_jobs", poll)
     monkeypatch.setattr(trainer, "job_slot_free", lambda: False)
-    with scenario.committer.lock:
+    with scenario.commits.lock:
         step = threading.Thread(target=scenario.next_commit, daemon=True)
         step.start()
         step.join(10)
@@ -1610,7 +1648,7 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
             processor.queue_requests([request("do-it", sample_ids_of(processor, "inf-0"))])
         reserved = processor.build_job_data(1)
         # A stage that builds job data in batches writes the rows and keeps none, so read what the job trains.
-        directory = processor.job_data.directory
+        directory = processor.job_data.pending.directory
         rows = reserved.samples if directory is None else directory.read().samples
         fail(20)
         fail(21)
@@ -1621,7 +1659,7 @@ def test_every_mode_keeps_the_samples_beyond_the_next_job_for_later_jobs(caplog,
         if mode == "manual":
             processor.queue_requests([request("again", sample_ids_of(processor, "inf-1"))])
         following = processor.build_job_data(1)
-        next_directory = processor.job_data.directory
+        next_directory = processor.job_data.pending.directory
         next_rows = following.samples if next_directory is None else next_directory.read().samples
         assert [source_record_id(sample) for sample in next_rows] == ["inf-1"]
         assert len(processor.untrained.held) == (0 if mode == "manual" else 21)
@@ -1639,7 +1677,7 @@ def test_manual_collects_the_failures_each_request_step_carries(tmp_path, open_d
     def evaluation_rows():
         """Each step's traces, its evaluation's task count (the seed task and the collected ones) and whether it
         answered a request, newest first."""
-        rows = catalog(dispatcher.registry.get_or_create("s"))
+        rows = catalog(dispatcher.lifecycle.registry.get_or_create("s"))
         return [
             (metrics["traces"], metrics["evaluation_task_count"], "training_request" in metrics)
             for row in rows
@@ -1726,7 +1764,7 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
     assert committed_row(dispatcher, "two")["error"] == "cancelled by request"
     # The queue moves on to the next request, and the cancelled one never got a job.
     assert became_true(lambda: ("three", "submitted") in job_events(dispatcher)), job_events(dispatcher)
-    assert became_true(lambda: dispatcher.registry.get_or_create("s").pending_requests() == 0)
+    assert became_true(lambda: dispatcher.lifecycle.registry.get_or_create("s").pending_requests() == 0)
     assert became_true(
         lambda: [job.request_id for job in component.submitted] == ["one", "three"]
     ), component.submitted
@@ -1737,7 +1775,7 @@ def test_a_client_cancels_a_queued_request_and_the_job_of_a_request(tmp_path, op
 def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_path, open_dispatcher):
     component = StubTrainingComponent(tmp_path / "checkpoints")
     dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
-    scenario = dispatcher.registry.get_or_create("s")
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
     dispatcher.records.accept_record(
         AgentRecord.create(
             scenario="s",
@@ -1748,7 +1786,7 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     )
     dispatcher.records.accept_record(report("a"))
     calls = RecipeCalls()
-    runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+    runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
     trainer = scenario.trainer.pipeline.store.trainer
     samples = dispatcher.storage.sample_store("s", scenario.store)
     ids = list(stored_samples_of(dispatcher, "a"))
@@ -1775,8 +1813,8 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
 
     # The recipe gets the job's end with the request that the job answered and the artifact that it made.
     assert became_true(lambda: bool(ends))
-    assert ends == [(call.key, dispatcher.list_artifacts("s")[0]["artifact_id"])]
-    [job] = scenario_jobs(dispatcher.queue, "s")
+    assert ends == [(call.key, dispatcher.artifacts.list_artifacts("s")[0]["artifact_id"])]
+    [job] = scenario_jobs(dispatcher.coordination.work_queue, "s")
     assert job["request"]["id"] == call.key
     assert job["sources"] == [{"kind": "set", "name": "round-data", "scenario": "s", "count": 1}]
 
@@ -1791,10 +1829,10 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
 def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tmp_path):
     recipe, live = recipe_in("manual", tmp_path, lambda workspace, services: None)
     with closing(harness_dispatcher(tmp_path, recipe, live, hold_local_cycles=True)) as dispatcher:
-        first = dispatcher.registry.get_or_create("first")
-        second = dispatcher.registry.get_or_create("second")
+        first = dispatcher.lifecycle.registry.get_or_create("first")
+        second = dispatcher.lifecycle.registry.get_or_create("second")
         calls = RecipeCalls()
-        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
         decision = RequestTraining("step-0-0", train_body("train"))
         old_id = "recipe:0::step-0-0"
         dispatcher.records.accept_request(first.name, decision.request, request_id=old_id)

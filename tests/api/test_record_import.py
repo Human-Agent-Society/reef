@@ -61,7 +61,7 @@ async def wait_for_training(scenario, recipe, count):
 @pytest.mark.parametrize("endpoint", ("/v1/chat/completions", "/v1/messages"))
 def test_large_inference_context_reaches_the_handler(tmp_path, endpoint):
     dispatcher = dispatcher_for(tmp_path, LearningRecipe(), served_live())
-    dispatcher.registry.get_or_create("s")
+    dispatcher.lifecycle.registry.get_or_create("s")
     handler = EchoHandler()
     text = "x" * (3 * 1024 * 1024)
 
@@ -109,7 +109,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     recipe = LearningRecipe()
     dispatcher = dispatcher_for(tmp_path, recipe, served_live())
-    for worker in dispatcher.workers.workers:
+    for worker in dispatcher.workers.snapshot():
         if isinstance(worker, TrainingJobWorker):
             worker.poll_seconds = 0.01
     handler = EchoHandler()
@@ -138,7 +138,7 @@ def test_import_then_chat_continue_with_the_same_reported_processor(tmp_path, bu
                 for record in records:
                     response = await client.post("/reef/records", headers=HEADERS, json=record)
                     assert response.status == 200, await response.text()
-            scenario = dispatcher.registry.get_or_create("s")
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             processor = scenario.trainer.pipeline
             await wait_for_training(scenario, recipe, 6)
             if bulk:
@@ -225,13 +225,13 @@ def test_import_admission_authentication_and_scenario_isolation(tmp_path):
                     "scenario": "s",
                     "request_type": "inference",
                 }
-            scenario = dispatcher.registry.get_or_create("s")
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             assert scenario.records.count("s") == 1
             assert scenario.records.read("s", "first").payload == body["payload"]
             other_headers = {**HEADERS, "x-reef-scenario": "other"}
             response = await client.post("/reef/records", headers=other_headers, json=imported("second"))
             assert response.status == 200
-            other = dispatcher.registry.get_or_create("other")
+            other = dispatcher.lifecycle.registry.get_or_create("other")
             assert other.records.read("other", "first") is None
             assert scenario.records.read("s", "second") is None
             response = await client.post(
@@ -267,7 +267,7 @@ def test_imported_reports_follow_the_recipes_report_schema(tmp_path):
                 json=imported("missing-score", {"references": ["source"]}, "report"),
             )
             assert response.status == 400
-            assert dispatcher.registry.get_or_create("s").records.read("s", "missing-score") is None
+            assert dispatcher.lifecycle.registry.get_or_create("s").records.read("s", "missing-score") is None
 
     try:
         asyncio.run(run())
@@ -300,7 +300,7 @@ def test_batch_admission_is_atomic_and_ordered(tmp_path):
             for body in invalid:
                 response = await client.post(endpoint, headers=HEADERS, json=body)
                 assert response.status == 400, await response.text()
-            scenario = dispatcher.registry.get_or_create("s")
+            scenario = dispatcher.lifecycle.registry.get_or_create("s")
             assert scenario.records.count("s") == 0
 
             body = {"records": [imported("first"), imported("first", inference_payload("conflict"))]}
@@ -362,7 +362,7 @@ def test_a_weight_recipe_refuses_an_imported_image_and_stores_nothing(tmp_path):
             body = {"records": [imported("text"), image]}
             response = await client.post("/reef/records/batch", headers=HEADERS, json=body)
             assert response.status == 400, "a batch stores nothing"
-            assert dispatcher.registry.get_or_create("s").records.count("s") == 0
+            assert dispatcher.lifecycle.registry.get_or_create("s").records.count("s") == 0
             assert (await client.post("/reef/records", headers=HEADERS, json=imported("text"))).status == 200
 
     try:

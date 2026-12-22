@@ -10,14 +10,15 @@ version: "1"
 target: weights
 src:
   entry: src/run.py
-  # A round reads each report, and the calls of each complete group, one call each, and waits for its job only as
-  # long as Reef keeps no other round open; the job runs on after it.
+  # A round reads each report and each call that it references, one request each, and waits for its job only as long as
+  # Reef keeps no other round open; the job runs on after it.
   timeout_sec: 1200
 config:
-  # The scored siblings of one parent commit that complete its group, at least two: relative rewards need contrast.
+  # The scored siblings of one parent commit that complete its group, at least three: tttd refuses a group of two.
   # A parent's later siblings form a new group.
-  group_size: 2
-  # The attempts of one job, in complete groups: one optimizer step when Slime's global-batch-size is the same.
+  group_size: 4
+  # The attempts of one job, in complete groups, so a multiple of group_size: one optimizer step when Slime's
+  # global-batch-size is the same.
   job_samples: 4
   # The parameters of each training job, which the training backend checks. A deployment adds its backend's options,
   # such as Slime's (lr, kl-coef), with --config of reef recipe run.

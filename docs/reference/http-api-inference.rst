@@ -66,7 +66,8 @@ with the served adapter.
 .. container:: errors
 
    400
-       A body that is not a JSON object or that the handler refuses, or a streaming rollout call.
+       A body that is not a JSON object, that the handler refuses or that Reef cannot convert, or a streaming rollout
+       call.
    404
        A scenario that does not exist or serves nothing.
    503
@@ -102,7 +103,8 @@ Create a response
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an OpenAI Responses body.
+As ``POST /v1/chat/completions``, with an OpenAI Responses body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
+the call for a model that answers Chat Completions.
 
 **Request:** as for chat completions.
 
@@ -118,7 +120,8 @@ Create a message
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an Anthropic Messages body.
+As ``POST /v1/chat/completions``, with an Anthropic Messages body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
+the call for a model that answers Chat Completions.
 
 **Request:** as for chat completions. ``logprobs`` and ``return_token_ids`` add ``logprobs.content``,
 ``prompt_token_ids`` and ``token_ids`` as Reef extensions, in ``message_delta`` on a stream.
@@ -172,10 +175,11 @@ Make an evaluation call
 
    **Served by:** `inference <services.rst#inference>`__
 
-A model call of an evaluation rollout, without a record.
+A model call of an evaluation rollout, or of the ``src`` script of a recipe's round, without a record.
 
 **Request:** as for ``/v1/{route}``, without a stream. The `evaluation token <http-api.rst#authentication>`__
-opens it.
+opens it, and the round token of ``src`` while its round runs
+(`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
 
 **Response:** 200 with the engine's body and ``x-reef-artifact-id``.
 
@@ -185,6 +189,8 @@ opens it.
 
    400
        ``"stream": true``.
+   403
+       ``round_closed``: a round token whose round no longer runs ``src``.
 
 Make a component's evaluation call
 ----------------------------------
@@ -197,7 +203,7 @@ Make a component's evaluation call
 
 The evaluation call of a scenario with several components. Reef does not read ``component``.
 
-**Request:** as for the evaluation call.
+**Request:** as for the evaluation call. A round token does not open this route (401).
 
 **Response:** as for the evaluation call.
 

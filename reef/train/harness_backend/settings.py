@@ -128,8 +128,8 @@ class EvolutionSettings(Settings):
         None,
         help=(
             "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, "
-            "meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe "
-            "without one refuses to load."
+            "reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one "
+            "refuses to load."
         ),
     )
     seed: str | None = config_option(

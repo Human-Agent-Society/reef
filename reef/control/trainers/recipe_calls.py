@@ -85,7 +85,7 @@ class RecipeCalls:
     ``close()`` adds None to ``submitted``. Every operation is safe from any thread.
 
     Purpose: the service assembly makes one for a process that makes the calls, and gives it to the trainers
-    (``TrainingPipeline.use_recipe_calls``) and to ``RecipeCallRunner``.
+    (``TrainingPipeline.recipe_calls``) and to ``RecipeCallRunner``.
     """
 
     def __init__(self) -> None:

@@ -1,5 +1,6 @@
 """Tests for targeted artifact copy requests and full repair pass compatibility."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -7,7 +8,7 @@ import pytest
 
 from reef.core.work.data import ARTIFACT_COPY_KIND, ArtifactCopyRequest, check_owner
 from reef.core.work.queue import WorkItem
-from reef.data.worker import ArtifactCopy, copy_scenario_artifacts
+from reef.data.worker import ArtifactCopy
 from reef.protocol.base import MessageError
 from reef.storage.data.artifact_items import artifact_copy_key, request_artifact_copy
 
@@ -86,24 +87,23 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
             return None, SimpleNamespace(ref=artifact_id)
 
     dispatcher = idle_dispatcher
-    monkeypatch.setattr(dispatcher, "data_store", Store())
+    job = ArtifactCopy(dispatcher.lifecycle.access, replace(dispatcher.data, store=Store()), None)
     monkeypatch.setattr(dispatcher.record_storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
-    monkeypatch.setattr(dispatcher.registry, "require", lambda scenario: Current())
+    monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 1
+    assert job.copy("scen", artifact_ids=("a2",)) == 1
     assert read_calls == [["scen/a2"]]
     assert created_ids == ["scen/a2"]
 
     # Missing target ID exits before calling read_many.
     read_calls.clear()
     created_ids.clear()
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("missing",)) == 0
+    assert job.copy("scen", artifact_ids=("missing",)) == 0
     assert read_calls == []
     assert created_ids == []
 
     # Legacy empty payload runs full repair pass through ArtifactCopy.run.
-    job = ArtifactCopy(dispatcher)
     item = WorkItem(
         "data", "c:1", "scen", ARTIFACT_COPY_KIND, {}, state="running", worker_id="w", lease_expires_at=10.0
     )
@@ -111,7 +111,7 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
     assert read_calls == [["scen/a1", "scen/a2", "scen/a3"]]
     assert created_ids == ["scen/a1", "scen/a2", "scen/a3"]
     # Second copy where create reports inserted=False must count 0 newly stored items.
-    assert copy_scenario_artifacts(dispatcher, "scen", artifact_ids=("a2",)) == 0
+    assert job.copy("scen", artifact_ids=("a2",)) == 0
 
 
 def test_artifact_copy_request_normalizes_duplicates_and_http_admission_key() -> None:

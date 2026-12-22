@@ -14,9 +14,11 @@ from threading import Lock
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
+from reef.core.serving import ServedArtifact
 from reef.evaluation.service.endpoints import CandidateArtifacts
 from reef.inference.contracts import InferenceRuntime
 from reef.protocol.base import ReefError
+from reef.storage.coordination.served_models import ServedModels
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item
@@ -27,15 +29,17 @@ class ScenarioCandidates(CandidateArtifacts):
 
     Values: ``access`` holds each scenario under its lock. Its registry stores each
     scenario's settings and samples. ``data_store`` is the deployment's data store, or None in a deployment without
-    one, which keeps no evaluation data. ``evaluation_data_known`` maps each scenario whose owner is not its own name
+    one, which keeps no evaluation data. ``served_models`` gives the routes of each scenario.
+    ``evaluation_data_known`` maps each scenario whose owner is not its own name
     to the data store, owner and generation of its evaluation data (``evaluation_data``); ``lock`` guards it.
 
     Purpose: the dispatcher makes one, and the evaluation service's ``LocalCandidateEndpoints`` reads it. The
     dispatcher calls ``forget`` when it deletes a scenario.
     """
 
-    def __init__(self, access: ScenarioAccess, data_store: DataStore | None) -> None:
+    def __init__(self, access: ScenarioAccess, data_store: DataStore | None, served_models: ServedModels) -> None:
         self.access = access
+        self.served_models = served_models
         self.data_store = data_store
         self.evaluation_data_known: dict[str, tuple[DataStore, str, str]] = {}
         self.lock = Lock()
@@ -44,6 +48,23 @@ class ScenarioCandidates(CandidateArtifacts):
         """Drop what ``evaluation_data`` remembered of ``scenario``, which was deleted."""
         with self.lock:
             self.evaluation_data_known.pop(scenario, None)
+
+    def serving_runtime(self, scenario: str, served: ServedArtifact) -> InferenceRuntime:
+        """The runtime of ``scenario``, which serves the model of ``served`` now (``CandidateArtifacts``).
+
+        ``served`` is a route of ``scenario`` still when one of its routes, active or beside, has the same URL and
+        model name. With a weight component, the route also has the same artifact ID, since the artifact is the
+        weights. Without one, the artifact ID names a snapshot, such as a harness, and says nothing of the model."""
+        with self.access.locked(scenario) as current:
+            runtime, has_weights = current.runtime, current.components.loaded_component is not None
+        if runtime is None:
+            raise ReefError(f"scenario {scenario!r} has no runtime")
+        for route in self.served_models.read_scenario(scenario).values():
+            if (route.url, route.model_name) == (served.url, served.model_name) and (
+                not has_weights or route.artifact_id == served.artifact_id
+            ):
+                return runtime
+        raise ReefError(f"scenario {scenario!r} no longer serves the model that this evaluation started with")
 
     def candidate(self, scenario: str, artifact_id: str, component: str | None) -> tuple[InferenceRuntime, Artifact]:
         """The runtime of ``scenario`` and the materialized artifact ``artifact_id`` (``CandidateArtifacts``)."""
@@ -118,11 +139,13 @@ class ScenarioCandidates(CandidateArtifacts):
     def task_owner(self, scenario: str) -> str | None:
         """The owner that the record of ``scenario`` stores, or None (``CandidateArtifacts``). Unlike
         ``scenario_owner``, it does not give the scenario's own name for a record without an owner."""
-        if not self.access.registry.has(scenario):
+        if not self.access.registry.directory.has(scenario):
             return None
         return self.access.registry.storage.read_settings(scenario).owner
 
-    def add_evaluation_call(self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall) -> None:
+    def add_evaluation_call(
+        self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
+    ) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
         ``ScenarioArchivedError`` when the scenario was archived meanwhile.

@@ -42,10 +42,16 @@ Recipes
      - A judge model scores each turn of a conversation from the next user turn. Each judged turn is one sample.
      - ``openclawrl``
      - ``training.backend``: Slime
+   * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
+     - A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes
+       one new harness tree, code included. The tree serves when its mean score on a benchmark is higher.
+     - None: its script runs the search
+     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
-     - The graded sibling attempts of one parent commit of CORAL agents form one group.
+     - A recipe directory. The graded sibling attempts of one parent commit of CORAL agents form one group, and each
+       round trains on complete groups.
      - ``tttd``
-     - ``training.backend``: Slime
+     - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
    * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
      - Each request in plain language starts one job. A person activates a tree that changes an extension.
      - ``reefine``
@@ -127,11 +133,6 @@ Algorithms
      - Harness text: rules, skills and agent commands
      - Fixed tasks with a scorer
      - `GEPA <../../recipes/gepa/README.md>`__
-   * - ``meta_harness``
-     - Harness
-     - Whole harness tree
-     - Fixed tasks with a scorer
-     - `Meta-Harness <../../recipes/meta_harness/README.md>`__
    * - ``ace``
      - Harness
      - A playbook in the harness rules
@@ -149,13 +150,13 @@ Algorithms
      - `Reefine <../../recipes/beta/reefine/README.md>`__
 
 Weights train with `Slime on your GPUs <evolve-your-model.rst>`__ or `Tinker <production.rst#train-with-tinker>`__:
-the deployment file sets ``training.backend``. A harness method needs a ``harness`` section and a model endpoint;
-Meta-Harness can also use a coding agent.
+the deployment file sets ``training.backend``. A harness method needs a ``harness`` section and a model endpoint.
 
 Use a recipe
 ------------
 
-Copy the recipe file, ``recipe.yaml``, of the recipe's example, and mount it on a scenario while Reef runs:
+Start a recipe directory, such as minimal, Meta-Harness and CORAL TTT, with ``reef recipe run``, as its README says.
+For another recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
 
 .. code:: bash
 
@@ -169,7 +170,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
 
 ``recipe.implementation`` in the recipe file names the recipe class:
 
-- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, CORAL TTT, Reefine) names it, such as
+- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, Reefine) names it, such as
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's

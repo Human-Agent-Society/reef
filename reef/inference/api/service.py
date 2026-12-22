@@ -16,7 +16,8 @@ Routes:
   ``x-reef-client-records-cut``, a stream that the client cuts gets no record here: the client appends the record of
   what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
-  evaluation rollout's call to the active model; no record.
+  evaluation rollout's call to the active model; no record. The first also answers the ``src`` script of a recipe's
+  round while the round runs it (``reef.control.recipe.round_access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
 - ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state.
@@ -25,7 +26,9 @@ Routes:
 
 Rules:
 
-- A body that the engine's handler refuses (``request_payload``): 400.
+- A call in a dialect that the engine does not serve goes to it as Chat Completions, and its answer comes back in the
+  caller's dialect (``reef.inference.dialects``). The record keeps the caller's dialect.
+- A body that the engine's handler refuses (``request_payload``), or that Chat Completions cannot express: 400.
 - No row: 503 while its artifact starts or after startup fails; 404 for an unknown model.
   A replica that cannot read ``served_models`` and has no recent cached read answers 503.
 - An engine that refuses the request with a 4xx: that status and the engine's message, which an agent reads to
@@ -91,7 +94,6 @@ from reef.inference.api.served_models import (
     provider_response,
     read_object,
     row_for_model,
-    startup_error,
 )
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
@@ -102,8 +104,9 @@ from reef.inference.contracts import (
     InferenceHandler,
     RuntimeLoadMismatchError,
 )
+from reef.inference.dialects import ModelCall, model_call
 from reef.inference.replicas import EngineReplicas, StartupSteps
-from reef.inference.startup import reported_steps
+from reef.inference.startup import reported_steps, startup_error
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServingStatus
@@ -362,40 +365,38 @@ class InferenceReplica:
         except StaleServedModelsError as exc:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
 
-    def request_payload(
-        self, served: ServedArtifact, payload: Mapping[str, Any], serving_config: Mapping[str, JsonValue]
-    ) -> dict[str, Any]:
-        """The body that the engine of ``served`` receives for the client's ``payload``, with the scenario's
-        ``serving_config``; 400 when its handler refuses it."""
+    def model_call(
+        self, served: ServedArtifact, path: str, payload: Mapping[str, Any], serving_config: Mapping[str, JsonValue]
+    ) -> ModelCall:
+        """The call of the client's ``payload`` to ``path`` for the engine of ``served``, under the row's model name
+        and with the scenario's ``serving_config`` (``reef.inference.dialects``); 400 when its handler refuses it."""
         try:
-            return self.handler(served).request_payload(payload, serving_config=serving_config)
+            return model_call(
+                self.handler(served), path, payload, model_name=served.model_name, serving_config=serving_config
+            )
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
 
     async def forward(
         self,
         served: ServedArtifact,
-        path: str,
-        payload: Mapping[str, Any],
+        call: ModelCall,
         *,
         serving_config: Mapping[str, JsonValue],
     ) -> dict[str, Any]:
-        """The answer of the engine of ``served`` to ``payload`` under the row's model name. The handler gets
+        """The answer of the engine of ``served`` to ``call``. The handler gets
         ``serving_config``, the override that its ``request_payload`` received, in ``InferenceArtifact``. An engine's
         4xx keeps its status and message; a 5xx, an unreachable engine or an answer that is not usable (no JSON
         object, or one without a usable sample or another field that the handler reads) is 502, and an engine
         that does not answer in time 504.
         ``RuntimeLoadMismatchError`` when the engine refuses the row's model name (421); ``answer`` then retries
         once."""
-        handler = self.handler(served)
         try:
             return await asyncio.wait_for(
-                handler.inference(
+                call.send(
                     InferenceArtifact(
                         served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    ),
-                    path,
-                    handler.address_model(payload, served.model_name),
+                    )
                 ),
                 timeout=self.timeout_seconds,
             )
@@ -497,14 +498,14 @@ class InferenceReplica:
                 # The read can query the served_models table, so it runs off the event loop, as the row reads do.
                 else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
             )
-            sent = self.request_payload(served, payload, serving_config)
+            call = self.model_call(served, path, payload, serving_config)
             try:
                 if streaming:
                     return await self.relay_stream(
                         request,
                         path,
                         parsed,
-                        sent,
+                        call,
                         served,
                         record=record,
                         traffic=traffic,
@@ -512,7 +513,7 @@ class InferenceReplica:
                         client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
                         in ("1", "true"),
                     )
-                engine_call = asyncio.ensure_future(self.forward(served, path, sent, serving_config=serving_config))
+                engine_call = asyncio.ensure_future(self.forward(served, call, serving_config=serving_config))
                 try:
                     # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
                     while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
@@ -540,7 +541,7 @@ class InferenceReplica:
         if record:
             try:
                 reply_headers[RECORD_HEADER] = await asyncio.to_thread(
-                    self.record, parsed, sent, response, served.artifact_id, traffic
+                    self.record, parsed, call.recorded, response, served.artifact_id, traffic
                 )
             except Exception as exc:
                 logger.exception("could not append the record of a request to %s", parsed.scenario)
@@ -552,7 +553,7 @@ class InferenceReplica:
         request: web.Request,
         path: str,
         parsed: RequestHeaders,
-        payload: Mapping[str, Any],
+        call: ModelCall,
         served: ServedArtifact,
         *,
         record: bool,
@@ -560,7 +561,7 @@ class InferenceReplica:
         serving_config: Mapping[str, JsonValue],
         client_records_cut: bool = False,
     ) -> web.StreamResponse:
-        """Stream the engine's answer to the client and, for a recorded call, append its record at the end, once. An
+        """Stream the engine's answer to ``call`` to the client and, for a recorded call, append its record at the end, once. An
         SSE stream gets the record's receipt before its terminal event. The handler gets ``serving_config``, the
         override that its ``request_payload`` received, in ``InferenceArtifact``.
 
@@ -578,16 +579,13 @@ class InferenceReplica:
         gets no record, unless the engine reported a failure first: the client appends it. A cut after the record was
         appended, while the receipt goes out, leaves Reef's record.
         """
-        handler = self.handler(served)
         deadline = asyncio.get_running_loop().time() + self.timeout_seconds
         try:
             upstream = await asyncio.wait_for(
-                handler.inference_stream(
+                call.open_stream(
                     InferenceArtifact(
                         served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    ),
-                    path,
-                    handler.address_model(payload, served.model_name),
+                    )
                 ),
                 timeout=self.timeout_seconds,
             )
@@ -655,7 +653,7 @@ class InferenceReplica:
                         record_id = await asyncio.to_thread(
                             self.record,
                             parsed,
-                            payload,
+                            call.recorded,
                             captured,
                             served.artifact_id,
                             traffic,
@@ -697,7 +695,7 @@ class InferenceReplica:
                     await asyncio.to_thread(
                         self.record,
                         parsed,
-                        payload,
+                        call.recorded,
                         captured,
                         served.artifact_id,
                         traffic,

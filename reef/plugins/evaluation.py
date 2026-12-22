@@ -10,8 +10,7 @@ the record of the model calls of one run.
 The base classes of this kind: ``TaskTemplateBuilder``, ``TrialObserver``.
 """
 
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluation_reads import EvaluationReads
 from reef.core.errors import ScenarioLimitReachedError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -39,7 +38,6 @@ __all__ = [
     "ConfiguredPlugin",
     "DockerfileTemplateBuilder",
     "EvaluationReads",
-    "EvaluationResults",
     "EvaluationTrial",
     "LocalCandidateEndpoints",
     "NeverActivate",

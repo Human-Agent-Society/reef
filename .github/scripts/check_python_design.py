@@ -47,7 +47,6 @@ PROTOCOL_EXCLUDED_TREES = ("tests/harness/data/harness_goldens",)
 PROTOCOL_EXCLUDED_FILES = (
     "recipes/tttd/examples/tttd/harbor/circle_packing_*/environment/score.py",
     "recipes/tttd/examples/tttd/results/*/best_solution.py",
-    "recipes/meta_harness/results/reef_harness.py",
 )
 
 

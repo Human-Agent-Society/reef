@@ -36,6 +36,11 @@ MAX_RECORD_IMPORT_BYTES = 10 * 1024 * 1024
 #: Client-supplied training request IDs cannot use the namespace of calls from control.
 RECIPE_CALL_PREFIX = "recipe:"
 TRAINING_PREFIX = "training:"
+#: The IDs of the training requests that the rounds of a recipe run file start with it.
+ROUND_REQUEST_PREFIX = f"{RECIPE_CALL_PREFIX}round:"
+#: The source URI of each artifact that a round imported starts with it. No built-in reader of import
+#: sources takes the scheme, so a client cannot import from such a URI.
+ROUND_SOURCE_PREFIX = "recipe-round:"
 
 
 def reserved_request_id(request_id: str) -> bool:

@@ -77,7 +77,8 @@ class ServiceSettings:
         help=(
             "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
             "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
-            "deployment, or when the tasks run on another host; other recipes ignore it."
+            "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
+            "model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -259,13 +260,22 @@ class ServiceSettings:
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
     )
-    #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
+    #: The provider's primary API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
         "openai",
         public_path=("inference", "upstream_api"),
         help=(
             "Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or "
             "anthropic (Anthropic Messages)."
+        ),
+    )
+    #: All provider API dialects served by the upstream endpoint, in preference order (must include ``upstream_api``).
+    upstream_apis: tuple[str, ...] = config_option(
+        (),
+        public_path=("inference", "upstream_apis"),
+        help=(
+            "Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). "
+            "With openai in the list, Reef converts calls in the other dialects to it."
         ),
     )
     inference_timeout_s: float = config_option(

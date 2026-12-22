@@ -24,7 +24,7 @@ training step goes like this:
        Four answers, each with a demonstration
 
    **A round**
-       Register the four reports with ``DemonstrationSamples`` and train ``sdft``
+       Write the teacher request of each report, register the four reports and train ``sdft``
 
    **The next round**
        Propose the trained artifact
@@ -35,7 +35,7 @@ training step goes like this:
 SDFT differs from ``minimal`` in three places:
 
 - the report: it carries a demonstration, not a score;
-- the samples: Reef's built-in samples class ``DemonstrationSamples`` adds the teacher's request to each sample;
+- the samples: the script writes the teacher's request of each sample;
 - the algorithm: Slime's built-in ``sdft`` algorithm runs the self-teacher's pass and a KL loss.
 
 The manifest
@@ -70,26 +70,31 @@ The manifest
      objectives: [sdft]
 
 - ``job_samples``: the reports of one job.
-- ``max_teacher_tokens``: the longest teacher sequence that trains. The script gives it to the samples class.
+- ``max_teacher_tokens``: the longest teacher sequence that trains. The script puts it in each teacher request.
 - ``job_parameters``: the parameters of each training job. ``algorithm_options`` holds the options of the ``sdft``
   algorithm (`The algorithm: the self-teacher and the KL loss`_). A deployment adds Slime's ``options`` with
   ``--config`` (`Run it`_).
 
-The image, ``environment/Dockerfile``, is the same as ``minimal``'s: Python and ``reef-client`` 0.9 or later.
+The image, ``environment/Dockerfile``, holds Python and ``reef-client`` like ``minimal``'s. SDFT needs version 0.16 or
+later, whose ``registered_set`` finds a set by its key.
 
 The script
 ----------
 
-The script reads its config like ``minimal``'s. It also names Reef's built-in samples class and report type of SDFT
+The script reads its config like ``minimal``'s. It also holds the demonstration block of the teacher's request
 (`run.py <../../recipes/sdft/recipe/src/run.py>`__):
 
 .. code:: python
 
+   from reef_client import ReefClientError
    from reef_client.recipe import Reef
 
-   #: The built-in samples class and report type of SDFT, which Reef runs on the chosen reports.
-   SAMPLES = "reef.plugins.samples:DemonstrationSamples"
-   REPORT = "reef.plugins.samples:TeacherContextReport"
+   #: The demonstration block of the teacher's request, from the SDFT reference (idanshen/Self-Distillation at
+   #: d77573212fa0, main.py).
+   DEMONSTRATION_TEMPLATE = (
+       "This is an example for a response to the question:\n{demonstration}\n\n"
+       "Now answer with a response of your own, including the thinking process."
+   )
    #: The most records that one register_set takes.
    SET_RECORDS = 1000
 
@@ -102,7 +107,7 @@ The script reads its config like ``minimal``'s. It also names Reef's built-in sa
 
 ``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
 and the state keeps a cursor, ``through``, the last report that a job took. Then SDFT takes the next ``job_samples``
-reports after the cursor, oldest first. It skips no report: every report trains by itself.
+reports after the cursor, oldest first:
 
 .. code:: python
 
@@ -119,61 +124,63 @@ reports after the cursor, oldest first. It skips no report: every report trains 
    plan["missing"] = job_samples - len(reports)
    return plan
 
-Then the round registers the reports and trains. ``register_set`` with ``samples`` asks Reef to run the built-in
-samples class on each report (`Register a trajectory set
-<../reference/http-api-recipe-runs.rst#register-a-trajectory-set>`__). ``samples_config`` gives the class its
-settings. ``register_set`` takes at most 1000 records, so a larger job registers several sets. ``train`` starts a
-job of the ``sdft`` objective on the sets, with the parameters of the config:
+Then the round registers the reports and trains. ``teacher_records`` writes a record of each report, with the
+teacher's request (`The samples: the teacher's request`_). ``register_set`` writes them as a trajectory set
+(`Register a trajectory set <../reference/http-api-recipe-runs.rst#register-a-trajectory-set>`__). It takes at most
+1000 records, so a larger job registers several sets. ``train`` starts a job of the ``sdft`` objective on the sets,
+with the parameters of the config:
 
 .. code:: python
 
-   sets = []
-   if plan["train"] is not None:
+   if plan["train"] is not None and "sets" not in plan:
+       # The key of each set, kept before its registration: an attempt that stopped after it finds the set by the key.
+       keys = plan.setdefault("keys", [])
+       sets = []
        # register_set takes at most SET_RECORDS records: a larger job registers several sets.
-       for start in range(0, len(plan["train"]), SET_RECORDS):
-           made = reef.register_set(
-               plan["train"][start : start + SET_RECORDS],
-               key=f"round-{number}-reports-{start // SET_RECORDS}",
-               samples=SAMPLES,
-               samples_config={"max_teacher_tokens": max_teacher_tokens},
-               report=REPORT,
-           )
-           sets.append(made)
-   trained = [made for made in sets if made.trajectory_count > 0]
+       for index, start in enumerate(range(0, len(plan["train"]), SET_RECORDS)):
+           made = reef.registered_set(keys[index]) if index < len(keys) else None
+           if made is None:
+               records, gone = teacher_records(plan["train"][start : start + SET_RECORDS])
+               # A key names one request. An attempt that finds fewer reports than the one before makes another request.
+               keys[index : index + 1] = [f"round-{number}-reports-{index}" + (f"-without-{gone}" if gone else "")]
+               reef.state.set(f"round-{number}", plan)
+               if not records:
+                   continue
+               made = reef.register_set(records, key=keys[index])
+           if made.trajectory_count > 0:
+               sets.append(made.name)
+       # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
+       plan["sets"] = sets
+       reef.state.set(f"round-{number}", plan)
    if plan["train"] is None:
        reef.state.update(training=None, through=plan["through"])
        # The next round opens once a report came after the last one read for each report that is missing, and reads
        # again from the cursor.
        reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
-   elif not trained:
-       # Reef made no sample of the reports, such as of reports whose teacher_context is no text, or that retention
-       # removed (made.skipped). The cursor moves past them all the same.
+   elif not plan["sets"]:
+       # No report trains, such as reports whose teacher_context is no text, or that retention removed. The cursor moves
+       # past them all the same.
        reef.state.update(training=None, through=plan["through"])
        reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
    else:
-       reef.train(key=f"round-{number}-job", sets=trained, objective="sdft", parameters=job_parameters)
+       reef.train(key=f"round-{number}-job", sets=plan["sets"], objective="sdft", parameters=job_parameters)
        reef.state.update(training=f"round-{number}-job", through=plan["through"])
        reef.resume_when(done=f"round-{number}-job")
 
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report
 came after the last one read for each report that is missing, and reads again from the cursor. A round that fails
-runs again, and repeats the same calls with the same keys, as in ``minimal``.
+runs again, and repeats the same calls with the same keys, as in ``minimal``. The script also keeps the key and
+the name of each set: ``Reef.registered_set`` reads a set by its key (`Read a trajectory set
+<../reference/http-api-recipe-runs.rst#read-a-trajectory-set>`__). So the round trains the same sets when retention
+removed a report in between.
 
 The report: the demonstration
 -----------------------------
 
-In ``minimal``, a report carries a score. In SDFT, it carries a demonstration of a good answer instead. Reef parses
-each report with ``TeacherContextReport``, the report type that the script names
-(`teacher_context.py <../../reef/core/reports/teacher_context.py>`__):
-
-.. code:: python
-
-   teacher_context: str = ""
-   score: float | None = None
-
-``teacher_context`` comes from the body key ``metadata.teacher_context``. It is plain text, and the samples class
-puts it into the teacher's request. ``score`` is optional, and SDFT does not train on it. The report names exactly one
-model call in ``references``: the call that the demonstration answers.
+In ``minimal``, a report carries a score. In SDFT, it carries a demonstration of a good answer instead, in
+``metadata.teacher_context``. The demonstration is plain text, and the script puts it into the teacher's request. A
+``score`` is optional, and SDFT does not train on it. The report names exactly one model call in ``references``: the
+call that the demonstration answers.
 
 So the client calls the model through Reef, keeps the call's receipt, and reports the receipt with the demonstration
 (`client.py <../../recipes/sdft/examples/quickstart/client.py>`__):
@@ -187,57 +194,53 @@ So the client calls the model through Reef, keeps the call's receipt, and report
 The samples: the teacher's request
 ----------------------------------
 
-For each report of ``register_set``, Reef calls ``make_sample(context)`` of ``DemonstrationSamples``
-(`distill.py <../../reef/samples/distill.py>`__). ``context.parsed_report`` is the ``TeacherContextReport``, and
-``context.inferences`` holds the one call that it names. ``make_sample`` returns a ``TrajectorySample`` with two
-parts:
+A sample of SDFT has two parts:
 
 - the trajectory is the student's call: the request that the served model read, and its own reply;
 - ``extra.reef.teacher`` holds the teacher's request: the same request with the demonstration block added, the
   call's tools, and ``max_tokens``, the longest teacher sequence that trains (``TeacherRequest``,
   `rendering.py <../../reef/core/trajectory/rendering.py>`__).
 
+The script writes the second part, and Reef makes the first from the report's call. ``teacher_messages`` adds the
+block to the student's messages:
+
 .. code:: python
 
-   def make_sample(self, context: ReportContext) -> TrajectorySample:
-       report = context.parsed_report
-       if not isinstance(report, TeacherContextReport):
-           raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
+   def teacher_messages(messages: list[dict], demonstration: str) -> list[dict]:
+       """The student's request ``messages`` with the demonstration block at the end of the final user message, as the
+       reference rewrites the question. A request that ends with another message, such as a tool result, gets the block
+       as a new user message, so that the demonstration still comes right before the reply."""
+       # str.replace: a demonstration may hold braces.
+       block = DEMONSTRATION_TEMPLATE.replace("{demonstration}", demonstration)
+       if messages and messages[-1]["role"] == "user":
+           question = messages[-1]["content"]
+           return [*messages[:-1], {**messages[-1], "content": f"{question}\n\n{block}" if question else block}]
+       return [*messages, {"role": "user", "content": block}]
 
-       # 1. The student's call is the sample: the request that the served model read, and its own reply.
-       #    The teacher's distribution is the training signal, so a reported score is metadata only.
-       sample = student_sample(self.assembly, context, 0.0 if context.score is None else context.score)
-       call = student_call(sample)
+``teacher_records`` reads each report and its call. The call's ``call`` holds its messages and tools as a chat
+template reads them (`Read one record <../reference/http-api-recipe-runs.rst#read-one-record>`__):
 
-       # 2. The teacher's request is the student's request with the demonstration block added. The block goes
-       #    to the end of the final user message, as the reference rewrites the question. A request that ends
-       #    with a tool result gets the block as a new user message, so the demonstration still comes right
-       #    before the reply.
-       demonstration = self.settings.context_template.replace(CONTEXT_PLACEHOLDER, report.teacher_context)
-       messages = normalize_messages_for_template(call.messages)
-       if messages and messages[-1].get("role") == "user":
-           question = str(messages[-1].get("content") or "")
-           content = f"{question}\n\n{demonstration}" if question else demonstration
-           messages[-1] = {**messages[-1], "content": content}
-       else:
-           messages.append({"role": "user", "content": demonstration})
+.. code:: python
 
-       # 3. The sample holds the teacher's request in its metadata. The training service renders it and puts the
-       #    student's reply tokens after it: the teacher scores the student's own tokens. A teacher sequence
-       #    longer than ``max_teacher_tokens`` does not train.
-       teacher = TeacherRequest(messages, call.tools, max_tokens=self.settings.max_teacher_tokens)
+   call = called["call"]
+   if call is None:
+       continue
+   teacher = {
+       "messages": teacher_messages(call["messages"], demonstration),
+       "tools": call["tools"],
+       "max_tokens": max_teacher_tokens,
+   }
+   # A job needs a reward for each sample. The teacher's distribution is the training signal, not the reward.
+   reward = 0.0 if report["score"] is None else report["score"]
+   records.append({"agent_record_id": report_id, "teacher": teacher, "reward": reward})
 
-``register_set`` writes each sample's trajectory to the new trajectory set, with the teacher's request in it. A
-report that ``TeacherContextReport`` refuses, such as one whose ``teacher_context`` is no text, makes no sample:
-``register_set`` lists it in ``skipped``. A report that names more than one call, or whose call has no reply, raises
-``ValueError``, and ``register_set`` returns 400. The training backend later renders both sequences with the
-model's chat template: the student's request then the reply, and the teacher's request then the same reply tokens.
-So the teacher scores the student's own tokens.
+``register_set`` writes each call's trajectory to the new trajectory set, with the teacher's request in it. The
+script leaves out a report that cannot train: one whose ``teacher_context`` is no text, one that does not name exactly
+one call, one whose call has no reply, and one that retention removed, or whose call it removed. The training backend
+later renders both sequences with the model's chat template: the student's request then the reply, and the teacher's
+request then the same reply tokens. So the teacher scores the student's own tokens.
 
-``samples_config`` sets the settings of the class. ``max_teacher_tokens`` is the longest teacher sequence that
-trains: 2048 in the manifest. ``context_template`` is the demonstration block; it must contain ``{context}``, and
-its default asks for "a response of your own, including the thinking process". The script sets only
-``max_teacher_tokens``, so the default block applies.
+To change the demonstration block, change ``DEMONSTRATION_TEMPLATE`` in the script.
 
 The job
 -------

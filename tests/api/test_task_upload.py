@@ -12,17 +12,20 @@ from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from tests.support.harness_jobs import configured_live, evolution_config
+from tests.support.harness_jobs import IdleMethod, configured_live, evolution_config, harness_recipe
+from tests.support.harness_service import harness_dispatcher, mode_mount
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
+from reef.control.operations.tasks import unpack_task_archive
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.training import JOBS_QUEUE
 from reef.protocol.training.job_data import JobData
 from reef.samples.base import NoSamples
 from reef.storage.data.item_kinds import task_partition
@@ -80,7 +83,7 @@ def stored_task(dispatcher, root: Path, name: str, port: int = 9000) -> str:
     """Write one Harbor task directory into the partition of owner ``s`` in the task file store, as a client that
     writes the store itself does; return its files digest."""
     directory = write_harbor_task(task_for(name, "record-1", port), root / f"stored-{port}")
-    return dispatcher.data_store.task_files.write(task_partition("s"), directory)
+    return dispatcher.data.store.task_files.write(task_partition("s"), directory)
 
 
 def raw_archive(*entries: tarfile.TarInfo) -> bytes:
@@ -144,16 +147,16 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
             assert (await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "task-a"))).status == 201
-            created = dispatcher.data_store.read("s", "task-a")
+            created = dispatcher.data.store.read("s", "task-a")
             url = "/reef/namespaces/s/data/tasks/task-a"
 
             response = await client.put(url, headers=GZIP, data=archive(tmp_path, "task-a", port=9200))
             assert response.status == 200, await response.text()
             receipt = await response.json()
-            replaced = dispatcher.data_store.read("s", "task-a")
+            replaced = dispatcher.data.store.read("s", "task-a")
             assert receipt["item"]["id"] == "task-a" and receipt["item"]["digest"] == replaced.digest
             assert replaced.digest != created.digest and replaced.metadata == created.metadata
-            assert dispatcher.data_store.task_path(replaced) != dispatcher.data_store.task_path(created)
+            assert dispatcher.data.store.task_path(replaced) != dispatcher.data.store.task_path(created)
 
             # Another name, several tasks, an unknown item or another content type change nothing.
             for target, body, status in (
@@ -163,7 +166,7 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
             ):
                 assert (await client.put(target, headers=GZIP, data=body)).status == status
             assert (await client.put(url, headers=AUTH, data=b"{}")).status == 415
-            assert dispatcher.data_store.read("s", "task-a").digest == replaced.digest
+            assert dispatcher.data.store.read("s", "task-a").digest == replaced.digest
 
     try:
         asyncio.run(run())
@@ -171,21 +174,41 @@ def test_a_task_items_files_are_replaced_in_place_and_a_bad_replace_changes_noth
         dispatcher.close()
 
 
-def test_a_train_use_needs_a_recipe_that_reads_imported_tasks_and_an_eval_use_does_not(tmp_path: Path) -> None:
-    dispatcher = dispatcher_for(tmp_path, task_recipe(RecordOnlyJobData))
+def test_a_train_use_needs_a_mounted_recipe_that_reads_imported_tasks_or_no_mounted_recipe(tmp_path: Path) -> None:
+    _, live = harness_recipe(tmp_path, IdleMethod())
+    dispatcher = harness_dispatcher(tmp_path, task_recipe(RecordOnlyJobData), live)
+    benchmarks = "/reef/namespaces/s/scenarios/s/benchmarks"
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
-            response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
-            assert response.status == 400
-            assert "does not train on imported tasks" in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            stored = await client.post(
+                tasks_url(None, benchmarks=["practice"]), headers=GZIP, data=archive(tmp_path, "p")
+            )
+            assert stored.status == 201, await stored.text()
+
+            # The harness scenario mounts no recipe: the scripts of a recipe run use the tasks, and nothing trains.
+            held = await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"})
+            assert held.status == 200, await held.text()
+            direct = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "t"))
+            assert direct.status == 201, await direct.text()
+            samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
+            assert [task.sample_id for task in samples.imported_tasks(split="train")] == ["p", "t"]
+            current = dispatcher.lifecycle.registry.require("s")
+            assert not any(each.trainer.trains for each in current.trainers)
+            assert dispatcher.coordination.work_queue.items(JOBS_QUEUE, scenario="s") == ()
+
+            dispatcher.settings.set_recipe("s", mode_mount("manual"))
+            for refused in (
+                await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "u")),
+                await client.put(f"{benchmarks}/practice", headers=AUTH, json={"split": "train"}),
+            ):
+                assert refused.status == 400
+                assert "does not train on imported tasks" in await refused.text()
+            assert dispatcher.data.store.read("s", "u") is None
             # Artifact evaluations run the eval split, so it takes tasks whatever the recipe trains on.
-            evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "t"))
+            evaluated = await client.post(tasks_url("eval"), headers=GZIP, data=archive(tmp_path, "u"))
             assert evaluated.status == 201
-            samples = dispatcher.storage.sample_store("s", dispatcher.registry.get_or_create("s").store)
-            assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["t"]
 
     try:
         asyncio.run(run())
@@ -204,22 +227,24 @@ OFFLINE_STAGE = {"pipeline": {"jobs": {"module": "reef.train.jobs.traces:TrainTa
 def test_a_harness_scenario_takes_a_train_upload_when_its_stage_trains_imported_tasks(
     tmp_path: Path, pipeline: dict, published: list[str]
 ) -> None:
-    """Only the offline stage trains imported tasks, so only it takes a train upload, even when the evaluation reads
-    the imported eval split. An eval upload is open to every recipe, because an evaluation runs it."""
+    """Only the offline stage trains imported tasks, so only it takes a train upload when the scenario mounts the
+    recipe, even when the evaluation reads the imported eval split. An eval upload is open to every recipe, because an evaluation runs it.
+    """
     evaluation = {"tasks": [], "imported_tasks": True}
     config = {**evolution_config(evaluation=evaluation, state_dir=str(tmp_path / "state")), **pipeline}
     # In manual mode no train task starts a step while the test runs.
     recipe = load_recipe(HarnessEvolutionRecipe, config, {})
-    dispatcher = dispatcher_for(tmp_path, replace(recipe, training_mode="manual"), live=configured_live(recipe))
+    dispatcher = harness_dispatcher(tmp_path, replace(recipe, training_mode="manual"), configured_live(recipe))
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
             await create_scenario(client)
+            dispatcher.settings.set_recipe("s", mode_mount("manual"))
             response = await client.post(tasks_url("train"), headers=GZIP, data=archive(tmp_path, "task-a"))
             assert response.status == (201 if published else 400), await response.text()
             held_out = archive(tmp_path, "held-out", port=9100)
             assert (await client.post(tasks_url("eval"), headers=GZIP, data=held_out)).status == 201
-            samples = dispatcher.storage.sample_store("s", dispatcher.registry.get_or_create("s").store)
+            samples = dispatcher.storage.sample_store("s", dispatcher.lifecycle.registry.get_or_create("s").store)
             assert [task.sample_id for task in samples.imported_tasks(split="train")] == published
             assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["held-out"]
 
@@ -261,7 +286,7 @@ def test_an_invalid_task_create_is_refused_and_stores_nothing(tmp_path: Path) ->
                 response = await client.post(tasks_url(), headers=GZIP, data=body)
                 assert response.status == 400, reason
                 assert reason in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
 
     try:
         asyncio.run(run())
@@ -288,18 +313,55 @@ def test_a_body_over_the_archive_setting_is_refused_and_a_task_over_a_file_limit
             assert "task 'task' breaks a limit: The task directory has 3 entries. The limit is 2." in (
                 await response.text()
             )
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
             # A small gzip body can unpack to far more bytes than the data service takes on its disk.
             monkeypatch.setattr("reef.control.operations.tasks.MAX_ARCHIVE_UNPACKED_BYTES", 8)
             response = await client.post(tasks_url(), headers=GZIP, data=archive(tmp_path, "task-a"))
             assert response.status == 400
             assert "the archive unpacks to more than 8 bytes" in await response.text()
-            assert dispatcher.data_store.query("s", kind="task") == ()
+            assert dispatcher.data.store.query("s", kind="task") == ()
 
     try:
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+def test_an_archive_is_refused_before_more_than_its_limit_unpacks(tmp_path: Path) -> None:
+    def packed(name: str, *members: tuple[tarfile.TarInfo, bytes]) -> Path:
+        path = tmp_path / f"{name}.tar.gz"
+        with tarfile.open(path, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            for info, content in members:
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        return path
+
+    limit = 64 * 1024
+    commented = entry("task/a")
+    commented.pax_headers = {"comment": "x" * limit}
+    sparse = tarfile.TarInfo("task/sparse")
+    sparse.pax_headers = {"GNU.sparse.map": "0,1", "GNU.sparse.size": str(limit + 1)}
+    for name, member in (
+        ("file", (entry("task/a"), b"x" * limit)),
+        # tarfile reads a header record into memory whole.
+        ("header", (commented, b"x")),
+        ("sparse", (sparse, b"x")),
+    ):
+        archive_path = packed(name, member)
+        target = tmp_path / name
+        target.mkdir()
+        with pytest.raises(ValueError, match=f"unpacks to more than {limit} bytes"):
+            unpack_task_archive(archive_path, target, max_unpacked_bytes=limit)
+        assert list(target.iterdir()) == []
+    many = packed("many", *((entry(f"task/{index}"), b"") for index in range(200)))
+    with pytest.raises(ValueError, match="unpacks to more than"):
+        unpack_task_archive(many, tmp_path / "many", max_unpacked_bytes=limit)
+    # Bytes that end early are refused as no archive.
+    cut = tmp_path / "cut.tar.gz"
+    cut.write_bytes(many.read_bytes()[:-200])
+    with pytest.raises(ValueError, match="not a gzip-compressed tar"):
+        unpack_task_archive(cut, tmp_path / "cut")
+    assert [path.name for path in unpack_task_archive(many, tmp_path / "whole")] == ["task"]
 
 
 def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store(tmp_path: Path) -> None:
@@ -352,7 +414,7 @@ def test_task_items_are_created_by_reference_to_the_files_in_the_task_file_store
             ):
                 refused = await client.post(url, headers=AUTH, json=refused_body)
                 assert refused.status == 400 and reason in await refused.text(), reason
-            assert dispatcher.data_store.read("s", "task-c") is None
+            assert dispatcher.data.store.read("s", "task-c") is None
             assert (await client.post(url, headers=AUTH, data=b"tasks")).status == 415
 
     try:
@@ -390,7 +452,7 @@ def test_a_task_items_files_are_replaced_by_reference_to_the_files_in_the_task_f
             ):
                 refused = await client.put(target, headers=AUTH, json=refused_body)
                 assert refused.status == status, await refused.text()
-            assert dispatcher.data_store.read("s", "task-a").digest == replaced
+            assert dispatcher.data.store.read("s", "task-a").digest == replaced
 
     try:
         asyncio.run(run())

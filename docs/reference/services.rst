@@ -81,7 +81,7 @@ Starts the engines for the versions that each scenario serves, answers model req
 - **Stores:**
 
   - coordination store: reads served models; the engine owner writes them
-  - scenario storage: appends records
+  - scenario storage: appends records, and reads whether the round of a recipe script's model call is open
   - artifact repository: stages snapshots in ``storage.artifact-cache-dir``
 
 - **What a recipe adds:** The artifact components (``reef.control.scenario.live_objects.scenario_components``): what a version holds and how to load it.
@@ -435,7 +435,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
    ``samples`` : list of string
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``sources`` : list of object
-       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and non-empty ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
+       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a fraction as ``repeat`` lists that share. Sources can overlap. Missing on old requests.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``isolated`` : boolean
@@ -580,9 +580,9 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the non-empty name of the scenario of the evaluation.
    ``evaluation_id`` : string
        the non-empty ID of the evaluation.
-   ``artifact_id`` : string
+   ``artifact_id`` : string or null
        the non-empty ID of the candidate artifact that the rollout evaluates.
-   ``component`` : string
+   ``component`` : string or null
        the non-empty name of the component of the scenario's artifacts that the candidate is.
    ``task_index`` : integer
        the position of the task in the evaluation's task list, from 0.
@@ -590,7 +590,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the non-empty name of the task.
    ``repeat`` : integer
        the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-   ``model`` : object
+   ``model`` : object or null
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
@@ -608,6 +608,8 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
+   ``served`` : object
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
@@ -641,9 +643,9 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the non-empty name of the scenario of the evaluation.
    ``evaluation_id`` : string
        the non-empty ID of the evaluation.
-   ``artifact_id`` : string
+   ``artifact_id`` : string or null
        the non-empty ID of the candidate artifact that the rollout evaluates.
-   ``component`` : string
+   ``component`` : string or null
        the non-empty name of the component of the scenario's artifacts that the candidate is.
    ``task_index`` : integer
        the position of the task in the evaluation's task list, from 0.
@@ -651,7 +653,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        the non-empty name of the task.
    ``repeat`` : integer
        the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-   ``model`` : object
+   ``model`` : object or null
        the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
    ``agent`` : object or null
        the Harbor agent configuration; null when ``tree`` is the harness.
@@ -669,6 +671,8 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
+   ``served`` : object
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 

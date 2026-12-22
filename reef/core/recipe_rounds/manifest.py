@@ -31,6 +31,8 @@ RECIPE_ACTIONS = frozenset(
     (
         "make_samples",
         "register_set",
+        "register_tasks",
+        "import_artifact",
         "generate_tasks",
         "process",
         "train",
@@ -100,9 +102,9 @@ class SrcLimits(ScriptLimits):
     """The ``src`` script of a round: a ``ScriptLimits`` below ``src/`` that may also reach more hosts and secrets.
 
     Values: ``egress`` holds distinct hostnames, IP addresses or CIDR ranges that Harbor's allowlist accepts, beyond
-    the recipe API and the model gateway. ``secrets`` holds distinct names of workspace secrets, each in upper case
-    letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable of the same
-    name.
+    the recipe API and the scenario's served model. ``secrets`` holds distinct names of workspace secrets, each in
+    upper case letters, digits and ``_``, none starting with ``REEF_``; the round gives each as an environment variable
+    of the same name.
     """
 
     egress: tuple[str, ...] = ()
@@ -128,7 +130,7 @@ class SrcLimits(ScriptLimits):
 
 @dataclass(frozen=True)
 class RecipePermissions:
-    """What the ``src`` token of a round may do through the recipe API.
+    """What the tokens of a round may do through the recipe API: the actions of ``src``, and ``evaluate`` of the tests.
 
     Values: ``actions`` is a subset of ``RECIPE_ACTIONS``. ``objectives`` and ``models`` hold distinct non-empty
     names: the training objectives that ``train`` may name, and the models that ``agent`` and ``call_model`` may

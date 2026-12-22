@@ -45,27 +45,27 @@ def test_preloaded_training_waits_for_control_start(
         recipes=FixedRecipe(two_trainer_recipe()),
         hold_local_cycles=hold_local_cycles,
     ) as dispatcher:
-        dispatcher.registry.get_or_create("math")
-        assert not dispatcher.local_workers.workers
+        dispatcher.lifecycle.registry.get_or_create("math")
+        assert not dispatcher.lifecycle.local_workers.workers
         dispatcher.open_local_cycles()
-        assert not dispatcher.local_workers.cycles_run()
+        assert not dispatcher.lifecycle.local_workers.cycles_run()
         if not fail_launch:
             dispatcher.start()
-            assert dispatcher.local_workers.cycles_run() is not hold_local_cycles
+            assert dispatcher.lifecycle.local_workers.cycles_run() is not hold_local_cycles
             if hold_local_cycles:
                 dispatcher.open_local_cycles()
-            assert dispatcher.local_workers.cycles_run()
-            assert len(dispatcher.local_workers.workers) == 2
+            assert dispatcher.lifecycle.local_workers.cycles_run()
+            assert len(dispatcher.lifecycle.local_workers.workers) == 2
             return
         if hold_local_cycles:
             dispatcher.start()
             assert dispatcher.coordination.control_lease.current() is not None
-            assert not dispatcher.local_workers.cycles_run()
+            assert not dispatcher.lifecycle.local_workers.cycles_run()
 
         class FailedSecondTrainer(Thread):
             def start(self) -> None:
-                if len(dispatcher.local_workers.workers) == 2:
-                    assert dispatcher.local_workers.phase != "running"
+                if len(dispatcher.lifecycle.local_workers.workers) == 2:
+                    assert dispatcher.lifecycle.local_workers.phase != "running"
                     raise RuntimeError("cannot start trainer")
                 super().start()
 
@@ -76,11 +76,11 @@ def test_preloaded_training_waits_for_control_start(
                     dispatcher.open_local_cycles()
                 else:
                     dispatcher.start()
-        assert not dispatcher.local_workers.cycles_run()
+        assert not dispatcher.lifecycle.local_workers.cycles_run()
         if hold_local_cycles:
             dispatcher.open_local_cycles()
-            assert dispatcher.local_workers.cycles_run()
-            assert len(dispatcher.local_workers.workers) == 2
+            assert dispatcher.lifecycle.local_workers.cycles_run()
+            assert len(dispatcher.lifecycle.local_workers.workers) == 2
         else:
             assert dispatcher.closed
             assert dispatcher.lifecycle.publisher is not None
@@ -101,7 +101,9 @@ def test_scenario_work_rejects_workers_for_another_registry(tmp_path: Path) -> N
         make_dispatcher(tmp_path / "second") as second,
         pytest.raises(ValueError, match="same scenario registry"),
     ):
-        ScenarioWork(first.access, first.queue, second.local_workers, first.data_store)
+        ScenarioWork(
+            first.lifecycle.access, first.coordination.work_queue, second.lifecycle.local_workers, first.data.store
+        )
 
 
 @pytest.mark.unit
@@ -111,7 +113,7 @@ def test_activation_rejects_serving_from_another_registry(tmp_path: Path) -> Non
         make_dispatcher(tmp_path / "second") as second,
         pytest.raises(ValueError, match="same scenario registry"),
     ):
-        EvaluationActivations(first.access, second.serving, Lock())
+        EvaluationActivations(first.lifecycle.access, second.serving, Lock())
 
 
 @pytest.mark.unit
@@ -199,7 +201,7 @@ def test_dispatcher_start_failure_after_preload_stops_started_threads(
     def fail_workers() -> None:
         assert dispatcher.coordination.control_lease.current() is not None
         dispatcher.open_local_cycles()
-        assert not dispatcher.local_workers.cycles_run()
+        assert not dispatcher.lifecycle.local_workers.cycles_run()
         raise RuntimeError("worker start failed")
 
     monkeypatch.setattr(dispatcher.workers, "start", fail_workers)
@@ -256,7 +258,7 @@ def test_dispatcher_close_skips_unstarted_local_worker_thread(tmp_path: Path, mo
     dispatcher = make_dispatcher(tmp_path)
     assert dispatcher.lifecycle.publisher is not None
     unstarted = LocalBackendWorker(ready=Event(), thread=Thread(target=lambda: None, name="reef-local-unstarted"))
-    monkeypatch.setattr(dispatcher.local_workers, "begin_close", lambda: (unstarted,))
+    monkeypatch.setattr(dispatcher.lifecycle.local_workers, "begin_close", lambda: (unstarted,))
     dispatcher.close()
 
     assert dispatcher.closed is True

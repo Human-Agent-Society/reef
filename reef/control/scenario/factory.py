@@ -45,6 +45,7 @@ from reef.control.scenario.live_objects import (
 from reef.control.scenario.registration import ItemStart, ModelStart, register_scenario
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import ScenarioArtifactFiles
+from reef.control.scenario.training_starts import resume_training_starts
 from reef.control.trainers.builder import ComponentTrainerSpecs, TrainerSpec, build_trainers, trainer_component
 from reef.control.trainers.trainer import ComponentTrainer
 from reef.control.trainers.training_slot import TrainingSlot
@@ -513,6 +514,7 @@ class ScenarioFactory:
                 binding=self.scenario_binding(recipe, components, request_component=requested),
                 repository=repository,
                 root_source=root_source,
+                root_artifacts=root_artifacts,
                 trainers=trainers,
                 commit_number=commit_number,
                 store=store,
@@ -530,7 +532,7 @@ class ScenarioFactory:
                 recovered = recovered_states[component_trainer.component]
                 component_trainer.trainer.data.restore_committed_records(recovered.committed_ids)
                 component_trainer.trainer.data.restore_consumed_records(recovered.consumed_ids)
-            scenario.resume_training_starts()
+            resume_training_starts(scenario.commit_artifacts)
             return scenario
         except BaseException:
             if scenario is not None:

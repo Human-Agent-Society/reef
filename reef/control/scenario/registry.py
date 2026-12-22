@@ -83,6 +83,48 @@ class InstanceState(Enum):
     REMOVED = "removed"
 
 
+class ScenarioDirectory:
+    """Read the loaded and durably registered scenarios of one registry without loading them.
+
+    Membership includes a name present in either source. Each listing takes a snapshot of loaded
+    instances after reading durable names. Names are unique and sorted. Only list reads bindings.
+    """
+
+    def __init__(self, registry: ScenarioRegistry) -> None:
+        self.registry = registry
+
+    def has(self, scenario: str) -> bool:
+        """Whether the scenario is loaded or registered, without allocating a per-name lock."""
+        return self.registry.get_optional(
+            scenario
+        ) is not None or self.registry.factory.backend_factory.has_registration(scenario)
+
+    def names(self) -> tuple[str, ...]:
+        """The registered and loaded names, including registrations whose preload failed."""
+        registered = self.registry.factory.backend_factory.list_registrations()
+        return tuple(sorted(set(registered).union(current.name for current in self.registry.loaded_scenarios())))
+
+    def list(self) -> tuple[dict[str, Any], ...]:
+        """Known scenarios: loaded ones with their binding, durable ones by name, each with the harness adapter.
+
+        The adapter is the recipe's, so a scenario still loading or one whose
+        preload failed names it too; a recipe with no harness names none.
+        """
+        registered = self.registry.factory.backend_factory.list_registrations()
+        loaded = {current.name: current for current in self.registry.loaded_scenarios()}
+        adapter = harness_adapter(self.registry.factory.live)
+        rows = []
+        for name in sorted(set(registered) | set(loaded)):
+            current = loaded.get(name)
+            row: dict[str, Any] = {"scenario": name, "loaded": current is not None}
+            if current is not None:
+                row["components"] = current.active_artifact_ids()
+            if adapter is not None:
+                row["adapter"] = adapter
+            rows.append(row)
+        return tuple(rows)
+
+
 class ScenarioRegistry:
     """In-memory scenario table with factory, per-scenario locks, and the
     single-training-scenario invariant.
@@ -106,6 +148,7 @@ class ScenarioRegistry:
         admission: ScenarioAdmission | None = None,
     ) -> None:
         self.factory = factory
+        self.directory = ScenarioDirectory(self)
         self.storage = factory.storage
         self.experiment_reports = factory.experiment_reports
         self._scenarios: dict[str, Scenario] = {}
@@ -156,12 +199,6 @@ class ScenarioRegistry:
         with self._lock:
             return tuple(name for name in self._scenarios if self.last_used_at[name] < monotonic_seconds)
 
-    def has(self, scenario: str) -> bool:
-        """True when the scenario exists in memory or in durable registration."""
-        with self._lock:
-            loaded = scenario in self._scenarios
-        return loaded or self.factory.backend_factory.has_registration(scenario)
-
     def get(self, scenario: str) -> Scenario:
         """Get a loaded scenario by name (must exist in memory)."""
         with self._lock:
@@ -205,7 +242,9 @@ class ScenarioRegistry:
         ``ReefError`` when another scenario holds the training."""
         for component_trainer in current.trainers:
             trainer = component_trainer.trainer
-            if trainer.trains and (trainer.has_trained or trainer.pipeline.context.training_mode == "auto"):
+            if trainer.has_trained or (
+                trainer.pipeline.context.training_mode == "auto" and trainer.has_training_start
+            ):
                 trainer.job_loop_required().bind_training()
 
     def get_or_create(
@@ -234,7 +273,7 @@ class ScenarioRegistry:
         if allow_implicit_creation is None:
             allow_implicit_creation = self._allow_implicit_creation
         with self.lock_for(scenario):
-            if not allow_implicit_creation and not self.has(scenario):
+            if not allow_implicit_creation and not self.directory.has(scenario):
                 return None
             return self._resolve(scenario, start, serves, recipe)
 
@@ -253,30 +292,9 @@ class ScenarioRegistry:
 
     def require(self, scenario: str) -> Scenario:
         """Resolve an existing scenario; raise ScenarioNotFoundError if not found."""
-        if not self.has(scenario):
+        if not self.directory.has(scenario):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         return self._resolve(scenario, None, True)
-
-    def list(self) -> tuple[dict[str, Any], ...]:
-        """Known scenarios: loaded ones with their binding, durable ones by name, each with the harness adapter.
-
-        The adapter is the recipe's, so a scenario still loading or one whose
-        preload failed names it too; a recipe with no harness names none.
-        """
-        registered = self.factory.backend_factory.list_registrations()
-        with self._lock:
-            loaded = dict(self._scenarios)
-        adapter = harness_adapter(self.factory.live)
-        rows = []
-        for name in sorted(set(registered) | set(loaded)):
-            current = loaded.get(name)
-            row: dict[str, Any] = {"scenario": name, "loaded": current is not None}
-            if current is not None:
-                row["components"] = current.artifact_selection().artifact_ids
-            if adapter is not None:
-                row["adapter"] = adapter
-            rows.append(row)
-        return tuple(rows)
 
     @contextmanager
     def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
@@ -554,7 +572,7 @@ class ScenarioRegistry:
         from the samples that wait.
         """
         with self.lock_for(scenario):
-            if not self.has(scenario):
+            if not self.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if recipe is not None:
                 self.check_recipe(scenario, recipe)
@@ -654,7 +672,7 @@ class ScenarioRegistry:
                     # A recipe that fails the first load is not kept: the scenario loads with no recipe of its own.
                     self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), recipe=None))
                 raise
-            if created and not serves:
+            if created and (not serves or current.snapshot_queries.root_source.empty_weights):
                 # The setting is stored before control can see the instance, so control never asks for its engine.
                 self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), serves=False))
             self.apply_stored_settings(current)

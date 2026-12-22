@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from threading import Event, Lock
 from typing import Any
 
@@ -13,6 +14,7 @@ from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ScenarioFactory
+from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.registry import ScenarioLifecycle, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors
@@ -22,7 +24,7 @@ from reef.control.workers.store_changes import ScenarioWork
 from reef.control.workers.training import LocalTrainingWorkers
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.storage.coordination.served_models import ControlLeaseConflictError
+from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModels
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.records import RecordRetention
@@ -40,7 +42,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
     The registry uses the supplied scenario factory, admission policy and implicit creation setting.
     ScenarioAccess (access) and LocalTrainingWorkers (local_workers) use this registry. The workers
     start held and report to TrainingErrors (errors). ScenarioCandidates (candidates) and ScenarioWork (work) share
-    access and the optional data store. Work also uses local_workers and the deployment queue.
+    access and the optional data store. Candidates also read the routes in served_models. Work also uses local_workers and the deployment queue.
 
     The record_retention_lock serializes archive pruning with deletion. The ServedModelsPublisher
     (publisher) and EndedWorkSweeper (sweeper) start as None. Assembly assigns each available
@@ -53,6 +55,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         factory: ScenarioFactory,
         *,
         queue: WorkQueue,
+        served_models: ServedModels,
         data_store: DataStore | None,
         admission: ScenarioAdmission | None,
         allow_implicit_creation: bool,
@@ -63,7 +66,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             factory, lifecycle=self, allow_implicit_creation=allow_implicit_creation, admission=admission
         )
         self.access = ScenarioAccess(self.registry, runs_control=runs_control)
-        self.candidates = ScenarioCandidates(self.access, data_store)
+        self.candidates = ScenarioCandidates(self.access, data_store, served_models)
         self.errors = TrainingErrors()
         self.local_workers = LocalTrainingWorkers(self.registry, self.errors, held=True, automatic_jobs=automatic_jobs)
         self.work = ScenarioWork(self.access, queue, self.local_workers, data_store)
@@ -90,6 +93,35 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             return (
                 0 if self.work.data_store is None else self.work.data_store.record_retention.prune(retention.max_bytes)
             )
+
+    def create_scenario(
+        self,
+        scenario: str,
+        start: ItemStart | ModelStart | None = None,
+        *,
+        serves: bool = True,
+        recipe: Mapping[str, Any] | None = None,
+    ) -> tuple[Scenario, bool]:
+        """The scenario ``scenario``, and True exactly when this call created it.
+
+        A new scenario's root snapshot holds the artifact item ``start``, or the recipe's default start, of the model
+        of a ``ModelStart``, when ``start`` is no item (``ScenarioFactory.load_or_create``); an existing scenario
+        ignores ``start``. A new
+        scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
+        changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
+        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``). The check
+        and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
+        ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
+        admission check refuses it; no scenario is registered then.
+        """
+        with self.registry.lock_for(scenario):
+            created = not self.registry.directory.has(scenario)
+            current = self.registry.get_or_create(
+                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe
+            )
+        if current is None:
+            raise RuntimeError("scenario creation returned no scenario")
+        return current, created
 
     def delete_scenario(self, scenario: str) -> dict[str, Any]:
         """Mark a scenario deleted, drop it from this process, and leave the removal of its state to control's sweep.
@@ -119,7 +151,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         if "/" in scenario or scenario in ("", ".", ".."):
             raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
         with self.registry.lock_for(scenario):
-            if not self.registry.has(scenario):
+            if not self.registry.directory.has(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             self.registry.require_archivable()
             request_cleanup(self.work.queue, scenario)

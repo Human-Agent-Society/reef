@@ -15,13 +15,15 @@ evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the sc
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
 ``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
-their rollouts and the calls of their rollouts; the app gives it the ``results`` of ``ArtifactEvaluations``.
+their rollouts and the calls of their rollouts; settlement uses the same reader as the routes.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
-the scenario's owner names, also from another scenario. It refuses a harness artifact, and a model artifact on any
-other runtime.
+the scenario's owner names, also from another scenario. It refuses a model artifact on any other runtime. A harness
+artifact runs in the task's container and calls the model that the scenario serves now. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
+artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario, or with another
+harness on the model that the scenario serves now.
 """
 
 from __future__ import annotations
@@ -31,15 +33,14 @@ import json
 import logging
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
-from reef.artifact.sources import ArtifactSources
-from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
 from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
 from reef.control.operations.evaluation_scheduling import apply_admission
 from reef.core.evaluation.requests import (
@@ -48,6 +49,7 @@ from reef.core.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -67,8 +69,8 @@ logger = logging.getLogger(__name__)
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    The dispatcher supplies ScenarioAccess (access) to lock scenarios and DispatcherSettings
-    (settings) to apply evaluation settings. Its WorkQueue (queue) carries rollouts to evaluation workers.
+    Admission supplies scenario access, result processing and the work queue for one deployment.
+    Settings applies evaluation changes to the same deployment.
     ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
@@ -78,40 +80,22 @@ class ArtifactEvaluations:
     running, else None.
 
     Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel`` and ``run_again``.
-    The scenario update route calls ``configure``. The app gives ``results`` to the
-    ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
-    ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
+    The scenario update route calls ``configure``. The read routes and settlement share ``reads``. ``open`` starts ``results`` and the reader of
+    ``new_artifacts``; ``close`` stops them.
     """
 
     def __init__(
-        self,
-        dispatcher: Dispatcher,
-        *,
-        task_sandbox_provider: str = "docker",
-        new_artifacts: NewArtifacts | None = None,
-        sources: ArtifactSources | None = None,
-        requires_prepared_templates: bool = False,
-        pin_task_files: bool = False,
+        self, admission: EvaluationAdmission, settings: DispatcherSettings, new_artifacts: NewArtifacts | None
     ) -> None:
-        if not isinstance(requires_prepared_templates, bool):
-            raise TypeError("requires_prepared_templates is a bool")
-        if not isinstance(pin_task_files, bool):
-            raise TypeError("pin_task_files is a bool")
-        self.access = dispatcher.access
-        self.settings = dispatcher.settings
+        self.admission = admission
+        self.settings = settings
         self.new_artifacts = new_artifacts
-        self.queue = dispatcher.queue
-        self.results = EvaluationResults(dispatcher)
+        self.results = admission.results
+        self.reads = self.results.reads
+        self.access = admission.access
+        self.queue = admission.queue
         self.reader: threading.Thread | None = None
-        self.admission = EvaluationAdmission(
-            dispatcher.candidates,
-            self.results,
-            task_sandbox_provider=task_sandbox_provider,
-            sources=ArtifactSources.from_setting(()) if sources is None else sources,
-            requires_prepared_templates=requires_prepared_templates,
-            pin_task_files=pin_task_files,
-        )
-        self.automatic = AutomaticEvaluations(self.admission)
+        self.automatic = AutomaticEvaluations(admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -172,9 +156,12 @@ class ArtifactEvaluations:
             body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.admission.accept(
-                scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
-            )
+            # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
+            # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
+            with self.access.locked(scenario) if settings.benchmark is not None else nullcontext():
+                return self.admission.accept(
+                    scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+                )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
@@ -191,6 +178,12 @@ class ArtifactEvaluations:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
             if previous is None:
+                if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
+                    # A client that took the start ID of a recipe's call would block the call. An evaluation that a
+                    # client started so before this check still answers its repeat.
+                    raise ValueError(
+                        f"a new start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs"
+                    )
                 artifact_id, settings = request_settings(payload)
                 try:
                     stored = self.admission.accept(
@@ -208,6 +201,10 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                if stored.recipe_call != recipe_call:
+                    raise EvaluationStartConflictError(
+                        f"the start ID {start_id!r} names an evaluation of another caller"
+                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)
@@ -277,13 +274,13 @@ class ArtifactEvaluations:
                 request = replace(request, max_concurrent_rollouts=limit)
             # Each rollout's payload repeats the harness: the reads of all the items leave the payloads out, as
             # ``cancel`` and ``settle`` do. Only a rollout that runs again gives its payload, read by its ID.
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            items = self.reads.rollouts(evaluation_id, scenario, payload=False)
             # An evaluation on e2b can end before it added a rollout: its template items are then all it has.
             templates = (
-                self.results.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
+                self.reads.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
             )
             ended = stored.state in ("finished", "failed")
-            preparation = self.results.preparation(evaluation_id)
+            preparation = self.reads.preparation(evaluation_id)
             evaluations = current.store.evaluations
             start_store = evaluations if isinstance(evaluations, KeyedEvaluationStore) else None
             # A resume of an evaluation that a cancel stopped before its first work item publishes that work item.
@@ -365,7 +362,8 @@ class ArtifactEvaluations:
                 self.queue.retry(SERVING_QUEUE, preparation.id)
             apply_admission(self.queue, admission, template_work_items)
             # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
-            self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+            if reopened.request.component is not None:
+                self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
         action = "resumes" if resumes else "retries"
         logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, action, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
@@ -434,6 +432,8 @@ class ArtifactEvaluations:
                 settings = ArtifactEvaluationSettings.from_json(value)
                 if harness_item(settings.harness) is not None:
                     raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
+                if settings.benchmark is not None:
+                    raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
                 self.admission.checked(current, None, settings)
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:

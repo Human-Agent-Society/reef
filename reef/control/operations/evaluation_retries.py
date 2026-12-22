@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.control.operations.evaluation_progress import (
+from reef.control.evaluation_progress import (
     DECIDED_ERROR,
     check_rollout_order,
     evaluation_stop_reason,

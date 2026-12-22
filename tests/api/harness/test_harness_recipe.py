@@ -1333,7 +1333,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
 
     dispatcher = open_dispatcher()
     try:
-        scenario = dispatcher.registry.get_or_create("review")
+        scenario = dispatcher.lifecycle.registry.get_or_create("review")
         assert scenario is not None
         served = scenario.repository.require_current_artifact()
         run_step(scenario, "1")
@@ -1344,7 +1344,7 @@ def test_a_restart_without_a_durable_log_keeps_a_held_tree_inactive(tmp_path: Pa
 
     reopened = open_dispatcher()
     try:
-        recovered = reopened.registry.get_or_create("review")
+        recovered = reopened.lifecycle.registry.get_or_create("review")
         assert recovered is not None
         assert recovered.repository.require_checkpoint_artifact() == tip
         assert recovered.repository.require_current_artifact() == served
@@ -1364,7 +1364,7 @@ def test_never_activation_keeps_the_kept_tree_inactive_until_activated(tmp_path:
         hold_local_cycles=True,
     )
     try:
-        scenario = dispatcher.registry.get_or_create("review")
+        scenario = dispatcher.lifecycle.registry.get_or_create("review")
         assert scenario is not None
         head_before = scenario.repository.require_current_artifact()
         result = run_step(scenario, "1")
@@ -1431,7 +1431,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
     factory = harness_repository(tmp_path)
     dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.registry.get_or_create("start")
+        scenario = dispatcher.lifecycle.registry.get_or_create("start")
         assert scenario is not None
         for suffix in ("1", "2"):
             result = run_step(scenario, suffix)
@@ -1454,7 +1454,7 @@ def test_a_harness_trainer_evolves_the_tree_it_was_told_to_train_from(tmp_path: 
     # A restart before the trainer's next commit takes the start again from the train_from record.
     restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r3"))
     try:
-        scenario = restarted.registry.get_or_create("start")
+        scenario = restarted.lifecycle.registry.get_or_create("start")
         assert scenario is not None
         assert scenario.artifact_status()[COMPONENT]["active"] == second["artifact_id"]
         # The next step evolves the first snapshot's tree: r3 joins r1, and r2 is not there. It publishes on the
@@ -1481,7 +1481,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
     factory = harness_repository(tmp_path)
     dispatcher = restartable_dispatcher(tmp_path, factory, *first_recipe)
     try:
-        scenario = dispatcher.registry.get_or_create("sync")
+        scenario = dispatcher.lifecycle.registry.get_or_create("sync")
         assert scenario is not None
         assert run_step(scenario, "1").artifact is not None
         trained = last_made(scenario).snapshot.revision
@@ -1512,7 +1512,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
 
     restarted = restartable_dispatcher(tmp_path, factory, *marker_recipe(tmp_path, "r2"))
     try:
-        scenario = restarted.registry.get_or_create("sync")
+        scenario = restarted.lifecycle.registry.get_or_create("sync")
         assert scenario is not None
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
         assert scenario.artifact_status()[COMPONENT]["training_start"] == synced.artifact_id
@@ -1550,7 +1550,7 @@ def test_a_publish_keeps_the_source_tree_and_the_jobs_tree_is_the_next_start(tmp
         tmp_path, *harness_recipe(tmp_path, lambda workspace, services: MARKER), hold_local_cycles=True
     )
     try:
-        scenario = dispatcher.registry.get_or_create("render-cleanup")
+        scenario = dispatcher.lifecycle.registry.get_or_create("render-cleanup")
         assert scenario is not None
         report_once(scenario, "1")
         result = drive_job(scenario)
@@ -1633,7 +1633,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
 
     first = dispatcher()
     try:
-        scenario = first.registry.get_or_create("leak-476")
+        scenario = first.lifecycle.registry.get_or_create("leak-476")
         assert scenario is not None
         result = run_step(scenario, "1")
         assert "inline credential" in result.metrics["skipped"] and result.artifact is None
@@ -1646,7 +1646,7 @@ def test_a_keyed_candidate_leaves_no_key_material_in_the_commit_history(tmp_path
 
     restarted = dispatcher()
     try:
-        recovered = restarted.registry.get_or_create("leak-476")
+        recovered = restarted.lifecycle.registry.get_or_create("leak-476")
         # The step's job committed its submission and its end.
         assert recovered is not None and recovered.commit_number == 2
         assert run_step(recovered, "2").metrics["skipped"] == UNCHANGED

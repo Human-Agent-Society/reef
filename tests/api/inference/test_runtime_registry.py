@@ -112,7 +112,7 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        scenario = dispatcher.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
+        scenario = dispatcher.lifecycle.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
 
         assert scenario.runtime is not None
         # The deployment names no model: each scenario names its own.
@@ -175,7 +175,7 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(dispat
         try:
             for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
                 dispatcher = dispatchers[recipe]
-                dispatcher.registry.get_or_create(scenario)
+                dispatcher.lifecycle.registry.get_or_create(scenario)
                 client = TestClient(TestServer(create_app(dispatcher)))
                 await client.start_server()
                 try:
@@ -212,7 +212,7 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
                 recipes=FixedRecipe(Recipe(name="sft")),
             ).start()
         ) as dispatcher:
-            dispatcher.registry.get_or_create("roleplay")
+            dispatcher.lifecycle.registry.get_or_create("roleplay")
             client = TestClient(TestServer(create_app(dispatcher)))
             await client.start_server()
             try:
@@ -364,3 +364,49 @@ def test_an_inference_proxy_binds_no_weights_and_names_its_configured_model(tmp_
     # A snapshot without weights is answered by the configured model; a proxy that names no model answers none.
     assert runtime.endpoint_model_name("math") == "mutable-model-alias"
     assert InferenceProxyRuntime(base_url="https://provider.invalid").endpoint_model_name("math") is None
+
+
+@pytest.mark.unit
+def test_inference_proxy_supports_multiple_api_dialects_via_config_and_env() -> None:
+    from reef.inference.http import resolve_proxy_runtime
+
+    built = RuntimeRegistry().build(
+        {
+            "type": "inference_proxy",
+            "base_url": "http://gateway",
+            "apis": ["responses", "anthropic", "responses"],
+        },
+        model_path="demo",
+    )
+    assert built.api == "responses"
+    assert built.apis == ("responses", "anthropic")
+
+    ordered = RuntimeRegistry().build(
+        {
+            "type": "inference_proxy",
+            "base_url": "http://gateway",
+            "api": "anthropic",
+            "apis": ["openai", "responses", "anthropic"],
+        },
+        model_path="demo",
+    )
+    assert ordered.api == "anthropic"
+    assert ordered.apis == ("anthropic", "openai", "responses")
+
+    from_env = resolve_proxy_runtime(
+        {
+            "REEF_UPSTREAM_URL": "http://gateway",
+            "REEF_UPSTREAM_APIS": "openai, responses, anthropic",
+        },
+        None,
+    )
+    assert from_env is not None
+    assert from_env.api == "openai"
+    assert from_env.apis == ("openai", "responses", "anthropic")
+
+    with pytest.raises(ValueError, match="must appear in"):
+        InferenceProxyRuntime(base_url="http://gateway", api="anthropic", apis=("openai", "responses"))
+    with pytest.raises(ValueError, match="must list at least one dialect"):
+        InferenceProxyRuntime(base_url="http://gateway", apis=())
+    with pytest.raises(ValueError, match="entries must be in"):
+        InferenceProxyRuntime(base_url="http://gateway", apis=("openai", "grpc"))

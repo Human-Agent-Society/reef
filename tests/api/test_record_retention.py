@@ -108,7 +108,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     dispatcher = retention_dispatcher(tmp_path, data, task_files)
-    dispatcher.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
     started, release, deleting = Event(), Event(), Event()
     original = data.record_retention.prune
 
@@ -122,7 +122,7 @@ def test_retention_serializes_with_scenario_file_archival(tmp_path, monkeypatch)
         dispatcher.lifecycle.delete_scenario("math")
         # The sweep archives the scenario's storage, and waits for the retention that runs.
         dispatcher.lifecycle.sweeper.sweep()
-        (cleanup,) = dispatcher.queue.items(DELETES_QUEUE, scenario="math")
+        (cleanup,) = dispatcher.coordination.work_queue.items(DELETES_QUEUE, scenario="math")
         return cleanup.result
 
     monkeypatch.setattr(data.record_retention, "prune", held)

@@ -47,4 +47,4 @@ recipe:
 pipeline:
   # Each report becomes one sample; the teacher scores the student's own sequence.
   samples:
-    module: reef.plugins.samples:StudentSequenceSamples
+    module: recipes.opd.samples:StudentSequenceSamples

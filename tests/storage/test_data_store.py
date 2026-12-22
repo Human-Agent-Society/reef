@@ -1507,7 +1507,7 @@ def deployment(tmp_path, **storage) -> ServiceSettings:
 def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, data_store, store_class):
     dispatcher = build_dispatcher(deployment(tmp_path, data_store=data_store))
     try:
-        store = dispatcher.data_store
+        store = dispatcher.data.store
         assert type(store) is store_class
         store.create("acme", [trajectory("t1")])
         assert [item.item_id for item in store.query("acme")] == ["t1"]
@@ -2608,6 +2608,33 @@ def test_concurrent_creates_of_one_source_make_one_set(open_durable_store):
         assert len({stored.name for stored, _ in made}) == 1
         assert sum(created for _, created in made) == 1
         assert len(store.stored_sets.read("acme", "trajectory_set")) == 1
+
+
+def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, "add", "lite"), benchmark_task(tmp_path, "sub"), trajectory("t0")])
+    store.holds.hold("acme", "coding", "benchmark", "full", "train")
+    joined = store.join_set("acme", "benchmark", "full", ["add", "sub"])
+    assert [item.metadata["benchmarks"] for item in joined] == [["lite", "full"], ["full"]]
+    assert store.join_set("acme", "benchmark", "full", ["add", "sub"]) == joined
+    assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add", "sub"]
+    assert sorted(uses_of(store, "coding", kind="task")) == [("add", "train", "full"), ("sub", "train", "full")]
+    # All or none: an unknown item, or one that no benchmark has.
+    with pytest.raises(ItemNotFoundError):
+        store.join_set("acme", "benchmark", "third", ["add", "missing"])
+    with pytest.raises(ValueError, match="only a task item"):
+        store.join_set("acme", "benchmark", "third", ["add", "t0"])
+    for kind, name in (("collection", "third"), ("benchmark", "")):
+        with pytest.raises(ValueError, match="a set's"):
+            store.join_set("acme", kind, name, ["add"])
+    assert store.query("acme", benchmark="third") == ()
+
+
+def test_concurrent_joins_of_one_item_lose_no_set(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as store, ThreadPoolExecutor(max_workers=8) as pool:
+        store.create("acme", [benchmark_task(tmp_path, "add")])
+        names = [f"set-{index}" for index in range(16)]
+        list(pool.map(lambda name: store.join_set("acme", "benchmark", name, ["add"]), names))
+        assert sorted(store.read("acme", "add").metadata["benchmarks"]) == sorted(names)
 
 
 def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(open_durable_store):

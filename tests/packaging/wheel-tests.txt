@@ -65,13 +65,10 @@ tests/observability/test_record_tracing.py
 tests/observability/test_wandb_tracking.py
 tests/recipes/ace/test_servelearnbench_campaign.py
 tests/train/harness_backend/methods/ace/test_ace.py
-tests/recipes/coral/test_coral_recipe.py
 tests/recipes/coral/test_coral_service_integration.py
-tests/recipes/coral/test_coral_stages.py
 tests/train/harness_backend/methods/gepa/test_gepa.py
 tests/train/harness_backend/methods/gepa/test_gepa_fidelity.py
-tests/train/harness_backend/methods/meta_harness/test_meta_harness.py
-tests/train/harness_backend/methods/meta_harness/test_meta_harness_artifact_transactions.py
+tests/train/harness_backend/test_harness_artifact_transactions.py
 tests/recipes/openclawrl/test_openclawrl.py
 tests/recipes/openclawrl/test_openclawrl_gpu_pool.py
 tests/train/harness_backend/methods/reasoning_bank/test_reasoning_bank.py

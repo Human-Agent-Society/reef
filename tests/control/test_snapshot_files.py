@@ -42,7 +42,7 @@ def harness_scenario(tmp_path: Path, method, *, durable: bool = True, **fields) 
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
     ).start()
-    scenario = dispatcher.registry.get_or_create("demo")
+    scenario = dispatcher.lifecycle.registry.get_or_create("demo")
     assert scenario is not None
     return dispatcher, scenario
 
@@ -140,6 +140,14 @@ def test_a_sync_moves_the_head_to_the_persons_tree(tmp_path: Path) -> None:
             )
         assert scenario.store.history() == history
         assert scenario.artifact_selection().components[COMPONENT] == synced.artifact_id
+    finally:
+        dispatcher.close()
+
+    # Recovery must restore the sync without appending a second record or overwriting the edited tree.
+    dispatcher, recovered = harness_scenario(tmp_path, lambda workspace, services: MARKER)
+    try:
+        assert snapshot_files(recovered).head(COMPONENT) == ArtifactTextFiles(synced.artifact_id, dict(person.files))
+        assert recovered.store.history() == history
     finally:
         dispatcher.close()
 

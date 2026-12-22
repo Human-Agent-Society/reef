@@ -37,7 +37,7 @@ The Reef server: its address, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host; other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host. The src script of a recipe run's round calls the model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it.
 
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
@@ -278,6 +278,9 @@ Request providers and engines that serve trained weights.
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
 
+   ``inference.upstream-apis`` : list : []
+       Provider API dialects that the provider answers, as a JSON/YAML list (openai, responses, anthropic). With openai in the list, Reef converts calls in the other dialects to it.
+
    ``inference.timeout-s`` : number : 300
        Inference request timeout in seconds; a positive number.
 
@@ -325,8 +328,11 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.base-url`` : string : empty
        Inference provider base URL.
 
-   ``inference.runtime.api`` : string : openai
-       Provider API format.
+   ``inference.runtime.api`` : string : unset
+       Primary provider API format.
+
+   ``inference.runtime.apis`` : list : []
+       Supported provider API formats, in preference order.
 
    ``inference.runtime.api-key`` : string : unset
        Provider credential.
@@ -928,7 +934,7 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
+       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
        The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
@@ -1062,28 +1068,6 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 
    ``recipe.config.evolution.method.config.feedback`` : plugin : unset
        The Feedback that explains each example to the reflection model. None restates the score.
-
-**recipe.config.evolution.method.config.** With the built-in ``method.module: meta_harness``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.mode`` : string : full_history
-       full_history branches from any candidate; incumbent_only from the served one.
-
-   ``recipe.config.evolution.method.config.model`` : string : proposer
-       The harness.models binding that proposes; never the served model.
-
-   ``recipe.config.evolution.method.config.components`` : list : []
-       The parts of the tree a proposal may change; none means every part.
-
-   ``recipe.config.evolution.method.config.max-files`` : integer : 32
-       The most files of one proposed tree.
-
-   ``recipe.config.evolution.method.config.max-runs`` : integer : 16
-       The most evaluation runs whose records one prompt shows.
-
-   ``recipe.config.evolution.method.config.run-chars`` : integer : 4000
-       The most characters one prompt shows of one run's records.
 
 **recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
 

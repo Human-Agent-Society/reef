@@ -9,8 +9,8 @@ from typing import cast
 
 from aiohttp import web
 
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.evaluation_reads import EvaluationReads
 from reef.core.evaluation.calls import CALLERS, Caller
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route

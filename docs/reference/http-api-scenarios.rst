@@ -43,9 +43,9 @@ Creates a scenario, or returns an existing one.
        service token sets it.
 
    ``model`` : string
-       The model that the scenario serves. Required when the deployment names no model of its own, such as a
-       provider without a model or a training backend without a configured model; else the deployment's model is
-       the default. A scenario's model is set when it is created.
+       Optional initial model for a training backend. If neither the request nor the deployment supplies weights,
+       the scenario starts with no weights, serves nothing and has no training start. Import an artifact to serve
+       or train later. A provider proxy with no configured inference model still requires a model name.
 
        - On a provider, Reef sends each of the scenario's requests under this name.
        - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
@@ -54,8 +54,9 @@ Creates a scenario, or returns an existing one.
        - A Spindle deployment trains only the model of its ``training.options.base``, and takes no other model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
-``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's
-artifacts are also its training starts, with ``operation: creation`` and a ``source`` in history. An existing
+``artifact_id`` for one active artifact. A scenario with no artifacts returns an empty ``components`` object.
+With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact.
+Initial artifacts are also training starts, with ``operation: creation`` and a ``source`` in history. An existing
 scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``. A ``model``
 must be the existing scenario's own model.
 
@@ -66,8 +67,8 @@ then mounts no recipe.
 
    400
        An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
-       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when the
-       deployment names none, a ``model`` that the deployment cannot train or serve, or a second scenario of a
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when a
+       provider proxy needs an inference model, a ``model`` that the deployment cannot train or serve, or a second scenario of a
        weight-training deployment that cannot share training.
    403
        ``recipe`` without the service token.
@@ -179,7 +180,7 @@ Changes one or more settings.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
-       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id``. Reef checks them
+       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id`` and ``benchmark``. Reef checks them
        against the active artifact; eval tasks may come later. null turns it off.
 
    ``activation`` : object or null

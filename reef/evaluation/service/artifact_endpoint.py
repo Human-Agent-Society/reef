@@ -44,6 +44,7 @@ from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,
 )
+from reef.inference.dialects import ModelCall, model_call
 from reef.inference.http import upstream_limit
 from reef.protocol.base import JsonValue
 
@@ -243,7 +244,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
 
     Values: ``runtime`` is an ``InferenceRuntime`` that serves artifacts on request, and ``artifact``
     the materialized artifact that every call samples. ``served`` is the value that reaches an engine that answers
-    for the artifact, or None for the runtime's own handler. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
+    for the artifact, or None for the runtime's own handler. When ``artifact`` is None, ``served`` is the route that
+    the scenario serves now: every call samples the model of ``served``, under its artifact ID, as the inference
+    service sends a client's call. Any runtime with a handler for the route's URL can answer then. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
     body that is not a JSON object 400, a runtime that admits no call 503, a handler refusal its own status, and
     any other handler failure 502 with the reason. A call that a rate limit refused is sent again (``answer``). A call
     whose body asks for a stream (``"stream": true``) gets the engine's own stream as it comes, its bytes unchanged
@@ -256,13 +259,13 @@ class ArtifactEndpoint(ArtifactCallResponder):
     ``ArtifactEndpointServer`` that owns the loopback socket, event loop, connection pool, and in-flight tracking.
     Purpose: the artifact evaluation service points its rollouts at ``url``. Use it as a context manager: it binds its
     loopback port and sets ``url`` when it is entered, and closes the port when it exits. Raise ``ValueError`` at
-    construction when the runtime cannot serve ``artifact`` on request.
+    construction when the runtime cannot serve ``artifact`` on request, or without both ``artifact`` and ``served``.
     """
 
     def __init__(
         self,
         runtime: InferenceRuntime,
-        artifact: Artifact,
+        artifact: Artifact | None,
         served: ServedArtifact | None = None,
         *,
         log_probs: bool = False,
@@ -270,16 +273,22 @@ class ArtifactEndpoint(ArtifactCallResponder):
         session_key: str | None = None,
         serving_config: Mapping[str, JsonValue] | None = None,
     ) -> None:
-        if not runtime.serves_any_artifact:
+        if artifact is not None and not runtime.serves_any_artifact:
             raise ValueError(f"the runtime serves only its current artifact, not {artifact.ref.revision!r}")
         self.runtime = runtime
-        self.artifact = artifact
         self.served = served
+        self.serving_config = dict(serving_config or {})
+        if artifact is not None:
+            sampled = InferenceArtifact(artifact.artifact_id, artifact.local_path, serving_config=self.serving_config)
+        elif served is not None:
+            sampled = InferenceArtifact(
+                served.artifact_id, served_model=served.model_name, serving_config=self.serving_config
+            )
+        else:
+            raise ValueError("an endpoint without an artifact needs the served model that it reaches")
+        super().__init__(sampled, session_key)
         self.log_probs = log_probs
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
-        self.session_key = session_key
-        self.serving_config = dict(serving_config or {})
-        self.closed = threading.Event()
         self.server = ArtifactEndpointServer(self)
 
     @property
@@ -320,10 +329,14 @@ class ArtifactEndpoint(ArtifactCallResponder):
             payload = log_prob_request(path, payload)
         streams = payload.get("stream") is True
         try:
-            handler, sent = self.route(payload)
+            call = self.model_call(path, payload)
+        except UpstreamStatusError as exc:
+            # Chat Completions, which the engine serves, cannot express the request.
+            return exc.status, {"error": {"message": str(exc)}}
         except ValueError as exc:
             return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-        model = str(sent.get("model", ""))
+        handler = call.handler
+        model = str(call.addressed(call.recorded).get("model", ""))
         tries = CallTries.arriving(time.monotonic(), self.runtime.inference_timeout_s)
         while True:
             latest_start = await self.wait_for_route(tries, handler, model)
@@ -331,7 +344,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
                 break
             bounds = None if tries.plain_first_try else (latest_start, tries.deadline)
             tries.sent_tries += 1
-            outcome = await self.send_try(tries, handler, path, sent, bounds, streams=streams)
+            outcome = await self.send_try(tries, call, bounds, streams=streams)
             if isinstance(outcome, tuple):
                 return outcome
             if outcome is None or not self.plan_next_try(tries, outcome, handler, model):
@@ -388,14 +401,12 @@ class ArtifactEndpoint(ArtifactCallResponder):
     async def send_try(
         self,
         tries: CallTries,
-        handler: InferenceHandler,
-        path: str,
-        payload: dict[str, Any],
+        call: ModelCall,
         bounds: tuple[float, float] | None,
         *,
         streams: bool,
     ) -> tuple[int, Mapping[str, Any] | OpenedStream] | Exception | None:
-        """Send one try of the call ``payload`` to ``path`` with ``handler`` (``call_handler`` with ``bounds`` and
+        """Send one try of ``call`` (``call_handler`` with ``bounds`` and
         ``streams``), and sort its result.
 
         The result is one of three. A status and a body that answer the call: 200 with the handler's answer, 503
@@ -405,7 +416,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         and give its last failure: the try sent nothing, or a try after a transient error (and not after a rate limit,
         ``tries``) timed out. Any other timeout is a 502. Raise what ``call_handler`` raises outside these types."""
         try:
-            reply = await self.call_handler(handler, path, payload, bounds, streams=streams)
+            reply = await self.call_handler(call, bounds, streams=streams)
         except InferenceUnavailableError as exc:
             return 503, {"error": {"message": str(exc)}}
         except UpstreamStatusError as exc:
@@ -448,7 +459,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
             self.cooldowns.hold(handler, model, tries.own_resume_at)
             tries.rate_wait_seconds = min(2 * tries.rate_wait_seconds, RATE_LIMIT_MAX_WAIT_SECONDS)
             logger.info(
-                "a rate limit refused try %d of a call to artifact %s", tries.rate_tries, self.artifact.artifact_id
+                "a rate limit refused try %d of a call to artifact %s",
+                tries.rate_tries,
+                self.sampled_artifact.artifact_id,
             )
             return tries.rate_tries < RATE_LIMIT_TRIES
         if isinstance(failure, UpstreamStatusError) and (
@@ -472,14 +485,15 @@ class ArtifactEndpoint(ArtifactCallResponder):
             "transient error on try %d/%d of a call to artifact %s (%s); retrying in %.2f s",
             tries.transient_tries,
             TRANSIENT_ERROR_TRIES,
-            self.artifact.artifact_id,
+            self.sampled_artifact.artifact_id,
             failure,
             wait_seconds,
         )
         return True
 
-    def route(self, payload: dict[str, Any]) -> tuple[InferenceHandler, dict[str, Any]]:
-        """Apply the admitted policy once per call. Only a remote engine needs its own model address."""
+    def model_call(self, path: str, payload: dict[str, Any]) -> ModelCall:
+        """The call of ``payload`` to ``path`` for the route's handler, with the admitted serving fields
+        (``reef.inference.dialects``). Only a remote engine needs its own model address."""
         if self.served is None:
             handler = self.runtime.inference_handler
         else:
@@ -487,21 +501,22 @@ class ArtifactEndpoint(ArtifactCallResponder):
             if reached is None:
                 raise ValueError(f"the runtime has no handler for {self.served.url}")
             handler = reached
-        body = handler.request_payload(payload, serving_config=self.serving_config)
-        if self.served is not None:
-            body = handler.address_model(body, self.served.model_name)
-        return handler, body
+        return model_call(
+            handler,
+            path,
+            payload,
+            model_name=None if self.served is None else self.served.model_name,
+            serving_config=self.serving_config,
+        )
 
     async def call_handler(
         self,
-        handler: InferenceHandler,
-        path: str,
-        payload: dict[str, Any],
+        call: ModelCall,
         bounds: tuple[float, float] | None,
         *,
         streams: bool = False,
     ) -> dict[str, Any] | OpenedStream | None:
-        """One try: the answer of ``handler`` to ``payload`` at ``path``, under one inference admission of the runtime.
+        """One try: the answer to ``call``, under one inference admission of the runtime.
         With ``streams``, the answer is the handler's open stream (``OpenedStream``), which keeps the admission until
         it is closed.
 
@@ -524,13 +539,11 @@ class ArtifactEndpoint(ArtifactCallResponder):
             # The handler reads the key in this task, or in a copy of its context.
             session = REQUEST_SESSION_KEY.set(self.session_key)
             try:
-                artifact = InferenceArtifact(
-                    self.artifact.artifact_id, self.artifact.local_path, serving_config=self.serving_config
-                )
+                artifact = self.sampled_artifact
                 if not streams:
-                    call = handler.inference(artifact, path, payload)
-                    return await (call if bounds is None else asyncio.wait_for(call, bounds[1] - now))
-                opening = handler.inference_stream(artifact, path, payload)
+                    answer = call.send(artifact)
+                    return await (answer if bounds is None else asyncio.wait_for(answer, bounds[1] - now))
+                opening = call.open_stream(artifact)
                 stream = await (opening if bounds is None else asyncio.wait_for(opening, bounds[1] - now))
                 opened = OpenedStream(stream, admission)
                 held = None

@@ -121,7 +121,9 @@ class RecipeCallRunner:
                 self.open_evaluations[(call.scenario, stored.evaluation_id)] = call
             elif isinstance(decision, RequestTraining):
                 # A restart can replay a request that an earlier version filed under the scenario-local ID.
-                previous = ScenarioTrainingRequests(self.dispatcher.queue, call.scenario).get(call.local_key)
+                previous = ScenarioTrainingRequests(self.dispatcher.coordination.work_queue, call.scenario).get(
+                    call.local_key
+                )
                 request_id = call.key if previous is None else previous.id
                 if expired:
                     self.dispatcher.records.cancel_request(call.scenario, request_id)
@@ -158,7 +160,7 @@ class RecipeCallRunner:
         for (scenario, evaluation_id), call in list(self.open_evaluations.items()):
             call_id = call.decision.call_id
             try:
-                with self.dispatcher.access.locked(scenario) as current:
+                with self.dispatcher.lifecycle.access.locked(scenario) as current:
                     stored = current.store.evaluations.read(evaluation_id)
             except ScenarioNotFoundError:
                 stored = None

@@ -202,7 +202,7 @@ async def serve_large_response(
             assert response.status == 200
             async with asyncio.timeout(30):
                 while True:
-                    records = list(dispatcher.registry.get_or_create("coding").records.replay("coding"))
+                    records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                     status = await lifecycle_status()
                     if records and status["active_requests"] == 1 and status["pending_writes"] == 0:
                         break
@@ -230,6 +230,6 @@ async def serve_large_response(
             assert refused.status == 503
             assert client.connection.sock is first_socket
             assert provider.completions == 1
-            assert len(list(dispatcher.registry.get_or_create("coding").records.replay("coding"))) == 1
+            assert len(list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))) == 1
         finally:
             client.close()

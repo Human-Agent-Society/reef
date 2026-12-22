@@ -10,7 +10,7 @@ import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 
-from reef.control.operations.recipe_rounds import scenario_rounds
+from reef.control.recipe.round_store import scenario_recipe_rounds
 from reef.core.trajectory.atif import trajectory_reward
 
 GRID = {"groups_per_step": 2, "rollouts_per_group": 3}
@@ -62,8 +62,8 @@ def test_a_round_trains_the_first_complete_step_without_its_constant_groups(reef
     accept_step(reef, 1)
     run_id = run_round(tmp_path, reef, "tttd", GRID)
 
-    rounds = scenario_rounds(reef.dispatcher, "s", run_id)
-    with reef.dispatcher.registry.lock_for("s"):
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        rounds = scenario_recipe_rounds(current, run_id)
         plan = rounds.set_plan("round-0-step")
     # Group 1's rollouts all score 0.5: the round registers group 0 alone, as one comparison set.
     assert plan is not None and (plan.records, plan.trajectory_count) == (3, 3)
@@ -76,7 +76,7 @@ def test_a_round_trains_the_first_complete_step_without_its_constant_groups(reef
 def test_a_step_of_two_versions_never_trains(reef: ServedReef, tmp_path: Path) -> None:
     accept_step(reef, 0, last_version="v2")
     accept_step(reef, 1, leave_out=1)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "tttd", GRID)
 
     # Step 0 is complete, but two versions sampled it: the round waits for step 1's last report.
@@ -97,7 +97,7 @@ def test_a_grid_of_more_records_than_one_set_takes_fails_before_it_reads_a_repor
 @pytest.mark.integration
 def test_a_round_without_a_complete_step_waits_for_the_missing_places(reef: ServedReef, tmp_path: Path) -> None:
     accept_step(reef, 0, leave_out=2)
-    last = reef.dispatcher.registry.require("s").records.last_sequence("s")
+    last = reef.dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
     run_id = run_round(tmp_path, reef, "tttd", GRID)
 
     resume = current_resume(reef, run_id)
@@ -114,7 +114,7 @@ def test_a_step_with_a_rollout_without_a_score_or_a_call_does_not_train(
     accept_step(reef, 0, last_score=None if gap == "no score" else 0.5)
     if gap == "no call":
         # Retention removed the last rollout's call, and kept its report.
-        records = reef.dispatcher.registry.require("s").records
+        records = reef.dispatcher.lifecycle.registry.require("s").records
         kept = records.read_for_audit
         monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r == "i0-1-2-2" else kept(s, r))
     run_id = run_round(tmp_path, reef, "tttd", GRID)
@@ -123,3 +123,23 @@ def test_a_step_with_a_rollout_without_a_score_or_a_call_does_not_train(
     resume = current_resume(reef, run_id)
     assert resume is not None and resume.new_records is not None
     assert not reef.batches
+
+
+@pytest.mark.integration
+def test_a_rollout_that_continues_an_earlier_call_trains_its_own_reply_alone(reef: ServedReef, tmp_path: Path) -> None:
+    accept_step(reef, 0, leave_out=1)
+    first = [{"role": "user", "content": "Improve the packing."}]
+    again = [*first, {"role": "assistant", "content": "It is 4."}, {"role": "user", "content": "Again."}]
+    for name, messages in (("i-first", first), ("i-again", again)):
+        called = inference(name, scenario="s", messages=messages, response=REPLY)
+        reef.dispatcher.records.accept_record(replace(called, artifact_id="v1"))
+    metadata = {"step": 0, "group": 1, "rollout": 2, **GRID}
+    reef.dispatcher.records.accept_record(report("r-again", "i-again", scenario="s", score=0.9, metadata=metadata))
+    run_round(tmp_path, reef, "tttd", GRID)
+
+    job = reef.wait_for_job()
+    (sample,) = [sample for sample in job.samples if sample.trajectory["trajectory_id"] == "i-again"]
+    # The first reply is context: only the second got the score.
+    replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
+    assert [step.get("is_copied_context", False) for step in replies] == [True, False]
+    assert (trajectory_reward(sample), sample.group_id) == (0.9, "step-0-group-1")

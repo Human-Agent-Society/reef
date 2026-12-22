@@ -95,6 +95,11 @@ Mount the file again. Or set the rule of one scenario with ``POST .../update``:
 
 Result: after the next job, the new artifact has ``active: false`` in the artifact list.
 
+The rule applies to the versions of a mounted recipe file and of `POST /reef/train
+<../reference/http-api-training.rst#post-reef-train>`__. A version that a recipe directory trained serves only when
+its round is decided for it. To hold such versions back, give the directory `tests
+<../developer-guide/write-a-recipe.rst#the-manifest>`__.
+
 - ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
   ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
   section, the recipe decides the rule, and ``always`` is its default

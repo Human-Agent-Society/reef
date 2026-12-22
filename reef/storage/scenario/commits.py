@@ -143,7 +143,8 @@ class CommitRecord:
       snapshot's manifest. ``metrics`` is ``{"source": {"uri", "version"}}``,
       where the content was read from, and ``source.item`` names the
       artifact item of an import of one; it is no part of the artifact's
-      identity.
+      identity. ``metrics.parent_artifact_id`` names the artifact of the same
+      component that the content was edited from, in an import that has one.
     - ``"sync"``: ``snapshot`` is a snapshot that the sync published
       beside the chain from a person's merged tree. ``checkpoint`` is true.
       ``component`` and ``components`` are as for an ``"import"`` record.
@@ -282,7 +283,7 @@ class CommitRecord:
             source = None if self.metrics is None else self.metrics.get("source")
             if (
                 self.metrics is None
-                or set(self.metrics) != {"source"}
+                or set(self.metrics) not in ({"source"}, {"source", "parent_artifact_id"})
                 or not isinstance(source, Mapping)
                 or set(source) not in ({"uri", "version"}, {"uri", "version", "item"})
                 or not all(isinstance(value, str) for value in source.values())
@@ -290,8 +291,12 @@ class CommitRecord:
                 or source.get("item") == ""
             ):
                 raise CommitHistoryError(
-                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item'
+                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item, '
+                    'and "parent_artifact_id" for an edited artifact'
                 )
+            parent = self.metrics.get("parent_artifact_id")
+            if "parent_artifact_id" in self.metrics and (not isinstance(parent, str) or not parent):
+                raise CommitHistoryError("an import commit's parent_artifact_id is an artifact ID")
         if self.operation == "train_from" and self.components is not None:
             raise CommitHistoryError("a train_from commit publishes no snapshot and carries no components")
         if self.operation == "restore" and (

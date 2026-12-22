@@ -53,7 +53,7 @@ def test_artifact_state_and_metadata_are_not_parallel_public_types() -> None:
 def test_scenario_owns_recipe_derived_policy_and_its_root_snapshot(dispatcher_stack) -> None:
     scenario = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
 
     assert not hasattr(scenario, "recipe")
     # A new scenario is at its root snapshot: a snapshot with no parent, made from the recipe's default start.
@@ -65,7 +65,7 @@ def test_scenario_owns_recipe_derived_policy_and_its_root_snapshot(dispatcher_st
 def test_commit_number_is_owned_by_scenario(dispatcher_stack) -> None:
     scenario = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
 
     assert not hasattr(scenario.repository.start_artifact, "scenario")
     assert scenario.commit_number == 0
@@ -78,7 +78,7 @@ def test_commit_number_is_owned_by_scenario(dispatcher_stack) -> None:
 def test_scenario_owns_scenario_scoped_repository(dispatcher_stack) -> None:
     scenario = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
 
     repository = scenario.repository
 
@@ -96,7 +96,7 @@ def test_scenario_metadata_round_trips(dispatcher_stack) -> None:
 
     scenario = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
     source = RootSource("default", inputs={"seed": "s"})
     metadata = scenario_metadata_for(name=scenario.name, source=source, commit_number=scenario.commit_number)
 
@@ -153,7 +153,7 @@ def test_dispatcher_restores_agent_record_from_configured_directory(dispatcher_s
         payload={"score": 1.0},
         created_at=1.0,
     )
-    first.registry.get_or_create("math").records.append(record)
+    first.lifecycle.registry.get_or_create("math").records.append(record)
 
     second = dispatcher_stack.enter_context(
         assemble_dispatcher(
@@ -163,7 +163,7 @@ def test_dispatcher_restores_agent_record_from_configured_directory(dispatcher_s
         ).start()
     )
 
-    assert second.registry.get_or_create("math").records.replay("math") == (record,)
+    assert second.lifecycle.registry.get_or_create("math").records.replay("math") == (record,)
 
 
 def test_dispatcher_restores_algorithm_state_from_artifact_metadata(dispatcher_stack, tmp_path) -> None:
@@ -186,7 +186,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(dispatcher_s
         ),
     )
     # recipe never trains, so step stays at 0 and records accumulate.
-    assert first.registry.get_or_create("math").trainer.state == {}
+    assert first.lifecycle.registry.get_or_create("math").trainer.state == {}
 
     second = dispatcher_stack.enter_context(
         assemble_dispatcher(
@@ -195,7 +195,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(dispatcher_s
             coordination=memory_coordination(),
         ).start()
     )
-    recovered = second.registry.get_or_create("math")
+    recovered = second.lifecycle.registry.get_or_create("math")
 
     # recipe publishes no artifact, so algorithm_state is not recovered
     # from artifact metadata. The trainer restarts from step 0.
@@ -215,7 +215,7 @@ def test_dispatcher_restores_algorithm_state_from_artifact_metadata(dispatcher_s
 def test_scenario_close_closes_processor_before_records(dispatcher_stack) -> None:
     scenario = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
-    ).registry.get_or_create("math")
+    ).lifecycle.registry.get_or_create("math")
     calls: list[str] = []
 
     def _spy(name: str, original):
@@ -240,7 +240,7 @@ def test_dispatcher_close_tears_down_scenarios_through_close() -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
     ).start()
-    scenario = dispatcher.registry.get_or_create("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     closed: list[str] = []
     original = scenario.close
     scenario.close = lambda: (closed.append("scenario"), original())[-1]
@@ -254,25 +254,25 @@ def test_dispatcher_reload_closes_the_dropped_scenario_instance(dispatcher_stack
     dispatcher = dispatcher_stack.enter_context(
         assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start()
     )
-    dropped = dispatcher.registry.get_or_create("math")
+    dropped = dispatcher.lifecycle.registry.get_or_create("math")
     closed: list[str] = []
     original = dropped.close
     dropped.close = lambda: (closed.append("dropped"), original())[-1]
 
-    recovered = dispatcher.registry.reload("math")
+    recovered = dispatcher.lifecycle.registry.reload("math")
 
     assert closed == ["dropped"]
     assert recovered is not dropped
-    assert dispatcher.registry.get_or_create("math") is recovered
+    assert dispatcher.lifecycle.registry.get_or_create("math") is recovered
 
 
 def test_lock_instance_tells_a_replaced_instance_from_a_removed_one() -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()
     ).start()
-    registry = dispatcher.registry
+    registry = dispatcher.lifecycle.registry
     try:
-        dropped = dispatcher.registry.get_or_create("math")
+        dropped = dispatcher.lifecycle.registry.get_or_create("math")
         with registry.lock_instance(dropped) as state:
             assert state is InstanceState.CURRENT
 
@@ -497,7 +497,7 @@ def weights_dispatcher(tmp_path, backend_factory, model: str) -> Dispatcher:
 def test_two_scenarios_own_distinct_root_snapshots(tmp_path) -> None:
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
-        first, second = (dispatcher.registry.get_or_create(name) for name in ("first", "second"))
+        first, second = (dispatcher.lifecycle.registry.get_or_create(name) for name in ("first", "second"))
         roots = [scenario.repository.start_artifact for scenario in (first, second)]
         assert roots[0].revision != roots[1].revision
         # Equal default bytes still have independently allocated artifact IDs.
@@ -520,12 +520,12 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
     """The old scenario keeps serving and training its own root; a new scenario gets the new default start."""
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     first = weights_dispatcher(tmp_path, backend_factory, "old-model")
-    old_root = first.registry.get_or_create("old").repository.start_artifact
+    old_root = first.lifecycle.registry.get_or_create("old").repository.start_artifact
     first.close()
 
     second = weights_dispatcher(tmp_path, backend_factory, "new-model")
     try:
-        old = second.registry.get_or_create("old")
+        old = second.lifecycle.registry.get_or_create("old")
         assert old.repository.start_artifact == old.repository.require_current_artifact() == old_root
         # The runtime serves the old scenario's own root.
         wait_for_serving(second, "old")
@@ -537,7 +537,7 @@ def test_a_changed_default_start_neither_blocks_nor_changes_an_existing_scenario
         assert (old.repository.materialize(old_root).local_path / "model.txt").read_text() == "old-model"
         assert old.artifact_catalog.artifacts()[0]["source"] == {"kind": "default", "inputs": {"model": "old-model"}}
 
-        new = second.registry.get_or_create("new")
+        new = second.lifecycle.registry.get_or_create("new")
         new_root = new.repository.materialize(new.repository.start_artifact)
         assert (new_root.local_path / "model.txt").read_text() == "new-model"
         new_start = SnapshotStart.from_text(JobLoopState.from_dict(new.trainer.state).start)
@@ -551,7 +551,7 @@ def test_concurrent_creations_of_one_name_register_one_root(tmp_path) -> None:
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
         with ThreadPoolExecutor(max_workers=8) as executor:
-            results = list(executor.map(lambda _: dispatcher.create_scenario("shared"), range(8)))
+            results = list(executor.map(lambda _: dispatcher.lifecycle.create_scenario("shared"), range(8)))
         assert sum(created for _, created in results) == 1
         assert len({scenario.repository.start_artifact for scenario, _ in results}) == 1
     finally:
@@ -573,7 +573,7 @@ def test_a_scenario_stored_by_an_earlier_reef_is_refused_not_read(tmp_path) -> N
             ValueError,
             match=r"'reef-scenario/4'; this Reef reads reef-scenario/8",
         ):
-            dispatcher.registry.get_or_create("math")
+            dispatcher.lifecycle.registry.get_or_create("math")
     finally:
         dispatcher.close()
 
@@ -623,7 +623,7 @@ def test_composite_item_roots_are_checked_before_registration(
     ).start()
     try:
         if accepts_item:
-            scenario, created = dispatcher.create_scenario("retry", item)
+            scenario, created = dispatcher.lifecycle.create_scenario("retry", item)
             root = scenario.repository.materialize(scenario.repository.start_artifact)
             expected_file = "model.safetensors" if component == "weights" else "rules.md"
             assert root.local_path is not None
@@ -631,10 +631,10 @@ def test_composite_item_roots_are_checked_before_registration(
             assert (root.local_path / component / expected_file).read_text() == expected_text
         else:
             with pytest.raises(ValueError, match="trains only its configured weights"):
-                dispatcher.create_scenario("retry", item)
+                dispatcher.lifecycle.create_scenario("retry", item)
             assert backend_factory("retry").metadata() is None
-            assert not dispatcher.registry.has("retry")
-            scenario, created = dispatcher.create_scenario("retry")
+            assert not dispatcher.scenarios.has("retry")
+            scenario, created = dispatcher.lifecycle.create_scenario("retry")
         assert created
         assert scenario.repository.start_artifact.parent_revision is None
     finally:
@@ -661,9 +661,9 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
     dispatcher = weights_dispatcher(tmp_path, InMemoryRepositoryBackend.factory(), "base-model")
     try:
         with pytest.raises(ValueError, match=r"config\.json and weight files"):
-            dispatcher.create_scenario("refused", item(notes))
-        assert not dispatcher.registry.has("refused")
-        scenario, created = dispatcher.create_scenario("started", item(weights))
+            dispatcher.lifecycle.create_scenario("refused", item(notes))
+        assert not dispatcher.scenarios.has("refused")
+        scenario, created = dispatcher.lifecycle.create_scenario("started", item(weights))
         assert created
         root = scenario.repository.start_artifact
         assert scenario.repository.require_current_artifact() == root and root.parent_revision is None
@@ -683,8 +683,8 @@ def test_an_item_root_is_checked_by_the_layout_and_the_training_start_before_it_
     ).start()
     try:
         with pytest.raises(ValueError, match="trains only its configured weights"):
-            pinned.create_scenario("refused", item(weights))
-        assert not pinned.registry.has("refused")
+            pinned.lifecycle.create_scenario("refused", item(weights))
+        assert not pinned.scenarios.has("refused")
     finally:
         pinned.close()
 
@@ -702,7 +702,7 @@ def test_a_stage_that_refuses_its_config_fails_the_scenario_with_a_recipe_config
     ).start()
     try:
         with pytest.raises(RecipeConfigError, match="typo"):
-            dispatcher.registry.get_or_create("math")
-        assert dispatcher.registry.get_optional("math") is None
+            dispatcher.lifecycle.registry.get_or_create("math")
+        assert dispatcher.lifecycle.registry.get_optional("math") is None
     finally:
         dispatcher.close()

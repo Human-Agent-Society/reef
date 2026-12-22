@@ -18,9 +18,12 @@ TRANSFER = DATA + "/{transfer:" + "|".join(TRANSFER_KINDS) + "}"
 DELETED = "/reef/namespaces/{owner}/deleted-items"
 COLLECTIONS = "/reef/namespaces/{owner}/collections"
 HOLDS = "/reef/namespaces/{owner}/scenarios/{scenario}/{sets:" + "|".join(HOLD_ROUTES) + "}"
-#: The routes of the scripts of a recipe's rounds (RFC #2370); ``reef.core.http.auth.ROUND_ROUTES`` matches them.
 #: The recipe runs of a scenario (RFC #2370).
 RECIPE_RUNS = "/reef/scenarios/{scenario}/recipe-runs"
+#: The unrecorded calls to the model that a scenario serves, below this path. ``reef.core.http.auth.EVALUATION_ROUTES``
+#: matches them, and ``ROUND_MODEL_ROUTES`` for the ``src`` script of a round.
+EVALUATION = "/reef/scenarios/{scenario}/evaluation"
+#: The routes of the scripts of a recipe's rounds (RFC #2370); ``reef.core.http.auth.ROUND_ROUTES`` matches them.
 ROUND = "/reef/scenarios/{scenario}/rounds/v1"
 ROUND_STATE = ROUND + "/state/{owner}"
 
@@ -91,8 +94,19 @@ ROUTES = MappingProxyType(
         "recipe_rounds.get_records": Route("GET", ROUND + "/records"),
         "recipe_rounds.get_record": Route("GET", ROUND + "/records/{record_id}"),
         "recipe_rounds.post_set": Route("POST", ROUND + "/sets"),
+        "recipe_rounds.get_set": Route("GET", ROUND + "/sets/{key}"),
+        "recipe_rounds.post_tasks": Route("POST", ROUND + "/tasks"),
+        "recipe_rounds.get_tasks": Route("GET", ROUND + "/tasks"),
+        "recipe_rounds.get_task_archive": Route("GET", ROUND + "/tasks/{item_id:.+}/archive"),
         "recipe_rounds.post_train": Route("POST", ROUND + "/train"),
         "recipe_rounds.get_training": Route("GET", ROUND + "/train/{key}"),
+        "recipe_rounds.get_artifact_tree": Route("GET", ROUND + "/artifacts/{artifact_id}/tree"),
+        "recipe_rounds.post_artifact": Route("POST", ROUND + "/artifacts"),
+        "recipe_rounds.post_evaluation": Route("POST", ROUND + "/evaluations"),
+        "recipe_rounds.get_evaluation": Route("GET", ROUND + "/evaluations/{key}"),
+        "recipe_rounds.get_evaluation_rollout": Route(
+            "GET", ROUND + "/evaluations/{key}/rollouts/{task_index}/{repeat}"
+        ),
         "recipe_rounds.post_resume": Route("POST", ROUND + "/resume"),
         "recipe_rounds.post_finish": Route("POST", ROUND + "/finish"),
         "records.post_import_record": Route("POST", "/reef/records"),
@@ -138,7 +152,7 @@ ROUTES = MappingProxyType(
         "inference.get_startup_status": Route("GET", "/reef/scenarios/{scenario}/inference/status"),
         "inference.get_target": Route("GET", "/reef/scenarios/{scenario}/inference/target"),
         "inference.post_scenario_inference": Route("POST", "/reef/scenarios/{scenario}/v1/{route:.+}"),
-        "inference.post_evaluation": Route("POST", "/reef/scenarios/{scenario}/evaluation/v1/{route:.+}"),
+        "inference.post_evaluation": Route("POST", EVALUATION + "/v1/{route:.+}"),
         "inference.post_component_evaluation": Route(
             "POST", "/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route:.+}"
         ),

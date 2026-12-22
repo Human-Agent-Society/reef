@@ -14,6 +14,7 @@ from reef.control.recipe.interface.algorithm import (
     SampleSummary,
 )
 from reef.control.trainers.pipeline_job_data import PipelineJobData
+from reef.control.trainers.pipeline_requests import PipelineRequests
 from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest
 from reef.core.work.data import MAX_QUERY_LIMIT
@@ -38,6 +39,7 @@ class PipelineReadsBase(ABC):
     queries: PipelineQueries
     recipe: RecipeAlgorithm
     job_data: PipelineJobData
+    requests: PipelineRequests
     context: PipelineContext
 
     @property
@@ -60,6 +62,50 @@ class PipelineReads:
 
     def __init__(self, pipeline: PipelineReadsBase) -> None:
         self.pipeline = pipeline
+
+    def next_request(self) -> TrainingRequest | None:
+        """The request whose job data ``build_job_data`` builds next, in both training modes: the oldest queued
+        request, when this trainer runs it. None without a queued request, and for a request of another trainer.
+
+        This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
+        requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
+        (``PipelineRequests.failure``) counts: its data is a skip row.
+        """
+        requests = self.pipeline.requests
+        request = next(iter(requests.queued.values()), None)
+        if request is None or request.id in requests.failures:
+            return request
+        if not request.samples:
+            return request if self.pipeline.facts.reads_requests else None
+        if request.id not in requests.selected:
+            try:
+                requests.selected[request.id] = self.count_request_entries(request, all_stored=False) > 0
+            except ValueError:
+                # Another trainer's request.
+                requests.selected[request.id] = False
+        return request if requests.selected[request.id] else None
+
+    def holds_job_data(self, sample_count: int | None) -> bool:
+        """Check readiness without advancing the store cursor or discarding stale samples."""
+        if self.pipeline.job_data.pending is not None or self.next_request() is not None:
+            return True
+        if self.pipeline.context.training_mode != "auto" or sample_count is None:
+            return False
+        return len(self.auto_sample_ids()) >= sample_count
+
+    def ready_automatic_job(self, sample_count: int) -> bool:
+        """Recheck a full selection against the store. Select again only after discarding stale IDs."""
+        while len(ids := self.auto_sample_ids()) >= sample_count:
+            used = {
+                entry.sample_id
+                for entry in self.pipeline.store.listed(ids)
+                if entry.split == "train" and not entry.stale
+            }
+            left = [sample_id for sample_id in ids if sample_id not in used]
+            if not left:
+                return True
+            self.pipeline.untrained.discard(left)
+        return False
 
     def read_store(self) -> None:
         """Read sample listings after the store cursor that this trainer reads: hold metadata for each untrained
@@ -139,15 +185,15 @@ class PipelineReads:
         self.check_entries(untrainable, {stored.kind for stored, _ in entries}, len(entries))
         return tuple(entries)
 
-    def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], entry_count: int) -> None:
+    def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], row_count: int) -> None:
         """Raise ``ValueError`` as ``request_entries`` does for a request whose stored samples have ``untrainable``
-        IDs that this trainer cannot train, and ``entry_count`` others, of ``kinds``."""
+        IDs that this trainer cannot train, and others of ``kinds`` that give a job ``row_count`` rows."""
         if untrainable:
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
             raise ValueError("a request names samples of one kind: trajectories or tasks")
         limit = self.pipeline.facts.max_job_samples
-        if limit is not None and entry_count > limit:
+        if limit is not None and row_count > limit:
             raise ValueError(f"one job's data holds at most {limit} samples")
 
     def count_request_entries(self, request: TrainingRequest, *, all_stored: bool) -> int:
@@ -160,6 +206,7 @@ class PipelineReads:
         upload that the samples class cannot render out of the request's job, as it does for an automatic job
         (``ClassicRecipe.job``).
         """
+        repeats = request.repeated_samples
         stored_ids: set[str] = set()
         untrainable: list[str] = []
         kinds: set[SampleKind] = set()
@@ -173,7 +220,8 @@ class PipelineReads:
         if all_stored and unknown:
             raise ValueError(f"the scenario holds no samples {unknown}")
         entry_count = len(stored_ids) - len(untrainable)
-        self.check_entries(untrainable, kinds, entry_count)
+        # The limit holds for the job's data, which has a row for each copy of a repeated sample.
+        self.check_entries(untrainable, kinds, entry_count + sum(count - 1 for count in repeats.values()))
         return entry_count
 
     def check_request(self, request: TrainingRequest) -> None:
@@ -265,7 +313,8 @@ class PipelineQueries(ControlQueries):
         if self.listed_untrained is not None:
             return self.listed_untrained
         pipeline = self.pipeline
-        reserved = set(pipeline.job_data.reserved_sample_ids)
+        held = pipeline.job_data.pending
+        reserved = set() if held is None else set(held.reserved_sample_ids)
         untrained: list[SampleSummary] = []
         if pipeline.context.training_mode == "auto":
             pipeline.sample_reads.read_store()
@@ -315,7 +364,7 @@ class PipelineQueries(ControlQueries):
 
     def running_job_ids(self) -> tuple[str, ...]:
         pending = self.pipeline.job_data.pending
-        return () if pending is None else (pending.data_id,)
+        return () if pending is None else (pending.data.data_id,)
 
     def state(self, key: str) -> JsonValue:
         return self.pipeline.read_state(key)

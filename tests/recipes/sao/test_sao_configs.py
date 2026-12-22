@@ -114,7 +114,8 @@ def recipe_file_for(config_path: Path) -> Path:
     deployment below a recipe directory (``recipe.yml``) runs that directory with ``reef recipe run``, and has no
     recipe file: each round trains with the objective of ``permissions.objectives`` and the job parameters of the
     run's ``config.job_parameters``, the manifest's config with ``config.json`` beside the deployment over it. So the
-    recipe file is Reef's generic weight recipe with these job parameters.
+    recipe file is Reef's generic weight recipe with these job parameters. A recipe directory without objectives
+    trains no weights, so its deployment has no recipe file.
     """
     from reef.core.recipe_rounds.manifest import read_recipe_manifest
 
@@ -126,6 +127,8 @@ def recipe_file_for(config_path: Path) -> Path:
     if beside.is_file() or directory is None:
         return beside
     manifest = read_recipe_manifest(directory)
+    if not manifest.permissions.objectives:
+        return beside
     run_config = config_path.with_name("config.json")
     config = {**manifest.config, **(json.loads(run_config.read_text()) if run_config.is_file() else {})}
     (objective,) = manifest.permissions.objectives
@@ -519,7 +522,6 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve-tinker.yaml",
         "recipes/beta/autoenvscaling/examples/tmax_seeds/serve.yaml",
         "recipes/beta/continual_envs/examples/terminalworld/serve.yaml",
-        "recipes/beta/coral/examples/coral_demo/serve.yaml",
         "recipes/beta/spade/examples/tinker/serve.yaml",
         "recipes/basic/local-sglang.yaml",
         "recipes/minimal/examples/slime/serve.yaml",
@@ -528,6 +530,7 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
         "recipes/ace/examples/servelearnbench/serve.yaml",
+        "recipes/gepa/examples/aime/rounds/serve.yaml",
         "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",
         "recipes/reasoning_bank/examples/serve.yaml",

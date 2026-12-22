@@ -1043,7 +1043,7 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
 
     first, component, inference = build(RemoteClient())
     try:
-        scenario = first.registry.get_or_create("math")
+        scenario = first.lifecycle.registry.get_or_create("math")
         wait_for_serving(first)
         base = scenario.repository.require_current_artifact().revision
         handler = inference.inference_handler
@@ -1095,15 +1095,15 @@ def test_scenario_commits_recovers_activates_and_trains_from_remote_checkpoint(d
 
     second, component, inference = build(RemoteClient())
     try:
-        scenario = second.registry.get_or_create("math")
+        scenario = second.lifecycle.registry.get_or_create("math")
         assert scenario.commit_number == step
         assert loop_state(scenario) == state
         # The creation is the scenario's root snapshot: its artifact_id is the root's revision.
         base_artifact = scenario.snapshot_queries.artifact_for_version(base).artifact_id
         assert base_artifact == scenario.repository.materialize(scenario.repository.start_artifact).artifact_id
         assert scenario.repository.start_artifact.revision == base
-        scenario.committer.activate(base_artifact)
-        scenario.committer.train_from(base_artifact)
+        scenario.artifact_changes.activate(base_artifact)
+        scenario.artifact_changes.train_from(base_artifact)
         assert scenario.commit_number == step + 2
         assert scenario.repository.require_current_artifact().revision == base
         wait_for_serving(second)

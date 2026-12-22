@@ -37,7 +37,7 @@ class DispatcherRecords(RoutedRecords):
         self.dispatcher = dispatcher
 
     def open_scenario(self, name: str, model: str) -> RoutedScenario:
-        scenario = self.dispatcher.registry.get_or_create(name, ModelStart(model))
+        scenario = self.dispatcher.lifecycle.registry.get_or_create(name, ModelStart(model))
         if scenario is None:
             raise ScenarioNotFoundError(f"unknown scenario {name!r}")
         return RoutedScenario(scenario.operations, scenario.served_serving_config())

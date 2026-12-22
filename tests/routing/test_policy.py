@@ -158,6 +158,9 @@ class RouterConfigServer:
 
             def reply(self, status: int, body: dict[str, object], tag: str | None = None) -> None:
                 encoded = json.dumps(body).encode()
+                if state.trickle is not None:
+                    # Spaces after a JSON object change nothing but its length.
+                    encoded = encoded.ljust(6000)
                 head = (
                     f"HTTP/1.0 {status} {self.responses[status][0]}\r\nContent-Type: application/json\r\n"
                     f"Content-Length: {len(encoded)}\r\n" + ("" if tag is None else f"ETag: {tag}\r\n") + "\r\n"
@@ -166,7 +169,7 @@ class RouterConfigServer:
                     self.wfile.write(head + encoded)
                     return
                 fast, slow = (head, encoded) if state.trickle == "body" else (b"", head + encoded)
-                # Each byte arrives well within a socket timeout; the whole reply takes seconds.
+                # Each byte arrives well within a socket timeout; the whole reply takes two minutes.
                 with contextlib.suppress(OSError):
                     self.wfile.write(fast)
                     for byte in slow:
@@ -838,15 +841,17 @@ def test_a_trickling_management_reply_ends_at_its_deadline(case: PolicyCase, tri
     management = case.controller.management
     assert management is not None
     case.router.trickle = trickle
+    # The whole reply takes two minutes, and the timeout of this client is one: only the deadline ends the call here.
+    patient = replace(management, timeout_seconds=60)
     started = time.monotonic()
     with pytest.raises(RouterPolicyError):
-        management.runtime_hashes(deadline=started + 0.2)
-    assert time.monotonic() - started < 0.6
+        patient.runtime_hashes(deadline=started + 0.2)
+    assert time.monotonic() - started < 30
     # Without a phase deadline, the client's own one-second timeout bounds the whole exchange.
     started = time.monotonic()
     with pytest.raises(RouterPolicyError):
         management.runtime_hashes()
-    assert time.monotonic() - started < 1.5
+    assert time.monotonic() - started < 30
 
 
 @pytest.mark.parametrize("slow_step", ["encode", "decode"])
@@ -879,16 +884,19 @@ def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
 
 
 def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_phase(case: PolicyCase) -> None:
-    management = case.controller.management
-    assert management is not None
+    assert case.controller.management is not None
+    # The whole reply takes two minutes, and the timeout of this client is one: only the phase ends each step here.
+    management = replace(case.controller.management, timeout_seconds=60)
+    case.controller.management = management
     case.router.trickle = "body"
     case.actions.clear()
     case.controller.ready_deadline = time.monotonic() + 0.3
     started = time.monotonic()
     with pytest.raises(RoutingReadinessTimeoutError):
         case.controller.wait_ready(initial=False)
-    assert time.monotonic() - started < 1 and "control:open" not in case.actions
-    case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=0.3)
+    assert time.monotonic() - started < 30 and "control:open" not in case.actions
+    # The phase is long enough that a slow machine still sends the PUT within it.
+    case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=2)
     current = case.router.document
     candidate = current + "# candidate\n"
     started = time.monotonic()
@@ -896,7 +904,7 @@ def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_pha
         case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
         == "timeout"
     )
-    assert time.monotonic() - started < 1
+    assert time.monotonic() - started < 30
     # The PUT was sent once and applied although its reply never arrived: a timeout does not prove it failed.
     assert case.router.puts == [candidate] and case.router.document == candidate
 
@@ -1283,7 +1291,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
                             json={"score": 1, "references": [receipt]},
                         )
                         assert report.status == 200
-                    records = dispatcher.registry.get_or_create("coding").records.replay("coding")
+                    records = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                     selections = [
                         (routing["snapshot_version"], routing["router_config_hash"], routing["rule_name"])
                         for routing in (

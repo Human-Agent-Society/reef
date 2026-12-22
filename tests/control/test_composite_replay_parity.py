@@ -205,7 +205,7 @@ def step(scenario, component: str) -> list[tuple[str, ...]] | None:
         return None
     batch = scenario.trainer_for(component).pending_job_data
     sources = [tuple(item.source_agent_record_ids) for item in batch.samples]
-    scenario.committer.commit(result, component=component)
+    scenario.training_commits.commit(result, component=component)
     finish_job(scenario, component)
     return sources
 
@@ -246,7 +246,7 @@ def retry_after_a_sibling_commit(tmp_path: Path, reload: bool) -> tuple[Any, ...
         assert step(scenario, HARNESS) is None  # A-retry retired as a retry, A judged unusable
         assert step(scenario, WEIGHTS) == [("A", "rA")]
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         return step(scenario, HARNESS), stored_ids(scenario)
     finally:
         dispatcher.close()
@@ -282,7 +282,7 @@ def discarded_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         for _ in range(3):
             step(scenario, WEIGHTS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         assert step(scenario, HARNESS) is None
         trained = step(scenario, WEIGHTS)
         metrics = scenario.trainer_for(HARNESS).pipeline.operational_metrics()
@@ -313,7 +313,7 @@ def another_roles_report(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         assert step(scenario, HARNESS) is None  # r3 is another role's: released with i3
         assert step(scenario, WEIGHTS) == [("X",)]
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         assert step(scenario, HARNESS) is None
         append_records(scenario, (turn("i3b", "s", 2),))
         trained = step(scenario, WEIGHTS)
@@ -350,7 +350,7 @@ def retry_at_a_discarded_step(tmp_path: Path, point: str, reload: bool) -> tuple
             for _ in range(3):
                 step(scenario, WEIGHTS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         # The client retries step 0 at both slots, clean this time.
         append_records(
             scenario,
@@ -433,7 +433,7 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         )
         first = step(scenario, HARNESS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         # The controller samples step 0 again, on the snapshot that serves alone.
         append_records(
             scenario,

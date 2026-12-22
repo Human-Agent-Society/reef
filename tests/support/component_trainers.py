@@ -177,7 +177,7 @@ def finish_job(
         if checkpoint_metrics is not None and result.metrics["training_job"]["event"] == "checkpoint":
             result = replace(result, metrics={**result.metrics, **checkpoint_metrics})
             trainer.pending_commit = replace(trainer.pending_commit, result=result)
-        scenario.committer.commit(result, component=component)
+        scenario.training_commits.commit(result, component=component)
     if scenario.runtime is not None:
         assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
 
@@ -383,8 +383,8 @@ def _scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scena
     trainer prepares. An accepted record, ``local_workers.start`` or
     ``preload_scenarios`` starts them again.
     """
-    loads = dispatcher.registry.get_optional(name) is None
-    scenario = dispatcher.registry.get_or_create(name)
+    loads = dispatcher.lifecycle.registry.get_optional(name) is None
+    scenario = dispatcher.lifecycle.registry.get_or_create(name)
     assert scenario is not None
     if loads:
         stop_workers(dispatcher, name)
@@ -394,7 +394,7 @@ def _scenario(dispatcher: Dispatcher, *steps: int, name: str = "agent") -> Scena
 
 def stop_workers(dispatcher: Dispatcher, scenario: str) -> None:
     """Stop the workers of ``scenario`` and wait for them to end; a wake starts new ones."""
-    workers = dispatcher.local_workers
+    workers = dispatcher.lifecycle.local_workers
     with workers.lock:
         running = [worker for key, worker in workers.workers.items() if key[0] == scenario]
     workers.remove(scenario)

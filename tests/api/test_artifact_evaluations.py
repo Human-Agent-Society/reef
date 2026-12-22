@@ -30,11 +30,9 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
-from reef.control.operations.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.recipe.base import Recipe
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
@@ -92,7 +90,7 @@ def test_package_capabilities_use_no_model_or_work(
                 "services": False,
                 "task_services": False,
             }
-            assert dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
 
     asyncio.run(run())
 
@@ -138,7 +136,7 @@ def test_evaluation_start_id_replays_one_evaluation_and_rejects_a_different_requ
             assert replay.status == 202
             accepted = await replay.json()
             assert accepted["evaluation_id"] == evaluation_id and accepted["state"] == "failed"
-            assert len(dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
+            assert len(dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
             other_artifact = await created(client, tmp_path / "other", "sort", scenario_name="other")
             separate = await client.post(
                 "/reef/scenarios/other/evaluations", headers=AUTH, json={**body, "artifact_id": other_artifact}
@@ -184,7 +182,7 @@ def test_a_store_without_keyed_starts_keeps_unkeyed_evaluations(
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             unsupported = await client.post(route, headers=AUTH, json={**body, "start_id": "request-1"})
             assert unsupported.status == 501
-            assert dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
+            assert dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s") == ()
             unkeyed = await client.post(route, headers=AUTH, json=body)
             assert unkeyed.status == 202
             accepted = await unkeyed.json()
@@ -207,9 +205,9 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
     )
     if interruption == "expired":
         monkeypatch.setattr(dispatcher, "work_retention_seconds", 0.000001)
-    evaluations = ArtifactEvaluations(dispatcher, pin_task_files=True)
-    evaluation_reads = EvaluationReads(evaluations.results)
-    original_append = dispatcher.queue.append
+    evaluations = assemble_evaluations(dispatcher, pin_task_files=True)
+    evaluation_reads = evaluations.reads
+    original_append = dispatcher.coordination.work_queue.append
     restored_body: dict[str, object] = {}
     accepted_digest = ""
 
@@ -217,7 +215,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
         nonlocal accepted_digest
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
-            original = dispatcher.data_store.read("s", "add")
+            original = dispatcher.data.store.read("s", "add")
             assert original is not None
             accepted_digest = original.digest
             restored_body.update(artifact_id=artifact_id, harness={"name": "terminus-2"}, start_id="request-1")
@@ -230,38 +228,40 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
                 raise RuntimeError("control stopped before it confirmed the append")
 
             with monkeypatch.context() as patch:
-                patch.setattr(dispatcher.queue, "append", interrupt)
+                patch.setattr(dispatcher.coordination.work_queue, "append", interrupt)
                 with pytest.raises(RuntimeError, match="control stopped"):
                     evaluations.start("s", restored_body)
             [stored] = evaluation_reads.newest("s")
             if interruption == "after_append":
                 replay = evaluations.start("s", restored_body)
                 assert replay.evaluation_id == stored.evaluation_id
-                assert len(dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
+                assert len(dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1
             if interruption == "cancelled":
                 cancelled = await client.post(
                     f"/reef/scenarios/s/evaluations/{stored.evaluation_id}/cancel", headers=AUTH
                 )
                 assert cancelled.status == 200
             if interruption == "expired":
-                with dispatcher.access.locked("s"):
+                with dispatcher.lifecycle.access.locked("s"):
                     worker = "first-worker"
-                    first = dispatcher.queue.take(EVALUATIONS_QUEUE, worker, [EVALUATION_ROLLOUT_KIND])
+                    first = dispatcher.coordination.work_queue.take(
+                        EVALUATIONS_QUEUE, worker, [EVALUATION_ROLLOUT_KIND]
+                    )
                     assert first is not None
-                    dispatcher.queue.start(EVALUATIONS_QUEUE, first.id, worker)
-                    dispatcher.queue.finish(
+                    dispatcher.coordination.work_queue.start(EVALUATIONS_QUEUE, first.id, worker)
+                    dispatcher.coordination.work_queue.finish(
                         EVALUATIONS_QUEUE, first.id, worker, {"score": RolloutScore(1.0).to_json()}
                     )
-                    dispatcher.queue.maintenance.delete_final(finished_before=time.time())
-                    assert dispatcher.queue.read(EVALUATIONS_QUEUE, first.id) is None
+                    dispatcher.coordination.work_queue.maintenance.delete_final(finished_before=time.time())
+                    assert dispatcher.coordination.work_queue.read(EVALUATIONS_QUEUE, first.id) is None
                     replay = evaluations.start("s", restored_body)
                     assert replay.evaluation_id == stored.evaluation_id
                     assert replay.state == "failed" and replay.error == STOPPED_ERROR
                     assert replay.stop_reason == "service_stopped"
-                    assert not dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
+                    assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
             if interruption == "before_append":
                 replacement = write_harbor_task(task_for("add", "record-2", 9000), tmp_path / "changed")
-                changed = dispatcher.data_store.replace_task("s", "add", replacement)
+                changed = dispatcher.data.store.replace_task("s", "add", replacement)
                 assert changed.digest != accepted_digest
             return stored.evaluation_id
 
@@ -278,7 +278,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
         async with TestClient(server) as client:
             if interruption == "cancelled":
                 restored_evaluations.results.fail_stopped()
-                assert not restarted.queue.items(EVALUATIONS_QUEUE, scenario="s")
+                assert not restarted.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
                 resumed = await client.post(f"/reef/scenarios/s/evaluations/{evaluation_id}/resume", headers=AUTH)
                 assert resumed.status == 202, await resumed.text()
             answer = await finished(client, evaluation_id)
@@ -286,8 +286,8 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
             replay = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=restored_body)
             assert replay.status == 202
             assert (await replay.json())["evaluation_id"] == evaluation_id
-            [rollout] = restarted.queue.items(EVALUATIONS_QUEUE, scenario="s")
-            path = LocalCandidateEndpoints(restarted.candidates).task_version(rollout_of(rollout))[0]
+            [rollout] = restarted.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            path = LocalCandidateEndpoints(restarted.lifecycle.candidates).task_version(rollout_of(rollout))[0]
             assert files_digest(path) == accepted_digest
 
     asyncio.run(after_restart())
@@ -310,11 +310,11 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
             assert response.status == 202, await response.text()
             accepted = await response.json()
             assert accepted["state"] == "running" and accepted["request"]["component"] == "weights"
-            assert (dispatcher.candidates.candidate_task("s", "add") / "task.toml").is_file()
+            assert (dispatcher.lifecycle.candidates.candidate_task("s", "add") / "task.toml").is_file()
             with pytest.raises(ReefError, match="uses no task"):
-                dispatcher.candidates.candidate_task("s", "missing")
+                dispatcher.lifecycle.candidates.candidate_task("s", "missing")
             # A worker in another Pod finds each task by its name: a path here would mean nothing there.
-            queued = dispatcher.queue.items(EVALUATIONS_QUEUE, scenario="s")
+            queued = dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
             assert queued and all("task_path" not in item.payload for item in queued)
 
             answer = await finished(client, accepted["evaluation_id"])
@@ -364,7 +364,7 @@ def test_a_model_artifact_is_evaluated_with_the_configured_harness_on_the_snapsh
             assert [rollout["calls"] for rollout in rollouts] == [one_call, one_call, None, None, one_call, one_call]
             calls_route = f"{rollouts_route}/0/1/calls"
             # The polled routes read the calls' metadata only: every query is without content, and nothing is read.
-            store = dispatcher.data_store
+            store = dispatcher.data.store
             reads: list[tuple[str, bool]] = []
             query, read_many = store.query, store.read_many
 
@@ -513,9 +513,9 @@ def test_an_evaluation_keeps_the_calls_and_trajectories_that_its_verifier_wrote(
             exported = (await (await client.get(export_route, headers=AUTH)).text()).splitlines()
             assert len(exported) == 1, "the export holds the agent's trajectories only"
 
-            dispatcher.queue.maintenance.delete_final(finished_before=time.time())
+            dispatcher.coordination.work_queue.maintenance.delete_final(finished_before=time.time())
             item_id = rollout_item_id(accepted["evaluation_id"], 0, 0)
-            assert dispatcher.queue.read(EVALUATIONS_QUEUE, item_id) is None
+            assert dispatcher.coordination.work_queue.read(EVALUATIONS_QUEUE, item_id) is None
             [unpaged] = (await (await client.get(rollouts_route, headers=AUTH)).json())["rollouts"]
             assert unpaged["calls"] == rollout["calls"]
             assert unpaged["latest_calls"] is None, "the queue no longer knows the last attempt"
@@ -545,7 +545,7 @@ def test_a_rollout_page_materializes_only_its_range_of_a_large_waiting_evaluatio
                 rollouts_per_task=16,
                 max_concurrent_rollouts=1,
             )
-            with dispatcher.access.locked("s") as current:
+            with dispatcher.lifecycle.access.locked("s") as current:
                 current.store.evaluations.create(
                     evaluation_id="large", owner="test", request=request, created_at=time.time()
                 )
@@ -572,8 +572,8 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
-    evaluations = ArtifactEvaluations(dispatcher)
+    queue = dispatcher.coordination.work_queue
+    evaluations = assemble_evaluations(dispatcher)
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
@@ -608,11 +608,11 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_
                 )
                 queue.append(rollout_work(rollout))
             taken = [queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]) for _ in range(2)]
-            with dispatcher.access.locked("s") as current:
+            with dispatcher.lifecycle.access.locked("s") as current:
                 current.store.evaluations.create(
                     evaluation_id=evaluation_id, owner="test", request=request, created_at=time.time()
                 )
-            calls = dispatcher.data_store
+            calls = dispatcher.data.store
             assert calls is not None
             for repeat in (99_998, 99_999):
                 summary = EvaluationCallSummary(
@@ -667,7 +667,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
@@ -681,7 +681,7 @@ def test_a_rollout_view_counts_the_attempts_that_waited_for_sandbox_capacity_or_
                     "s", "e", artifact_id, "weights", 0, "add", repeat, PolicyModel("m"), harness, "docker", {}
                 )
                 queue.append(rollout_work(rollout))
-            with dispatcher.access.locked("s") as current:
+            with dispatcher.lifecycle.access.locked("s") as current:
                 current.store.evaluations.create(
                     evaluation_id="e", owner="test", request=request, created_at=time.time()
                 )
@@ -714,7 +714,7 @@ def test_an_evaluation_keeps_at_most_its_max_concurrent_rollouts_in_the_queue(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
         queue.start(EVALUATIONS_QUEUE, item.id, "w")
@@ -813,7 +813,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     def scored(item: WorkItem, value: float) -> None:
         assert queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]).id == item.id
@@ -829,7 +829,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
 
     async def run() -> None:
         # No worker runs: the test takes and ends each item itself.
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
@@ -898,7 +898,7 @@ def test_a_failed_template_item_still_adds_its_tasks_rollouts_and_a_cancel_ends_
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN))
@@ -940,7 +940,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN))
@@ -981,7 +981,7 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN))
@@ -1013,11 +1013,11 @@ def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_it
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     builder = OwnerTemplates()
     dispatcher.workers.add(
         TaskTemplateWorker(
-            queue, LocalCandidateEndpoints(dispatcher.candidates), builder, worker_id="evaluation-templates"
+            queue, LocalCandidateEndpoints(dispatcher.lifecycle.candidates), builder, worker_id="evaluation-templates"
         )
     )
 
@@ -1049,7 +1049,7 @@ def test_with_prepared_templates_required_a_failed_template_runs_no_trial_and_a_
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
     lab = EnvironmentCallingLab({"add": 1.0, "sort": 0.5})
     unprepared = "the templates of task 'add' were not prepared: the registry holds no image of task add"
 
@@ -1128,7 +1128,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def rollout_of(task: str) -> WorkItem:
         for _ in range(200):
@@ -1148,7 +1148,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
 
     async def run() -> None:
         # No worker runs: the test takes and ends each item itself.
-        evaluations = ArtifactEvaluations(dispatcher, requires_prepared_templates=True)
+        evaluations = assemble_evaluations(dispatcher, requires_prepared_templates=True)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -1212,7 +1212,7 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         # No worker runs: the test takes and ends each rollout itself.
@@ -1307,10 +1307,10 @@ def test_collection_average_controls_progress_and_activation(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         activated: list[str] = []
         evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
@@ -1321,7 +1321,7 @@ def test_collection_average_controls_progress_and_activation(
             collection = {"benchmarks": ["lite", "full"], "average": average}
             route = "/reef/namespaces/s/collections/coding"
             assert (await client.put(route, headers=AUTH, json=collection)).status == 200
-            with dispatcher.access.locked("s") as scenario:
+            with dispatcher.lifecycle.access.locked("s") as scenario:
                 scenario.set_activation_rule(rule_type(threshold))
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "collection": "coding"}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
@@ -1350,16 +1350,16 @@ def test_collection_average_controls_progress_and_activation(
                 # trial-end counts.
                 trial_ends = ("trial_end_known", "timed_out", "truncated")
                 newer = (*trial_ends, "failed_by_cause", "scored_share")
-                with dispatcher.access.locked("s") as current:
+                with dispatcher.lifecycle.access.locked("s") as current:
                     store = current.store.evaluations
                     stored = store.read(evaluation_id)
-                    kept = store.ended_progress([evaluation_id])[evaluation_id]
+                    kept = store.ended_progress([evaluation_id])[evaluation_id][1]
                     older = {key: value for key, value in kept.items() if key not in newer}
                     older["benchmarks"] = [
                         {key: value for key, value in row.items() if key not in newer} for row in kept["benchmarks"]
                     ]
                     store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
-                later = EvaluationReads(EvaluationResults(dispatcher))
+                later = EvaluationReads(dispatcher.settings, dispatcher.data.queue, dispatcher.data.store)
                 progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
@@ -1378,10 +1378,10 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    queue = dispatcher.queue
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         store_end = evaluations.results.end
         retries: list[threading.Thread] = []
 

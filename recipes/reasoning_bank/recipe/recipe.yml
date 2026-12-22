@@ -1,0 +1,42 @@
+# The ReasoningBank recipe (arXiv 2509.25140): a memory of strategies and lessons that the agent distills from its own
+# runs. Each round labels the next finished runs a success or a failure, writes memory items from them with a model,
+# and imports the harness with one Agent Skill, skills/rb-<slug>/SKILL.md, for each item of the bank. A recipe without
+# tests serves what the round proposes. See ../README.md.
+schema: reef.recipe/1
+name: reasoning_bank
+version: "1"
+target: harness
+src:
+  entry: src/run.py
+  # A round makes at most two model calls for each of its runs. It keeps what it learned of each run, so a round that
+  # stops here goes on from there. After half of this time, the script leaves the rest of its runs to the next round.
+  timeout_sec: 3600
+  # For a model outside Reef (models below): its host in egress, and the name of its key in secrets.
+  egress: []
+  secrets: []
+config:
+  # Which runs a round reads. finished: each recorded call that ends with a final reply, without a score, so the judge
+  # labels it. reported: each run that a client reported with a score (POST /reef/report), which labels it.
+  runs: finished
+  # The runs of one round, 1 to 1000. A larger number keeps up with more traffic: each round starts a container.
+  job_samples: 1
+  # The most of these runs that a round learns from, in order. 0 sets no limit.
+  max_traces_per_step: 0
+  # The models that label a run without a score and write the memory items: served, or a name of models.
+  judge_model: served
+  extract_model: served
+  # Models outside Reef by name: {url, model, api_key_env, api, timeout_s}. api is openai (the default), responses or
+  # anthropic; url goes without /v1; api_key_env is a name of src.secrets. timeout_s is the
+  # seconds of one call: 600, or at most 1500 for the judge and the extractor together.
+  models: {}
+  # The API of the model that the scenario serves.
+  served_api: openai
+  # A run scored at least this is a success, and a run with a lower score a failure.
+  success_score: 1.0
+  # The most memory items that one run adds, at least 1.
+  max_items_per_trace: 3
+  # The most items that the bank keeps; the oldest go first. 0 sets no limit. The bank also holds at most 500 KB of
+  # items as JSON.
+  max_items: 50
+permissions:
+  actions: [import_artifact]

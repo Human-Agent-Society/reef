@@ -249,6 +249,9 @@ class SQLDataStore(DataStore, SQLDataDatabase):
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.item_writes.update(owner, item_ids, patch)
 
+    def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        return self.item_writes.join_set(owner, kind, name, item_ids)
+
     def scenario_generation(self, owner: str, scenario: str) -> str:
         return self.item_writes.scenario_generation(owner, scenario)
 

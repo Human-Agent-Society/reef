@@ -107,7 +107,7 @@ def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
 
     def published() -> bool:
         item = dispatcher.coordination.serving_requests.current_request(scenario)
-        selected = dispatcher.registry.get_or_create(scenario).artifact_selection()
+        selected = dispatcher.lifecycle.registry.get_or_create(scenario).artifact_selection()
         request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
         if item is not None and request is not None and request.selection == selected:
             if item.state == "finished":
@@ -118,7 +118,6 @@ def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
 
     wait_until(
         published,
-        timeout_seconds=5.0,
         interval_seconds=0.01,
         message=f"inference did not publish the selection for {scenario}",
     )

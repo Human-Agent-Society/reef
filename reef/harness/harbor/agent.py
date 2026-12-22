@@ -45,7 +45,15 @@ from reef.execution.sandbox.remote import HOP_BY_HOP, loopback_url
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.harbor import bridge_client
-from reef.harness.harbor.agent_bundle import BUNDLE_PREFIX, ContainerLibc, agent_bundle, agent_cache_directory
+from reef.harness.harbor.agent_bundle import (
+    BUNDLE_PREFIX,
+    CONTAINER_AGENT_ROOT,
+    GIT_BUNDLE_PREFIX,
+    ContainerLibc,
+    agent_bundle,
+    agent_cache_directory,
+    git_agent_bundle,
+)
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, install_deps
 from reef.harness.harbor.node_runtime import (
     PLATFORM_COMMAND,
@@ -55,7 +63,14 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
-from reef.harness.harbor.uv_runtime import relay_python_archive, uv_archive, uv_build_name, uv_cache_directory
+from reef.harness.harbor.uv_runtime import (
+    glibc_version,
+    python_pip_platform,
+    relay_python_archive,
+    uv_archive,
+    uv_build_name,
+    uv_cache_directory,
+)
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import write_rendered
 from reef.harness.runs.trajectory import reader_for
@@ -78,17 +93,19 @@ TRAJECTORY_FILES = "trajectory*.json"
 CONTAINER_INSTALL_KINDS = frozenset({"npm", "uv", "git"})
 #: Where Reef puts uv in a task's container, under the agent user's own home.
 CONTAINER_UV = "$HOME/.local/bin/uv"
-#: Where a git install keeps its checkout (``src``) and its venv (``venv``) in a task's container.
-CONTAINER_GIT_AGENT = "$HOME/.reef-agent"
+#: Where a git agent's checkout (``src``) and venv (``venv``) live in a task's container, outside the user's home.
+CONTAINER_GIT_AGENT = f"{CONTAINER_AGENT_ROOT}/{GIT_BUNDLE_PREFIX}"
+#: Where the standalone Python 3.12 that Reef uploads lives in a task's container, and where its archive waits.
+CONTAINER_PYTHON = f"{CONTAINER_AGENT_ROOT}/python"
+CONTAINER_PYTHON_ARCHIVE = "/tmp/reef-python.tar.gz"
 #: Where an npm agent lives in a task's container: ``npm`` is the npm prefix of the bundle that Reef uploads, and
 #: ``node`` the Node that Reef uploads into a glibc image. It is outside the user's home, which a task can keep small.
-CONTAINER_NPM_ROOT = "/opt/reef"
-CONTAINER_NPM_PREFIX = f"{CONTAINER_NPM_ROOT}/{BUNDLE_PREFIX}"
+CONTAINER_NPM_PREFIX = f"{CONTAINER_AGENT_ROOT}/{BUNDLE_PREFIX}"
 #: The shell test that passes on a musl image, such as Alpine, as Harbor's own npm agents test it. musl's ldd
 #: prints its version and exits 1, so its exit code is dropped: with pipefail it would fail the pipe.
 MUSL_CHECK = "{ ldd --version 2>&1 || true; } | grep -qi musl || [ -f /etc/alpine-release ]"
 #: Where a glibc image gets the Node that Reef uploads, and where the uploaded archives wait for their unpacking.
-CONTAINER_NODE = f"{CONTAINER_NPM_ROOT}/node"
+CONTAINER_NODE = f"{CONTAINER_AGENT_ROOT}/node"
 CONTAINER_NODE_ARCHIVE = "/tmp/reef-node.tar.gz"
 CONTAINER_AGENT_ARCHIVE = "/tmp/reef-agent.tar.gz"
 #: The shell command that succeeds when the container's ``python3`` can run the bridge's relay and its client.
@@ -431,19 +448,49 @@ class AdapterAgent(BridgedAgent):
         if self.install_kind == "uv":
             await self.install_uv(environment, str(self._version))
         elif self.install_kind == "git":
-            # A git install needs git. A task image without it gets it from its package manager, as Harbor's own
-            # agents do.
-            await self.ensure_system_dependencies(environment, ("git",))
-            uv = get_adapter("python").install
-            if uv is None:
-                raise ProgramLaunchError("the python adapter declares no uv install for a git install")
-            await self.install_uv(environment, uv.version)
-            await self.exec_as_agent(environment, command=self.git_install_command())
+            await self.install_git_agent(environment)
         else:
             await self.install_npm_agent(environment)
 
+    async def install_git_agent(self, environment: BaseEnvironment) -> None:
+        """Put the git agent and standalone Python under ``CONTAINER_AGENT_ROOT`` from bundles built on the host.
+
+        Reef clones the pinned ref and installs its dependencies on the host for the container's CPU and C library
+        (``git_agent_bundle``), and uploads the standalone Python for that platform (``relay_python_archive``), so the
+        container needs no git, no download tool, and no name resolution.
+        """
+        musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
+        if musl:
+            machine = ((await environment.exec(command="uname -m")).stdout or "").strip()
+            pip_platform = python_pip_platform(machine, musl=True)
+        else:
+            platform = (await environment.exec(command=PLATFORM_COMMAND)).stdout or ""
+            machine, glibc = glibc_version(platform)
+            pip_platform = python_pip_platform(machine, musl=False, glibc=glibc)
+        py_archive = await asyncio.to_thread(relay_python_archive, machine, musl, uv_cache_directory())
+        bundle = await asyncio.to_thread(
+            git_agent_bundle, self.repository, self.ref, self.binary, pip_platform, agent_cache_directory()
+        )
+        await environment.upload_file(py_archive, CONTAINER_PYTHON_ARCHIVE)
+        await environment.upload_file(bundle, CONTAINER_AGENT_ARCHIVE)
+        root = shlex.quote(CONTAINER_AGENT_ROOT)
+        await self.exec_as_root(
+            environment,
+            command=(
+                f"set -euo pipefail; mkdir -p {root} && rm -rf {CONTAINER_PYTHON} {CONTAINER_GIT_AGENT} && "
+                f"tar -xzf {CONTAINER_PYTHON_ARCHIVE} -C {root} && tar -xzf {CONTAINER_AGENT_ARCHIVE} -C {root} && "
+                f"rm -f {CONTAINER_PYTHON_ARCHIVE} {CONTAINER_AGENT_ARCHIVE}"
+            ),
+        )
+        await self.exec_as_agent(
+            environment,
+            command=(
+                f'set -euo pipefail; {UV_CERTIFICATES}; "{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" --version'
+            ),
+        )
+
     async def install_npm_agent(self, environment: BaseEnvironment) -> None:
-        """Put the npm agent under ``CONTAINER_NPM_ROOT`` in the container, from a bundle that Reef built on its host.
+        """Put the npm agent under ``CONTAINER_AGENT_ROOT`` in the container, from a bundle that Reef built on its host.
 
         npm on the host installed the package for the container's CPU and C library (``agent_bundle``), so the
         container reaches no package registry: a task can break its network. The container unpacks the bundle and
@@ -451,7 +498,7 @@ class AdapterAgent(BridgedAgent):
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
         of its packages.
         """
-        root = shlex.quote(CONTAINER_NPM_ROOT)
+        root = shlex.quote(CONTAINER_AGENT_ROOT)
         if (await environment.exec(command=MUSL_CHECK)).return_code == 0:
             libc: ContainerLibc = "musl"
             cpu = node_cpu((await environment.exec(command="uname -m")).stdout or "")
@@ -594,19 +641,6 @@ class AdapterAgent(BridgedAgent):
             command=f"tar -xzf {packed} -C {RELAY_DIR} && rm -f {packed} && {python} --version",
         )
         return python
-
-    def git_install_command(self) -> str:
-        """The shell command that installs the agent from a checkout at the pinned ref, as Reef does on a person's
-        machine (``reef.harness.runs.vendor_install``): editable into a venv, without the checkout's ``.git``. uv
-        that ``install`` put in the container builds the venv with Python 3.12."""
-        source, venv = f"{CONTAINER_GIT_AGENT}/src", f"{CONTAINER_GIT_AGENT}/venv"
-        return (
-            f'set -euo pipefail; {UV_CERTIFICATES}; rm -rf "{CONTAINER_GIT_AGENT}" && '
-            f"git clone --quiet --depth 1 --branch {shlex.quote(self.ref)} {shlex.quote(self.repository)} "
-            f'"{source}" && rm -rf "{source}/.git" && "{CONTAINER_UV}" venv --quiet --python 3.12 "{venv}" && '
-            f'"{CONTAINER_UV}" pip install --quiet --python "{venv}/bin/python" -e "{source}" && '
-            f'"{venv}/bin/{self.binary}" --version'
-        )
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:

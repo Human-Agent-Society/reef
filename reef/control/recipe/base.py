@@ -7,6 +7,8 @@ backend updates model weights.
 
 from __future__ import annotations
 
+import functools
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Self, cast
@@ -26,6 +28,19 @@ from reef.samples.base import NoSamples, Samples
 from reef.train.jobs.base import Jobs, NoJobData
 from reef.train.jobs.distill import DistillJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
+
+
+#: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
+#: or a scenario's ``samples_config``). ``Recipe.stages`` reads it as the bound.
+OLDER_LAG_KEYS = ("max_artifact_lag", "max-artifact-lag")
+
+
+@functools.cache
+def warn_older_lag_key() -> None:
+    """Log once in a process that a recipe still sets the staleness bound under its older key."""
+    logging.getLogger(__name__).warning(
+        "recipe.samples.max-artifact-lag moved to recipe.algorithm.max-artifact-lag; Reef reads it there"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,13 +158,21 @@ class Recipe(Plugin):
 
     def stages(self) -> PipelineSettings:
         """The pipeline's stage classes and their configs, with the recipe's staleness bound
-        (:attr:`max_artifact_lag`, ``PipelineSettings.with_max_artifact_lag``)."""
+        from the algorithm. Read the former samples key only here for saved recipes and scenario overrides."""
         try:
             if self.pipeline_stages is not None:
                 stages = self.pipeline_stages
             else:
                 stages = PipelineSettings.from_setting(None, spec=type(self).pipeline_spec(), environ={})
-            return stages.with_max_artifact_lag(self.max_artifact_lag)
+            bound = self.max_artifact_lag
+            samples = stages.samples
+            if any(key in samples.config for key in OLDER_LAG_KEYS):
+                config = dict(samples.config)
+                older = [config.pop(key) for key in OLDER_LAG_KEYS if key in config]
+                warn_older_lag_key()
+                bound = check_max_artifact_lag(older[-1], "recipe.samples.max-artifact-lag")
+                samples = replace(samples, config=config)
+            return replace(stages, samples=samples, max_artifact_lag=bound)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
@@ -158,7 +181,12 @@ class Recipe(Plugin):
         (``PipelineSettings.with_samples_config``). An empty ``config`` returns this recipe."""
         if not config:
             return self
-        return replace(self, pipeline_stages=Recipe.stages(self).with_samples_config(config))
+        # Merge before decoding. Reading stages first would discard a saved samples override.
+        stages = self.pipeline_stages or Recipe.stages(self)
+        if any(key in config for key in OLDER_LAG_KEYS):
+            remaining = {key: value for key, value in stages.samples.config.items() if key not in OLDER_LAG_KEYS}
+            stages = replace(stages, samples=replace(stages.samples, config=remaining))
+        return replace(self, pipeline_stages=stages.with_samples_config(config))
 
     @property
     def report_type(self) -> type[Report] | None:

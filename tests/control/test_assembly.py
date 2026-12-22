@@ -117,7 +117,9 @@ class RecordingControlTarget(
     def records_added(self, current: Scenario) -> None:
         return
 
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
         return
 
     def wake_training(self, scenario: str) -> None:
@@ -336,7 +338,7 @@ def test_assemble_non_control_registers_follower_inference_and_samples() -> None
     types = worker_types(context.workers)
     assert DeletedScenarioFollower in types
     assert ServingWorker in types
-    sample_workers = [worker for worker in context.workers.workers if isinstance(worker, SamplesWorker)]
+    sample_workers = [worker for worker in context.workers.snapshot() if isinstance(worker, SamplesWorker)]
     assert len(sample_workers) == 2
     assert any(worker.slots == GENERATION_SLOTS for worker in sample_workers)
     assert ServedModelsPublisher not in types
@@ -355,7 +357,7 @@ def test_control_lease_loss_stops_an_assembled_dispatcher() -> None:
     ).start() as dispatcher:
         dispatcher.lifecycle.control_lease_lost()
         assert dispatcher.lifecycle.lease_lost.is_set()
-        assert not dispatcher.local_workers.cycles_run()
+        assert not dispatcher.lifecycle.local_workers.cycles_run()
 
 
 @pytest.mark.parametrize("wait_for_control", [False, True])

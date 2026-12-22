@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_records import DispatcherRecords
+from reef.control.scenario.access import ScenarioAccess
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
 
 #: The most samples that one listing returns.
@@ -16,7 +17,7 @@ MAX_SAMPLES_PER_PAGE = 1000
 
 
 def list_samples(
-    dispatcher: Dispatcher, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
+    records: DispatcherRecords, scenario: str, *, after_sequence: int, limit: int, kind: SampleKind | None = None
 ) -> dict[str, Any]:
     """The stored samples after ``after_sequence``, at most ``limit``, only ``kind``'s if given, as ``{scenario,
     samples, next}``.
@@ -31,7 +32,7 @@ def list_samples(
         raise ValueError(f"after must be non-negative and limit between 1 and {MAX_SAMPLES_PER_PAGE}")
     if kind is not None and kind not in SAMPLE_KINDS:
         raise ValueError(f"kind is one of {SAMPLE_KINDS}")
-    page = dispatcher.records.listed_samples(scenario, after_sequence=after_sequence, limit=limit, kind=kind)
+    page = records.listed_samples(scenario, after_sequence=after_sequence, limit=limit, kind=kind)
     return {
         "scenario": scenario,
         "samples": [stored.to_json() for stored in page],
@@ -39,6 +40,10 @@ def list_samples(
     }
 
 
-def read_next_job(dispatcher: Dispatcher, scenario: str, component: str | None) -> dict[str, Any]:
+def read_next_job(access: ScenarioAccess, scenario: str, component: str | None) -> dict[str, Any]:
     """The next automatic job of the trainer of ``component`` as ``{scenario, component, training_mode, samples}``."""
-    return {"scenario": scenario, "component": component, **dispatcher.next_job(scenario, component)}
+    with access.locked(scenario) as current:
+        if component is None and len(current.trainers) > 1:
+            raise ValueError(f"scenario {current.name!r} has several components: name one with component")
+        job = current.trainer_for(component).next_job_listing()
+    return {"scenario": scenario, "component": component, **job}

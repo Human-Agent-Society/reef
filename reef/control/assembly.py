@@ -10,11 +10,13 @@ from threading import Lock
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.artifacts import ArtifactOperations
+from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_manager import DispatcherManager
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
 from reef.control.recipe.round_loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
@@ -365,6 +367,7 @@ def assemble_dispatcher(
     lifecycle = DispatcherLifecycle(
         factory,
         queue=queue,
+        served_models=coordination.served_models,
         data_store=data_store,
         admission=scenario_admission,
         allow_implicit_creation=allow_implicit_creation,
@@ -433,7 +436,9 @@ def assemble_dispatcher(
         live=trainer_live,
         experiment_tracker=experiment_tracker,
         lifecycle=lifecycle,
-        stage_environ=stage_environ,
+        scenarios=registry.directory,
+        data=DataAccess(data_store, queue, settings, refuses_images(live)),
+        evaluation_reads=EvaluationReads(settings, queue, data_store),
         serving=serving,
         records=records,
         artifacts=artifacts,

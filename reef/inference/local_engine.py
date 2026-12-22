@@ -60,7 +60,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         ready_timeout_seconds: float,
         inference_timeout_s: float = 300.0,
     ) -> None:
-        super().__init__(base_url=base_url, inference_timeout_s=inference_timeout_s)
+        super().__init__(base_url=base_url, apis=("openai",), inference_timeout_s=inference_timeout_s)
         if not command or not all(field in command for field in MODEL_FIELDS):
             raise ValueError(f"a local engine command needs the fields {', '.join(MODEL_FIELDS)}")
         if ready_timeout_seconds <= 0:

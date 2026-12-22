@@ -44,6 +44,7 @@ from tests.support.rollout_worker import (
     turn,
 )
 
+from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
     AGENT_TIMEOUT_ENV,
     AGENT_TIMEOUT_MULTIPLIER_ENV,
@@ -229,7 +230,12 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
     }
     assert tree.to_json() == old and pinned.to_json() == {**old, "task_digest": TASK_DIGEST}
     assert rollout(1).to_json()["agent"] == {"name": "x"} and rollout(1).to_json()["tree"] is None
-    for value in (rollout(1), tree, pinned):
+    model_free = replace(
+        rollout(1), artifact_id=None, component=None, model=None, selection={}, agent={"name": "oracle"}
+    )
+    route = ServedArtifact("served-1", "http://engine.test", "m")
+    served_model = replace(rollout(1), artifact_id=None, component=None, selection={}, served=route)
+    for value in (rollout(1), tree, pinned, model_free, served_model):
         assert EvaluationRollout.from_json(value.to_json()) == value
     # A rollout that an older Reef queued has none of the last four keys, its tree has no env, and it names its
     # sandbox environment.
@@ -299,6 +305,17 @@ def test_the_messages_of_the_evaluations_queue_store_the_json_that_reef_stored_b
         ({"model": {"name": "m"}}, "a policy model is an object of name and adapter"),
         ({"tree": {"adapter": "codex", "api": "responses"}}, "tree: files must be a JSON object"),
         ({"log_probs": "yes"}, "log_probs must be true or false"),
+        ({"model": None}, "a rollout without a model has no candidate artifact"),
+        ({"artifact_id": None, "component": None, "selection": {}}, "artifact_id must be a non-empty string"),
+        (
+            {"model": None, "artifact_id": None, "component": None, "selection": {}},
+            "a rollout without a model runs an agent that calls no model",
+        ),
+        ({"artifact_id": None}, "artifact_id must be a non-empty string"),
+        (
+            {"served": {"artifact_id": "a", "url": "http://engine", "model_name": "m"}},
+            "served is the ServedArtifact that a rollout of a harness tree or of no candidate calls",
+        ),
         ({"task_digest": "abc"}, "task_digest must be a files digest"),
     ],
 )

@@ -31,7 +31,6 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
-from recipes.beta.coral.recipe import CoralRecipe
 from recipes.sdpo.jobs import SiblingDemonstrationJobData
 from recipes.sdpo.report import GridRolloutReport
 from recipes.sdpo.samples import GridSamples
@@ -107,9 +106,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "reward": json_value(metadata.get("reward")),
         "training": described,
         "recipe": {
-            name: json_value(metadata[name])
-            for name in ("tttd", "coral", "grid", "task", "teacher")
-            if name in metadata
+            name: json_value(metadata[name]) for name in ("tttd", "grid", "task", "teacher") if name in metadata
         },
     }
 
@@ -134,6 +131,7 @@ class StreamRun:
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
+    max_artifact_lag: int = 0
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
     records: ItemRecordStore = field(default_factory=lambda: memory_records("s"))
     consumed: set[str] = field(default_factory=set)
@@ -147,7 +145,11 @@ class StreamRun:
             "s",
             self.records,
             pipeline_factory=partial(
-                TrainingPipeline.of, job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples)
+                TrainingPipeline.of,
+                replace(
+                    job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples),
+                    max_artifact_lag=self.max_artifact_lag,
+                ),
             ),
             job_loop=counting_jobs(),
             report_type=self.report_type,
@@ -174,7 +176,7 @@ class StreamRun:
             batch = trainer.pending_job_data
             # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
             # directory: the goldens describe the rows that the job trains, however the pipeline built them.
-            directory = trainer.pending_job_directory
+            directory = None if batch is None else trainer.pipeline.job_data.reservation(batch.data_id).directory
             batch_samples = () if batch is None else batch.samples
             if batch is not None and directory is not None:
                 batch_samples = directory.read().samples
@@ -452,32 +454,6 @@ def tttd_steps() -> list[Step]:
     return steps
 
 
-def coral_report(record_id: str, reference: str, score: float, *, commit: str, parent: str | None) -> AgentRecord:
-    coral = {
-        "agent_id": "agent-1",
-        "commit_hash": commit,
-        "parent_hash": parent,
-        "status": "improved",
-        "run_id": "run-1",
-    }
-    return report(record_id, reference, score=score, coral=coral)
-
-
-def coral_steps() -> list[Step]:
-    return [
-        inference("i1", version="wv-1"),
-        coral_report("r1", "i1", 0.3, commit="c-a", parent="p0"),
-        inference("i1-retry", version="wv-1"),
-        coral_report("r1-retry", "i1-retry", 0.1, commit="c-a", parent="p0"),
-        inference("i2", version="wv-1"),
-        coral_report("r2", "i2", 0.9, commit="c-b", parent="p0"),
-        inference("i3", version="wv-1"),
-        coral_report("r3", "i3", 0.5, commit="c-c", parent=None),
-        inference("i4", version="wv-1"),
-        coral_report("r4", "i4", 0.6, commit="c-d", parent=None),
-    ]
-
-
 def distill_inference(record_id: str, question: str = "What is the boiling point of water?") -> AgentRecord:
     return AgentRecord.create(
         scenario="s",
@@ -615,15 +591,11 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(samples=grid), TTTDGroupedRolloutReport),
             tttd_steps(),
         ),
-        "coral": (
-            StreamRun(CoralRecipe.pipeline_spec(), stage_configs(samples={"group_size": 2})),
-            coral_steps(),
-        ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
         "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
-            StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),
+            StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),
             computed_steps(),
         ),
         "trace_manual_cap": (

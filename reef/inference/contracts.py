@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event, Lock, RLock
+from threading import Lock
 from typing import Any, Literal
 
 from reef.artifact.artifact import Artifact
@@ -37,6 +37,52 @@ from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.protocol.base import JsonValue, ReefError
 
 # -- Identities and errors ----------------------------------------------------
+
+#: The provider wire dialects that Reef forwards and binds to, in canonical order.
+PROVIDER_APIS: tuple[str, ...] = ("openai", "responses", "anthropic")
+
+
+def normalize_provider_apis(
+    api: str | None = None,
+    apis: Sequence[str] | None = None,
+    *,
+    label: str = "api",
+) -> tuple[str, ...]:
+    """Validate and order one runtime's supported provider API dialects.
+
+    When both ``api`` and ``apis`` are None, returns ``("openai",)``. When ``apis`` is None, returns ``(api,)``.
+    When ``apis`` is given, it must be a non-empty sequence of dialect names from :data:`PROVIDER_APIS` (not a
+    bare string or bytes); duplicates are removed while preserving first-seen order. When both ``api`` and
+    ``apis`` are given, ``api`` must appear in ``apis`` and is placed first.
+    """
+    if api is not None and (not isinstance(api, str) or api not in PROVIDER_APIS):
+        raise ValueError(f"{label} must be one of {PROVIDER_APIS}, got {api!r}")
+    if apis is None:
+        return ("openai",) if api is None else (api,)
+    if isinstance(apis, (str, bytes)) or not isinstance(apis, Sequence):
+        raise ValueError(f"{label}s must be a sequence of dialects from {PROVIDER_APIS}")
+    ordered: list[str] = []
+    for entry in apis:
+        if not isinstance(entry, str) or entry not in PROVIDER_APIS:
+            raise ValueError(f"{label}s entries must be in {PROVIDER_APIS}, got {entry!r}")
+        if entry not in ordered:
+            ordered.append(entry)
+    if not ordered:
+        raise ValueError(f"{label}s must list at least one dialect from {PROVIDER_APIS}")
+    if api is None:
+        return tuple(ordered)
+    if api not in ordered:
+        raise ValueError(f"primary {label} {api!r} must appear in {label}s {tuple(ordered)!r}")
+    return (api, *(entry for entry in ordered if entry != api))
+
+
+def converted_apis(native_apis: tuple[str, ...]) -> tuple[str, ...]:
+    """The dialects in which a client can call a backend that serves ``native_apis`` (``InferenceHandler.native_apis``),
+    in preference order: the native ones, then every other dialect of :data:`PROVIDER_APIS` when Chat Completions is
+    native, because Reef converts those calls to it."""
+    if "openai" not in native_apis:
+        return native_apis
+    return (*native_apis, *(api for api in PROVIDER_APIS if api not in native_apis))
 
 
 def new_runtime_load_id_incarnation() -> str:
@@ -299,6 +345,21 @@ class InferenceHandler(Plugin, ABC):
         """
         raise ValueError(f"{cls.__name__} does not support deployment configuration")
 
+    @property
+    def native_apis(self) -> tuple[str, ...] | None:
+        """The API dialects that the backend serves itself, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`, or None, the default, for a handler
+        that does not declare them. Reef sends a call in a native dialect to the handler unchanged. When ``openai``
+        (Chat Completions) is native, Reef converts a call in any other dialect to Chat Completions and converts the
+        answer back (``reef.inference.dialects``), so ``inference`` gets only calls of the native dialects. With
+        None, or without ``openai``, every call goes to the handler unchanged.
+
+        A handler of a self-hosted engine declares ``("openai",)``. A provider or a gateway declares each dialect that
+        it serves, because its own answer keeps what a conversion loses, such as signed thinking.
+        """
+        return None
+
     @abstractmethod
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Return the provider response for one native request payload."""
@@ -393,6 +454,13 @@ class EngineClients(ABC):
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler that calls the engine at ``served.url``; ``LookupError`` when no engine answers there."""
 
+    @property
+    def converts_calls(self) -> bool:
+        """Whether Reef converts calls in some dialect for these engines (``InferenceRuntime.client_apis``), so that the
+        inference service loads the converter when it starts. The default is False: the first converted call loads it.
+        """
+        return False
+
 
 class FixedEngineClients(EngineClients):
     """One handler for every ``ServedArtifact``: an embedding application's own handler.
@@ -409,48 +477,6 @@ class FixedEngineClients(EngineClients):
 
 
 # -- Runtime contracts --------------------------------------------------------
-
-
-class RuntimeLifecycle:
-    """Serialize ownership transfers for the engines of one inference runtime.
-
-    Service owns an untouched runtime. A lease takes ownership with its queue sequence before open.
-    Partial includes an in-progress or failed open. Open means that startup returned successfully.
-    Only the same sequence can retry an open or close those engines. Closed is terminal, including
-    when the receiver refuses a superseded owner. A failed shutdown leaves the prior state intact.
-    The opening event lets draining workers interrupt renewal without waiting for the lock.
-    """
-
-    def __init__(self, runtime: InferenceRuntime) -> None:
-        self.runtime = runtime
-        self.state: Literal["service", "partial", "open", "closed"] = "service"
-        self.sequence: int | None = None
-        self.lock = RLock()
-        self.opening = Event()
-
-    def open(self, sequence: int) -> None:
-        """Start the engines once for this sequence. The caller holds the lifecycle lock."""
-        if self.state == "closed" or self.sequence not in (None, sequence):
-            raise InferenceOwnerLostError("this lease cannot open the runtime")
-        if self.state == "open":
-            return
-        self.runtime.set_owner_sequence(sequence)
-        self.sequence = sequence
-        self.state = "partial"
-        self.runtime.open()
-        self.state = "open"
-
-    def shutdown(self, sequence: int | None = None) -> None:
-        """Close engines owned by this sequence, or by the service when sequence is None."""
-        with self.lock:
-            if self.state == "closed" or self.sequence != sequence:
-                return
-            try:
-                self.runtime.shutdown()
-            except InferenceOwnerLostError:
-                self.state = "closed"
-                raise
-            self.state = "closed"
 
 
 class InferenceRuntime(ABC):
@@ -479,7 +505,7 @@ class InferenceRuntime(ABC):
       ``release_unreferenced_artifacts``, ``shutdown``.
     - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``.
 
-    One RuntimeLifecycle coordinates the transfer of shutdown responsibility to the serving lease.
+    The host coordinates engine startup and shutdown across serving leases.
 
     The base class owns request admission: ``acquire_inference`` admits one request, ``close_admission`` admits no
     more, and ``inference_admission_status`` reports both. A runtime that never answers requests, or that also closes
@@ -494,7 +520,6 @@ class InferenceRuntime(ABC):
         self._base_url = base_url.rstrip("/")
         self.inference_timeout_s = inference_timeout_s
         self._inference_admission = InferenceAdmissionController()
-        self.lifecycle = RuntimeLifecycle(self)
 
     # -- Requests
 
@@ -719,9 +744,29 @@ class InferenceRuntime(ABC):
 
     @property
     def api(self) -> str:
-        """The API dialect in which Reef's training side calls the model itself: ``openai`` (Chat Completions),
+        """The primary API dialect in which Reef calls the model itself: ``openai`` (Chat Completions),
         ``responses`` or ``anthropic``. The default is ``openai``: an engine serves Chat Completions."""
         return "openai"
+
+    @property
+    def apis(self) -> tuple[str, ...]:
+        """The API dialects that this runtime serves, in preference order, starting with ``api``.
+
+        Values: a non-empty tuple of distinct dialect names from :data:`PROVIDER_APIS` whose first entry equals
+        ``api``. The default is ``(self.api,)``. A runtime behind a multi-protocol endpoint overrides ``apis`` to
+        list every dialect it accepts, so each harness adapter selects the first dialect it supports.
+        """
+        return (self.api,)
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        """The API dialects in which a client can call this runtime through Reef, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`. The default is ``apis``. A runtime
+        whose handlers all declare ``native_apis`` (``InferenceHandler``) gives ``converted_apis`` of them: Reef's
+        model endpoints convert a call for them. A caller of ``base_url`` itself reads ``apis``.
+        """
+        return self.apis
 
     @property
     def provider_key(self) -> str | None:

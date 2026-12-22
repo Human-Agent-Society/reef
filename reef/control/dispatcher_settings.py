@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -18,7 +19,10 @@ from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 
 
-class DispatcherSettings(ItemSync, ScenarioUses):
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
+
+
+class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
     """Read and update settings and item ownership for the scenarios served by this deployment.
 
     Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
@@ -58,13 +62,19 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "report_schema": None if current.report_type is None else current.report_type.json_schema(),
             }
 
+    @contextmanager
+    def evaluation_store(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Borrow the loaded store without waiting for unrelated artifact commits."""
+        with self.work.access.locked(scenario, wait_for_newest_commit=False) as current:
+            yield current.store.evaluations
+
     def scenario_owner(self, scenario: str) -> str | None:
         """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
 
         A scenario that the data sync has not opened yet has the owner with its own name.
         """
         registry = self.work.access.registry
-        if not registry.has(scenario):
+        if not registry.directory.has(scenario):
             return None
         return registry.storage.read_settings(scenario).owner or scenario
 
@@ -73,7 +83,8 @@ class DispatcherSettings(ItemSync, ScenarioUses):
 
         Repeating the same owner resumes an interrupted reload or copy request and otherwise does nothing.
         A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
-        own name) and uses none of its trajectory or task items can take another. The data service then copies the
+        own name) and uses none of its trajectory or task items can take another. A queued or running evaluation of a
+        named benchmark runs task files of the present owner, so it also holds the change back. The data service then copies the
         scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
@@ -85,15 +96,23 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 samples = access.registry.storage.sample_store(scenario, current.store)
                 if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
                     raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
+                if any(open_one.request.benchmark is not None for open_one in current.store.evaluations.active()):
+                    raise ValueError(f"scenario {scenario!r} runs an evaluation of a benchmark of {settings.owner!r}")
                 settings = replace(settings, owner=owner, owner_change_step="reload")
                 access.registry.storage.write_settings(scenario, settings)
             if settings.owner_change_step is not None:
                 self.work.finish_owner_copy(scenario, settings=settings, just_loaded=False)
 
     def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
-        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``)."""
-        with self.work.access.locked(scenario) as current:
-            ingest.check_use(current, trajectories, train_tasks)
+        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``).
+
+        A scenario that mounts no recipe may use any train task: the ``src`` script of a recipe run reads, evaluates
+        and trains on them, whatever Reef's own trainer reads (RFC #2370).
+        """
+        access = self.work.access
+        with access.locked(scenario) as current:
+            mounts_recipe = access.registry.storage.read_settings(scenario).recipe is not None
+            ingest.check_use(current, trajectories, train_tasks and mounts_recipe)
 
     def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
         """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items.
@@ -108,11 +127,7 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 current = registry.get_loaded(scenario)
                 if current is None or registry.storage.read_settings(scenario).owner != owner:
                     continue
-                self.work.request_samples(current, "data")
-                self.work.local_workers.wake(current)
-                for component_trainer in current.trainers:
-                    if not component_trainer.trainer.trains:
-                        component_trainer.trainer.data.read_new_records()
+                self.work.consume_new_records(current, "data")
 
     def set_evaluation_and_activation(
         self,
@@ -170,6 +185,25 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "serving_config": current.serving_config.to_json(),
                 "effective_serving_config": effective,
             }
+
+    def check_recipe(self, scenario: str, recipe: object) -> None:
+        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
+        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
+        that the registry refuses."""
+        if recipe is None:
+            return
+        if not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        self.work.access.registry.check_recipe(scenario, recipe)
+
+    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
+        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
+        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
+        recipe that is not an object or null, or that the registry refuses."""
+        if recipe is not None and not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        current = self.work.access.registry.set_recipe(scenario, recipe)
+        return {"recipe": current.recipe_setting}
 
     def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
         """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it

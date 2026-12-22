@@ -31,8 +31,8 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
             live=LiveObjects(data_store=data),
             coordination=memory_coordination(),
         ).start()
-        scenario = dispatcher.registry.get_or_create("one")
-        other = dispatcher.registry.get_or_create("two")
+        scenario = dispatcher.lifecycle.registry.get_or_create("one")
+        other = dispatcher.lifecycle.registry.get_or_create("two")
         for name in ("consumed", "retired", "waiting"):
             scenario.records.append(
                 AgentRecord.create(
@@ -153,7 +153,7 @@ def test_record_list_filters_by_request_type(tmp_path):
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
         ).start()
-        scenario = dispatcher.registry.get_or_create("one")
+        scenario = dispatcher.lifecycle.registry.get_or_create("one")
         for name, request_type in (
             ("turn-1", RequestType.INFERENCE),
             ("ask-1", RequestType.REPORT),

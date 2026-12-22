@@ -39,9 +39,9 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.sources import ArtifactSources
+from reef.control.data_access import DataAccess
 from reef.control.operations.data import (
     MAX_ITEMS_PER_CREATE,
-    DataAccess,
     create_task_directories,
     create_trajectory_items,
     jsonl_trajectories,
@@ -249,17 +249,21 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
     return ExportResult(len(items), size)
 
 
-def item_archive(data: DataAccess, owner: str, item_id: str, directory: Path) -> tuple[Path, str]:
+def item_archive(
+    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None
+) -> tuple[Path, str]:
     """Write the archive of the item ``item_id`` of ``owner`` into ``directory``; return its file and media type.
 
-    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. Raise
+    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
+    None for the last part of the ID, or another name of the file and of the task's directory. Raise
     ``ItemNotFoundError`` for an unknown ID.
     """
     store = data.require_store()
     item = store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-    name = item_id.rsplit("/", 1)[-1]
+    if name is None:
+        name = item_id.rsplit("/", 1)[-1]
     if item.kind == "task":
         archive = directory / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:

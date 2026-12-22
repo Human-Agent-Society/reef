@@ -18,6 +18,13 @@ reef:
   # Unset REEF_TOKEN leaves this loopback demo without authentication; set it to require a Bearer token.
   tokens: ["${REEF_TOKEN}"]
   run-dir: recipes/ace/work/stack
+  # For the recipe directory (reef recipe run ace recipes/ace/recipe) only: where Reef keeps the uploaded directories,
+  # and where the Docker container of each round reaches Reef. The rounds need a REEF_TOKEN.
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: recipes/ace/work/recipe-sources
+  recipe-api-url: http://host.docker.internal:8900
 
 harness:
   adapter: pi

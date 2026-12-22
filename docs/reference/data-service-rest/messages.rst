@@ -447,8 +447,12 @@ Both evaluation kinds use ``EvaluationRollout``. It identifies the parent
 ``evaluation_id``, candidate ``artifact_id``, ``component``, task position/name
 and repeat. It also pins ``model``, ``selection``, ``sandbox`` and one harness:
 exactly one of ``agent`` and ``tree`` is nonnull, and both keys are present.
-``model`` always contains ``name`` and nullable ``adapter``. The current tree
+``model`` contains ``name`` and nullable ``adapter``. The current tree
 contains ``adapter``, ``api`` and ``files``, with ``env`` omitted when empty.
+In a rollout of the ``oracle`` or ``nop`` agent without an artifact,
+``artifact_id``, ``component`` and ``model`` are null and ``selection`` is empty.
+A rollout of a harness artifact also has ``served``, the route of the model that
+the scenario served at admission: ``artifact_id``, ``url`` and ``model_name``.
 
 ``log_probs``, nullable ``owner`` and ``requires_prepared_templates`` are explicit
 fields. Prepared templates are required only on ``e2b``. Optional ``task_digest``

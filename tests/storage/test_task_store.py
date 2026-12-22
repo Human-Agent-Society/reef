@@ -17,6 +17,7 @@ from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
 from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import local_tasks
 from reef.storage.data.local_tasks import (
     FilesDigest,
     LocalTaskFileStore,
@@ -294,6 +295,26 @@ def test_an_archived_postgres_session_writes_no_task(postgres_config, tmp_path):
             store.begin_generation(generation=0, source_record_ids=("record-1",))
 
 
+def test_a_write_that_finds_the_same_files_in_place_keeps_them(tmp_path, monkeypatch):
+    source = tmp_path / "source" / "task-a"
+    source.mkdir(parents=True)
+    (source / "instruction.md").write_text("Do the task.")
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        sync, others = local_tasks.sync_tree, []
+
+        def write_first(staging):
+            # Another write of the files ends between this write's copy and its rename.
+            sync(staging)
+            if not others:
+                others.append(None)
+                files.write("math", source)
+
+        monkeypatch.setattr(local_tasks, "sync_tree", write_first)
+        digest = files.write("math", source)
+        assert others and (files.path("math", digest) / "instruction.md").read_text() == "Do the task."
+        assert list((tmp_path / "files" / ".staging").iterdir()) == []
+
+
 def test_the_local_file_store_keeps_binary_files_by_digest(tmp_path):
     source = tmp_path / "source" / "image-task"
     (source / "environment").mkdir(parents=True)
@@ -468,7 +489,7 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     )
     dispatcher = build_dispatcher(settings)
     try:
-        store = dispatcher.registry.get_or_create("math").store.tasks.open("tasks")
+        store = dispatcher.lifecycle.registry.get_or_create("math").store.tasks.open("tasks")
         store.begin_generation(generation=0, source_record_ids=("record-1",))
         store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha")))
         directory = store.path(store.publish_task(generation=0, index=0, split="train").files_digest)

@@ -15,7 +15,6 @@ from typing import Any
 import yaml
 
 from reef.config.layout import SECTION_PATHS, component_config_arguments, deployment_config_arguments
-from reef.config.parsing import service_override
 from reef.config.settings import service_config_arguments
 from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError
@@ -118,6 +117,21 @@ class _ImplicitOverride(str):
     """A valueless flag, retained until the selected component schema is known."""
 
 
+def override_argument(key: str, arguments: tuple[ConfigArgument, ...]) -> ConfigArgument | None:
+    """Find the first setting that declares either spelling of this CLI flag."""
+    flag = f"--{key}"
+    return next((arg for arg in arguments if flag in arg.flags or flag in arg.negative_flags), None)
+
+
+def check_override(key: str, value: str, argument: ConfigArgument) -> None:
+    """Check whether the selected flag requires, permits or forbids an explicit value."""
+    if isinstance(value, _ImplicitOverride):
+        if argument.kind != "bool":
+            raise InvalidOverrideError(f"argument --{key} requires a value")
+    elif f"--{key}" in argument.negative_flags:
+        raise InvalidOverrideError(f"argument --{key} does not take a value")
+
+
 def _parse_overrides(extras: list[str]) -> dict[str, str]:
     """Parse leftover ``--key value`` / ``--key=value`` pairs from ``parse_known_args``.
 
@@ -133,7 +147,6 @@ def _parse_overrides(extras: list[str]) -> dict[str, str]:
         if not token.startswith("--"):
             raise InvalidOverrideError(f"unrecognized argument: {token!r}")
         key = token[2:]
-        has_value = True
         if "=" in key:
             key, value = key.split("=", 1)
             i += 1
@@ -142,17 +155,12 @@ def _parse_overrides(extras: list[str]) -> dict[str, str]:
             i += 2
         else:
             value = _ImplicitOverride("true")
-            has_value = False
             i += 1
         if not key:
             raise InvalidOverrideError(f"override is missing a name: {token!r}")
-        declared = service_override(key, value)
-        if declared is not None:
-            argument, _ = declared
-            if not has_value and argument.kind != "bool":
-                raise InvalidOverrideError(f"argument --{key} requires a value")
-            if has_value and f"--{key}" in argument.negative_flags:
-                raise InvalidOverrideError(f"argument --{key} does not take a value")
+        argument = override_argument(key, service_config_arguments())
+        if argument is not None:
+            check_override(key, value, argument)
         # Preserve the last occurrence's position as well as its value, so
         # a repeated spelling can still override an intervening alias.
         overrides.pop(key, None)
@@ -194,21 +202,15 @@ def _apply_overrides(
             )
             options_node[path[-1]] = options
             continue
-        declared = service_override(key, raw_value)
+        declared = override_argument(key, service_config_arguments())
         if declared is None:
-            for candidate in arguments:
-                if f"--{key}" in (*candidate.flags, *candidate.negative_flags):
-                    if isinstance(raw_value, _ImplicitOverride) and candidate.kind != "bool":
-                        raise InvalidOverrideError(f"argument --{key} requires a value")
-                    if f"--{key}" in candidate.negative_flags:
-                        if not isinstance(raw_value, _ImplicitOverride):
-                            raise InvalidOverrideError(f"argument --{key} does not take a value")
-                        raw_value = "false"
-                    declared = candidate, raw_value
-                    break
+            declared = override_argument(key, arguments)
+            if declared is not None:
+                check_override(key, raw_value, declared)
         if declared is not None:
-            argument, raw_value = declared
-            key = ".".join(argument.path)
+            if f"--{key}" in declared.negative_flags:
+                raw_value = "false"
+            key = ".".join(declared.path)
         if declared is None:
             object_path = object_override_path(key, (*service_config_arguments(), *arguments))
             if object_path is not None:

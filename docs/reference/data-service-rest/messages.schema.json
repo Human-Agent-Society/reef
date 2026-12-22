@@ -1731,12 +1731,26 @@
           "minLength": 1
         },
         "artifact_id": {
-          "type": "string",
-          "minLength": 1
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "component": {
-          "type": "string",
-          "minLength": 1
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "task_index": {
           "type": "integer",
@@ -1751,7 +1765,14 @@
           "minimum": 0
         },
         "model": {
-          "$ref": "#/$defs/PolicyModel"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "agent": {
           "anyOf": [
@@ -1800,6 +1821,9 @@
         "serving_config": {
           "type": "object"
         },
+        "served": {
+          "$ref": "#/$defs/ServedArtifact"
+        },
         "task_digest": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
@@ -1843,6 +1867,49 @@
                 },
                 "tree": {
                   "type": "object"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "artifact_id": {
+                  "type": "string"
+                },
+                "component": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "properties": {
+                "artifact_id": {
+                  "type": "null"
+                },
+                "component": {
+                  "type": "null"
+                },
+                "model": {
+                  "type": "null"
+                },
+                "selection": {
+                  "maxProperties": 0
+                },
+                "agent": {
+                  "enum": [
+                    {
+                      "name": "oracle"
+                    },
+                    {
+                      "name": "nop"
+                    }
+                  ]
                 }
               }
             }

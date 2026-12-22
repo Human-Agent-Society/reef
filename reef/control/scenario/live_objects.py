@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Event, RLock
+from typing import Literal
 
 from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import MODEL_INPUT
@@ -28,9 +30,10 @@ from reef.control.recipe.sources import RecipeSources
 from reef.control.trainers.recipe_calls import RecipeCalls
 from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.snapshot import EMPTY_WEIGHTS
 from reef.harness.runs.harness_models import HarnessModels
 from reef.harness.runs.model_binding import ModelBinding
-from reef.inference.contracts import InferenceRuntime
+from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
 from reef.protocol.base import ReefError
 from reef.samples.context import PipelineContext
 from reef.storage.coordination.work_queue import WorkQueue
@@ -68,6 +71,94 @@ class ServedEndpoint:
         object.__setattr__(self, "url", self.url.strip().rstrip("/"))
 
 
+class RuntimeLifecycle:
+    """Serialize ownership transfers for the engines of one inference runtime.
+
+    Service owns an untouched runtime. A lease takes ownership with its queue sequence before open.
+    Starting and stopping cover the plugin calls. Failed means that opening raised after the lease took
+    ownership. Open means that startup returned successfully.
+    Only the same sequence can retry an open or close those engines. Closed is terminal, including
+    when the receiver refuses a superseded owner. A failed shutdown leaves the prior state intact.
+    The opening event lets draining workers interrupt renewal without waiting for the lock.
+    """
+
+    def __init__(self, runtime: InferenceRuntime) -> None:
+        self.runtime = runtime
+        self.state: Literal["service", "starting", "failed", "open", "stopping", "closed"] = "service"
+        self.sequence: int | None = None
+        self.lock = RLock()
+        self.opening = Event()
+
+    def open(self, sequence: int, stopped: Event, lost: Event) -> bool:
+        """Open once for a live lease. Return whether this call started the engines.
+
+        A worker draining during startup sees the opening event without waiting for the lock.
+        A cancelled startup closes its own engines before another slot can enter. A slot that
+        finds an open runtime leaves cleanup to the lease after all active slots drain.
+        """
+        with self.lock:
+            if stopped.is_set() or lost.is_set():
+                return False
+            if self.state in ("closed", "stopping") or self.sequence not in (None, sequence):
+                raise InferenceOwnerLostError("this lease cannot open the runtime")
+            if self.state == "open":
+                return False
+            self.opening.set()
+            try:
+                if stopped.is_set() or lost.is_set():
+                    return False
+                self.runtime.set_owner_sequence(sequence)
+                self.sequence = sequence
+                self.state = "starting"
+                try:
+                    self.runtime.open()
+                except BaseException:
+                    self.state = "failed"
+                    raise
+                self.state = "open"
+                return True
+            finally:
+                self.opening.clear()
+                if self.sequence == sequence and (stopped.is_set() or lost.is_set()):
+                    self.shutdown_lease(sequence, stopped, lost)
+
+    def shutdown_lease(self, sequence: int, stopped: Event, lost: Event) -> None:
+        """Close this lease's engines. Fence admission if the lease or receiver reports a takeover."""
+        if lost.is_set():
+            self.runtime.close_admission()
+        try:
+            self.shutdown(sequence)
+        except InferenceOwnerLostError:
+            lost.set()
+            stopped.set()
+            self.runtime.close_admission()
+
+    def needs_shutdown(self, sequence: int) -> bool:
+        """Whether this lease still owns engines that may need cleanup, including a failed start."""
+        return self.sequence == sequence and self.state in ("starting", "failed", "open", "stopping")
+
+    def running(self, sequence: int) -> bool:
+        """Whether startup completed for this lease and shutdown has not begun."""
+        return self.sequence == sequence and self.state == "open"
+
+    def shutdown(self, sequence: int | None = None) -> None:
+        """Close engines owned by this sequence, or by the service when sequence is None."""
+        with self.lock:
+            if self.state in ("closed", "stopping") or self.sequence != sequence:
+                return
+            before = self.state
+            self.state = "stopping"
+            try:
+                self.runtime.shutdown()
+            except InferenceOwnerLostError:
+                self.state = "closed"
+                raise
+            except BaseException:
+                self.state = before
+                raise
+            self.state = "closed"
+
+
 @dataclass(frozen=True, kw_only=True)
 class LiveObjects:
     """The objects of one process of a deployment, which the scenarios' recipes use.
@@ -75,6 +166,9 @@ class LiveObjects:
     Values:
 
     - ``runtime`` is the serving runtime, or ``None`` for a process with none.
+    - ``runtime_lifecycle`` coordinates service and lease shutdown for that runtime. Copies with
+      the same runtime share its lifecycle. A different runtime starts with a new lifecycle.
+      A deployment without a runtime has no lifecycle.
     - ``training`` is the deployment's training backend as this process holds it, or ``None`` when the deployment
       trains no weights. It is the ``TrainingComponent`` that runs the backend's jobs, or the backend's
       ``TrainingBackendFacts`` alone, as its configuration states them
@@ -116,6 +210,7 @@ class LiveObjects:
     """
 
     runtime: InferenceRuntime | None = None
+    runtime_lifecycle: RuntimeLifecycle | None = field(default=None, repr=False, compare=False)
     training: TrainingComponent | TrainingBackendFacts | None = None
     harness: TrainingComponent | TrainingBackendFacts | None = None
     data_store: DataStore | None = None
@@ -131,6 +226,10 @@ class LiveObjects:
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
             raise TypeError(f"runtime must be an InferenceRuntime, got {type(self.runtime).__name__}")
+        if self.runtime is None:
+            object.__setattr__(self, "runtime_lifecycle", None)
+        elif self.runtime_lifecycle is None or self.runtime_lifecycle.runtime is not self.runtime:
+            object.__setattr__(self, "runtime_lifecycle", RuntimeLifecycle(self.runtime))
         for name, backend in (("training", self.training), ("harness", self.harness)):
             if isinstance(backend, TrainingBackendFacts):
                 backend.check_data()
@@ -183,7 +282,7 @@ class LiveObjects:
 
 
 def close_runtimes(
-    training_components: Sequence[TrainingComponent], runtime: InferenceRuntime | None
+    training_components: Sequence[TrainingComponent], lifecycle: RuntimeLifecycle | None
 ) -> list[BaseException]:
     """Close training components and an inference runtime, and return their close errors in that order: the
     runtime's admission close, the components, then the runtime's shutdown.
@@ -194,9 +293,9 @@ def close_runtimes(
     stop the next one. ``None`` stands for an absent runtime.
     """
     errors: list[BaseException] = []
-    if runtime is not None:
+    if lifecycle is not None:
         try:
-            runtime.close_admission()
+            lifecycle.runtime.close_admission()
         except BaseException as exc:
             errors.append(exc)
     for training_component in training_components:
@@ -204,9 +303,9 @@ def close_runtimes(
             training_component.close()
         except BaseException as exc:
             errors.append(exc)
-    if runtime is not None:
+    if lifecycle is not None:
         try:
-            runtime.lifecycle.shutdown()
+            lifecycle.shutdown()
         except BaseException as exc:
             errors.append(exc)
     return errors
@@ -465,7 +564,7 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
     the input ``MODEL_INPUT``. A model that equals the deployment's starts as a scenario without one does. Raise
     ``ReefError`` for another model on a deployment whose training backend trains only its own model
     (``trains_scenario_models``) or whose runtime serves only its own model (``serves_scenario_models``), and for no
-    model on a deployment whose runtime names none, such as a provider proxy.
+    inference model on a provider proxy. A training backend without a model starts with no weights.
 
     Each component that the deployment declares starts from the default start of the recipe that trains it, when
     that recipe has one of its own: a harness recipe's seed tree (``HarnessEvolutionRecipe.default_start``). Any
@@ -485,11 +584,6 @@ def default_start(recipe: Recipe, live: LiveObjects, model: str | None = None) -
             )
         start = component_default_start(recipe, live)
         return start if model is None else DefaultStart(files=start.files, inputs={**start.inputs, MODEL_INPUT: model})
-    if model is None and names_no_model(facts):
-        raise ReefError(
-            "each scenario names the model that it trains: set model in the recipe file, pass --model to reef "
-            "scenario mount, or give model in POST /reef/scenarios"
-        )
     if model is not None and model != facts.default_start_inputs.get(MODEL_INPUT):
         runtime = live.runtime
         # A fixed engine may serve an explicitly selected, matching model. It never supplies a training start.
@@ -537,6 +631,9 @@ def component_default_start(recipe: Recipe, live: LiveObjects, model: str | None
             sources[component] = trainer.default_start()
         elif model is not None and facts is live.training_facts:
             sources[component] = facts.model_start(model)
+        elif facts is live.training_facts and names_no_model(facts):
+            # The repository needs a root even before there are weights to serve or train.
+            sources[component] = DefaultStart(inputs={EMPTY_WEIGHTS: "true"})
         else:
             sources[component] = facts.default_start()
     if len(sources) <= 1:

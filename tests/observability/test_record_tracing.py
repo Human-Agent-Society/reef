@@ -465,7 +465,7 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()
     try:
-        served = dispatcher.registry.get_or_create("math").serving_artifact_id()
+        served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(report("r1", "i1"))

@@ -244,8 +244,8 @@ def test_serving_learns_once_and_test_stays_in_its_own_scenario(
 
         try:
             await asyncio.to_thread(benchmark.main)
-            scenario = dispatcher.registry.get_or_create("benchmark")
-            evaluation_scenario = dispatcher.registry.get_or_create("benchmark-test")
+            scenario = dispatcher.lifecycle.registry.get_or_create("benchmark")
+            evaluation_scenario = dispatcher.lifecycle.registry.get_or_create("benchmark-test")
             assert scenario.model == evaluation_scenario.model == "local"
             work = asyncio.create_task(asyncio.to_thread(campaign))
             while not work.done():

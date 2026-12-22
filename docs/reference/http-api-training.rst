@@ -40,12 +40,21 @@ Queues a training request. A training commit uses it and stores ``training_reque
        of the training scenario. Every selection must be non-empty. Only a trainer that reads requests directly
        can accept a text request without data.
 
+       ``repeat`` sets how much of a trajectory set trains, for example ``[{"name": "identity", "repeat": 10}, {"name":
+       "agent-runs"}]``. An integer from 1 to 100 is the number of times that the job trains each trajectory; the
+       default is 1. A fraction between 0 and 1 is the share of the trajectories that the job trains once. Reef chooses
+       that share at random when it accepts the request, and trajectories of one comparison group stay together. The
+       other trajectories stay untrained. A recipe that needs complete steps of several groups can fail such a request.
+       A benchmark takes no ``repeat``. Two sets that share a trajectory or a comparison group need the same ``repeat``.
+       Reef also refuses a fraction for two sets that share a comparison group.
+
        Reef resolves the selection once when it accepts the request. Shared members train once. A retry must
-       keep the same references and uses the saved membership even after a set changes. Callers cannot submit
+       keep the same references and ``repeat`` values, and uses the saved membership even after a set changes. Callers cannot submit
        member IDs or supply their own source summaries.
 
    ``train_from`` : string
-       The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
+       The job's start. If the scenario has no training start, give a trainable artifact here or set the training
+       start before submitting a job. Without this field, jobs run one at a time and each checkpoint moves the
        training start. With it, the start stays, and jobs run at once when the backend and ``training.max-jobs``
        allow (Tinker does). A waiting request blocks later ones. To use an isolated candidate for a live job,
        first select it as the active artifact or the training start. Isolated jobs can build on one another
@@ -58,7 +67,7 @@ Queues a training request. A training commit uses it and stores ``training_reque
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
 
-       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``, ``meta_harness``,
+       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``,
        ``reasoning_bank`` or ``reefine``) or a ``package.module:Name`` reference; ``algorithm_options`` is the
        method's config. It replaces the method of a harness recipe. The parameters choose the method only: the
        job's evaluation and its tasks come from a harness recipe, and ``evaluation`` is refused. A scenario that runs
@@ -134,9 +143,10 @@ Lists the scenario's jobs in the jobs queue, oldest first.
 ``checkpoints`` (``{step, path, content, metrics, changed_parts}`` by step), ``result`` (``{state, metrics}``),
 ``error``, ``created_at``, ``started_at`` and ``ended_at`` (ISO 8601 UTC), and ``experiment``, the tracker's run.
 
-Jobs and requests that name datasets include ``sources``, a list of ``{kind, name, scenario?, count}``.
-The kind is ``set`` or ``benchmark``. Each count is the size at admission. Sources may overlap, so use
-``sample_count`` for the total. Older jobs and automatic jobs can lack this field.
+Jobs and requests that name datasets include ``sources``, a list of ``{kind, name, scenario?, repeat?, count}``.
+The kind is ``set`` or ``benchmark``. Each count is the number of distinct samples that train, chosen at admission.
+Sources may overlap, so use ``sample_count`` for the total. The ``sample_count`` of a job counts a repeated trajectory
+each time it trains; that of a request counts it once. Older jobs and automatic jobs can lack this field.
 
 List training requests
 ----------------------

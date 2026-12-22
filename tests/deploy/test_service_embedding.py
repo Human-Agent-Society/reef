@@ -69,10 +69,10 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     app = build_app(settings, inference_handler=handler)
     dispatcher = get_dispatcher(app)
     # An inference call never creates a scenario.
-    dispatcher.create_scenario("math", ModelStart("reef"))
+    dispatcher.lifecycle.create_scenario("math", ModelStart("reef"))
 
     async def scenario_names(request: web.Request) -> web.Response:
-        return web.json_response(get_dispatcher(request.app).registry.list())
+        return web.json_response(get_dispatcher(request.app).scenarios.list())
 
     app.router.add_get("/extension/scenarios", scenario_names)
 
@@ -95,7 +95,7 @@ def test_build_app_serves_through_an_injected_handler_and_exposes_its_dispatcher
     asyncio.run(run())
     assert handler.paths == ["/v1/chat/completions"]
     # The app owns the dispatcher it built and closed it on cleanup.
-    assert dispatcher.local_workers.closed.is_set()
+    assert dispatcher.lifecycle.local_workers.closed.is_set()
 
 
 @pytest.mark.unit
@@ -106,7 +106,7 @@ def test_a_plugin_artifact_backend_gets_its_config_and_the_deployment_context(tm
         assert isinstance(factory, MemoryArtifactBackend)
         assert factory.label == "memory"
         assert factory.context == RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         assert scenario.repository.current_artifact is not None
         assert factory.list_registrations() == ("math",)
     finally:
@@ -226,9 +226,9 @@ def test_embedded_service_owns_its_dispatcher_until_extensions_stop(tmp_path, se
     try:
         asyncio.run(run())
         assert events == ["start", "stop", "dispatcher"]
-        assert dispatcher.local_workers.closed.is_set()
+        assert dispatcher.lifecycle.local_workers.closed.is_set()
     finally:
-        if not dispatcher.local_workers.closed.is_set():
+        if not dispatcher.lifecycle.local_workers.closed.is_set():
             close()
 
 

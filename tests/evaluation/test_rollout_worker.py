@@ -12,6 +12,7 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
+from harbor.utils.import_path import import_class
 from sqlalchemy.exc import OperationalError
 from tests.support.polling import wait_until
 from tests.support.rollout_worker import (
@@ -46,7 +47,7 @@ from tests.support.rollout_worker import (
 )
 
 from reef.control.candidates import ScenarioCandidates
-from reef.control.operations.evaluation_progress import rollout_failure_cause
+from reef.control.evaluation_progress import rollout_failure_cause
 from reef.core.model_calls import reply_summary
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
@@ -65,12 +66,13 @@ from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import calls as service_calls
 from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, evaluation_call
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
-from reef.evaluation.service.harnesses import TreeHarness, artifact_agent
+from reef.evaluation.service.harnesses import TreeHarness, agent_harness, artifact_agent, harbor_agent, terminus_agent
 from reef.evaluation.service.rollout_results import failed_attempt
 from reef.evaluation.service.trials import EvaluationTrial
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
+from reef.harness.harbor.terminus import ContextEndedTerminus2, Terminus2WithDeps
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
@@ -78,6 +80,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.train.slime_backend.rollouts import TRAINING_AGENT
 
 
 def test_each_rollout_opens_its_candidate_with_its_own_session_key(monkeypatch) -> None:
@@ -751,6 +754,44 @@ def test_harbor_item_options_preserve_the_model_route_and_leave_defaults_alone()
     assert agent == {**DEFAULT_AGENT, "kwargs": {**DEFAULT_AGENT["kwargs"], **options}}
     assert artifact_agent(b'{"name":"terminus-2"}') == DEFAULT_AGENT
     assert "max_turns" not in DEFAULT_AGENT["kwargs"]
+    # A request that names the agent with these options alone gets the same agent.
+    assert harbor_agent({"name": "terminus-2", "kwargs": options}) == agent
+    with pytest.raises(ValueError, match="max_turns"):
+        harbor_agent({"name": "terminus-2", "kwargs": {"max_turns": 0}})
+    # Any other configuration is the whole one of the agent, as a client wrote it.
+    whole = {"name": "terminus-2", "model_name": "openai/{model}", "kwargs": {"max_turns": 5000}}
+    assert harbor_agent(whole) == whole
+    assert harbor_agent({"name": "terminus-2", "kwargs": {"api_base": "x"}})["kwargs"] == {"api_base": "x"}
+
+
+def test_the_options_of_terminus_2_give_the_agent_that_a_training_job_runs() -> None:
+    # A Slime task job that names no agent, and the examples' agent that says how the model thinks and how long it
+    # replies.
+    alone = {"name": "terminus-2", "kwargs": {"enable_summarize": False}}
+    ended = {"name": "terminus-2", "kwargs": {"enable_summarize": False, "score_full_context": True}}
+    assert harbor_agent(ended) == TRAINING_AGENT
+    calls = {"enable_thinking": False, "max_reply_tokens": 16384}
+    assert terminus_agent(calls)["kwargs"] == {
+        **DEFAULT_AGENT["kwargs"],
+        "llm_kwargs": {
+            "api_key": "{api_key}",
+            "max_tokens": 16384,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        },
+    }
+    # Nothing changes without the new options: the plain agent, whose run fails when its context is full.
+    assert harbor_agent(alone) == {**DEFAULT_AGENT, "kwargs": {**DEFAULT_AGENT["kwargs"], "enable_summarize": False}}
+    assert harbor_agent({"name": "terminus-2", "kwargs": {"score_full_context": False}}) == DEFAULT_AGENT
+    assert DEFAULT_AGENT["kwargs"]["llm_kwargs"] == {"api_key": "{api_key}"}
+    # An item with dependencies keeps both.
+    for harness, class_name in ((alone, "Terminus2WithDeps"), (ended, "ContextEndedTerminus2WithDeps")):
+        agent = artifact_agent(json.dumps(harness).encode(), ("rg",))
+        agent_class = import_class(str(agent["import_path"]))
+        assert (agent_class.__name__, agent_class.options_model.__name__) == (class_name, "Terminus2DependencyOptions")
+        assert issubclass(agent_class, Terminus2WithDeps)
+        assert issubclass(agent_class, ContextEndedTerminus2) == (harness is ended)
+        assert agent_harness(agent).base == "terminus-2" and "reef-deps.json" in agent_harness(agent).plugin
+    assert agent_harness(TRAINING_AGENT) == agent_harness(DEFAULT_AGENT)
 
 
 @pytest.mark.parametrize(
@@ -770,6 +811,16 @@ def test_harbor_item_options_preserve_the_model_route_and_leave_defaults_alone()
         b'{"name":"terminus-2","kwargs":{"temperature":-1}}',
         b'{"name":"terminus-2","kwargs":{"temperature":NaN}}',
         b'{"name":"terminus-2","kwargs":null}',
+        b'{"name":"terminus-2","kwargs":{"enable_thinking":"false"}}',
+        b'{"name":"terminus-2","kwargs":{"enable_thinking":null}}',
+        b'{"name":"terminus-2","kwargs":{"max_reply_tokens":0}}',
+        b'{"name":"terminus-2","kwargs":{"max_reply_tokens":131073}}',
+        b'{"name":"terminus-2","kwargs":{"max_reply_tokens":true}}',
+        b'{"name":"terminus-2","kwargs":{"max_reply_tokens":1.5}}',
+        b'{"name":"terminus-2","kwargs":{"score_full_context":1,"enable_summarize":false}}',
+        b'{"name":"terminus-2","kwargs":{"score_full_context":true}}',
+        b'{"name":"terminus-2","kwargs":{"score_full_context":true,"enable_summarize":true}}',
+        b'{"name":"terminus-2","kwargs":{"chat_template_kwargs":{"enable_thinking":false}}}',
     ],
 )
 def test_harbor_item_rejects_unbound_agents_and_unsupported_options(data: bytes) -> None:

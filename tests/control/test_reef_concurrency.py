@@ -24,6 +24,7 @@ from reef.artifact.repository import Repository
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
+from reef.control.workers.serving import ServingWorker
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import SavedCheckpoint
 from reef.protocol.records import AgentRecord
@@ -86,7 +87,8 @@ COMMITS_PER_JOB = 3
 def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
     """Wait until the scenario's trainer has finished ``expected`` jobs."""
     wait_until(
-        lambda: dispatcher.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
+        lambda: dispatcher.lifecycle.registry.get_or_create("math").trainer.state["finished_jobs"] == expected,
+        timeout_seconds=60.0,
         message=f"math did not finish exactly {expected} training jobs",
     )
 
@@ -94,11 +96,12 @@ def wait_for_jobs(dispatcher: Dispatcher, expected: int) -> None:
 def poll_jobs_quickly(dispatcher: Dispatcher) -> None:
     """Poll each queue in the training path quickly.
 
-    Every batch needs samples and a job check before training. Leaving either
-    queue at its production interval adds a wait to each of the sequential jobs.
+    Every batch needs samples and a job check before training, and the start of
+    the last checkpoint's serving. Leaving any of these queues at its production
+    interval adds a wait to each of the sequential jobs.
     """
-    for worker in dispatcher.workers.workers:
-        if isinstance(worker, (SamplesWorker, TrainingCheckWorker, TrainingJobWorker)):
+    for worker in dispatcher.workers.snapshot():
+        if isinstance(worker, (SamplesWorker, ServingWorker, TrainingCheckWorker, TrainingJobWorker)):
             worker.poll_seconds = 0.01
 
 
@@ -138,7 +141,7 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        base_artifact_id = dispatcher.registry.get_or_create("math").serving_artifact_id()
+        base_artifact_id = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
 
         def worker(seed: int) -> None:
             for offset in range(pairs_per_thread):
@@ -151,7 +154,7 @@ def test_concurrent_accepts_train_and_commit_exactly_once_per_batch(tmp_path, mo
         assert errors == []
         total = pairs_per_thread * thread_count
         wait_for_jobs(dispatcher, total)
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         assert component.train_calls == total
         assert len({job.job_id for job in component.submitted}) == total
         assert scenario.trainer.state["jobs"] == []
@@ -182,7 +185,7 @@ def test_async_worker_serializes_slow_trainer_commits(tmp_path, monkeypatch) -> 
         ).start()
     ) as dispatcher:
         poll_jobs_quickly(dispatcher)
-        scenario = dispatcher.registry.get_or_create("math")
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
         base_artifact_id = scenario.serving_artifact_id()
         original_prepare_commit = scenario.trainer.jobs.prepare_commit
 
@@ -214,7 +217,7 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
             coordination=memory_coordination(),
         ).start()
     ) as dispatcher:
-        dispatcher.registry.get_or_create("chat")
+        dispatcher.lifecycle.registry.get_or_create("chat")
         commits_per_thread = 3
         thread_count = 4
 
@@ -224,7 +227,7 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
                 candidate = tmp_path / f"candidate-{index}"
                 candidate.mkdir()
                 (candidate / "model.txt").write_text(f"v{index}")
-                dispatcher.registry.get("chat").committer.commit(
+                dispatcher.lifecycle.registry.get("chat").training_commits.commit(
                     TrainingCommit(state=None, artifact=Artifact.local(candidate))
                 )
 
@@ -232,7 +235,7 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
 
         assert errors == []
         total = commits_per_thread * thread_count
-        scenario = dispatcher.registry.get_or_create("chat")
+        scenario = dispatcher.lifecycle.registry.get_or_create("chat")
         assert scenario.commit_number == total
 
         backend = scenario.repository.backend

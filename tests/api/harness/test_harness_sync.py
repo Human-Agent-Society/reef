@@ -221,7 +221,7 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         # Wait for both the new artifact (commit 2) and the step to settle (commit 3 clears pending/running state).
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            scenario = dispatcher.registry.require("delivery")
+            scenario = dispatcher.lifecycle.registry.require("delivery")
             step_busy = any(part.trainer.has_pending_commit or part.trainer.job_running for part in scenario.trainers)
             if install.head()["artifact_id"] != install.record["artifact_id"] and not step_busy:
                 break
@@ -229,7 +229,7 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         assert install.head()["artifact_id"] != install.record["artifact_id"]
         assert not any(
             part.trainer.has_pending_commit or part.trainer.job_running
-            for part in dispatcher.registry.require("delivery").trainers
+            for part in dispatcher.lifecycle.registry.require("delivery").trainers
         )
         with pytest.raises(HarnessSyncError, match=r"both changed plugin/rules\.md"):
             install.sync()

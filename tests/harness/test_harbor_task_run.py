@@ -41,7 +41,7 @@ from reef.harness.harbor.agent import (
     can_run_in_task_container,
     task_mcp_overlays,
 )
-from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle
+from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
 from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
@@ -55,7 +55,18 @@ from reef.harness.harbor.node_runtime import (
 )
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.runner import adapter_agent_kwargs, run_harbor_task, task_agent_tools, tree_agent
-from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRuntimeError, uv_archive, uv_build_name
+from reef.harness.harbor.uv_runtime import (
+    PYTHON_VERSION,
+    UV_BUILDS,
+    UV_VERSION,
+    UvBuild,
+    UvRuntimeError,
+    glibc_version,
+    host_uv,
+    python_pip_platform,
+    uv_archive,
+    uv_build_name,
+)
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError
 from reef.harness.runs.trajectory import failed_trial_error
@@ -306,27 +317,65 @@ def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than
     assert environment.commands[position + 1].endswith(f"rm -f {CONTAINER_INSTRUCTION}")
 
 
-def test_the_hermes_adapter_installs_its_pinned_checkout_editable_and_runs_its_binary(
-    tmp_path: Path, uv_builds: list[str]
+def test_the_hermes_adapter_uploads_standalone_python_and_a_host_built_git_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hermes = get_adapter("hermes")
-    (tmp_path / "logs").mkdir()
-    agent = AdapterAgent(tmp_path / "logs", **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0))
-    environment = RecordingEnvironment(missing=("curl", "git"))
-    asyncio.run(agent.install(environment))
-    asyncio.run(agent.run("Play the scene.", environment, AgentContext()))
+    python_builds: list[tuple[str, bool]] = []
+    git_bundles: list[tuple[str, str, str, str]] = []
 
-    # The image gets git from its package manager, and uv from Reef: it needs no curl.
-    (tools,) = (command for command in environment.commands if "apt-get install" in command)
-    (install,) = (command for command in environment.commands if "git clone" in command)
-    run = environment.commands[-2]
-    assert uv_builds == ["x86_64"] and "/tmp/reef-uv.tar.gz" in environment.uploads
-    assert tools.endswith("apt-get update && apt-get install -y git")
-    clone = f"git clone --quiet --depth 1 --branch {hermes.install.ref} {hermes.install.repository}"
-    assert clone in install and 'rm -rf "$HOME/.reef-agent/src/.git"' in install
-    assert '"$HOME/.local/bin/uv" pip install --quiet --python "$HOME/.reef-agent/venv/bin/python" -e' in install
-    assert run.startswith('agent="$HOME/.reef-agent/venv/bin/hermes"')
-    assert agent.get_version_command() == '"$HOME/.reef-agent/venv/bin/hermes" --version'
+    def fake_python(machine: str, musl: bool, cache: Path) -> Path:
+        python_builds.append((machine, musl))
+        label = f"{machine}-{'musl' if musl else 'gnu'}"
+        archive = tmp_path / f"python-{label}.tar.gz"
+        archive.write_text(f"the {label} python build")
+        return archive
+
+    def fake_git_bundle(repository: str, ref: str, binary: str, pip_platform: str, cache: Path) -> Path:
+        git_bundles.append((repository, ref, binary, pip_platform))
+        archive = tmp_path / f"git-{pip_platform}.tar.gz"
+        archive.write_text(f"the {pip_platform} git bundle")
+        return archive
+
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", fake_python)
+    monkeypatch.setattr("reef.harness.harbor.agent.git_agent_bundle", fake_git_bundle)
+
+    def installed(name: str, environment: RecordingEnvironment) -> tuple[AdapterAgent, str, str]:
+        (tmp_path / name).mkdir()
+        agent = AdapterAgent(tmp_path / name, **adapter_agent_kwargs(hermes, hermes.install, tmp_path / "files", 60.0))
+        asyncio.run(agent.install(environment))
+        asyncio.run(agent.run("Play the scene.", environment, AgentContext()))
+        (unpack,) = (command for command in environment.commands if "tar -xzf /tmp/reef-python.tar.gz" in command)
+        return agent, unpack, environment.commands[-2]
+
+    # A glibc container with no curl, no git, and no internet gets Python and the pre-built git bundle from the host.
+    glibc = RecordingEnvironment(missing=("curl", "git"), platform="x86_64\nglibc 2.27\n")
+    agent, unpack, run = installed("glibc", glibc)
+    assert python_builds == [("x86_64", False)]
+    assert git_bundles == [(hermes.install.repository, hermes.install.ref, "hermes", "x86_64-manylinux_2_17")]
+    assert glibc.uploads == {
+        "/tmp/reef-python.tar.gz": "the x86_64-gnu python build",
+        "/tmp/reef-agent.tar.gz": "the x86_64-manylinux_2_17 git bundle",
+    }
+    assert "tar -xzf /tmp/reef-python.tar.gz -C /opt/reef && tar -xzf /tmp/reef-agent.tar.gz -C /opt/reef" in unpack
+    assert "rm -f /tmp/reef-python.tar.gz /tmp/reef-agent.tar.gz" in unpack
+    assert not any(
+        tool in command
+        for command in glibc.commands
+        for tool in ("apt-get", "apk", "curl", "git clone", "uv pip", "uv venv")
+    )
+    assert run.startswith('agent="/opt/reef/git/venv/bin/hermes"')
+    assert agent.get_version_command() == '"/opt/reef/git/venv/bin/hermes" --version'
+
+    # A musl arm64 image gets the musl standalone Python and musl wheel bundle, also offline.
+    musl = RecordingEnvironment(missing=("curl", "git"), musl=True, platform="aarch64\n")
+    installed("musl", musl)
+    assert python_builds[-1] == ("aarch64", True)
+    assert git_bundles[-1] == (hermes.install.repository, hermes.install.ref, "hermes", "aarch64-unknown-linux-musl")
+    assert musl.uploads == {
+        "/tmp/reef-python.tar.gz": "the aarch64-musl python build",
+        "/tmp/reef-agent.tar.gz": "the aarch64-unknown-linux-musl git bundle",
+    }
 
 
 @pytest.fixture
@@ -563,6 +612,113 @@ def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platf
         agent_bundle("@scope/agent", "1.2.3", "x64", "musl", tmp_path / "cache", (), {"gone": "lib/missing"})
 
 
+def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uv_bin = tmp_path / "host-uv"
+    runs: list[list[str]] = []
+
+    def fake_run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        runs.append(command)
+        if command[0] == "git":
+            if "broken-repo" in command:
+                raise subprocess.CalledProcessError(128, command, stderr="fatal: repository not found")
+            target = Path(command[-1])
+            (target / ".git").mkdir(parents=True)
+            (target / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (target / "hermes_cli").mkdir()
+            (target / "hermes_cli" / "__init__.py").write_text("")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if "broken-uv" in command:
+            raise subprocess.CalledProcessError(1, command, stderr="error: no wheel found")
+        prefix = Path(command[command.index("--prefix") + 1])
+        editable_source = Path(command[command.index("--editable") + 1])
+        site_packages = prefix / "lib" / "python3.12" / "site-packages"
+        dist_info = site_packages / "hermes_agent-0.21.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (prefix / ".lock").write_text("")
+        (site_packages / "__editable__.hermes_agent-0.21.0.pth").write_text(f"{editable_source}\n")
+        (site_packages / "__editable___hermes_agent_0_21_0_finder.py").write_text(
+            f"MAPPING = {{'hermes_cli': '{editable_source.resolve()}/hermes_cli'}}\n"
+        )
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"url": editable_source.as_uri(), "dir_info": {"editable": True}})
+        )
+        bin_dir = prefix / "bin"
+        bin_dir.mkdir(parents=True)
+        if "missing-bin" not in command:
+            (bin_dir / "hermes").write_text("#!/host/venv/bin/python -s\nimport sys\n")
+            (bin_dir / "hermes").chmod(0o700)
+        (bin_dir / "trampoline").write_text(
+            "#!/bin/sh\n'''exec' '/host with spaces/python' \"$0\" \"$@\"\n' '''\nimport sys\n"
+        )
+        (bin_dir / "helper.sh").write_text("#!/bin/sh\necho ok\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("reef.harness.harbor.agent_bundle.host_uv", lambda cache: uv_bin)
+    monkeypatch.setattr("reef.harness.harbor.agent_bundle.subprocess.run", fake_run)
+
+    repo = "https://github.com/NousResearch/hermes-agent"
+    bundle = git_agent_bundle(repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
+    assert bundle.name.startswith("hermes-agent@v2026.8.31-x86_64-manylinux_2_39-") and bundle.name.endswith(".tar.gz")
+    git_cmd, uv_cmd = runs
+    assert git_cmd[:6] == ["git", "clone", "--quiet", "--depth", "1", "--branch"] and git_cmd[6:8] == [
+        "v2026.8.31",
+        repo,
+    ]
+    assert uv_cmd[:4] == [str(uv_bin), "pip", "install", "--no-config"]
+    assert uv_cmd[uv_cmd.index("--python-version") + 1] == "3.12"
+    assert uv_cmd[uv_cmd.index("--python-platform") + 1] == "x86_64-manylinux_2_39"
+
+    with tarfile.open(bundle, "r:gz") as tar:
+        members = {member.name: member for member in tar.getmembers()}
+        assert "git/src/.git" not in members and "git/venv/.lock" not in members
+        assert members["git/venv/bin/python"].linkname == "/opt/reef/python/bin/python3.12"
+        assert members["git/venv/bin/python3"].linkname == "python"
+        assert members["git/venv/bin/python3.12"].linkname == "python"
+        assert members["git/venv/bin/hermes"].uid == 0 and (members["git/venv/bin/hermes"].mode & 0o555) == 0o555
+        pyvenv = tar.extractfile("git/venv/pyvenv.cfg").read().decode()
+        assert "home = /opt/reef/python/bin\n" in pyvenv and f"version = {PYTHON_VERSION}\n" in pyvenv
+        assert tar.extractfile("git/venv/bin/hermes").read().decode() == (
+            "#!/opt/reef/git/venv/bin/python -s\nimport sys\n"
+        )
+        assert tar.extractfile("git/venv/bin/trampoline").read().decode() == (
+            "#!/opt/reef/git/venv/bin/python\nimport sys\n"
+        )
+        assert tar.extractfile("git/venv/bin/helper.sh").read().decode() == "#!/bin/sh\necho ok\n"
+        assert (
+            tar.extractfile("git/venv/lib/python3.12/site-packages/__editable__.hermes_agent-0.21.0.pth")
+            .read()
+            .decode()
+            == "/opt/reef/git/src\n"
+        )
+        assert (
+            tar.extractfile("git/venv/lib/python3.12/site-packages/__editable___hermes_agent_0_21_0_finder.py")
+            .read()
+            .decode()
+            == "MAPPING = {'hermes_cli': '/opt/reef/git/src/hermes_cli'}\n"
+        )
+        assert json.loads(
+            tar.extractfile("git/venv/lib/python3.12/site-packages/hermes_agent-0.21.0.dist-info/direct_url.json")
+            .read()
+            .decode()
+        ) == {"url": "file:///opt/reef/git/src", "dir_info": {"editable": True}}
+
+    # Repeating the same request returns the cached archive; another platform triggers a separate build.
+    assert git_agent_bundle(repo, "v2026.8.31", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache") == bundle
+    assert len(runs) == 2
+    musl = git_agent_bundle(repo, "v2026.8.31", "hermes", "aarch64-unknown-linux-musl", tmp_path / "cache")
+    assert musl != bundle and len(runs) == 4
+
+    with pytest.raises(AgentBundleError, match="git cannot clone broken-repo@v1: fatal: repository not found"):
+        git_agent_bundle("broken-repo", "v1", "hermes", "x86_64-manylinux_2_39", tmp_path / "cache")
+    with pytest.raises(AgentBundleError, match=r"uv cannot install .* for broken-uv: error: no wheel found"):
+        git_agent_bundle(repo, "v2", "hermes", "broken-uv", tmp_path / "cache")
+    with pytest.raises(AgentBundleError, match="installed no 'hermes' executable"):
+        git_agent_bundle(repo, "v3", "hermes", "missing-bin", tmp_path / "cache")
+    assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
+
+
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -733,6 +889,45 @@ def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downl
     monkeypatch.setitem(UV_BUILDS, "aarch64", UvBuild((tmp_path / "missing.tar.gz").as_uri(), build.sha256))
     with pytest.raises(UvRuntimeError, match="cannot download"):
         uv_archive("aarch64", tmp_path / "cache")
+
+
+def test_the_host_uv_and_wheel_platform_match_the_host_and_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    published = tmp_path / "uv-host.tar.gz"
+    with tarfile.open(published, "w:gz") as tar:
+        content = b"#!/bin/sh\n"
+        info = tarfile.TarInfo("uv-aarch64-apple-darwin/uv")
+        info.size, info.mode = len(content), 0o755
+        tar.addfile(info, io.BytesIO(content))
+    build = UvBuild(published.as_uri(), hashlib.sha256(published.read_bytes()).hexdigest())
+    monkeypatch.setitem(UV_BUILDS, "darwin-arm64", build)
+    monkeypatch.setattr("reef.harness.harbor.uv_runtime.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("reef.harness.harbor.uv_runtime.platform.machine", lambda: "arm64")
+
+    binary = host_uv(tmp_path / "cache")
+    assert binary.read_bytes() == b"#!/bin/sh\n"
+    published.unlink()
+    assert host_uv(tmp_path / "cache") == binary
+
+    monkeypatch.setattr("reef.harness.harbor.uv_runtime.platform.system", lambda: "Windows")
+    with pytest.raises(UvRuntimeError, match="no uv build for a Windows host"):
+        host_uv(tmp_path / "cache")
+
+    assert glibc_version("x86_64\nglibc 2.39\n") == ("x86_64", (2, 39))
+    assert glibc_version("aarch64\nldd (GNU libc) 2.28\n") == ("aarch64", (2, 28))
+    assert python_pip_platform("x86_64", musl=False, glibc=(2, 27)) == "x86_64-manylinux_2_17"
+    assert python_pip_platform("x86_64", musl=False, glibc=(2, 28)) == "x86_64-manylinux_2_28"
+    assert python_pip_platform("x86_64", musl=False, glibc=(2, 39)) == "x86_64-manylinux_2_39"
+    assert python_pip_platform("x86_64", musl=False, glibc=(2, 45)) == "x86_64-manylinux_2_40"
+    assert python_pip_platform("arm64", musl=True) == "aarch64-unknown-linux-musl"
+    for bad in ("riscv64\nglibc 2.39\n", "x86_64\n"):
+        with pytest.raises(UvRuntimeError, match="reports"):
+            glibc_version(bad)
+    with pytest.raises(UvRuntimeError, match=r"glibc 2\.12"):
+        python_pip_platform("x86_64", musl=False, glibc=(2, 12))
+    with pytest.raises(UvRuntimeError, match="riscv64"):
+        python_pip_platform("riscv64", musl=True)
 
 
 def test_the_agent_writes_the_atif_of_its_sessions_for_the_verifier_and_drops_a_planted_one(tmp_path: Path) -> None:

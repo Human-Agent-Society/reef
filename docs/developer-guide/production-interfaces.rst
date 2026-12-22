@@ -676,6 +676,9 @@ when a person activates it. Control calls it at two moments:
 #. An evaluation of a version finishes: control calls ``activates_evaluated(artifact_id, evaluation)``, and
    activates the version when the answer is true.
 
+Control does not call it for a version that a recipe round trained or imported: the round decides whether that version
+serves.
+
 A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
 <../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
 
@@ -1172,14 +1175,14 @@ changes the harness code.
        defaults: {}
 
 A deployment names an adapter by its name only. A package registers the name with an entry point of the group
-``reef.harness_adapters``, which names a function that returns the descriptor. The package of the Terminal-Bench
-example of the ``meta_harness`` method registers its adapter ``terminus`` this way
-(`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
+``reef.harness_adapters``, which names a function that returns the descriptor. The package of the Terminus 2 adapter
+registers the name ``terminus`` this way
+(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: python
 
    def descriptor() -> AdapterDescriptor:
-       """The terminus adapter: the ``reef.harness_adapters`` entry point that installing the campaign registers."""
+       """The terminus adapter: the ``reef.harness_adapters`` entry point that installing this package registers."""
        return load_descriptor(Path(__file__).parent / ADAPTER_FILE)
 
 .. code:: toml

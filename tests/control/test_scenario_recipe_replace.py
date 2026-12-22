@@ -64,11 +64,11 @@ class PolicyRecipes(RecipeLoader):
 
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
-    return JobLoopState.from_dict(dispatcher.registry.require("math").trainer.state).finished_jobs
+    return JobLoopState.from_dict(dispatcher.lifecycle.registry.require("math").trainer.state).finished_jobs
 
 
 def training_start(dispatcher: Dispatcher) -> str:
-    return JobLoopState.from_dict(dispatcher.registry.require("math").trainer.state).start
+    return JobLoopState.from_dict(dispatcher.lifecycle.registry.require("math").trainer.state).start
 
 
 @pytest.fixture
@@ -90,7 +90,7 @@ def held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recipe(held) -> None:
     dispatcher, component = held
-    served = dispatcher.registry.get_or_create("math").serving_artifact_id()
+    served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
     dispatcher.records.accept_records((inference(1, served), report(1)))
     wait_until(
         lambda: len(component.submitted) == 1,
@@ -99,11 +99,11 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
     )
     # A continuing job runs one at a time: the second record waits for the first job.
     dispatcher.records.accept_records((inference(2, served), report(2)))
-    loaded = dispatcher.registry.require("math")
+    loaded = dispatcher.lifecycle.registry.require("math")
 
     mounted = {"implementation": POLICY, "config": {"job_parameters": {"marker": "new"}}}
-    assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
-    current = dispatcher.registry.require("math")
+    assert dispatcher.settings.set_recipe("math", mounted) == {"recipe": mounted}
+    current = dispatcher.lifecycle.registry.require("math")
     assert current is not loaded and current.recipe_setting == mounted
     # The new instance follows the running job, which goes on.
     (running,) = component.submitted
@@ -130,7 +130,7 @@ def test_a_running_job_finishes_and_the_waiting_records_train_with_the_new_recip
 
     # Unmount: the scenario runs the deployment's recipe again, from the same training start.
     start = training_start(dispatcher)
-    assert dispatcher.set_recipe("math", None) == {"recipe": None}
+    assert dispatcher.settings.set_recipe("math", None) == {"recipe": None}
     assert dispatcher.storage.read_settings("math").recipe is None
     assert training_start(dispatcher) == start
     assert dispatcher.settings.scenario_settings("math")["job_parameters"]["trajectory"] == {"objective": "sft"}
@@ -160,43 +160,43 @@ def test_a_stored_recipe_that_no_longer_loads_is_replaced_by_the_next_mount(tmp_
         ).start()
 
     with closing(restart(PolicyRecipes())) as dispatcher:
-        dispatcher.registry.get_or_create("math")
-        dispatcher.set_recipe("math", {"implementation": POLICY})
+        dispatcher.lifecycle.registry.get_or_create("math")
+        dispatcher.settings.set_recipe("math", {"implementation": POLICY})
     # After a change of the deployment, the stored recipe no longer loads, and the scenario does not load.
     with closing(restart(RefusingRecipes())) as dispatcher:
         with pytest.raises(RecipeConfigError, match="no longer loads"):
-            dispatcher.registry.require("math")
-        assert dispatcher.set_recipe("math", None) == {"recipe": None}
-        assert dispatcher.registry.require("math").recipe_setting is None
+            dispatcher.lifecycle.registry.require("math")
+        assert dispatcher.settings.set_recipe("math", None) == {"recipe": None}
+        assert dispatcher.lifecycle.registry.require("math").recipe_setting is None
 
 
 def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held, monkeypatch) -> None:
     dispatcher, _ = held
-    dispatcher.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
     mounted = {"implementation": POLICY, "config": {"job_parameters": {"marker": "new"}}}
 
     def fail_on_reloaded(instance) -> None:
         raise RuntimeError("reload hook failed")
 
-    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
+    monkeypatch.setattr(dispatcher.lifecycle.registry.lifecycle, "scenario_reloaded", fail_on_reloaded)
     with pytest.raises(RuntimeError, match="reload hook failed"):
-        dispatcher.set_recipe("math", mounted)
+        dispatcher.settings.set_recipe("math", mounted)
     assert dispatcher.storage.read_settings("math").recipe is None
-    assert dispatcher.registry.get_optional("math") is None
+    assert dispatcher.lifecycle.registry.get_optional("math") is None
 
     monkeypatch.undo()
-    assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
+    assert dispatcher.settings.set_recipe("math", mounted) == {"recipe": mounted}
     assert dispatcher.storage.read_settings("math").recipe == mounted
-    assert dispatcher.registry.require("math").recipe_setting == mounted
+    assert dispatcher.lifecycle.registry.require("math").recipe_setting == mounted
 
 
 def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenario_loaded_fails(
     held, monkeypatch
 ) -> None:
     dispatcher, _ = held
-    dispatcher.registry.get_or_create("math")
-    with dispatcher.registry.lock_for("math"):
-        dropped = dispatcher.registry.unload("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
+    with dispatcher.lifecycle.registry.lock_for("math"):
+        dropped = dispatcher.lifecycle.registry.unload("math")
     assert dropped is not None
     dropped.close()
     mounted = {"implementation": POLICY, "config": {"job_parameters": {"marker": "new"}}}
@@ -204,13 +204,13 @@ def test_set_recipe_on_unloaded_scenario_unloads_published_instance_when_scenari
     def fail_on_loaded(instance) -> None:
         raise RuntimeError("load hook failed")
 
-    monkeypatch.setattr(dispatcher.registry.lifecycle, "scenario_loaded", fail_on_loaded)
+    monkeypatch.setattr(dispatcher.lifecycle.registry.lifecycle, "scenario_loaded", fail_on_loaded)
     with pytest.raises(RuntimeError, match="load hook failed"):
-        dispatcher.set_recipe("math", mounted)
+        dispatcher.settings.set_recipe("math", mounted)
     assert dispatcher.storage.read_settings("math").recipe is None
-    assert dispatcher.registry.get_optional("math") is None
+    assert dispatcher.lifecycle.registry.get_optional("math") is None
 
     monkeypatch.undo()
-    assert dispatcher.set_recipe("math", mounted) == {"recipe": mounted}
+    assert dispatcher.settings.set_recipe("math", mounted) == {"recipe": mounted}
     assert dispatcher.storage.read_settings("math").recipe == mounted
-    assert dispatcher.registry.require("math").recipe_setting == mounted
+    assert dispatcher.lifecycle.registry.require("math").recipe_setting == mounted

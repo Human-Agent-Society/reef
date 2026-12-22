@@ -73,6 +73,7 @@ Where the contracts are
 The docstrings state each contract:
 
 - ``append_commit`` and ``recover`` in `ScenarioStore <../../reef/storage/scenario/store.py>`__.
-- Artifact binding and publication in `RepositoryBackend <../../reef/artifact/repository.py>`__.
-- The commit steps in `ScenarioCommitter <../../reef/control/scenario/committer.py>`__.
+- Artifact binding and publication in `Repository <../../reef/artifact/repository.py>`__.
+- Training commits in `TrainingCommits <../../reef/control/scenario/training_commits.py>`__.
+- Activation and restore in `ArtifactChanges <../../reef/control/scenario/artifact_changes.py>`__.
 - Retention in the `record store <../../reef/storage/scenario/records.py>`__.

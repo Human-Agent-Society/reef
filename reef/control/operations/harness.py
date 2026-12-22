@@ -20,6 +20,7 @@ from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
+from reef.control.scenario.harness_parts import harness_descriptor
 from reef.control.scenario.live_objects import harness_served_model
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
@@ -29,8 +30,7 @@ from reef.core.requirements import required_by
 from reef.core.training_request import TrainingRequest
 from reef.core.work.harness import HarnessImportAnswer
 from reef.core.work.training_requests import request_of
-from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.sync import HarnessFiles, import_files, layer_install, merge_trees
+from reef.harness.sync import import_files, layer_install, merge_trees
 from reef.harness.tree.checks import clip_record_value
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
@@ -135,7 +135,7 @@ def harness_import(
     validation raises ``ValueError`` naming every problem. A sync that
     changes nothing publishes nothing. Otherwise the merged tree becomes
     the active selection and the harness trainer's training start in one
-    ``"sync"`` commit (``ScenarioCommitter.sync_artifact``). The answer
+    ``"sync"`` commit (``ArtifactChanges.sync_artifact``). The answer
     names the active selection after the sync, the snapshot it was merged
     onto, whether it changed, whether it merged onto a newer snapshot than
     the base, the tree's paths, and the client's paths no part takes.
@@ -289,9 +289,9 @@ def harness_request_progress(dispatcher: Dispatcher, scenario_name: str, record_
 def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
     """The existing file-serving scenario ``scenario_name``, at its newest commit; ``ArtifactNotFoundError`` for an
     unknown one or one without files. It never creates a scenario."""
-    if not dispatcher.registry.has(scenario_name):
+    if not dispatcher.scenarios.has(scenario_name):
         raise ArtifactNotFoundError(f"unknown scenario {scenario_name!r}")
-    scenario = dispatcher.registry.get_or_create(scenario_name)
+    scenario = dispatcher.lifecycle.registry.get_or_create(scenario_name)
     if scenario is None:
         raise ReefError(f"scenario {scenario_name!r} disappeared during lookup")
     if scenario.components.files_component is None:
@@ -300,18 +300,6 @@ def file_scenario(dispatcher: Dispatcher, scenario_name: str) -> Scenario:
             "on a deployment with a harness section."
         )
     return dispatcher.lifecycle.at_newest_commit(scenario)
-
-
-def harness_descriptor(scenario: Scenario) -> AdapterDescriptor:
-    """The adapter of the harness a client pulls. Raise ``ArtifactNotFoundError`` when the scenario serves no
-    harness tree."""
-    component = scenario.components.files_component
-    files = None if component is None else scenario.components.components[component].files
-    if not isinstance(files, HarnessFiles):
-        raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} evolves no harness: its recipe is not a harness evolution recipe"
-        )
-    return files.descriptor
 
 
 def files_trainer(scenario: Scenario) -> Trainer:

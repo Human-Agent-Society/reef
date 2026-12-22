@@ -23,7 +23,9 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.evaluation_reads import EvaluationReads
+from reef.control.operations.automatic_evaluations import NewArtifacts
+from reef.control.operations.evaluation_admission import EvaluationAdmission
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -160,7 +162,7 @@ def maintain_data_store(app: web.Application, dispatcher: Dispatcher) -> None:
     Every call runs on one thread that only the maintenance uses. The C allocator keeps the memory that a thread
     frees for the next allocation of that thread. So calls on the threads that answer the routes would keep the
     memory of a call once for each of those threads."""
-    data_store = dispatcher.data_store
+    data_store = dispatcher.data.store
     if not dispatcher.services.runs_data or data_store is None:
         return
 
@@ -212,7 +214,9 @@ def create_harness_app(
     app = service_application(tokens)
     configure_browser_access(app, console_origins)
     app[REQUEST_HANDLING_KEY] = request_handling
-    register_harness_routes(app, request_handling=request_handling, imports=QueuedImports(dispatcher.queue))
+    register_harness_routes(
+        app, request_handling=request_handling, imports=QueuedImports(dispatcher.coordination.work_queue)
+    )
 
     own_dispatcher(app, dispatcher)
     return app
@@ -389,6 +393,37 @@ def open_local_cycles_once_listening(app: web.Application, dispatcher: Dispatche
     app.cleanup_ctx.append(open_local_cycles)
 
 
+def assemble_evaluations(
+    dispatcher: Dispatcher,
+    *,
+    task_sandbox_provider: str = "docker",
+    new_artifacts: NewArtifacts | None = None,
+    sources: ArtifactSources | None = None,
+    requires_prepared_templates: bool = False,
+    pin_task_files: bool = False,
+) -> ArtifactEvaluations:
+    """Build the evaluation writers against the reader and queue of this deployment. Start no worker."""
+    if not isinstance(requires_prepared_templates, bool):
+        raise TypeError("requires_prepared_templates is a bool")
+    if not isinstance(pin_task_files, bool):
+        raise TypeError("pin_task_files is a bool")
+    results = EvaluationResults(
+        dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
+    )
+    admission = EvaluationAdmission(
+        dispatcher.lifecycle.candidates,
+        results,
+        dispatcher.data,
+        task_sandbox_provider=task_sandbox_provider,
+        sources=ArtifactSources.from_setting(()) if sources is None else sources,
+        served_models=dispatcher.coordination.served_models,
+        serving_status=dispatcher.coordination.serving_requests,
+        requires_prepared_templates=requires_prepared_templates,
+        pin_task_files=pin_task_files,
+    )
+    return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
+
+
 def create_app(
     dispatcher: Dispatcher,
     *,
@@ -431,8 +466,7 @@ def create_app(
     ``evaluations`` runs the artifact evaluations of the evaluation write routes,
     and the automatic ones while the app runs; None runs the routes' evaluations
     with reef-eval's Harbor lab and evaluates no new artifact. The evaluation
-    read routes read through an ``EvaluationReads`` that the app makes with the
-    ``results`` of ``evaluations``.
+    read routes share the reader that settlement uses.
     ``recipe_calls`` makes the calls that the recipes ask control for while the app runs; None makes none.
     ``artifact_imports`` reads and holds artifact imports; None reads the
     built-in sources into the system's temporary directory.
@@ -483,7 +517,7 @@ def create_app(
     configure_browser_access(app, console_origins)
 
     # The routes: control's and those of the other services that the dispatcher runs, or the routed ones only.
-    artifact_evaluations = ArtifactEvaluations(dispatcher) if evaluations is None else evaluations
+    artifact_evaluations = assemble_evaluations(dispatcher) if evaluations is None else evaluations
     if routing is None:
         if dispatcher.services.runs_inference:
             replica = deployment_replica(
@@ -509,7 +543,7 @@ def create_app(
             request_handling=request_handling,
             replica=replica,
             evaluations=artifact_evaluations,
-            evaluation_reads=EvaluationReads(artifact_evaluations.results),
+            evaluation_reads=artifact_evaluations.reads,
             imports=imports,
             max_task_archive_bytes=max_task_archive_bytes,
         )
