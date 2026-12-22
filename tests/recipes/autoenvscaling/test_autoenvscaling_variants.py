@@ -686,9 +686,9 @@ def calibrating(monkeypatch: pytest.MonkeyPatch) -> Callable[..., tuple[Any, dic
     from calibration import CalibrationRule
     from pool import Band
 
-    def start(*answers: Any) -> tuple[Any, dict[str, Any], Callable[[], str]]:
+    def start(*answers: Any, is_refusing: bool = True) -> tuple[Any, dict[str, Any], Callable[[], str]]:
         reef = AnsweringReef(*answers)
-        rule = CalibrationRule(4, 8, 0.0, 0.1, Band(0.25, 0.75), True, {})
+        rule = CalibrationRule(4, 8, 0.0, 0.1, Band(0.25, 0.75), is_refusing, {})
         designer = claude.Designer(token=CLAUDE_TOKEN, api_key="k", model="opus", max_turns=1, agent_seconds=1)
         made = variants.Variants(
             reef, designer, "run", max_checks=1, references=None, is_refusing=False, calibration=rule
@@ -781,6 +781,27 @@ def test_rollouts_that_end_late_count_and_no_more_start(calibrating: Callable[..
     assert step() == "calibrates"
     slot["calibration"]["until"] = time.time()
     assert step() == "ended" and "did not end in time" in slot["reason"] and len(set(reef.keys)) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("answers", "found"),
+    [
+        ([ReefClientError(400, "the scenario serves no model")], "the policy cannot run it"),
+        ([[1.0, 1.0, 1.0, 1.0]], "is above the band"),
+        ([None], "did not end in time"),
+    ],
+    ids=("model", "band", "time"),
+)
+def test_a_calibration_that_only_measures_refuses_no_variant(
+    calibrating: Callable[..., Any], capsys: pytest.CaptureFixture[str], answers: list[Any], found: str
+) -> None:
+    _, slot, step = calibrating(*answers, *answers, is_refusing=False)
+    if step() == "calibrates":
+        slot["calibration"]["until"] = time.time()
+        step()
+    assert (slot["stage"], slot["result"], slot["task"]) == ("ended", "variant", "t")
+    assert found in capsys.readouterr().out
 
 
 @pytest.mark.unit

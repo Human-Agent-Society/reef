@@ -183,7 +183,20 @@ class Variants:
             slot.update(stage="calibrates", candidate=None, after=time.time(), pause=FIRST_PAUSE)
 
     def calibrate(self, slot: dict[str, Any]) -> None:
-        """Run the task with the policy that serves, as far as it goes now, and accept or refuse it."""
+        """Run the task with the policy that serves, as far as it goes now, and accept or refuse it. A calibration that
+        only measures accepts it also when nothing could be measured."""
+        try:
+            if not self.measure(slot):
+                return
+        except AdmissionError as exc:
+            if self.calibration.is_refusing:
+                raise
+            print(self.designer.redacted(f"{self.name(slot)} trains, and its calibration found: {exc}"))
+        self.accept(slot)
+
+    def measure(self, slot: dict[str, Any]) -> bool:
+        """Whether the rollouts of the policy have ended. ``AdmissionError`` when they did not show that the variant fits
+        the policy."""
         serving = self.reef.round.serving_artifact
         if slot["calibration"] is None or slot["calibration"]["artifact"] != serving:
             # The rewards of two versions are no pass rate of either.
@@ -208,13 +221,13 @@ class Variants:
                     calibration["waits"] += 1
                     print(f"{self.name(slot)} waits for the model: {exc}")
                     self.wait_for_calibration(slot)
-                    return
+                    return False
                 if exc.status not in (400, 404) and not is_model_not_ready(exc):
                     raise
                 raise AdmissionError(f"the policy cannot run it: {exc}") from None
             if not evaluation.ended:
                 self.wait_for_calibration(slot)
-                return
+                return False
             rows = evaluation.tasks
             rollouts = rows[0]["rollouts"] if rows else [{"score": None, "error": evaluation.error}]
             if not self.calibration.take(calibration, rollouts):
@@ -225,10 +238,8 @@ class Variants:
         print(f"the rewards of the calibration of {self.name(slot)}: {rewards or 'none'}")
         defect = self.calibration.defect(calibration)
         if defect is not None:
-            if self.calibration.is_refusing:
-                raise AdmissionError(defect)
-            print(self.designer.redacted(f"{self.name(slot)} trains, and its calibration found: {defect}"))
-        self.accept(slot)
+            raise AdmissionError(defect)
+        return True
 
     def wait_for_calibration(self, slot: dict[str, Any]) -> None:
         """Set the next look at a calibration, whose time must not be up."""

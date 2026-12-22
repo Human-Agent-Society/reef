@@ -227,13 +227,15 @@ variant trains only when the mean is inside the band and the rewards vary. `meas
   holds the options of [`terminus-2` in `evaluate`](../../../docs/reference/http-api-evaluation.rst#options-of-terminus-2).
   When you change the thinking or the reply length in `job_parameters`, change them there too.
 - **A new version waits.** All rollouts of a calibration need the same version. So the artifact of a job that ends
-  meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. When a person
-  activates another version, the calibration starts again, and the artifact that waited is not proposed.
+  meanwhile is proposed once the calibrations that run have ended. The next job trains in any case. It starts from the
+  artifact that waits, and when it ends too, its own artifact waits in that place. When a person activates another
+  version, the calibration starts again, and the artifact that waited is not proposed.
 - **Do not activate another version during a calibration.** A round knows the version that served when it opened, and
   Reef runs the rollouts on the version that serves when they start. A version that a person activates between the two
   gives a part of the rewards, and the round does not see it.
 - **A rollout without a score is no pass rate.** It runs once more. A variant with fewer than two scores is refused as not
-  measured. So is one whose calibration takes more than 6 hours.
+  measured. So is one whose calibration takes more than 6 hours. With `calibration: measure`, each of them trains, and the
+  log says what was found.
 
 ### Train from saved tasks
 
