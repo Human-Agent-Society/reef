@@ -355,7 +355,8 @@ class MetaHarnessRounds:
     ) -> RoundRecord | None:
         """Wait for the next round, run it to its decision with the proposer's ``replies``, and return its record; None
         when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt.
-        A person activates ``then_activate`` after the script ended and before the round is decided.
+        A person activates ``then_activate`` after the script ended, and before the round is decided or its next attempt
+        opens.
         Tasks run only between the rounds, so that the number of rounds does not follow from the speed of the host; when
         a test cleared ``lab.open``, they do not run at all."""
         self.endpoint.replies += replies
@@ -779,6 +780,40 @@ def test_a_harness_that_a_person_serves_before_the_decision_stays(rounds, endpoi
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("write", range(1, 11))
+@pytest.mark.parametrize("stage", ["proposal", "comparison", "loss"])
+def test_a_person_can_activate_another_harness_after_any_write_of_a_lost_attempt(
+    rounds, endpoint: Endpoint, tmp_path: Path, stage: str, write: int
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    path = f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    run = rounds(iterations=2)
+    mine, better = tree(2, **EXTENSION), tree(4, **EXTENSION)
+    # The first tree beats the seed, and not the harness of the person. In the stage "loss", it does not beat the seed,
+    # so its round asks for the second tree too. The second tree beats every other one.
+    first, parent = (tree(0, **EXTENSION), SEED) if stage == "loss" else (tree(1), mine)
+    endpoint.replies = [proposal_reply(SEED, first), proposal_reply(parent, better)]
+    if stage != "proposal":
+        assert run.round() is not None and run.output.returncode == 0, run.output.stderr
+    lost = run.round(environ={"PYTHONPATH": path, "CRASH_AFTER": str(write)}, then_activate=mine)
+    # The round writes so many times before it ends.
+    writes = {"proposal": 10, "comparison": 4, "loss": 9}[stage]
+    assert lost is not None and run.output.returncode == (9 if write <= writes else 0), run.output.stderr
+    served = [run.serving()]
+    while run.round() is not None:
+        assert run.output.returncode == 0, run.output.stderr
+        served.append(run.serving())
+    # No saved win replaces the harness of the person, no action of the lost attempt stands in the way, and the
+    # proposer is asked once for each iteration.
+    assert served[0] == mine and first not in served
+    assert len(endpoint.requests) == 2 and endpoint.replies == []
+    # The second tree serves when it was compared with the harness of the person.
+    compared = endpoint.states()[1]["served_candidate_id"]
+    assert served[-1] == (better if compared == mine.checksum() else mine)
+    assert compared == mine.checksum() or stage == "loss"
+
+
+@pytest.mark.integration
 def test_the_search_starts_from_an_empty_harness(rounds, endpoint: Endpoint) -> None:
     empty = HarnessTree({})
     run = rounds(seed=empty, iterations=1)
@@ -853,14 +888,16 @@ def test_long_replies_and_long_tasks_stay_within_the_state(rounds, endpoint: End
         ({"benchmark": ""}, [], "set benchmark to a benchmark"),
         ({"benchmark": "missing"}, [], "does not use the benchmark 'missing'"),
         ({"split": "eval"}, [], "must use each task of 'tasks' for training alone"),
-        ({"rollouts_per_task": 5001}, [], "10002 rollouts"),
+        ({"rollouts_per_task": 65}, [], "rollouts_per_task must be at most 64"),
         ({"components": ["program"]}, [], "components names program, not a part of the pi harness"),
         ({"mode": "greedy"}, [], "mode must be one of full_history, incumbent_only"),
         ({"max_files": 0}, [], "max_files must be at least 1"),
         ({"iterations": "many"}, [], "a limit of the config is no number"),
         ({"model_timeout_s": 3001}, [], "at most 3000"),
         ({"model_url": ""}, [], "must not propose its own improvements"),
+        ({"model_url": "api.example.com:443"}, [], "model_url is an address that starts with https:// or http://"),
         ({"model_api_key_env": "NO_KEY"}, [], "NO_KEY, which is not set"),
+        ({"model_api_key_env": "REEF_RECIPE_TOKEN"}, [], "a name that starts with REEF_ is Reef's"),
         ({}, [400], "refused the prompt with HTTP 400"),
         ({}, [401], "answered HTTP 401: correct its address, name or key"),
         ({}, [REDIRECT], "redirect"),
@@ -871,7 +908,14 @@ def test_a_deployment_that_cannot_run_the_search_ends_the_run_with_the_reason(
 ) -> None:
     run = rounds(**options)
     assert reason in run.finished(*replies)
-    assert run.lab.runs == [] and endpoint.followed == 0
+    assert run.lab.runs == [] and endpoint.followed == 0 and len(endpoint.requests) == len(replies)
+
+
+@pytest.mark.integration
+def test_a_tree_that_would_run_too_many_rollouts_ends_the_run(rounds, endpoint: Endpoint) -> None:
+    run = rounds(rollouts_per_task=2)
+    replace_in(run, "run.py", "MAX_RUNS_OF_TREE = 10_000", "MAX_RUNS_OF_TREE = 3")
+    assert "2 tasks and one tree would run 4 rollouts" in run.finished() and endpoint.requests == []
 
 
 def source_module(name: str) -> ModuleType:

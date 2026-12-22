@@ -15,7 +15,8 @@ Each evaluation outlives the round that starts it, and the next round opens when
 the lineage and what the proposer said. The files are in the artifacts, and the texts of the runs in the evaluations. A
 round writes the index of the state last, in one value, and each action before it has a key that follows from the index.
 So an attempt that runs again repeats the round from its start and finds what the first one did. The proposer's reply is
-kept before anything follows from it.
+kept before anything follows from it, with the harness that served then: a person can activate another one between two
+attempts, and each key still names the same tree.
 """
 
 import json
@@ -49,6 +50,8 @@ MAX_WAITS = 12
 #: The most tasks of one evaluation, and the most rollouts of one tree.
 MAX_TASKS = 1000
 MAX_RUNS_OF_TREE = 10_000
+#: The most rollouts of one task that Reef runs in one evaluation.
+MAX_ROLLOUTS_PER_TASK = 64
 #: The most bytes of a state value as JSON, below the 1 MiB that Reef takes, and the most characters of each text of the
 #: proposer or of an error that the state keeps beside other values.
 MAX_STATE_BYTES = 900_000
@@ -92,6 +95,8 @@ class Settings:
         ):
             if value < least:
                 raise SettingsError(f"{name} must be at least {least}")
+        if self.rollouts_per_task > MAX_ROLLOUTS_PER_TASK:
+            raise SettingsError(f"rollouts_per_task must be at most {MAX_ROLLOUTS_PER_TASK}")
         if not 0 < model_seconds <= MAX_MODEL_SECONDS:
             raise SettingsError(f"model_timeout_s is above 0 and at most {MAX_MODEL_SECONDS:g}")
         self.model = Model.of_config(config, model_seconds)
@@ -115,7 +120,8 @@ class Search:
     that has a proposal or a refused reply, from 1; 0 before the first. ``step`` is the comparison that is open, or None:
     the numbers of its ``candidate`` and its ``head`` in ``members``, the artifact ``serving`` that served, and the
     entries ``evaluations`` (``evaluations``). ``attempts`` holds the latest refused replies. ``proposed`` is the last
-    ``{round, artifact}`` that a round proposed, and ``first_wait`` the first of the rounds in a row that got no answer
+    ``{round, artifact, head}`` that a round proposed, where ``head`` is the artifact that served and that the tree was
+    compared with, and ``first_wait`` the first of the rounds in a row that got no answer
     of the proposer, or None. ``new`` holds the keys of the evaluations that ended in this round. ``changed`` holds the
     numbers of the members that the state does not hold yet.
     """
@@ -400,7 +406,7 @@ def compare_trees(search: Search, settings: Settings) -> bool:
     print(json.dumps(summary))
     search.step = None
     if candidate.selected and reef.round.serving_artifact == step["serving"]:
-        search.proposed = {"round": reef.round.round, "artifact": candidate.artifact}
+        search.proposed = {"round": reef.round.round, "artifact": candidate.artifact, "head": step["serving"]}
         search.save()
         return propose(search)
     return True
@@ -425,9 +431,14 @@ def main() -> None:
     if reef.round.serving_artifact is None:
         raise SettingsError("the scenario serves no harness")
     search = Search(settings)
-    if search.proposed is not None and search.proposed["round"] == reef.round.round and not propose(search):
-        # An attempt that runs again after it wrote the state proposes the same tree again.
-        return
+    if search.proposed is not None and search.proposed["round"] == reef.round.round:
+        # An attempt that runs again after it wrote the state proposes the same tree again, unless a person activated
+        # another harness since: the tree was not compared with that one.
+        if search.proposed["head"] != reef.round.serving_artifact:
+            print("the new tree is not proposed: another harness serves than the one that it was compared with")
+            search.proposed = None
+        elif not propose(search):
+            return
     goes_on = True
     while goes_on:
         goes_on = propose_tree(search, settings) if search.step is None else compare_trees(search, settings)

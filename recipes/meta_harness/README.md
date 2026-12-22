@@ -114,12 +114,13 @@ Recipe file ([`recipe.yaml`](examples/terminal_bench/recipe.yaml),
 Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
 key):
 
-- `benchmark`: the tasks, at most 1000, which the scenario uses in `train` alone. `rollouts_per_task` (1) sets the runs of
-  each one. One tree runs at most 10,000 rollouts.
+- `benchmark`: the tasks, at most 1000, which the scenario uses in `train` alone. `rollouts_per_task` (1, at most
+  64) sets the runs of each one. One tree runs at most 10,000 rollouts.
 - `iterations` (4): the run ends after this many proposals, also counting the refused ones. 0 sets no limit.
 - `model_url`, `model`, `model_api` (`openai`, `responses` or `anthropic`), `model_api_key_env` and `model_timeout_s`
   (1800, at most 3000): the proposer. The served model never proposes. An `http` address sends the key and the search
-  unencrypted: use one only in a network that you trust.
+  unencrypted: use one only in a network that you trust. The name of the key cannot start with `REEF_`: such a variable
+  is Reef's, for example the token of the round.
 - `mode`, `components`, `max_files`, `max_runs` and `run_chars`: as for the built-in method.
 - `instruction`: what you ask of the search, which each prompt shows.
 

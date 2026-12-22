@@ -81,6 +81,8 @@ class Model:
                 "set model_url and model to a proposer outside Reef: the harness under test must not propose its own "
                 "improvements"
             )
+        if not url.lower().startswith(("https://", "http://")):
+            raise SettingsError(f"model_url is an address that starts with https:// or http://, not {url!r}")
         if api not in ROUTES:
             raise SettingsError(f"model_api is one of {', '.join(ROUTES)}, not {api!r}")
         self.url, self.name, self.key, self.api, self.timeout_s = url.rstrip("/"), name, key, api, timeout_s
@@ -88,8 +90,14 @@ class Model:
 
     @classmethod
     def of_config(cls, config: Mapping[str, Any], timeout_s: float) -> "Model":
-        """The proposer that ``config`` names. ``SettingsError`` when it names none, or a key that is not set."""
+        """The proposer that ``config`` names. ``SettingsError`` when it names none, a key that is not set, or a variable
+        that Reef sets, such as the token of the round, which opens this run."""
         variable = str(config.get("model_api_key_env") or "")
+        if variable.startswith("REEF_"):
+            raise SettingsError(
+                f"model_api_key_env names {variable}: a name that starts with REEF_ is Reef's, and its value never goes "
+                "to the proposer. Give the key another name in src.secrets"
+            )
         if variable and not os.environ.get(variable):
             raise SettingsError(f"model_api_key_env names {variable}, which is not set: add it to src.secrets")
         return cls(

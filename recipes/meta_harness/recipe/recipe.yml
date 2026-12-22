@@ -17,7 +17,7 @@ config:
   # The benchmark that every tree runs on, of at most 1000 tasks. The scenario must use it for training only: the script
   # reads its tasks and what the runs left, and Reef keeps held-out tasks from it.
   benchmark: ""
-  # The rollouts of each task. One tree runs at most 10000 rollouts.
+  # The rollouts of each task, at most 64. One tree runs at most 10000 rollouts.
   rollouts_per_task: 1
   # The run ends after this many proposals, also counting the refused ones. 0 sets no limit.
   iterations: 4
