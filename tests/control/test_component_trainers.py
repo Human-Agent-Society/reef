@@ -1561,9 +1561,10 @@ def test_adopted_checkpoint_is_attributed_to_the_trainer_that_made_it(
     harness = JobLoopState.from_dict(scenario.trainer_for(HARNESS).state)
     assert harness.finished_jobs == 1 and harness.jobs == ()
     assert JobLoopState.from_dict(scenario.trainer_for(WEIGHTS).state).finished_jobs == 0
-    last = scenario.commit_artifacts.last_record_for(HARNESS)
+    training = [record for record in scenario.store.history() if record.operation == "training"]
+    last = training[-1]
     assert last is not None and last.commit_number == 3 and last.component == HARNESS
-    assert scenario.commit_artifacts.last_record_for(WEIGHTS) is None
+    assert all(record.component != WEIGHTS for record in training)
 
 
 @pytest.mark.unit

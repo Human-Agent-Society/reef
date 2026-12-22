@@ -225,7 +225,9 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
         run.dispatcher.records.accept_request("s", body, request_id="ordinary")
         ordinary = run.ended_job("ordinary")
-        results = EvaluationResults(run.dispatcher.evaluation_reads, run.dispatcher.serving, 3600)
+        results = EvaluationResults(
+            run.dispatcher.lifecycle.access, run.dispatcher.evaluation_reads, run.dispatcher.serving, 3600
+        )
         passed = PolicyEvaluation(
             harness=PolicyHarness("terminus-2"),
             model=PolicyModel("served"),

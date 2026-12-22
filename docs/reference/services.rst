@@ -435,7 +435,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
    ``samples`` : list of string
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``sources`` : list of object
-       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and non-empty ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
+       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a fraction as ``repeat`` lists that share. Sources can overlap. Missing on old requests.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``isolated`` : boolean

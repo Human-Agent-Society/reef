@@ -164,10 +164,19 @@ class ActivationScenario:
         self.pending_on: set[str] = set()
         self.serving = SimpleNamespace(registry=self.access.registry, activate=self.record_activation)
 
+    @contextlib.contextmanager
+    def evaluation_store(self, name: str) -> Iterator[FakeEvaluations]:
+        with self.locked(name) as current:
+            yield current.store.evaluations
+
+    def scenario_owner(self, name: str) -> str:
+        assert name == self.scenario.name
+        return name
+
     def results(self) -> EvaluationResults:
         """Settle evaluations with the same scenario and serving operations used for activation."""
         queue = SimpleNamespace(items=lambda *args, **kwargs: (), read_items=lambda *args, **kwargs: ())
-        return EvaluationResults(EvaluationReads(self.access, queue, None, None), self.serving, 3600)
+        return EvaluationResults(self.access, EvaluationReads(self, queue, None), self.serving, 3600)
 
     def record_activation(self, scenario: str, artifact_id: str, component: str | None) -> None:
         """Append the call to ``activated``; raise ``CommitPendingError`` once if ``artifact_id`` is in ``pending_on``."""

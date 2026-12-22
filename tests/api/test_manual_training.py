@@ -47,9 +47,8 @@ from tests.support.trainers import give_requests
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -1752,7 +1751,7 @@ def test_a_training_request_that_a_recipe_asks_for_is_filed_once_and_trains(tmp_
     )
     dispatcher.records.accept_record(report("a"))
     calls = RecipeCalls()
-    runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+    runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
     trainer = scenario.trainer.pipeline.store.trainer
     samples = dispatcher.storage.sample_store("s", scenario.store)
     ids = list(stored_samples_of(dispatcher, "a"))
@@ -1798,7 +1797,7 @@ def test_replaying_a_training_call_reuses_an_old_request_only_in_its_scenario(tm
         first = dispatcher.lifecycle.registry.get_or_create("first")
         second = dispatcher.lifecycle.registry.get_or_create("second")
         calls = RecipeCalls()
-        runner = RecipeCallRunner(dispatcher, calls, ArtifactEvaluations(dispatcher))
+        runner = RecipeCallRunner(dispatcher, calls, assemble_evaluations(dispatcher))
         decision = RequestTraining("step-0-0", train_body("train"))
         old_id = "recipe:0::step-0-0"
         dispatcher.records.accept_request(first.name, decision.request, request_id=old_id)
