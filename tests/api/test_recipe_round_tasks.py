@@ -277,6 +277,58 @@ def test_the_same_request_finishes_a_call_that_stopped(
     with_round(tmp_path, check)
 
 
+def test_src_reaches_no_held_out_task_and_the_tests_reach_each_used_one(tmp_path: Path) -> None:
+    async def check(opened: Round) -> None:
+        store = opened.dispatcher.data_store
+        for item_id, splits in (("seed", ["train"]), ("held-out", ["eval"]), ("both", ["train", "eval"])):
+            directory = write_harbor_task(task_for(item_id, "record-1", 9000), tmp_path / "stored")
+            store.create("s", [NewItem(item_id, directory, {"kind": "task", "benchmarks": [f"{item_id}-set"]})])
+            for split in splits:
+                store.holds.hold("s", "s", "benchmark", f"{item_id}-set", split)
+        # A task of the scenario's own mark, without a benchmark.
+        directory = write_harbor_task(task_for("marked", "record-1", 9000), tmp_path / "stored")
+        store.create("s", [NewItem("marked", directory, {"kind": "task", "scenarios": {"s": "eval"}})])
+        made = await opened.register(key="made", split="eval", archive=packed(tmp_path, "own"))
+        before = tasks_of(opened.dispatcher)
+
+        for number, item_id in enumerate(("held-out", "both", "marked")):
+            await opened.files(item_id, tmp_path / f"refused-{number}", status=404)
+            for split in ({}, {"split": "train"}, {"split": "eval"}):
+                assert "src reaches no task" in await opened.register(404, key="k", tasks=["seed", item_id], **split)
+        # The names of a held-out benchmark stay open, and so do the files of a task that the run made.
+        assert (await opened.listed("held-out-set"))["tasks"] == [
+            {"id": "held-out", "name": "held-out", "splits": ["eval"]}
+        ]
+        assert await opened.files(made["tasks"]["own"], tmp_path / "own-files") is not None
+
+        # No request gives a task a second split, whichever split it has first.
+        assert "in the split eval" in await opened.register(
+            400, key="k", split="train", tasks=["seed", made["tasks"]["own"]]
+        )
+        assert "in the split train" in await opened.register(400, key="k", split="eval", tasks=["seed"])
+        assert opened.plan("k") is None and tasks_of(opened.dispatcher) == before
+        again = await opened.register(key="k", split="train", tasks=["seed"])
+        assert selected(opened.dispatcher, again["set"]) == ("seed",)
+
+        # Two requests at one time for one candidate: one split gets it.
+        candidate = (await opened.register(key="candidate", archive=packed(tmp_path, "one")))["tasks"]["one"]
+        responses = await asyncio.gather(
+            *(
+                opened.client.post(
+                    TASKS, headers=opened.headers("src"), json={"key": split, "split": split, "tasks": [candidate]}
+                )
+                for split in ("train", "eval")
+            )
+        )
+        assert sorted(response.status for response in responses) == [200, 400]
+        assert len(store.uses.splits("s", "s", [candidate])[candidate]) == 1
+
+        for number, item_id in enumerate(("seed", "held-out", "both", "marked", made["tasks"]["own"])):
+            assert await opened.files(item_id, tmp_path / f"tests-{number}", phase="tests") is not None
+
+    with_round(tmp_path, check)
+
+
 def test_a_refused_request_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def raw(*members: tuple[tarfile.TarInfo, bytes]) -> str:
         buffer = io.BytesIO()
@@ -359,7 +411,7 @@ def test_a_script_reaches_the_tasks_of_its_scenario_and_run_alone(tmp_path: Path
         # The owner has the other task and benchmark, and the scenario does not.
         for unknown in ("foreign", "missing"):
             await opened.files(unknown, tmp_path / unknown, status=404)
-            assert f"uses no task '{unknown}'" in await opened.register(404, key="k", tasks=["seed", unknown])
+            assert f"src reaches no task '{unknown}'" in await opened.register(404, key="k", tasks=["seed", unknown])
         assert opened.plan("k") is None
         assert tasks_of(opened.dispatcher)["seed"]["benchmarks"] == ["seeds"]
         await opened.listed("others", 404)

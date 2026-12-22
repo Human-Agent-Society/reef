@@ -3,8 +3,9 @@ tasks of a benchmark.
 
 ``register_tasks`` writes a benchmark of the scenario's owner, which ``train`` takes as ``{"benchmark": <set>}``: of
 new task items, or of task items that exist. The scenario holds it in a split only when the request names one: until
-then no training and no evaluation of the scenario reads its tasks. ``list_tasks`` and ``task_archive`` read the
-tasks that a script can reach: those that the scenario uses, and those that its run made.
+then no training and no evaluation of the scenario reads its tasks. ``list_tasks`` gives the names of a benchmark's
+tasks. ``task_archive`` gives the files of a task that the script reaches (``reachable_tasks``): ``src`` does not reach
+the tasks that the scenario holds out for evaluation.
 
 The key, the plan and the fingerprint are those of ``register_set`` (``reef.control.operations.recipe_actions``).
 """
@@ -18,11 +19,10 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.collections import checked_hold, hold_set
-from reef.control.operations.data import DataAccess, check_task_directories
+from reef.control.operations.collections import checked_hold
+from reef.control.operations.data import DataAccess, check_task_directories, sync_touched
 from reef.control.operations.data_transfer import item_archive
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round, scenario_rounds
@@ -34,11 +34,14 @@ from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.data.sets import SetNotFoundError, StoredSet, check_set_attributes
+from reef.storage.data.tasks import SPLIT_NAMES
 
 #: The most bytes of the tar.gz of one ``register_tasks`` request, before its base64: the request body is in memory.
 MAX_ROUND_ARCHIVE_BYTES = 32 * 1024 * 1024
 #: The most bytes that this archive unpacks to.
 MAX_ROUND_UNPACKED_BYTES = 256 * 1024 * 1024
+#: The answer to a ``tasks`` value that is not a list of item IDs.
+TASKS_REFUSAL = f"tasks lists 1 to {MAX_TASKS_PER_UPLOAD} distinct task item IDs"
 #: The kind of the stored set that ``register_tasks`` writes.
 BENCHMARK = "benchmark"
 #: The metadata key of a task item that a run made: ``{scenario, run_id, key, name}``.
@@ -65,61 +68,68 @@ class TaskRequest:
     archive: bytes | None
     item_ids: tuple[str, ...] | None
 
+    def __post_init__(self) -> None:
+        action_key(self.key)
+        require_text(self.title, "title")
+        if self.split is not None and self.split not in SPLIT_NAMES:
+            raise ValueError("split is train or eval, or left out")
+        if (self.archive is None) == (self.item_ids is None):
+            raise ValueError("register_tasks takes an archive of new tasks or the item IDs of tasks, one of the two")
+        if self.archive is not None and len(self.archive) > MAX_ROUND_ARCHIVE_BYTES:
+            raise RequestStatusError(
+                f"a tar.gz of tasks is at most {MAX_ROUND_ARCHIVE_BYTES} bytes: register the tasks in several requests",
+                code="limit_exceeded",
+                status=413,
+                max_body_bytes=MAX_ROUND_ARCHIVE_BYTES,
+            )
+        if self.item_ids is not None and not 1 <= len(self.item_ids) <= MAX_TASKS_PER_UPLOAD:
+            raise ValueError(TASKS_REFUSAL)
+
     @classmethod
     def of(cls, body: Mapping[str, JsonValue]) -> TaskRequest:
         """The request of ``body``; ``ValueError`` for another key or value, and HTTP 413 for a larger archive."""
         unknown = sorted(set(body) - {"key", "title", "split", "archive", "tasks"})
         if unknown:
             raise ValueError(f"register_tasks takes key, title, split, archive and tasks, not {unknown}")
+        for name in ("title", "split"):
+            if body.get(name) is not None:
+                require_text(body[name], name)
         key = action_key(body.get("key"))
-        title = key if body.get("title") is None else require_text(body.get("title"), "title")
-        split, archive, tasks = body.get("split"), body.get("archive"), body.get("tasks")
-        if split is not None and split not in ("train", "eval"):
-            raise ValueError("split is train or eval, or left out")
-        if (archive is None) == (tasks is None):
-            raise ValueError("register_tasks takes an archive of new tasks or the item IDs of tasks, one of the two")
+        title, split = body.get("title"), body.get("split")
+        archive, tasks = body.get("archive"), body.get("tasks")
         return cls(
             key,
-            title,
+            key if title is None else str(title),
             None if split is None else str(split),
             None if archive is None else archive_bytes(archive),
             None if tasks is None else task_ids(tasks),
         )
 
-    def fingerprint(self, names: Mapping[str, str]) -> str:
-        """The fingerprint of the request, with ``names``: each task's name with the digest of its files, or its item
-        ID. So two archives of the same files, packed at two times, are the same request."""
+    def fingerprint(self, identities: Mapping[str, str]) -> str:
+        """The fingerprint of the request. ``identities`` maps the name of each task to the digest of its files, or to
+        its item ID for a task that exists. Two archives of the same files are the same request, also when they were
+        packed at different times."""
         source = "tasks" if self.archive is None else "archive"
-        return fingerprint_of({"key": self.key, "title": self.title, "split": self.split, source: dict(names)})
+        return fingerprint_of({"key": self.key, "title": self.title, "split": self.split, source: dict(identities)})
 
 
 def archive_bytes(value: JsonValue) -> bytes:
-    """The bytes of the base64 text ``value``; ``ValueError`` for another value, HTTP 413 for more than
-    ``MAX_ROUND_ARCHIVE_BYTES``."""
+    """The bytes of the base64 text ``value``; ``ValueError`` for another value."""
     if not isinstance(value, str):
         raise ValueError("archive is the base64 text of a tar.gz of task directories")
     try:
-        archive = base64.b64decode(value, validate=True)
+        return base64.b64decode(value, validate=True)
     except ValueError as exc:
         raise ValueError(f"archive is not base64 text: {exc}") from exc
-    if len(archive) > MAX_ROUND_ARCHIVE_BYTES:
-        raise RequestStatusError(
-            f"a tar.gz of tasks is at most {MAX_ROUND_ARCHIVE_BYTES} bytes: register the tasks in several requests",
-            code="limit_exceeded",
-            status=413,
-            max_body_bytes=MAX_ROUND_ARCHIVE_BYTES,
-        )
-    return archive
 
 
 def task_ids(value: JsonValue) -> tuple[str, ...]:
-    """``value`` as the item IDs of a request, sorted: a benchmark has no order."""
-    refusal = f"tasks lists 1 to {MAX_TASKS_PER_UPLOAD} distinct task item IDs"
+    """``value`` as distinct item IDs, sorted: a benchmark has no order. ``ValueError`` for another value."""
     if not isinstance(value, list):
-        raise ValueError(refusal)
+        raise ValueError(TASKS_REFUSAL)
     found = {item_id for item_id in value if isinstance(item_id, str) and item_id}
-    if len(found) != len(value) or not 1 <= len(found) <= MAX_TASKS_PER_UPLOAD:
-        raise ValueError(refusal)
+    if len(found) != len(value):
+        raise ValueError(TASKS_REFUSAL)
     return tuple(sorted(found))
 
 
@@ -148,8 +158,9 @@ def register_tasks(
 
     ``body`` is ``{key, title?, split?, archive?, tasks?}`` (``TaskRequest``). ``archive`` makes a task item of each
     task directory (``unpack_task_archive``), with an ID of its own (``round_task_id``). ``tasks`` names task items
-    that the script can reach (``reachable_tasks``), and the benchmark then has those items. With ``split``, the
-    scenario holds the benchmark in it. ``set`` is the benchmark's name, and ``tasks`` maps the name of each task to its
+    that ``src`` reaches (``reachable_tasks``), and the benchmark then has those items. With ``split``, the
+    scenario holds the benchmark in it; a task that the scenario uses in the other split is refused, so that no
+    training reads an evaluated task. ``set`` is the benchmark's name, and ``tasks`` maps the name of each task to its
     item ID: the name of its directory, or for a task that the request gives by its ID, that ID.
 
     The benchmark is the stored set of the source key ``recipe-round:<scenario>:<run_id>:<key>``. A request goes
@@ -162,13 +173,15 @@ def register_tasks(
 
     So a call with a key whose plan has another fingerprint is refused before it writes anything
     (``ActionConflictError``), a call whose set exists answers the plan's result, and any other call finishes what a
-    stopped one left. The scenario's lock is held only for the round and the plan.
+    stopped one left. The scenario's lock is held for the round and the plan. For tasks that exist, it is held until
+    the scenario holds the benchmark too: two requests at one time cannot put a task in both splits. No file is read
+    or written under it.
     """
     permitted_run(dispatcher, credential, "register_tasks")
     request = TaskRequest.of(body)
     if request.archive is None:
-        names = {item_id: item_id for item_id in request.item_ids or ()}
-        return write_task_set(dispatcher, credential, request, names, None)
+        identities = {item_id: item_id for item_id in request.item_ids or ()}
+        return write_task_set(dispatcher, credential, request, identities, None)
     with tempfile.TemporaryDirectory(prefix="reef-round-tasks-") as work:
         archive, unpacked = Path(work) / "tasks.tar.gz", Path(work) / "tasks"
         archive.write_bytes(request.archive)
@@ -189,16 +202,16 @@ def write_task_set(
     dispatcher: Dispatcher,
     credential: RoundCredential,
     request: TaskRequest,
-    names: Mapping[str, str],
+    identities: Mapping[str, str],
     directories: Mapping[str, Path] | None,
 ) -> dict[str, JsonValue]:
-    """The four writes of ``register_tasks``. ``names`` is what the fingerprint has of each task
-    (``TaskRequest.fingerprint``); ``directories`` is the directory of each new task by its name, itself named by its
-    item ID, or None for a request that names existing items."""
+    """The four writes of ``register_tasks``. ``identities`` is as in ``TaskRequest.fingerprint``. ``directories`` maps
+    the name of each new task to its directory, which has the item ID as its name. It is None for a request that names
+    existing items."""
     scenario, run_id, key = credential.scenario, credential.run_id, request.key
     data, owner = owner_data(dispatcher, scenario)
     store = data.require_store()
-    fingerprint = request.fingerprint(names)
+    fingerprint = request.fingerprint(identities)
     conflict = f"the run used the key {key!r} for another register_tasks request"
     source_key = f"recipe-round:{scenario}:{run_id}:{key}"
     with dispatcher.registry.lock_for(scenario):
@@ -208,11 +221,9 @@ def write_task_set(
     if plan is not None and store.stored_sets.read(owner, BENCHMARK, source_key=source_key):
         # The set is made last: its tasks and its hold are there, or a person removed them since.
         return plan.result()
-    if directories is None:
-        reachable_tasks(data, credential, owner, tuple(names))
     if request.split is not None:
         checked_hold(data, owner, scenario, BENCHMARK, request.split)
-    attributes: dict[str, Any] = {
+    attributes: dict[str, JsonValue] = {
         "title": request.title,
         "source": {
             "kind": "recipe_round",
@@ -230,13 +241,19 @@ def write_task_set(
         plan = rounds.task_set_plan(key)
         if plan is not None and plan.request != fingerprint:
             raise ActionConflictError(conflict)
+        if directories is None:
+            reachable_tasks(data, credential, owner, tuple(identities))
+            if request.split is not None:
+                check_one_split(data, owner, scenario, tuple(identities), request.split)
         if plan is None:
-            item_ids = {name: name if directories is None else directories[name].name for name in names}
+            item_ids = {name: name if directories is None else directories[name].name for name in identities}
             plan = TaskSetPlan(fingerprint, uuid.uuid4().hex, item_ids)
             rounds.write_task_set_plan(key, plan)
-    if directories is None:
-        store.join_set(owner, BENCHMARK, plan.set_name, list(plan.tasks.values()))
-    else:
+        if directories is None:
+            store.join_set(owner, BENCHMARK, plan.set_name, list(plan.tasks.values()))
+            if request.split is not None:
+                store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
+    if directories is not None:
         made = {"scenario": scenario, "run_id": run_id, "key": key}
         store.create(
             owner,
@@ -249,10 +266,24 @@ def write_task_set(
                 for name, directory in directories.items()
             ],
         )
+        if request.split is not None:
+            store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)
     if request.split is not None:
-        hold_set(data, owner, scenario, BENCHMARK, plan.set_name, {"split": request.split})
+        sync_touched(data, owner, [scenario])
     store.stored_sets.create(owner, BENCHMARK, name=plan.set_name, source_key=source_key, attributes=attributes)
     return plan.result()
+
+
+def check_one_split(data: DataAccess, owner: str, scenario: str, item_ids: Sequence[str], split: str) -> None:
+    """Raise ``ValueError`` when ``scenario`` uses one of the tasks ``item_ids`` in another split than ``split``."""
+    used = data.require_store().uses.splits(owner, scenario, item_ids)
+    for item_id in item_ids:
+        others = used.get(item_id, frozenset()) - {split}
+        if others:
+            raise ValueError(
+                f"the scenario uses the task {item_id!r} in the split {min(others)}: "
+                f"register_tasks does not also put it in {split}"
+            )
 
 
 def made_by_run(source: object, credential: RoundCredential) -> bool:
@@ -268,21 +299,24 @@ def made_by_run(source: object, credential: RoundCredential) -> bool:
 def reachable_tasks(
     data: DataAccess, credential: RoundCredential, owner: str, item_ids: Sequence[str]
 ) -> tuple[StoredItem, ...]:
-    """The task items ``item_ids``, without content, when the scripts of the run reach each one: the scenario uses it,
-    by its own mark or by a benchmark that it holds, or the run made it. ``ItemNotFoundError`` for the first other ID:
-    a script learns nothing of the owner's other items."""
+    """The task items ``item_ids``, without content, when the script of ``credential`` reaches each one.
+
+    Both scripts reach a task that the run made. ``src`` also reaches a task that the scenario uses in ``train`` and
+    not in ``eval``: it learns nothing of the files of a held-out task, and cannot train on one. The tests also reach
+    each task that the scenario uses. A scenario uses a task by the task's own mark or by a benchmark that it holds.
+    ``ItemNotFoundError`` for the first other ID, whether or not the owner has such an item.
+    """
     store = data.require_store()
     used = store.uses.splits(owner, credential.scenario, item_ids)
-    found = {
-        item.item_id: item
-        for item in store.read_many(owner, item_ids, content=False)
-        if item.kind == "task" and (item.item_id in used or made_by_run(item.metadata.get(ROUND_KEY), credential))
-    }
+    found: dict[str, StoredItem] = {}
+    for item in store.read_many(owner, item_ids, content=False):
+        splits = used.get(item.item_id, frozenset())
+        opened = splits == {"train"} if credential.phase == "src" else bool(splits)
+        if item.kind == "task" and (opened or made_by_run(item.metadata.get(ROUND_KEY), credential)):
+            found[item.item_id] = item
     for item_id in item_ids:
         if item_id not in found:
-            raise ItemNotFoundError(
-                f"scenario {credential.scenario!r} uses no task {item_id!r}, nor did the run make it"
-            )
+            raise ItemNotFoundError(f"{credential.phase} reaches no task {item_id!r} of {credential.scenario!r}")
     return tuple(found[item_id] for item_id in item_ids)
 
 
@@ -331,7 +365,7 @@ def task_archive(
 ) -> tuple[Path, str]:
     """Write the tar.gz of the files of the task ``item_id``, below a directory of its name (``task_name``), into
     ``directory``; return the file and its media type (``item_archive``). ``ItemNotFoundError`` for a task that the
-    scripts of the run do not reach (``reachable_tasks``)."""
+    script does not reach (``reachable_tasks``)."""
     with dispatcher.registry.lock_for(credential.scenario):
         open_round(dispatcher, credential)
     data, owner = owner_data(dispatcher, credential.scenario)

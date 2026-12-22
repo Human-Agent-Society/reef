@@ -377,20 +377,20 @@ The action makes a benchmark, a named set of tasks, of the scenario's owner:
   holds at most 1000 tasks. Its form and the limits of one task are those of `Upload tasks
   <http-api-data-upload.rst#upload-tasks>`__. Each task becomes a task item with a new ID, which no other key, run
   or scenario gives.
-- ``tasks``: 1 to 1000 distinct IDs of tasks that exist: tasks that the scenario uses, or that this run made (else
-  404). The tasks join the new benchmark and stay in their other ones.
+- ``tasks``: 1 to 1000 distinct IDs of tasks that exist and that ``src`` reaches (`Download a task`_; else 404). The
+  tasks join the new benchmark and stay in their other ones.
 - ``split``: optional, ``train`` or ``eval``. With it, the scenario holds the benchmark in this split, as
   ``PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}`` does. A ``train`` split needs a scenario
-  that trains on imported tasks (else 400). Without it, the scenario does not use the tasks: nothing trains on them.
-  A script so stores its candidates first, and later registers the accepted ones by ID with a split, under another
-  key.
+  that trains on imported tasks (else 400). A task that the scenario uses in one split cannot get the other (400), so
+  no evaluated task trains. Without ``split``, the scenario does not use the tasks, and nothing trains on them. A
+  script can store its candidates first. It then registers the accepted ones by ID with a split, under another key.
 - ``title``: optional, the benchmark's title, and the key without one.
 
 **Response:** 200 with ``{"set": "...", "tasks": {"<name>": "<item ID>"}}``. ``set`` is the benchmark's name, which
 `Train`_ takes as ``{"benchmark": "<set>"}`` when the scenario holds it in the ``train`` split. ``tasks`` gives the item
 ID of each task by the name of its directory; for a task that the request gives by its ID, the name is that ID.
 
-Two archives of the same files are the same request, also when they were packed at different times. The benchmark
+Two archives of the same files are the same request, even when they were packed at different times. The benchmark
 gets all its tasks at once or none of them. A task that Harbor cannot load, or an archive with a link or a path
 outside a task directory, refuses the whole request with 400.
 
@@ -408,7 +408,8 @@ List the tasks of a benchmark
    **Served by:** `control <services.rst#control>`__
 
 **Request:** No body. Query: ``benchmark``, the name of a benchmark that the scenario holds or that this run registered
-(else 404); ``after`` (from 0, default 0) and ``limit`` (1 to 1000, default 1000).
+(else 404); ``after`` (from 0, default 0) and ``limit`` (1 to 1000, default 1000). ``src`` lists a held-out benchmark
+too, without the files of its tasks.
 
 **Response:** 200 with ``{"benchmark": "...", "tasks": [...], "next": ...}``. Each task is ``{"id": "...", "name":
 "...", "splits": [...]}``, in the order stored. ``name`` is the name that the task was registered with, or else the last
@@ -426,9 +427,12 @@ Download a task
 
 **Request:** No body.
 
+Both scripts reach the tasks that this run made. ``src`` also reaches the tasks that the scenario uses in ``train``
+and not in ``eval``, and the tests reach every task that the scenario uses.
+
 **Response:** 200 with the task's files as a tar.gz (``application/gzip``), below one directory with the task's
-``name``. A script reads a seed with it, or a parent of which it makes variants. A task that the scenario does not
-use and that this run did not make returns 404, as a deleted task does.
+``name``. A script reads a seed with it, or a parent of which it makes variants. A task that the script does not
+reach returns 404, as a deleted task does.
 
 Train
 -----

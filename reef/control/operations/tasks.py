@@ -35,10 +35,12 @@ MAX_ARCHIVE_UNPACKED_BYTES = 8 * 1024**3
 
 
 class LimitedGzipFile(gzip.GzipFile):
-    """The unpacked stream of a gzip file, of which nothing after its first ``max_bytes`` bytes is read.
+    """The unpacked stream of a gzip file, of which no byte after the first ``max_bytes`` is read.
 
-    A read or a seek past them raises ``ValueError`` before it unpacks or holds a byte: a small gzip file can unpack
-    to far more than its size, also in the headers of a tar archive, which ``tarfile`` reads into memory.
+    Values: ``path`` is a local file, and ``max_bytes`` an int from 0. ``read`` and ``seek`` are those of ``GzipFile``
+    for an end within ``max_bytes``, and raise ``ValueError`` before they unpack anything for a later end. A read names
+    its number of bytes. Purpose: ``unpack_task_archive`` gives it to ``tarfile``, which reads the headers of an
+    archive into memory. A small gzip file can unpack to far more than its size.
     """
 
     def __init__(self, path: Path, max_bytes: int) -> None:
