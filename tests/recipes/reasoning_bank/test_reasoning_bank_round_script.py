@@ -567,33 +567,43 @@ def test_an_attempt_after_a_stop_serves_the_same_harness_and_asks_no_model_again
     assert rounds.record()["round"] == 1 and not rounds.is_due()
 
 
-@pytest.mark.integration
-def test_items_past_the_limit_of_a_state_value_stay_out_and_the_oldest_leave_first(start: Any) -> None:
-    def long_item(title: str, characters: int) -> str:
-        return json.dumps({"items": [{"title": title, "description": "Use it.", "content": "x" * characters}]})
+def long_item(title: str, characters: int) -> str:
+    """An extractor's reply with one item, whose content has ``characters`` characters."""
+    return json.dumps({"items": [{"title": title, "description": "Use it.", "content": "x" * characters}]})
 
+
+@pytest.mark.integration
+def test_items_past_the_limit_of_the_bank_stay_out_and_the_oldest_leave_first(start: Any) -> None:
     rounds = start()
     rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(3)))
-    assert "too long" in rounds.notes(judged("success"), long_item("Huge", 1_100_000))["skipped"][0]["reason"]
-    assert rounds.notes(judged("success"), long_item("First", 600_000))["dropped"] == []
-    assert rounds.notes(judged("success"), long_item("Second", 600_000))["dropped"] == ["first"]
+    assert "too long" in rounds.notes(judged("success"), long_item("Huge", 600_000))["skipped"][0]["reason"]
+    assert rounds.notes(judged("success"), long_item("First", 300_000))["dropped"] == []
+    assert rounds.notes(judged("success"), long_item("Second", 300_000))["dropped"] == ["first"]
     assert [item["slug"] for item in rounds.bank()] == ["second"]
 
 
 @pytest.mark.integration
-def test_the_state_of_a_round_stays_within_its_limit_whatever_its_runs_teach(start: Any) -> None:
-    def item(title: str, characters: int) -> str:
-        return json.dumps({"items": [{"title": title, "description": "Use it.", "content": "x" * characters}]})
+def test_the_runs_of_one_round_lose_only_the_items_that_the_bank_cannot_hold(start: Any) -> None:
+    rounds = start({"job_samples": 5})
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(5)))
+    lengths = {"Small": 10, "Long": 300_000, "Middle": 150_000, "Late": 100_000}
+    replies = [reply for title, count in lengths.items() for reply in (judged("success"), long_item(title, count))]
+    # The items of the first two runs leave: the later ones fill the bank. A stop then loses nothing more.
+    assert rounds.step(*replies, 503).returncode == 0
+    assert [row["slug"] for row in rounds.state()["progress"]["job"]["items"]] == ["middle", "late"]
+    open_now(rounds)
+    notes = rounds.notes(judged("success"), long_item("Last", 10))
+    assert notes["added"] == ["middle", "late", "last"] and notes["skipped"] == [] and notes["runs"] == 5
+    assert [row["slug"] for row in rounds.bank()] == ["middle", "late", "last"]
 
-    rounds = start({"job_samples": 4})
-    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(4)))
-    # The second run nearly fills the state. What the third one teaches does not fit beside it, and the longest goes.
-    lengths = {"Small": 10, "Long": 899_000, "Middle": 20_000, "Last": 10}
-    replies = [reply for title, count in lengths.items() for reply in (judged("success"), item(title, count))]
-    notes = rounds.notes(*replies)
-    assert notes["added"] == ["small", "middle", "last"]
-    assert notes["skipped"] == [{"record": "i1", "reason": "the items are too long for the state of the round"}]
-    assert [row["slug"] for row in rounds.bank()] == ["small", "middle", "last"]
+
+@pytest.mark.integration
+def test_a_record_whose_id_the_state_cannot_hold_is_left_out(start: Any) -> None:
+    rounds = start()
+    rounds.accept(recorded_call("i" * 200, "one"), recorded_call("i2", "two"))
+    finished = rounds.step(judged("success"), extracted("Two"))
+    assert "its ID is too long" in finished.stdout
+    assert [item["slug"] for item in rounds.bank()] == ["two"]
 
 
 @pytest.mark.integration
