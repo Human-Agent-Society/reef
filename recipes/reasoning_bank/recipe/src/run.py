@@ -43,10 +43,15 @@ SOURCES = {"finished": "inference", "reported": "report"}
 RETRY_SECONDS = 60
 #: The calls of reported runs that the script remembers, so that a second report of a run teaches nothing.
 REMEMBERED_CALLS = 1000
-#: The most bytes of one state value.
+#: The most bytes of one state value, and of ``progress`` when the script saves it (``save_progress``).
 STATE_BYTES = 1 << 20
+MAX_PROGRESS_BYTES = 900_000
+#: The most runs of one round: ``progress`` holds their IDs whatever they teach.
+MAX_JOB_SAMPLES = 1000
 #: Why a screened item stays out of the bank.
 SCREEN_REFUSAL = "an item carries a credential or an instruction override"
+#: Why the items of a whole run stay out of the bank (``save_progress``).
+TOO_LONG = "the items are too long for the state of the round"
 
 reef = Reef.from_env()
 config = reef.config
@@ -58,8 +63,8 @@ max_items_per_trace = int(config.get("max_items_per_trace", 3))
 max_items = int(config.get("max_items", 50))
 if source not in SOURCES:
     raise SystemExit(f"runs is one of {', '.join(SOURCES)}, not {source!r}")
-if job_samples < 1 or max_items_per_trace < 1:
-    raise SystemExit("job_samples and max_items_per_trace are at least 1")
+if not 1 <= job_samples <= MAX_JOB_SAMPLES or max_items_per_trace < 1:
+    raise SystemExit(f"job_samples is from 1 to {MAX_JOB_SAMPLES}, and max_items_per_trace is at least 1")
 if max_items < 0 or max_traces_per_step < 0:
     raise SystemExit("max_items and max_traces_per_step are at least 0 (0 sets no limit)")
 number = reef.round.round
@@ -78,9 +83,18 @@ def bank_rows(bank: Sequence[MemoryItem]) -> list[dict[str, Any]]:
     return [asdict(item) for item in bank]
 
 
-def fits_state(value: Any) -> bool:
-    """Whether one state value holds ``value``."""
-    return len(json.dumps(value)) <= STATE_BYTES
+def save_progress() -> None:
+    """Write ``progress`` within ``MAX_PROGRESS_BYTES``, so that Reef always takes it. While it is larger, the run of
+    the job with the longest entry teaches nothing, and after all runs, the script forgets the oldest calls of reported
+    runs. A few short fields for each of at most ``MAX_JOB_SAMPLES`` runs are then left."""
+    entries = [] if progress["job"] is None else progress["job"]["learned"]
+    for entry in sorted(entries, key=lambda learned: len(json.dumps(learned)), reverse=True):
+        if len(json.dumps(progress)) <= MAX_PROGRESS_BYTES:
+            break
+        entry.update(items=[], skipped=[TOO_LONG])
+    while len(json.dumps(progress)) > MAX_PROGRESS_BYTES and progress["taken"]:
+        progress["taken"] = progress["taken"][len(progress["taken"]) // 10 + 1 :]
+    reef.state.set("progress", progress)
 
 
 def next_round_for(count: int) -> None:
@@ -125,6 +139,11 @@ def learn(record: str, bank: Sequence[MemoryItem]) -> dict[str, Any]:
     return learned
 
 
+def grown_bank() -> list[MemoryItem]:
+    """The bank of the serving harness with what the runs of the job taught so far, as ``progress`` keeps it."""
+    return consolidate(start, [MemoryItem(**row) for entry in job["learned"] for row in entry["items"]])
+
+
 def refused(exc: ReefClientError) -> str:
     """Why Reef refused a harness, for a refusal of its files (400, 413); any other error is raised again."""
     if exc.status not in (400, 413):
@@ -162,7 +181,7 @@ if job is None:
     read_waiting_runs()
     if len(progress["waiting"]) < job_samples:
         progress["job"] = None
-        reef.state.set("progress", progress)
+        save_progress()
         next_round_for(job_samples - len(progress["waiting"]))
         raise SystemExit(0)
     # ``round`` is the round that finished the job, and None before.
@@ -170,33 +189,29 @@ if job is None:
     if max_traces_per_step:
         job["runs"] = job["runs"][:max_traces_per_step]
     progress.update(waiting=[], job=job)
-    reef.state.set("progress", progress)
+    save_progress()
 
 judge = model_of(reef, str(config.get("judge_model", "served")), config)
 extractor = model_of(reef, str(config.get("extract_model", "served")), config)
 files = reef.artifact_tree(serving).files
 stored = reef.state.get(bank_key(serving))
-bank = items_of_skills(files) if stored is None else [MemoryItem(**row) for row in stored]
+start = items_of_skills(files) if stored is None else [MemoryItem(**row) for row in stored]
 # An item keeps the slug that named it, so it is known by that slug and by the one of its title.
-known = {slug for item in bank for slug in (item.slug, slug_of(item.title))}
-for position, record in enumerate(job["runs"]):
-    if position == len(job["learned"]):
-        try:
-            learned = learn(record, bank)
-        except ModelUnavailableError as exc:
-            print(f"{exc}: the next round goes on in {RETRY_SECONDS} s")
-            reef.resume_when(at=time.time() + RETRY_SECONDS)
-            raise SystemExit(0) from None
-        job["learned"].append(learned)
-        if not fits_state(progress):
-            learned.update(items=[], skipped=["the items are too long for the state of the round"])
-        reef.state.set("progress", progress)
-    # The next run's extractor reads the new titles.
-    bank = consolidate(bank, [MemoryItem(**row) for row in job["learned"][position]["items"]])
+known = {slug for item in start for slug in (item.slug, slug_of(item.title))}
+for record in job["runs"][len(job["learned"]) :]:
+    try:
+        # The extractor reads the titles that the runs before added.
+        job["learned"].append(learn(record, grown_bank()))
+    except ModelUnavailableError as exc:
+        print(f"{exc}: the next round goes on in {RETRY_SECONDS} s")
+        reef.resume_when(at=time.time() + RETRY_SECONDS)
+        raise SystemExit(0) from None
+    save_progress()
 
+bank = grown_bank()
 dropped = bank[: max(0, len(bank) - max_items)] if max_items else []
 bank = bank[len(dropped) :]
-while not fits_state(bank_rows(bank)):
+while len(json.dumps(bank_rows(bank))) > STATE_BYTES:
     # One state value holds the bank: past its limit, the oldest items leave too.
     dropped, bank = [*dropped, bank[0]], bank[1:]
 candidate = with_skills(files, bank)
@@ -222,6 +237,7 @@ notes = {
 }
 print(json.dumps(notes, ensure_ascii=False))
 job["round"] = number
+# Not save_progress: what the job taught is in the harness now, and the round's number fits beside it.
 reef.state.set("progress", progress)
 state_keys = reef.state.keys()
 for key in state_keys:

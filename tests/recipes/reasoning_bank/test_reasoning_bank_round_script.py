@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,13 +61,16 @@ SEED = PI_SEED.apply(TreePatch({"skills/review/SKILL.md": "Review the diff befor
 
 
 class ScriptedModel(ThreadingHTTPServer):
-    """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text or
-    an HTTP status to refuse with, and keeps the prompt of each request in ``prompts``."""
+    """A chat completions endpoint on a free port of this host. It answers ``replies`` in order, each a reply text or an
+    HTTP status to refuse with, and keeps the prompt of each request in ``prompts``. With ``redirect``, it sends each
+    request on to that address instead. ``get_count`` counts the GET requests."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ScriptedHandler)
         self.replies: list[str | int] = []
         self.prompts: list[str] = []
+        self.redirect: str | None = None
+        self.get_count = 0
 
     @property
     def url(self) -> str:
@@ -79,8 +83,18 @@ class ScriptedHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         """Keep the requests out of the test output."""
 
+    def do_GET(self) -> None:
+        self.server.get_count += 1
+        self.send_error(404)
+
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.server.redirect is not None:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirect)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.server.prompts.append(body["messages"][-1]["content"])
         reply = self.server.replies.pop(0) if self.server.replies else 418
         status = reply if isinstance(reply, int) else 200
@@ -225,6 +239,13 @@ runpy.run_path(script, run_name="__main__")
 
 @pytest.fixture
 def model() -> Iterator[ScriptedModel]:
+    with scripted_model() as server:
+        yield server
+
+
+@contextmanager
+def scripted_model() -> Iterator[ScriptedModel]:
+    """A ``ScriptedModel`` that serves in a thread of its own."""
     server = ScriptedModel()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -560,6 +581,22 @@ def test_items_past_the_limit_of_a_state_value_stay_out_and_the_oldest_leave_fir
 
 
 @pytest.mark.integration
+def test_the_state_of_a_round_stays_within_its_limit_whatever_its_runs_teach(start: Any) -> None:
+    def item(title: str, characters: int) -> str:
+        return json.dumps({"items": [{"title": title, "description": "Use it.", "content": "x" * characters}]})
+
+    rounds = start({"job_samples": 4})
+    rounds.accept(*(recorded_call(f"i{number}", "t") for number in range(4)))
+    # The second run nearly fills the state. What the third one teaches does not fit beside it, and the longest goes.
+    lengths = {"Small": 10, "Long": 899_000, "Middle": 20_000, "Last": 10}
+    replies = [reply for title, count in lengths.items() for reply in (judged("success"), item(title, count))]
+    notes = rounds.notes(*replies)
+    assert notes["added"] == ["small", "middle", "last"]
+    assert notes["skipped"] == [{"record": "i1", "reason": "the items are too long for the state of the round"}]
+    assert [row["slug"] for row in rounds.bank()] == ["small", "middle", "last"]
+
+
+@pytest.mark.integration
 def test_a_refused_harness_leaves_the_bank_with_the_harness_that_serves(start: Any) -> None:
     rounds = start(review_kinds=("skill",))
     rounds.accept(recorded_call("i1", "one"))
@@ -597,6 +634,20 @@ def test_the_bank_follows_the_harness_that_serves(start: Any) -> None:
         ("two", "success"),
         ("four", "success"),
     ]
+
+
+@pytest.mark.integration
+def test_a_model_call_follows_no_redirect(start: Any, model: ScriptedModel) -> None:
+    outside = {"url": model.url, "model": "big-model", "api_key_env": "BIG_MODEL_KEY"}
+    config = {"judge_model": "big", "extract_model": "big", "models": {"big": outside}}
+    rounds = start(config, extra={"BIG_MODEL_KEY": "k"})
+    rounds.accept(recorded_call("i1", "one"))
+    with scripted_model() as elsewhere:
+        model.redirect = f"{elsewhere.url}/v1/chat/completions"
+        finished = rounds.step()
+        # The key stays with the model that the config names, and the round fails: a wait does not correct a setting.
+        assert (elsewhere.get_count, elsewhere.prompts) == (0, [])
+    assert finished.returncode != 0 and "answered with a redirect (HTTP 302)" in finished.stderr
 
 
 @pytest.mark.integration

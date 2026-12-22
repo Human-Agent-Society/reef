@@ -18,7 +18,7 @@ config:
   # Which runs a round reads. finished: each recorded call that ends with a final reply, without a score, so the judge
   # labels it. reported: each run that a client reported with a score (POST /reef/report), which labels it.
   runs: finished
-  # The runs of one round. A larger number keeps up with more traffic: each round starts a container.
+  # The runs of one round, 1 to 1000. A larger number keeps up with more traffic: each round starts a container.
   job_samples: 1
   # The most of these runs that a round learns from, in order. 0 sets no limit.
   max_traces_per_step: 0
@@ -32,8 +32,9 @@ config:
   served_api: openai
   # A run scored at least this is a success, and a run with a lower score a failure.
   success_score: 1.0
-  # The most memory items that one run adds, and the most that the bank keeps; the oldest go first. 0 sets no limit.
+  # The most memory items that one run adds, at least 1.
   max_items_per_trace: 3
+  # The most items that the bank keeps; the oldest go first. 0 sets no limit.
   max_items: 50
 permissions:
   actions: [import_artifact]

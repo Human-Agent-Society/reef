@@ -29,6 +29,13 @@ class ModelUnavailableError(Exception):
     """The model does not answer now: the same call may succeed later."""
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect. The default handler sends the key on to the address that the redirect names."""
+
+    def redirect_request(self, *_: Any) -> None:
+        return None
+
+
 class Model:
     """One model endpoint.
 
@@ -45,10 +52,12 @@ class Model:
         self.api_key = api_key
         self.api = api
         self.timeout_s = timeout_s
+        self.opener = urllib.request.build_opener(NoRedirect)
 
     def ask(self, prompt: str) -> str:
         """The text of the model's reply to ``prompt``. ``NoReplyError`` when it gives none, ``ModelUnavailableError``
-        when it does not answer now; ``urllib.error.HTTPError`` for another refusal, such as of the key."""
+        when it does not answer now; ``SystemExit`` for a redirect, which says that ``url`` is wrong, and
+        ``urllib.error.HTTPError`` for another refusal, such as of the key."""
         messages = [{"role": "user", "content": prompt}]
         body: dict[str, Any] = {"model": self.model}
         if self.api == "responses":
@@ -65,11 +74,16 @@ class Model:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+            with self.opener.open(request, timeout=self.timeout_s) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
             if exc.code in REFUSED:
                 raise NoReplyError(f"the model {self.model} refused the request with HTTP {exc.code}") from exc
+            if exc.code < 400:
+                raise SystemExit(
+                    f"the model {self.model} answered with a redirect (HTTP {exc.code}), which a model call does not "
+                    "follow: set the url of the model to its last address"
+                ) from exc
             if exc.code in PASSING or exc.code >= 500:
                 raise ModelUnavailableError(f"the model {self.model} answered HTTP {exc.code}") from exc
             raise

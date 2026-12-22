@@ -112,10 +112,10 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 
 - `runs`: `finished`, each recorded call that ends a run, without a score, or `reported`, each run that a client reported
   with a score (`POST /reef/report`).
-- `job_samples`: the runs of one round (1). A larger number learns from more runs in each round. Each round starts a
-  container. With `reported`, a round opens once enough reports came. With `finished`, Reef counts each model call, also
-  one in the middle of a run: a round opens once as many calls came as runs are missing, and it may find no run that
-  ended.
+- `job_samples`: the runs of one round, 1 to 1000 (1). A larger number learns from more runs in each round. Each round
+  starts a container. With `reported`, a round opens once enough reports came. With `finished`, Reef counts each model
+  call, also one in the middle of a run: a round opens once as many calls came as runs are missing, and it may find no
+  run that ended.
 - `judge_model` and `extract_model`: `served`, or a name of `models`. `served_api` is the API of the served model:
   `openai`, `responses` or `anthropic`.
 - `models`: models outside Reef, such as
