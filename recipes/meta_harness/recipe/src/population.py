@@ -29,7 +29,10 @@ SECRET_TEXT = re.compile(
     r"|gho_[A-Za-z0-9]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+    # The whole key block, or the lines of the key that are left when its end is cut off. The search for
+    # the end stops at the next key, so that a text of many first lines takes no quadratic time.
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"(?:(?s:(?!-----BEGIN ).)*?-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\[nr]|\s)+[A-Za-z0-9+/=]{16,})*))"
 )
 #: The seconds that a prompt waits for the texts of the runs that just ended, which can arrive after the evaluation.
 TEXT_WAIT_SECONDS = 60.0
