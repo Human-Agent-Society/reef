@@ -20,7 +20,6 @@ from reef.inference.engines.sglang.plugin import (
     install_runtime_load_id_updates,
 )
 from reef.inference.remote.runtime import serving_engine_config
-from reef.train.slime_backend.reef_adapters.worker_hooks import reef_rollout_env_vars
 
 
 def _load_sglang_engine_module(monkeypatch: pytest.MonkeyPatch):
@@ -201,7 +200,7 @@ def test_disk_weight_update_does_not_implicitly_flush_kv_cache(monkeypatch: pyte
 
 
 def test_inference_engine_does_not_inherit_or_patch_slime(monkeypatch):
-    from reef.inference.interfaces import InferenceEngine
+    from reef.inference.contracts import InferenceEngine
 
     module = _load_sglang_engine_module(monkeypatch)
     assert module.ReefSGLangEngine.__bases__ == (InferenceEngine,)
@@ -306,20 +305,6 @@ def test_adapter_prefix_check_exercises_actual_key_isolation(
         assert adapter_scoped_prefix_cache_supported() is (broken is None)
     finally:
         adapter_scoped_prefix_cache_supported.cache_clear()
-
-
-@pytest.mark.unit
-def test_sglang_plugin_environment_crosses_ray_actor_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    env = {
-        "SGLANG_PLUGINS": "telemetry,reef",
-        REEF_SGLANG_PLUGIN_ENV: "1",
-        "UNRELATED": "ignored",
-    }
-
-    assert reef_rollout_env_vars(env) == {
-        "SGLANG_PLUGINS": "telemetry,reef",
-        REEF_SGLANG_PLUGIN_ENV: "1",
-    }
 
 
 @pytest.mark.unit

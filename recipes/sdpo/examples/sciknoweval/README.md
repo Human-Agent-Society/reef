@@ -1,6 +1,6 @@
 # SDPO on SciKnowEval Chemistry
 
-This example trains Qwen3-8B on the Chemistry split of SciKnowEval with the [`sdpo` recipe](../../README.md). Each
+This example trains Qwen3-8B on the Chemistry split of SciKnowEval with the [`sdpo` algorithm](../../README.md). Each
 step samples 32 questions eight times through Reef and scores every attempt. Each attempt is distilled toward a
 teacher that read a correct attempt at the same question.
 
@@ -50,7 +50,8 @@ Each training step:
 - gives the teacher the question with the first correct attempt of another rollout appended. The teacher scores the
   attempt's own tokens. An attempt whose question no other rollout got right stays in the step with weight 0.
 
-The teacher is a copy of the weights that moves 5% toward the policy after every step. The loss is the
+The teacher is a copy of the weights that each job starts with. It moves 5% toward the policy after each step of a
+job, and a job here is one step, so each step's teacher has the student's weights. The loss is the
 Jensen-Shannon divergence over the student's top 100 tokens plus one bucket for the rest of the vocabulary, with
 per-token importance weights capped at 2.
 
@@ -92,6 +93,6 @@ harbor/chemistry/
     stage.py                    the runner: samples each grid, reports it, waits, evaluates
   tests/grade.py                the verifier: the last test score from the runner's curve
 serve.yaml                      the training stack: Qwen3-8B on four GPUs
-recipe.yaml                     the sdpo recipe, which run.sh mounts on the rollout's scenario
+recipe.yaml                     the recipe file of the sdpo algorithm, which run.sh mounts on the rollout's scenario
 results/                        the learning curve of the recorded run
 ```

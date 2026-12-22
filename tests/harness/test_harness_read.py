@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import pytest
 from tests.support.harness_jobs import configured_live, evolution_config
 from tests.support.runtime_stubs import DeclaredFacts
 
-from reef.artifact import Artifact, ArtifactNotFoundError, DefaultStart, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError
+from reef.artifact.backend import DefaultStart
 from reef.artifact.components import ScenarioComponents
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_manifest
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.facts import HarnessFacts
@@ -29,56 +35,62 @@ def pull_delivery(rules: str | None) -> LiveObjects:
     """The live objects of a pull-delivery deployment that declares a pi harness, which no job trains: a new
     scenario's root holds ``rules.md`` with the text ``rules``, or no file when ``rules`` is ``None``."""
     start = DefaultStart(files={} if rules is None else {"rules.md": rules})
-    return LiveObjects(harness_facts=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
+    return LiveObjects(harness=DeclaredFacts(PI_FACTS.component_spec(), start, name="harness"))
 
 
 def _dispatcher(tmp_path, *, recipe, live: LiveObjects | None = None) -> Dispatcher:
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(None),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
-    dispatcher.get_or_create_scenario("delivery")
+    ).start()
+    dispatcher.lifecycle.registry.get_or_create("delivery")
     return dispatcher
 
 
 def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))
-    rendered = harness_manifest(dispatcher, "delivery")
-    assert rendered["files"] == PI_RULES_RENDER
-    assert rendered["artifact_id"]
-    assert not {"release_id", "parent_release_id", "content_id"} & rendered.keys()
-    source = harness_manifest(dispatcher, "delivery", form="source")
-    assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
-    with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
-        harness_manifest(dispatcher, "delivery", form="tree")
+    with closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("rule"))) as dispatcher:
+        rendered = harness_manifest(dispatcher, "delivery")
+        assert rendered["files"] == PI_RULES_RENDER
+        assert rendered["artifact_id"]
+        assert not {"release_id", "parent_release_id", "content_id"} & rendered.keys()
+        source = harness_manifest(dispatcher, "delivery", form="source")
+        assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
+        with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
+            harness_manifest(dispatcher, "delivery", form="tree")
 
 
 def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path, monkeypatch) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe())
+    with closing(_dispatcher(tmp_path, recipe=Recipe())) as dispatcher:
 
-    def fail_materialize(ref):
-        raise AssertionError("weights artifact must not be materialized for a files read")
+        def fail_materialize(ref):
+            raise AssertionError("weights artifact must not be materialized for a files read")
 
-    monkeypatch.setattr(dispatcher.get_or_create_scenario("delivery").repository, "materialize", fail_materialize)
-    with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
-        harness_manifest(dispatcher, "delivery")
+        monkeypatch.setattr(
+            dispatcher.lifecycle.registry.get_or_create("delivery").repository, "materialize", fail_materialize
+        )
+        with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
+            harness_manifest(dispatcher, "delivery")
 
 
 def test_current_files_never_creates_a_scenario(tmp_path) -> None:
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))
-    with pytest.raises(ArtifactNotFoundError):
+    with (
+        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))) as dispatcher,
+        pytest.raises(ArtifactNotFoundError),
+    ):
         harness_manifest(dispatcher, "unknown")
 
 
 def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_path) -> None:
     # A scenario exists and its recipe has a harness components, but its snapshot holds no tree yet. The message must
     # tell the operator that nothing has been published, not that the components is missing.
-    dispatcher = _dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))
-    with pytest.raises(ArtifactNotFoundError, match="holds no harness tree"):
+    with (
+        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery(None))) as dispatcher,
+        pytest.raises(ArtifactNotFoundError, match="holds no harness tree"),
+    ):
         harness_manifest(dispatcher, "delivery")
 
 
@@ -111,22 +123,22 @@ def test_harness_components_ignore_repository_bookkeeping(tmp_path) -> None:
     assert components.read_files(Artifact.local(root)) == PI_RULES_RENDER
 
 
-def test_scenario_list_names_the_harness_adapter(tmp_path) -> None:
+def test_scenario_list_names_the_harness_adapter(dispatcher_stack, tmp_path) -> None:
     (tmp_path / "harness").mkdir()
     (tmp_path / "weights").mkdir()
     claude = load_recipe(
         HarnessEvolutionRecipe, {"model": {"path": "small"}, **evolution_config(adapter="claude")}, {}
     )
-    harness = _dispatcher(
-        tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"})
+    harness = dispatcher_stack.enter_context(
+        _dispatcher(tmp_path / "harness", recipe=claude, live=configured_live(claude, harness={"adapter": "claude"}))
     )
-    weights = _dispatcher(tmp_path / "weights", recipe=Recipe())
-    assert [(row["scenario"], row["adapter"]) for row in harness.list_scenarios()] == [("delivery", "claude")]
-    assert all("adapter" not in row for row in weights.list_scenarios())
+    weights = dispatcher_stack.enter_context(_dispatcher(tmp_path / "weights", recipe=Recipe()))
+    assert [(row["scenario"], row["adapter"]) for row in harness.scenarios.list()] == [("delivery", "claude")]
+    assert all("adapter" not in row for row in weights.scenarios.list())
     # A registered scenario that is not in memory, as while it loads or after its preload failed, names it too.
-    harness.get_or_create_scenario("waiting")
-    harness.registry.remove("waiting")
-    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.list_scenarios()] == [
+    harness.lifecycle.registry.get_or_create("waiting")
+    harness.lifecycle.registry.remove("waiting")
+    assert [(row["scenario"], row["loaded"], row["adapter"]) for row in harness.scenarios.list()] == [
         ("delivery", True, "claude"),
         ("waiting", False, "claude"),
     ]

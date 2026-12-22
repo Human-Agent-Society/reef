@@ -16,17 +16,19 @@ This module imports no store, so that each store and each kind's own module can 
 from __future__ import annotations
 
 import hashlib
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reef.core.evaluation import ARTIFACT_KINDS
-from reef.core.job_data import TrajectorySample
-from reef.core.records_types import AgentRecord, RequestType, stored_record_artifact_id
-from reef.core.values import canonical_json
-from reef.storage.data.tasks import FILES_DIGEST_PATTERN, TaskFilesNotFoundError, TaskFileStore
+from reef.core.evaluation.policy import ARTIFACT_KINDS
+from reef.core.records_types import stored_record_artifact_id
+from reef.protocol.base import canonical_json
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import FILES_DIGEST_PATTERN, TrajectorySample
+from reef.storage.data.tasks import TaskFilesNotFoundError, TaskFileStore
 
 #: Prefixes the task file partition of an owner. A scenario name never contains ``/``, so no scenario's partition
 #: starts with it, and archiving a scenario never moves an owner's task files.
@@ -35,6 +37,8 @@ TASK_PARTITION_PREFIX = "data/"
 RECORD_CONTENT_KEYS = frozenset(
     {"agent_record_id", "request_type", "payload", "created_at", "references", "artifact_id"}
 )
+#: The storage spelling that lets earlier readers run a harness with an adapter during a rolling upgrade.
+LEGACY_HARNESS_KIND = "harness_plugin"
 #: The keys of an artifact item's content.
 ARTIFACT_CONTENT_KEYS = frozenset({"source_uri", "kind", "component"})
 
@@ -43,6 +47,31 @@ def json_digest(content: Mapping[str, Any]) -> str:
     """The SHA-256 of the canonical JSON of ``content``: sorted keys, no spaces, UTF-8."""
     encoded = canonical_json(content).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+#: The ``run.session`` of an evaluation call: ``<task_index>:<repeat>:<attempt>``, with ``:verifier`` for a verifier call.
+EVALUATION_SESSION = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*):([1-9][0-9]*)(?::(verifier))?")
+
+
+def evaluation_call_location(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The place and the summary of the evaluation call with ``metadata``, from either form of its origin
+    (``check_record_origin``): ``evaluation_id`` and the fields of its ``EvaluationCallSummary``. A call kept before
+    RFC #1293 has no ``caller`` and no ``label``."""
+    origin = metadata["origin"]
+    if "run" not in origin:
+        return dict(origin["evaluation"])
+    found = EVALUATION_SESSION.fullmatch(origin["run"]["session"])
+    if found is None:
+        raise ValueError(f"{origin['run']['session']!r} is no session of an evaluation call")
+    task_index, repeat, attempt, caller = found.groups()
+    return {
+        "evaluation_id": origin["run"]["id"],
+        "task_index": int(task_index),
+        "repeat": int(repeat),
+        "attempt": int(attempt),
+        **origin["call"],
+        "caller": caller or "agent",
+    }
 
 
 def evaluation_rollout_id_prefix(evaluation_id: str, task_index: int, repeat: int) -> str:
@@ -58,6 +87,19 @@ def evaluation_call_id(
     for an agent call, and ``<evaluation_id>:<task_index>:<repeat>:<attempt>:verifier:<index>`` for a verifier call."""
     attempt_id = f"{evaluation_rollout_id_prefix(evaluation_id, task_index, repeat)}{attempt}"
     return f"{attempt_id}:{index}" if caller == "agent" else f"{attempt_id}:{caller}:{index}"
+
+
+def run_session_id_prefix(source: str, run_id: str, session: str) -> str:
+    """``<source>:<run_id>:<session>:``, the start of the record ID of each call of one session of a run that is no
+    evaluation (RFC #2246), and of no other session's: a ``run_id`` has no ``:``."""
+    return f"{source}:{run_id}:{session}:"
+
+
+def run_call_id(source: str, run_id: str, session: str, index: int) -> str:
+    """The record ID of a model call of a run that is no evaluation: ``<source>:<run_id>:<session>:<index>``, with the
+    source, the run and the session of the item's origin, and ``index``, an integer from 0 that no other call of the
+    session has."""
+    return f"{run_session_id_prefix(source, run_id, session)}{index}"
 
 
 def evaluation_trajectory_id(evaluation_id: str, task_index: int, repeat: int, attempt: int, index: int) -> str:
@@ -132,7 +174,7 @@ def check_artifact_content(content: Mapping[str, Any], *, made_by_scenario: bool
     defines it.
 
     ``made_by_scenario`` is whether the item has an ``origin``. Every value is a non-empty string or null;
-    ``kind`` is an ``ArtifactKind``; a client's item has a ``source_uri`` and no ``component``, and an item that a
+    ``kind`` is an ``ArtifactKind`` or the legacy harness spelling; a client's item has a ``source_uri`` and no ``component``, and an item that a
     scenario made has a ``component``.
     """
     if set(content) != ARTIFACT_CONTENT_KEYS:
@@ -141,7 +183,7 @@ def check_artifact_content(content: Mapping[str, Any], *, made_by_scenario: bool
         value = content[key]
         if value is not None and not (isinstance(value, str) and value):
             raise ValueError(f"an artifact item's content.{key} is a non-empty string or null")
-    if content["kind"] is not None and content["kind"] not in ARTIFACT_KINDS:
+    if content["kind"] not in (None, LEGACY_HARNESS_KIND, *ARTIFACT_KINDS):
         raise ValueError(f"an artifact item's content.kind is one of {ARTIFACT_KINDS} or null")
     if made_by_scenario and content["component"] is None:
         raise ValueError("the artifact item of a scenario's artifact names its component")
@@ -197,7 +239,8 @@ class TrajectoryRules(JsonItemRules):
 
 class RecordRules(JsonItemRules):
     """A record's content and ID are what ``copied_record`` reads, for the scenario of its ``origin``. The record ID of
-    an evaluation call is the ``evaluation_call_id`` of its ``origin.evaluation``.
+    an evaluation call is the ``evaluation_call_id`` of its place (``evaluation_call_location``). The record ID of a call of another
+    run is a ``run_call_id`` of its ``origin.source`` and ``origin.run``.
 
     Its digest is ``json_digest`` of the content without ``created_at``, as the record store's retry fingerprint,
     so a client's retry with a new time matches.
@@ -216,7 +259,8 @@ class RecordRules(JsonItemRules):
     def check_json(self, item_id: str, content: Mapping[str, Any], metadata: Mapping[str, Any]) -> None:
         origin = metadata["origin"]["scenario"]
         record = copied_record(item_id, content, origin, origin)
-        location = metadata["origin"].get("evaluation")
+        is_evaluation = metadata["origin"].get("source") == "evaluation"
+        location = evaluation_call_location(metadata) if is_evaluation else None
         if location is not None and record.agent_record_id != f"{origin}/" + evaluation_call_id(
             location["evaluation_id"],
             location["task_index"],
@@ -229,6 +273,17 @@ class RecordRules(JsonItemRules):
                 f"an evaluation call has the ID {origin}/<evaluation_id>:<task_index>:<repeat>:<attempt>:<index>,"
                 " with verifier: before the index of a verifier call"
             )
+        run = None if is_evaluation else metadata["origin"].get("run")
+        if run is not None:
+            prefix = f"{origin}/" + run_session_id_prefix(metadata["origin"]["source"], run["id"], run["session"])
+            if (
+                record.request_type is not RequestType.INFERENCE
+                or record.agent_record_id != f"{prefix}{metadata['origin']['call']['index']}"
+            ):
+                raise ValueError(
+                    f"a call of a run is an inference with the ID {origin}/<source>:<run id>:<session>:<index>,"
+                    " with the index of its summary"
+                )
 
 
 def record_digest(content: Mapping[str, Any]) -> str:
@@ -281,6 +336,7 @@ ITEM_KIND_RULES: dict[str, ItemKindRules] = {
 
 __all__ = [
     "ARTIFACT_CONTENT_KEYS",
+    "EVALUATION_SESSION",
     "ITEM_KIND_RULES",
     "RECORD_CONTENT_KEYS",
     "TASK_PARTITION_PREFIX",
@@ -294,7 +350,10 @@ __all__ = [
     "check_artifact_content",
     "copied_record",
     "evaluation_call_id",
+    "evaluation_call_location",
     "evaluation_trajectory_id",
     "json_digest",
+    "run_call_id",
+    "run_session_id_prefix",
     "task_partition",
 ]

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
@@ -223,7 +223,7 @@ HARBOR_SCHEMA: dict[str, Any] = {
 }
 
 
-def slime_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
+def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Slime job's parameters, for a job of ``kind`` samples.
 
     A job without samples, a dataset job, takes the recipe's ``trajectory`` parameters, so the ``trajectory`` schema

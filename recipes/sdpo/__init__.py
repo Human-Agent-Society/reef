@@ -1,19 +1,15 @@
-"""Self-Distillation Policy Optimization (arXiv:2601.20802): one method, one package, one file for each service.
+"""SDPO (arXiv:2601.20802): the recipe directory ``recipe/``, its example, and the classes of the example's recipe file.
 
-- ``recipe`` — ``SDPORecipe``: the class of each step of the loop.
-- ``report`` — control: ``SDPOReport``, one scored attempt and its coordinates in the sampling step's grid.
-- ``samples`` — the samples service: ``SDPOGrouping`` holds a step's reports until its grid is complete, and
-  ``SDPOSamples`` makes each attempt one sample.
-- ``jobs`` — control: ``SDPOJobData`` makes one step the data of one job. It takes the demonstration for each
-  attempt from a correct sibling and writes the teacher's request.
-- ``slime`` — the training service and its GPU workers: ``SdpoAlgorithm`` (every job trains; the settings and
-  the row of a sample), and the worker module with the self-teacher's pass and the loss on the student's top-K
-  ids. Only the workers import the worker module, which needs torch.
+``recipe/`` runs the method in rounds (``reef recipe run``): its script picks each complete step and writes each
+attempt's teacher request itself. The SciKnowEval example's recipe file names Reef's ``WeightTrainingRecipe`` with
+the classes of this package, one file for each service that runs a part:
+
+- ``report`` — control: ``GridRolloutReport``, one rollout's score, its place in the step's grid, and the
+  environment's feedback.
+- ``samples`` — the samples service: ``GridSamples`` makes each rollout one sample and holds a step until its grid is
+  complete (``GridGrouping``); ``GridSettings`` is the grid.
+- ``jobs`` — control: ``SiblingDemonstrationJobData`` makes the data of one job from one complete step, with a
+  correct sibling's reply as each teacher's demonstration.
+
+Each job trains the built-in ``sdpo`` algorithm of the Slime backend (``reef.train.slime_backend.objectives.sdpo``).
 """
-
-from recipes.sdpo.jobs import SDPOJobData
-from recipes.sdpo.recipe import SDPORecipe
-from recipes.sdpo.report import SDPOReport
-from recipes.sdpo.samples import SDPOSamples
-
-__all__ = ["SDPOJobData", "SDPORecipe", "SDPOReport", "SDPOSamples"]

@@ -1,6 +1,6 @@
 """``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook recipe such as ``recipes.sao.recipe:SAORecipe``, which a scenario
+A cookbook recipe such as ``recipes.tttd.recipe:TTTDRecipe``, which a scenario
 mounts, is not pip-installed; the ``recipes`` package lives above the
 ``serve.yaml`` of the deployment. The orchestrator resolves that directory
 from the config file and exports it, so example launchers no longer hand-roll
@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from reef.config.loading import recipe_source_root
-from reef.deploy import orchestrator
+from reef.deploy import orchestrator, stack
 from reef.deploy.execution import process_executor_config
 from reef.deploy.orchestrator import _run_orchestrator
 from reef.deploy.process import ProcessWorker
@@ -112,20 +112,14 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     """End to end: a service started from an example directory imports the
     cookbook package without the launcher exporting ``PYTHONPATH``."""
     root, config_path = _checkout(tmp_path)
-    (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe import Recipe\n")
+    (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe.base import Recipe\n")
     marker = tmp_path / "imported_from.txt"
     probe = "import recipes.probe_method as m, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(m.__file__)"
-    config_path.write_text(
-        "reef:\n"
-        f"  run-dir: {tmp_path / 'run'}\n"
-        "inference:\n"
-        "  upstream-url: http://127.0.0.1:9\n"
-        "  upstream-model: demo\n"
-    )
+    config_path.write_text(f"reef:\n  run-dir: {tmp_path / 'run'}\ninference:\n  upstream-url: http://127.0.0.1:9\n")
     probe_service = {"name": "probe", "executor": backend, "command": [sys.executable, "-c", probe, str(marker)]}
     monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [probe_service])
     # The watchdog notices the probe's exit on its next check; a short interval ends the run at once.
-    monkeypatch.setattr(orchestrator, "_WATCHDOG_INTERVAL", 0.05)
+    monkeypatch.setattr(stack, "_WATCHDOG_INTERVAL", 0.05)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.chdir(config_path.parent)
     monkeypatch.setattr(sys, "path", list(sys.path))

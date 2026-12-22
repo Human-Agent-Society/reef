@@ -35,8 +35,8 @@ from recipes.beta.autoenvscaling import designer as designer_module
 from recipes.beta.autoenvscaling import load_sources, task_check, workspace_reply
 from recipes.beta.autoenvscaling.checks import PassRateBand
 from recipes.beta.autoenvscaling.designer import AgentTools, ModelCalls, RecordingGateway, TaskVariant
-from reef.core.tasks import HarborTask
-from reef.execution.sandbox.e2b import E2BExecutor, E2BSession
+from reef.core.tasks.harbor import HarborTask
+from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
@@ -44,11 +44,10 @@ from reef.execution.sandbox.process import (
     ProgramTimeoutError,
     SandboxProgram,
 )
-from reef.harness.harbor.rollouts import TaskRollout
+from reef.protocol.samples.generator import TaskGenerationRequest, TaskRollout
 from reef.samples.generated_tasks.generator import GeneratedTaskResult, RejectedTask, RolledOutTask
-from reef.samples.generated_tasks.samples import StoredGeneratorState
-from reef.samples.generator import GeneratorError, WrittenTask
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.generated_tasks.settings import StoredGeneratorState
+from reef.samples.generator.client import GeneratorError, WrittenTask
 
 
 def sources(count: int) -> list[dict[str, object]]:

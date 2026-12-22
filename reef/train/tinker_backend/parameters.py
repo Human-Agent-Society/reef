@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import RolloutSettings, harbor_values
@@ -133,7 +133,7 @@ class TinkerJobParameters:
         )
 
 
-def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
+def tinker_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     """The JSON Schema of a Tinker job's parameters, for a job of ``kind`` samples: a task job requires ``rollout``."""
     rollout: dict[str, Any] = {
         "type": "object",
@@ -152,6 +152,20 @@ def tinker_parameters_schema(kind: JobDataKind) -> dict[str, Any]:
             "agent_host": {"type": ["string", "null"], "minLength": 1},
             "verifier_timeout_reward": {"type": ["number", "null"]},
             "scaffold_tolerance": {"type": "integer", "minimum": 0},
+            "max_failed_fraction": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1,
+                "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
+            },
+            "step_deadline_seconds": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0,
+                "description": (
+                    "Launch cutoff in seconds checked between task batches; the first batch always runs. "
+                    "Null sets no cutoff."
+                ),
+            },
         },
     }
     return {

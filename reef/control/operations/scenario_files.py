@@ -1,6 +1,6 @@
 """A scenario's artifact files, which the data service serves.
 
-No aiohttp types appear here. ``reef.api.routes.scenario_files`` and ``reef.api.routes.scenarios`` adapt it
+No aiohttp types appear here. ``reef.control.api.routes.scenario_files`` and ``reef.control.api.routes.scenarios`` adapt it
 to HTTP.
 """
 
@@ -12,9 +12,7 @@ from typing import Any
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.files import DirectoryFiles
 from reef.control.dispatcher import Dispatcher
-
-#: The most seconds that a signed download URL stays valid.
-MAX_DOWNLOAD_URL_SECONDS = 24 * 3600
+from reef.core.http.auth import MAX_DOWNLOAD_URL_SECONDS
 
 
 def artifact_directory(dispatcher: Dispatcher, scenario: str, artifact_id: str, component: str | None) -> Path:
@@ -23,7 +21,7 @@ def artifact_directory(dispatcher: Dispatcher, scenario: str, artifact_id: str, 
     Raise as ``Scenario.resolve_artifact`` does: ``ValueError`` for a missing or unknown component and
     ``ArtifactNotFoundError`` for an artifact that the scenario does not list.
     """
-    with dispatcher.locked_scenario(scenario) as current:
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         selected, snapshot = current.resolve_artifact(artifact_id, component)
         # Only the component of the artifact is made local, not the other components of its snapshot.
         view = current.components.component_artifact(snapshot, selected.component).materialize()
@@ -45,7 +43,7 @@ def artifact_files(
     """
     if not 1 <= expires_in_seconds <= MAX_DOWNLOAD_URL_SECONDS:
         raise ValueError(f"expires_in must be 1 to {MAX_DOWNLOAD_URL_SECONDS} seconds")
-    with dispatcher.locked_scenario(scenario) as current:
+    with dispatcher.lifecycle.access.locked(scenario) as current:
         selected, ref = current.artifact_snapshot(artifact_id, component)
         downloads = current.repository.file_downloads(ref, expires_in_seconds)
         # A snapshot of several components keeps each one in a directory named after it.

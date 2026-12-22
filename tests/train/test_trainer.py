@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 
 import pytest
@@ -26,37 +26,44 @@ from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.threshold_pipeline import ThresholdJobData, threshold_pipeline
 
-from recipes.sao import SAOJobData, SAOSamples
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
-from reef.artifact import InMemoryRepositoryBackend, SnapshotRef
 from reef.artifact.components import ComponentSpec, ScenarioComponents
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import WeightTrainingRecipe
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.builder import TrainerSpec, build_trainers
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.control.trainers.trainer import ComponentTrainer, PendingTrainingResult, Trainer
-from reef.core import AgentRecord, RequestType
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.trainers.trainer_types import PendingTrainingResult
 from reef.core.errors import TrainingStartRefusedError
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import ReportValidationError
+from reef.core.snapshot import SnapshotRef
 from reef.core.trajectory.atif import call_summary, source_record_id, trajectory_reward
 from reef.core.trajectory.rendering import rendered_job_data
-from reef.samples.service import ProducedSamples
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.work.samples import ProducedSamples
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import ReportValidationError
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
+from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.samples.trajectories import TrajectorySamples
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import PipelineContext
 from reef.train.component import ScenarioRoot
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.jobs.distill import DistillJobData
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, PreparedCommit, TrainingCommit
+from reef.train.types.commits import PreparedCommit
+from reef.train.types.results import TrainingCommit
 
 NUM_GPUS = 0
 
@@ -64,10 +71,10 @@ NUM_GPUS = 0
 def sao_pipeline(context: PipelineContext, *, accept_multi_turn: bool = False) -> TrainingPipeline:
     return TrainingPipeline(
         context,
-        samples=SAOSamples.from_config(
+        samples=ScoredRolloutSamples.from_config(
             {"accept_multi_turn_policy_samples": accept_multi_turn}, context=context, environ={}
         ),
-        jobs=SAOJobData(context, None, None),
+        jobs=DistillJobData(context, None, None),
     )
 
 
@@ -108,12 +115,40 @@ def test_one_trainer_spec_is_bound_to_the_component_it_trains_or_to_the_records(
     harness.trainer.close()
 
 
+class ModelCallingSamples(TrajectorySamples):
+    """Runs whose samples call a model, so the samples service makes two of them at once."""
+
+    model_call_concurrency = 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("samples_class", "samples_in_process", "queued"),
+    [(TrajectorySamples, False, True), (TrajectorySamples, True, False), (ModelCallingSamples, True, True)],
+)
+def test_a_trainer_sends_its_sets_to_the_samples_service_unless_its_process_makes_them_without_a_model(
+    samples_class: type[TrajectorySamples], samples_in_process: bool, queued: bool
+) -> None:
+    stages = PipelineSettings.from_setting(None, spec=PipelineSpec(samples=samples_class), environ={})
+    spec = TrainerSpec(
+        name="recipe",
+        stages=stages,
+        sample_queue=memory_coordination().work_queue,
+        samples_in_process=samples_in_process,
+    )
+    (records,) = build_trainers(
+        spec, "math", memory_records("math"), components=ScenarioComponents({}), algorithm_states={}
+    )
+    assert (records.trainer.pipeline.sample_sets is not None) is queued
+    records.trainer.close()
+
+
 def finish(trainer: Trainer) -> None:
     """Commit the end of ``trainer``'s running job, when one runs: its job ended in ``submit``."""
     while trainer.job_running:
-        ended = trainer.advance_job()
+        ended = trainer.jobs.advance_job()
         assert ended is not None
-        trainer.settle_commit(trainer.prepare_commit(ended))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
 
 
 def record_commit(session: CommitHistoryScenarioStore, step: int, prepared) -> None:
@@ -188,7 +223,7 @@ def test_recipe_processor_never_becomes_ready() -> None:
     assert not processor.ready(1)
     # A processor that never becomes ready says so: it holds no ready samples, whatever it has been pushed.
     assert processor.status()["ready_samples"] == 0
-    assert processor.stage.releasable_record_ids().isdisjoint(frozenset({"i1"}))
+    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint(frozenset({"i1"}))
 
 
 @pytest.mark.unit
@@ -255,15 +290,15 @@ def test_pairing_processor_assembles_ordered_multi_reference_report() -> None:
     assert [record["payload"] for record in item.metadata["records"]] == [
         {"model": "m", "temperature": 0.5, "artifact_id": "artifact-1"}
     ] * 2
-    processor.acknowledge(batch.data_id)
-    assert processor.stage.releasable_record_ids() == frozenset({"i1", "i2", "r1"})
+    processor.job_data.acknowledge(batch.data_id)
+    assert processor.classic_recipe.stage.releasable_record_ids() == frozenset({"i1", "i2", "r1"})
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "processor_type",
     [
-        pytest.param(SAOJobData, id="sao"),
+        pytest.param(DistillJobData, id="sao"),
         # openclawrl is absent: it consumes no reports, so multi-reference
         # assembly never happens there by construction.
         pytest.param(TTTDJobData, id="tttd"),
@@ -294,8 +329,8 @@ def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_se
         context = PipelineContext("math")
         processor = TrainingPipeline(
             context,
-            samples=SAOSamples.from_config({}, context=context, environ={}),
-            jobs=SAOJobData(context, None, None),
+            samples=ScoredRolloutSamples.from_config({}, context=context, environ={}),
+            jobs=DistillJobData(context, None, None),
         )
     processor.push(served_call("i1", 1))
     # i2 does not continue i1, so the report names two trajectories.
@@ -305,7 +340,7 @@ def test_cookbook_processors_wait_for_references_before_rejecting_a_report_of_se
     processor.push(served_call("i2", 1))
     with pytest.raises(ValueError, match="accept_multi_turn"):
         processor.push(multi_trajectory_report)
-    assert processor.stage.releasable_record_ids().isdisjoint({"i1", "i2", "r1"})
+    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint({"i1", "i2", "r1"})
 
 
 @pytest.mark.unit
@@ -317,10 +352,11 @@ def test_failed_multi_turn_assembly_preserves_inputs_and_other_live_reports() ->
     with pytest.raises(ValueError, match="accept_multi_turn"):
         processor.push(report("multi", ("i2", "i3"), 1.0))
     # The single report's sample is stored, which consumes its records; the failed report keeps its inputs held.
-    assert {"i1", "single"} <= processor.stage.releasable_record_ids()
-    assert processor.stage.releasable_record_ids().isdisjoint({"i2", "i3", "multi"})
-    assert processor.acknowledge(processor.build_job_data(1).data_id) == {"sample:math.single:0"}
-    assert processor.stage.releasable_record_ids().isdisjoint({"i2", "i3", "multi"})
+    stage = processor.classic_recipe.stage
+    assert {"i1", "single"} <= stage.releasable_record_ids()
+    assert stage.releasable_record_ids().isdisjoint({"i2", "i3", "multi"})
+    assert processor.job_data.acknowledge(processor.build_job_data(1).data_id) == {"sample:math.single:0"}
+    assert stage.releasable_record_ids().isdisjoint({"i2", "i3", "multi"})
 
 
 @pytest.mark.unit
@@ -330,7 +366,7 @@ def test_pairing_processor_rejects_report_eligibility_flags() -> None:
     with pytest.raises(ReportValidationError, match="eligible"):
         processor.push(report("r1", "i1", 0.0, training={"eligible": False}))
     assert not processor.ready(1)
-    assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
+    assert processor.classic_recipe.stage.releasable_record_ids().isdisjoint({"i1"})
 
 
 @pytest.mark.unit
@@ -340,30 +376,32 @@ def test_pairing_retention_trains_one_report_per_inference_and_releases_it() -> 
     processor.push(report("r1", "i1", 1.0))
     # r1's sample is stored, which consumes r1 and i1; r2 ends at once without training.
     processor.push(report("r2", "i1", 0.5))
-    assert processor.stage.releasable_record_ids() == frozenset({"i1", "r1", "r2"})
+    stage = processor.classic_recipe.stage
+    assert stage.releasable_record_ids() == frozenset({"i1", "r1", "r2"})
 
     batch = processor.build_job_data(1)
     assert len(batch.samples) == 1 and trajectory_reward(batch.samples[0]) == 1.0
-    assert processor.acknowledge(batch.data_id) == {"sample:math.r1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:math.r1:0"}
     assert not processor.ready(1)
-    assert processor.stage.releasable_record_ids() == frozenset({"i1", "r1", "r2"})
+    assert stage.releasable_record_ids() == frozenset({"i1", "r1", "r2"})
 
     processor.push(report("late", "i1", 0.25))
     assert not processor.ready(1)
-    assert processor.stage.releasable_record_ids() == frozenset({"i1", "r1", "r2", "late"})
+    assert stage.releasable_record_ids() == frozenset({"i1", "r1", "r2", "late"})
 
 
 @pytest.mark.unit
 def test_pairing_retention_keeps_low_score_feedback_until_its_sample_is_stored() -> None:
     processor = threshold_pipeline(PipelineContext("math"))
     processor.push(token_inference("i1"))
-    assert processor.stage.releasable_record_ids().isdisjoint({"i1"})
+    stage = processor.classic_recipe.stage
+    assert stage.releasable_record_ids().isdisjoint({"i1"})
     processor.push(report("low", "i1", 0.1))
     # The low-score sample is stored, so its records are consumed; the sample trains in the next job data.
-    assert processor.stage.releasable_record_ids() == {"i1", "low"}
+    assert stage.releasable_record_ids() == {"i1", "low"}
     batch = processor.build_job_data(1)
     assert trajectory_reward(batch.samples[0]) == 0.1
-    assert processor.acknowledge(batch.data_id) == {"sample:math.low:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:math.low:0"}
 
 
 @pytest.mark.unit
@@ -374,8 +412,8 @@ def test_grpo_retention_releases_complete_comparison_set_after_acknowledgement()
         processor.push(report("r" + agent_record_id, agent_record_id, score, comparison_set="set-a"))
 
     batch = processor.build_job_data(1)
-    processor.acknowledge(batch.data_id)
-    decision = processor.stage.releasable_record_ids()
+    processor.job_data.acknowledge(batch.data_id)
+    decision = processor.classic_recipe.stage.releasable_record_ids()
     assert decision == frozenset({"i1", "i2", "ri1", "ri2"})
 
 
@@ -402,7 +440,7 @@ def test_trainer_reserves_batch_and_commits_backend_preparation() -> None:
     trainer = preparing_trainer(one_pair_records())
     make_samples(trainer)
 
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
 
     assert result is not None
     assert trainer.pending_job_data is not None
@@ -416,8 +454,8 @@ def test_trainer_reserves_batch_and_commits_backend_preparation() -> None:
     assert result.metrics["training_job"]["event"] == "submitted"
     assert result.artifact is None
     assert trainer.state == JobLoopState("recording:base").to_dict()
-    prepared = trainer.prepare_commit(result)
-    trainer.settle_commit(prepared)
+    prepared = trainer.jobs.prepare_commit(result)
+    trainer.jobs.settle_commit(prepared)
     assert trainer.job_running
     finish(trainer)
     assert JobLoopState.from_dict(trainer.state).finished_jobs == 1
@@ -451,12 +489,12 @@ def test_prepared_training_result_requires_a_state_mapping() -> None:
 def test_a_retried_preparation_returns_the_cached_commit() -> None:
     with closing(preparing_trainer(one_pair_records())) as trainer:
         make_samples(trainer)
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         assert result is not None
-        prepared = trainer.prepare_commit(result, {"provider_request_id": "request-1"})
+        prepared = trainer.jobs.prepare_commit(result, {"provider_request_id": "request-1"})
         assert prepared.metrics is not None and prepared.metrics["provider_request_id"] == "request-1"
-        assert trainer.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
-        trainer.settle_commit(prepared)
+        assert trainer.jobs.prepare_commit(result, {"provider_request_id": "request-2"}) is prepared
+        trainer.jobs.settle_commit(prepared)
         assert trainer.algorithm_state_dict() == result.state
         finish(trainer)
 
@@ -466,23 +504,23 @@ def test_the_trainer_builds_jobs_only_from_samples_that_the_samples_service_made
     trainer = preparing_trainer(one_pair_records())
 
     # The trainer's own cycle reads the sample store only: no record became a sample yet.
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert trainer.pipeline_status()["ready_samples"] == 0
 
     # The samples service makes the samples; the next cycle builds the job from them.
-    assert trainer.produce_samples() == ProducedSamples(
-        changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 3)
+    assert trainer.data.produce_samples() == ProducedSamples(
+        changed=True, background=False, records_read=2, samples_created=1, record_sequences=(1, 2)
     )
-    assert trainer.produce_samples() == ProducedSamples(
+    assert trainer.data.produce_samples() == ProducedSamples(
         changed=False, background=False, records_read=0, samples_created=0
     )
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None and len(trainer.pending_job_data.samples) == 1
 
 
 @pytest.mark.unit
 def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
-    from reef.samples.service import Selection
+    from reef.samples.service.worker import Selection
 
     class Recording(Selection):
         def __init__(self) -> None:
@@ -494,14 +532,14 @@ def test_a_selection_names_the_tasks_that_read_and_stored_each_sample() -> None:
 
     trainer = preparing_trainer(one_pair_records())
     selection = Recording()
-    produced = trainer.produce_samples(selection)
-    assert produced.record_sequences == (1, 3) and selection.reports[-1] == (2, 1)
+    produced = trainer.data.produce_samples(selection)
+    assert produced.record_sequences == (1, 2) and selection.reports[-1] == (2, 1)
     store = trainer.pipeline.store.store
     (item,) = store.data.query(store.owner, kind="trajectory", group=("stored_by_task", "task-1"))
     assert item.metadata["read_by_task"] == "task-1"
     assert trainer.pipeline.selection_task is None, "the task ends with the step"
     # A step outside a task names no task.
-    assert trainer.produce_samples().record_sequences is None
+    assert trainer.data.produce_samples().record_sequences is None
 
 
 @pytest.mark.unit
@@ -511,9 +549,9 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
         records.append(token_inference(f"i{sequence}"))
         records.append(report(f"r{sequence}", f"i{sequence}", 1.0))
     trainer = preparing_trainer(records, pipeline_factory=partial(threshold_pipeline, job_samples=2))
-    assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 2)
+    assert (trainer.job_samples, trainer.pipeline.facts.buffer_size) == (2, 2)
     make_samples(trainer)
-    assert trainer.advance_job() is not None
+    assert trainer.jobs.advance_job() is not None
     data = trainer.pending_job_data
     assert data is not None and len(data.samples) == 2
     # The samples service read every record; the third sample waits in the buffer for the next job.
@@ -531,7 +569,7 @@ def test_trainer_takes_job_samples_and_buffers_one_job_only_with_a_backend() -> 
 
 @pytest.mark.unit
 def test_the_stage_config_sets_the_trainer_job_samples() -> None:
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         return TrainingPipeline.of(
             PipelineSettings.from_setting(
                 {"jobs": {"config": {"job_samples": 3}}},
@@ -539,10 +577,11 @@ def test_the_stage_config_sets_the_trainer_job_samples() -> None:
                 environ={},
             ),
             context,
+            stores=stores,
         )
 
     trainer = preparing_trainer(memory_records("math"), pipeline_factory=pipeline)
-    assert (trainer.job_samples, trainer.pipeline.buffer_size) == (3, 3)
+    assert (trainer.job_samples, trainer.pipeline.facts.buffer_size) == (3, 3)
 
 
 @pytest.mark.unit
@@ -595,9 +634,9 @@ def test_a_new_trainer_starts_from_its_root_and_a_refused_root_refuses_the_train
 def test_trainer_refuses_job_samples_that_its_task_to_job_stage_cannot_hold(
     buffer_size, max_job_samples, message
 ) -> None:
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         stage = ThresholdJobData(context, buffer_size, 3, max_job_samples=max_job_samples)
-        return threshold_pipeline(context, jobs=stage)
+        return threshold_pipeline(context, stores=stores, jobs=stage)
 
     with pytest.raises(PluginConfigError, match=message):
         preparing_trainer(memory_records("math"), pipeline_factory=pipeline)
@@ -616,20 +655,26 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     ):
         records.append(item)
 
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         return threshold_pipeline(
-            PipelineContext(context.scenario, samples=context.samples, job_parameters=context.job_parameters),
+            PipelineContext(
+                context.scenario,
+                sample_listing=context.sample_listing,
+                trainer=context.trainer,
+                job_parameters=context.job_parameters,
+            ),
+            stores=stores,
             job_samples=1,
         )
 
     first = preparing_trainer(records, pipeline_factory=pipeline, samples=samples)
     make_samples(first)
 
-    first_result = first.advance_job()
+    first_result = first.jobs.advance_job()
     assert first_result is not None
     assert source_record_id(first.pending_job_data.samples[0]) == "i1"
-    prepared = first.prepare_commit(first_result)
-    first.settle_commit(prepared)
+    prepared = first.jobs.prepare_commit(first_result)
+    first.jobs.settle_commit(prepared)
     record_commit(session, 1, prepared)
     finish(first)
     assert JobLoopState.from_dict(first.state).finished_jobs == 1
@@ -640,16 +685,16 @@ def test_trainer_restores_algorithm_state_from_metadata() -> None:
     recovered_state = first.algorithm_state_dict()
     second = preparing_trainer(records, pipeline_factory=pipeline, algorithm_state=recovered_state, samples=samples)
 
-    second.restore_consumed_records(prepared.consumed_ids)
+    second.data.restore_consumed_records(prepared.consumed_ids)
     assert second.state == recovered_state
     make_samples(second)
-    second_result = second.advance_job()
+    second_result = second.jobs.advance_job()
     assert second_result is not None
     assert source_record_id(second.pending_job_data.samples[0]) == "i2"
-    prepared = second.prepare_commit(second_result)
-    second.settle_commit(prepared)
+    prepared = second.jobs.prepare_commit(second_result)
+    second.jobs.settle_commit(prepared)
     finish(second)
-    assert second.advance_job() is None
+    assert second.jobs.advance_job() is None
     session.close()
 
 
@@ -667,10 +712,10 @@ def test_commit_retains_readable_records_and_recovery_skips_committed_consumptio
             first_store.append(item)
         first = preparing_trainer(first_store, samples=sample_store(storage, "math", first_session).for_trainer(""))
         make_samples(first)
-        first_result = first.advance_job()
+        first_result = first.jobs.advance_job()
         assert first_result is not None
-        prepared = first.prepare_commit(first_result)
-        first.settle_commit(prepared)
+        prepared = first.jobs.prepare_commit(first_result)
+        first.jobs.settle_commit(prepared)
         record_commit(first_session, 1, prepared)
         finish(first)
         first_state = first.algorithm_state_dict()
@@ -693,24 +738,24 @@ def test_commit_retains_readable_records_and_recovery_skips_committed_consumptio
             algorithm_state=first_state,
             samples=sample_store(storage, "math", second_session).for_trainer(""),
         )
-        second.restore_consumed_records(prepared.consumed_ids)
+        second.data.restore_consumed_records(prepared.consumed_ids)
         assert second.state == first_state
         make_samples(second)
-        second_result = second.advance_job()
+        second_result = second.jobs.advance_job()
         assert second_result is not None
         assert source_record_id(second.pending_job_data.samples[0]) == second_inference.agent_record_id
-        prepared = second.prepare_commit(second_result)
-        second.settle_commit(prepared)
+        prepared = second.jobs.prepare_commit(second_result)
+        second.jobs.settle_commit(prepared)
         finish(second)
         assert second_store.count("math") == 4
         archived = second_store.audit_page("math")
         assert [entry.item for entry in archived] == [first_inference, first_report, second_inference, second_report]
-        assert second.advance_job() is None
+        assert second.jobs.advance_job() is None
     storage.close()
 
 
 @pytest.mark.integration
-def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None:
+def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(dispatcher_stack, tmp_path) -> None:
     initial = tmp_path / "initial"
     initial.mkdir()
     component = StubTrainingComponent(tmp_path / "checkpoints")
@@ -727,23 +772,25 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None
         def pipeline_spec(cls):
             return PipelineSpec(ComparisonSetSamples, GroupedPolicyJobData)
 
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live_objects(component, inference_runtime),
-        local_artifact_dir=tmp_path / "staged",
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-        recipes=FixedRecipe(
-            GroupedPgRecipe(name="grouped_pg", pipeline_stages=job_sized_stages(GroupedPgRecipe.pipeline_spec()))
-        ),
+    dispatcher = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            live=live_objects(component, inference_runtime),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            recipes=FixedRecipe(
+                GroupedPgRecipe(name="grouped_pg", pipeline_stages=job_sized_stages(GroupedPgRecipe.pipeline_spec()))
+            ),
+        ).start()
     )
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     wait_for_serving(dispatcher)
     serving = scenario.serving_artifact_id()
     for rid, score in (("i1", 0.2), ("i2", 0.8)):
         record = token_inference(rid)
-        dispatcher.accept_record(replace(record, payload={**record.payload, "artifact_id": serving}))
-        dispatcher.accept_record(report("r" + rid, rid, score, comparison_set="set-a"))
+        dispatcher.records.accept_record(replace(record, payload={**record.payload, "artifact_id": serving}))
+        dispatcher.records.accept_record(report("r" + rid, rid, score, comparison_set="set-a"))
 
     deadline = time.monotonic() + 10
     while scenario.trainer.state["finished_jobs"] != 1:
@@ -752,14 +799,17 @@ def test_a_grouped_recipe_trains_one_comparison_set_as_one_job(tmp_path) -> None
     [job] = component.submitted
     assert job.parameters == {"objective": _GROUPED_PG_OBJECTIVE}
     # The comparison set is one batch: the component computes its group-relative advantages from the job's data.
-    assert [trajectory_reward(item) for item in job.read_data().samples] == [0.2, 0.8]
-    prepared = prepare_slime_job(job.read_data(), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1)
+    assert [trajectory_reward(item) for item in job.data.read().samples] == [0.2, 0.8]
+    prepared = prepare_slime_job(job.data.read(), _GROUPED_PG_OBJECTIVE, {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None and prepared.payload["advantages"] == pytest.approx([-1.0, 1.0])
     assert scenario.repository.current_artifact == scenario.repository.checkpoint_artifact
     # After the root snapshot, the job's checkpoint is what the scenario serves.
     wait_for_serving(dispatcher)
     assert inference_runtime.activated[1:] == ["w1"]
-    assert scenario.served_artifact_id() == scenario.repository.resolve(scenario.current_snapshot()).artifact_id
+    assert (
+        scenario.served_artifact_id()
+        == scenario.repository.materialize(scenario.repository.require_current_artifact()).artifact_id
+    )
 
 
 @pytest.mark.unit
@@ -786,8 +836,8 @@ def test_the_slime_sao_row_defaults_the_action_mask_to_the_loss_mask_of_a_render
 
 
 def test_reported_samples_leave_rendering_and_tensor_validation_to_the_training_component() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     processor = sao_pipeline(PipelineContext("math"))
     processor.push(served_call("i1", 1))
@@ -802,7 +852,7 @@ def test_reported_samples_leave_rendering_and_tensor_validation_to_the_training_
         to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))
     assert processor.build_job_data(1) is batch
     # The job data trains nothing until it is acknowledged: released, the next job data holds the same sample.
-    processor.release_job_data(batch.data_id)
+    processor.job_data.release(batch.data_id)
     assert processor.build_job_data(1).samples == batch.samples
 
 
@@ -817,29 +867,29 @@ def test_capacity_loss_skips_orphan_report_and_remains_visible_after_restart(tmp
             keep_bytes = connection.execute(
                 select(func.length(data.items_table.c.content_json)).where(data.items_table.c.item_id == "math/r2")
             ).scalar_one()
-        assert data.prune_records(keep_bytes) == 1
+        assert data.record_retention.prune(keep_bytes) == 1
         records.append(positioned_inference(3))
         records.append(positioned_report(4, "i3", 1.0))
         trainer = preparing_trainer(records)
         assert trainer.pipeline_status()["record_data_incomplete"] is True
         make_samples(trainer)
-        result = trainer.advance_job()
+        result = trainer.jobs.advance_job()
         assert result is not None
         assert source_record_id(trainer.pending_job_data.samples[0]) == "i3"
-        prepared = trainer.prepare_commit(result)
+        prepared = trainer.jobs.prepare_commit(result)
         assert "r2" in prepared.consumed_ids
         assert prepared.metrics["records/data_incomplete"] == 1
-        trainer.settle_commit(prepared)
+        trainer.jobs.settle_commit(prepared)
         finish(trainer)
         ended_state = trainer.algorithm_state_dict()
-        assert trainer.advance_job() is None
+        assert trainer.jobs.advance_job() is None
         assert "Skipping report r2" in caplog.text
     with closing(SQLiteDataStore(tmp_path / "data", task_files)) as data:
         records = item_records(data)
         resumed = preparing_trainer(records, algorithm_state=ended_state)
-        resumed.restore_consumed_records(prepared.consumed_ids)
+        resumed.data.restore_consumed_records(prepared.consumed_ids)
         make_samples(resumed)
-        assert resumed.advance_job() is None
+        assert resumed.jobs.advance_job() is None
         assert resumed.pipeline_status()["evicted_record_count"] == 1
         assert records.read("math", "i3") is not None
 
@@ -859,7 +909,30 @@ def test_a_trainer_links_the_calls_that_it_reads_by_the_links_of_their_store() -
         records.append(record)
     trainer = preparing_trainer(records)
     make_samples(trainer)
-    stage = trainer.pipeline.stage
+    stage = trainer.pipeline.classic_recipe.stage
     assert stage.trajectories.trajectory("call-3") == ("call-1", "retry-2", "call-3")
     # A call that the index linked by its store's link has no list hash: the index hashed no messages.
     assert {call.list_sha256 for call in stage.trajectories.calls.values()} == {""}
+
+
+def test_the_trainer_gives_the_stores_to_its_pipeline_and_only_their_reads_to_the_stages(tmp_path) -> None:
+    session, samples = open_sample_store(tmp_path / "records", "math")
+    trainer_samples = samples.for_trainer("agent")
+    contexts: list[PipelineContext] = []
+
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
+        contexts.append(context)
+        return threshold_pipeline(context, stores=stores, job_samples=1)
+
+    trainer = Trainer.build(
+        "math", memory_records("math"), pipeline_factory=pipeline, task_storage=session.tasks, samples=trainer_samples
+    )
+    [context] = contexts
+    assert (context.task_reads, context.sample_listing, context.trainer) == (
+        session.tasks,
+        trainer_samples.store,
+        "agent",
+    )
+    assert not {"task_storage", "samples"} & {field.name for field in fields(PipelineContext)}
+    assert trainer.pipeline.stores == PipelineStores(session.tasks, trainer_samples)
+    assert trainer.pipeline.store is trainer_samples

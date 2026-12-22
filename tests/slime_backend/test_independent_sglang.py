@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.execution.executor.placement import GpuBundles
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
@@ -25,7 +27,7 @@ def test_sglang_imports_with_training_packages_blocked():
 import sys
 sys.modules.update(dict.fromkeys(('slime', 'megatron', 'reef.train.slime_backend')))
 from reef.inference.engines.sglang import chat, config, control, engine, executor, launch, plugin, service
-from reef.inference.interfaces import InferenceEngine
+from reef.inference.contracts import InferenceEngine
 assert engine.ReefSGLangEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith('slime.') or name.startswith('reef.train.slime_backend.') for name in sys.modules)
 """,
@@ -140,7 +142,7 @@ def test_group_rejects_noncontiguous_gpu_reservations_before_launch(monkeypatch)
 
 @pytest.mark.parametrize("visible,physical,expected", [("4,5,6,7", 6, 2), ("4,5,6,7", 2, 2), ("", 3, 3)])
 def test_native_launch_maps_physical_placement_to_visible_gpu(monkeypatch, visible, physical, expected):
-    from reef.inference.engines.sglang.process import local_gpu_id
+    from reef.inference.engines.process import local_gpu_id
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     assert local_gpu_id(physical) == expected

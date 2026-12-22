@@ -20,11 +20,15 @@ names its scenario in the header ``x-reef-scenario``. Scenarios that train weigh
 and each one serves its versions on engines of its own.
 
 **3. The recipe.** A recipe is how a scenario learns: which feedback to use, how to turn it into training data, which
-algorithm trains, and when a new version serves. You write it in the **recipe file**, ``recipe.yaml``, with the model
-that the scenario starts from.
+algorithm trains, and when a new version serves. The training algorithm itself, such as a loss or a harness evolution
+method, belongs to the training backend: the recipe names it. You write the recipe in the **recipe file**,
+``recipe.yaml``, with the model that the scenario starts from.
 
 A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``. You can mount another recipe at any
 time. A scenario that mounts no recipe keeps its records and trains nothing.
+
+A recipe can also be a **recipe directory**: a manifest, ``recipe.yml``, an image and a script. Reef runs it on a
+scenario in rounds, and the script decides what each round trains and serves. You start it with ``reef recipe run``.
 
 **4. Records and reports.** Each model call through Reef is stored as a **record**. Reef returns its ID, the
 **receipt**, in the response header ``x-reef-agent-record-id``. Your code then sends a **report** on the run, with
@@ -32,8 +36,9 @@ the receipt and your feedback: a score, a correction or a demonstration. The rec
 
 **5. Versions and activation.** When a recipe has enough reports, Reef trains a new **version** of the model weights
 or of the agent's harness. Reef keeps every version (an **artifact**). The **activation rule** decides when a new
-version serves: at once, after an evaluation, or when you choose it. Each response names the version that answered,
-in the header ``x-reef-artifact-id``.
+version serves: at once, after an evaluation, or when you choose it. A version that a recipe directory trained
+serves when its round is decided for it. Each response names the version that answered, in the header
+``x-reef-artifact-id``.
 
 Reef writes each change of a scenario's versions as a **commit**: one numbered entry in the scenario's history, such
 as a training step or an activation. The commit of a training step names the version that the step made, and says
@@ -52,8 +57,8 @@ scenario does with its feedback. A few choices change per scenario through the H
    * - You want to set
      - Where
    * - The model of a scenario
-     - Recipe file: ``model`` (`The model <../reference/configuration-recipe.rst#the-model>`__). A scenario that names
-       none uses the deployment's model.
+     - Recipe file: ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__), or ``--model`` of
+       ``reef recipe run`` for a recipe directory. Each scenario names its model.
    * - The GPUs, the inference engine or the provider
      - Deployment file: ``inference`` (`Inference <../reference/configuration-inference.rst>`__)
    * - The training backend (Slime, Tinker or your own)
@@ -62,64 +67,72 @@ scenario does with its feedback. A few choices change per scenario through the H
      - Deployment file: ``harness`` (`The harness section <../reference/configuration-harness.rst>`__)
    * - The address, the tokens, the storage
      - Deployment file: ``reef``, ``storage`` (`The deployment file <../reference/configuration.rst>`__)
-   * - The training method of a scenario
-     - Recipe file: ``recipe.implementation`` (`The recipe file <../reference/configuration-recipe.rst>`__)
+   * - The recipe of a scenario
+     - Recipe file: ``recipe.implementation`` (`The recipe file <../user-guide/recipes/recipe-file.rst>`__)
    * - Which reports train, and how many make one job
      - Recipe file: ``recipe.samples``, ``recipe.jobs``
+   * - The training algorithm
+     - Recipe file: ``recipe.config.job-parameters.objective`` for weights, ``recipe.config.evolution.method`` for a
+       harness, or the recipe class (`Recipes <../user-guide/recipes.rst>`__)
    * - The options of the training algorithm
-     - Recipe file: ``recipe.algorithm``
+     - Recipe file: ``recipe.algorithm``; ``algorithm_options`` beside ``objective``; or, for a harness method,
+       ``recipe.config.evolution.method.config``
    * - When a new version serves
      - Recipe file: ``activation``; or per scenario, ``activation`` in
        `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__
    * - Which version serves now
      - Per scenario: ``served`` in `POST .../update <../reference/http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__
    * - Whether jobs start on their own or by request
-     - Per scenario: ``training_mode`` in ``POST .../update``. A new scenario starts in its recipe's
-       ``recipe.config.training-mode``
+     - Recipe file: ``recipe.config.training-mode``. To change it for a scenario, mount the recipe with the other
+       mode
    * - The feedback on a run
      - Your code: the report (`POST /reef/report <../reference/http-api-records.rst#post-reef-report>`__)
 
 The smallest complete example
 -----------------------------
 
-The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. Its two files are in
-`recipes/minimal/examples/slime/ <../../recipes/minimal/examples/slime/>`__.
+The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. It is a recipe directory,
+`recipes/minimal/ <../../recipes/minimal/README.md>`__, with two example deployment files in its ``examples/``.
 
-The deployment file names the training backend and the storage. Its ``inference.model-path`` is the model of each
-scenario whose recipe file names none; Slime checks its options against that model when Reef starts. These are its
-main lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
+The deployment file names the GPUs, the training backend and the storage. It names no model. These are its main
+lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
 
 .. code:: yaml
 
    # serve.yaml: what Reef runs
+   reef:
+     recipe-api-url: http://host.docker.internal:8900  # where the recipe's rounds reach Reef
    inference:
-     model-path: ~/models/Qwen2.5-1.5B-Instruct
+     num-gpus: 1
    training:
      backend: slime
    storage:
      artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
 
-The recipe file names the recipe class and its settings. This is the file, with one of Slime's training
-hyperparameters:
+The manifest of the recipe names the script of each round and the config that it reads:
 
 .. code:: yaml
 
-   # recipe.yaml: how the scenario learns
-   # model: Qwen/Qwen2.5-7B-Instruct  # another model for this scenario; without it, the deployment's
-   recipe:
-     implementation: recipes.minimal.recipe:MinimalRecipe
-     config:
-       job-parameters:
-         options:
-           global-batch-size: 4  # one optimizer step of four samples
-     samples:
-       min-score: 1.0  # a run trains when your check scores it 1 or more
-     jobs:
-       job-samples: 4  # four such runs make one training job
+   # recipe.yml: how the scenario learns
+   schema: reef.recipe/1
+   name: minimal
+   version: "1"
+   target: weights
+   src:
+     entry: src/run.py  # the script of each round
+     timeout_sec: 600
+   config:
+     min_score: 1.0  # a run trains when your check scores it 1 or more
+     job_samples: 4  # four such runs make one training job
+     job_parameters: {}
+   permissions:
+     actions: [register_set, train]
+     objectives: [sft]
 
-`Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, mounts this recipe, and runs the client that calls
-the model and reports. After four runs that pass, Reef trains a new version and serves it. The example needs two GPUs
-or a Tinker key.
+``reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct`` starts the recipe on the scenario
+``demo``, which serves and trains this model. `Use Reef <../user-guide/use-reef.rst>`__ starts this deployment, runs
+this recipe, and runs the client that calls the model and reports. After four runs that pass, a round of the recipe
+trains a new version, and the next round serves it. The example needs Docker, and two GPUs or a Tinker key.
 
 Next
 ----

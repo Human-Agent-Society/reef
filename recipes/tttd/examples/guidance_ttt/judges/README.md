@@ -118,8 +118,8 @@ A failed bootstrap returns a nonzero exit status.
 ## The judge API
 
 The services accept multipart `POST /submit` with `pid`, `lang`, and `code`. They return a submission ID in `sid`.
-`GET /result/<sid>` returns the result. `GET /health` checks the Reef server; the bootstrap check checks the evaluator
-itself.
+`GET /result/<sid>` returns the result. `GET /health` checks only that the adapter server answers; the bootstrap check
+checks the evaluator itself.
 
 | Field | Meaning |
 |---|---|

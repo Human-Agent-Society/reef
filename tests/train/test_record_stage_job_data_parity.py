@@ -23,7 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.record_stage import counting_jobs, inference, report
-from tests.support.record_stages import JudgedTurns
+from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, job_sized_stages
 from tests.support.samples_service import make_samples
@@ -32,29 +32,31 @@ from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.coral.recipe import CoralRecipe
-from recipes.sdpo import SDPOReport
-from recipes.sdpo.recipe import SDPORecipe
+from recipes.sdpo.jobs import SiblingDemonstrationJobData
+from recipes.sdpo.report import GridRolloutReport
+from recipes.sdpo.samples import GridSamples
 from recipes.tttd import TTTDGroupedRolloutReport
 from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.core.plugins import NoSettings
-from reef.core.reports import Report, TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.training_request import TrainingRequest
 from reef.execution.jobs import SupportsReceipt
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples, Samples
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report
+from reef.protocol.samples import Sample, TaskSample, TrajectorySample
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train import PipelineContext
-from reef.train.jobs import DistillJobData, Jobs, JobsSettings
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
-from reef.train.training_requests import ScenarioTrainingRequests
-from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
 
 GOLDENS_PATH = Path(__file__).parent / "data" / "record_stage_job_data_goldens.json"
 
@@ -106,7 +108,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "training": described,
         "recipe": {
             name: json_value(metadata[name])
-            for name in ("tttd", "coral", "sdpo", "task", "teacher")
+            for name in ("tttd", "coral", "grid", "task", "teacher")
             if name in metadata
         },
     }
@@ -132,6 +134,7 @@ class StreamRun:
     report_type: type[Report] | None = None
     training_mode: str = "auto"
     job_samples: int = 1
+    max_artifact_lag: int = 0
     served: ServedArtifacts = field(default_factory=ServedArtifacts)
     records: ItemRecordStore = field(default_factory=lambda: memory_records("s"))
     consumed: set[str] = field(default_factory=set)
@@ -145,7 +148,11 @@ class StreamRun:
             "s",
             self.records,
             pipeline_factory=partial(
-                TrainingPipeline.of, job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples)
+                TrainingPipeline.of,
+                replace(
+                    job_sized_stages(self.spec, self.pipeline, job_samples=self.job_samples),
+                    max_artifact_lag=self.max_artifact_lag,
+                ),
             ),
             job_loop=counting_jobs(),
             report_type=self.report_type,
@@ -157,7 +164,7 @@ class StreamRun:
         """Rebuild the trainer from durable state, in the order scenario recovery uses."""
         trainer.close()
         rebuilt = self.build()
-        rebuilt.restore_consumed_records(frozenset(self.consumed))
+        rebuilt.data.restore_consumed_records(frozenset(self.consumed))
         return rebuilt
 
     def drain(self, trainer: Trainer) -> None:
@@ -166,18 +173,18 @@ class StreamRun:
         while True:
             give_requests(self.training_requests, trainer)
             make_samples(trainer, self.served)
-            result = trainer.advance_job()
+            result = trainer.jobs.advance_job()
             if result is None:
                 return
             batch = trainer.pending_job_data
             # A stage that builds job data in batches writes the rows and keeps none, so read them back from the
             # directory: the goldens describe the rows that the job trains, however the pipeline built them.
-            directory = trainer.pending_job_directory
+            directory = None if batch is None else trainer.pipeline.job_data.reservation(batch.data_id).directory
             batch_samples = () if batch is None else batch.samples
             if batch is not None and directory is not None:
                 batch_samples = directory.read().samples
-            prepared = trainer.prepare_commit(result)
-            trainer.settle_commit(prepared)
+            prepared = trainer.jobs.prepare_commit(result)
+            trainer.jobs.settle_commit(prepared)
             self.consumed |= prepared.consumed_ids
             if batch is None:
                 # The end of the batch's job: it consumes no batch, so the goldens list only the submissions.
@@ -292,36 +299,15 @@ class OrderedMixSamples(AssembledSamples):
         return cls(context, AnyGroupReady())
 
 
-class SlotJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 # Each recipe builds its two stages. These specs name the same stages, as the recipe would.
 
 THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
-SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=SlotJobData)
-ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=SlotJobData)
+SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
+ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
+GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
-
-
-@dataclass(frozen=True)
-class ToyJob(SupportsReceipt):
-    pass
 
 
 @dataclass(frozen=True)
@@ -329,31 +315,21 @@ class ToyJudgment(SupportsReceipt):
     good: bool = True
 
 
-class ImmediateWorker:
-    """A worker that judges each job when the pipeline next polls."""
+class EveryRunJudge(Judge):
+    """Judges every run as it is made: a run whose ID starts with ``bad`` is not good."""
 
-    def __init__(self) -> None:
-        self.ready: list[ToyJudgment] = []
-
-    def submit(self, job: ToyJob) -> bool:
-        self.ready.append(ToyJudgment(job.receipt, good=not job.receipt.startswith("bad")))
-        return True
-
-    def poll(self) -> list[ToyJudgment]:
-        judgments, self.ready = self.ready, []
-        return judgments
-
-    def close(self) -> None:
-        return None
+    def judgment(self, set_id: str) -> SupportsReceipt | None:
+        self.asked.append(set_id)
+        return ToyJudgment(set_id, good=not set_id.startswith("bad"))
 
 
 class ToySamples(JudgedTurns):
-    """Judges the records at the next poll, as one-token stub samples: a record that ``track`` marks waits, and a record
-    whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train. The pipeline's
-    bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
+    """Judges the records as their samples are made, as one-token stub samples: a record that ``track`` marks waits,
+    and a record whose payload names ``completes`` finishes that receipt; a judgment that is not good cannot train.
+    The pipeline's bound (``max_artifact_lag`` of the stream's samples config) judges its samples."""
 
     def __init__(self) -> None:
-        super().__init__(ImmediateWorker())
+        super().__init__(EveryRunJudge())
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, context: PipelineContext, environ: Mapping[str, str]) -> Self:
@@ -365,9 +341,6 @@ class ToySamples(JudgedTurns):
 
     def completes(self, record: AgentRecord) -> str | None:
         return record.payload.get("completes")
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return ToyJob(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> TrajectorySample | None:
         if not isinstance(judgment, ToyJudgment) or not judgment.good:
@@ -382,25 +355,8 @@ class ToySamples(JudgedTurns):
         )
 
 
-class ToyJobData(Jobs):
-    @classmethod
-    def from_config(
-        cls,
-        config: Mapping[str, Any],
-        *,
-        context: PipelineContext,
-        samples: Samples,
-        environ: Mapping[str, str],
-    ) -> Self:
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
-    def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
-        return JobData(data_id, samples)
-
-
 #: Trains the judged records of ``ToyJudging``.
-TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ToyJobData)
+TOY_COMPUTED_STAGES = PipelineSpec(samples=ToySamples, jobs=ThresholdJobData)
 
 
 def turn(record_id: str, *, version: str, completes: str | None = None, track: bool = True) -> AgentRecord:
@@ -579,7 +535,9 @@ def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What
         },
         artifact_id="slime-v3",
     )
-    body = SDPOReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(references=(name,))
+    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
+        references=(name,)
+    )
     return [
         record,
         AgentRecord.create(
@@ -667,10 +625,10 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             coral_steps(),
         ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(SDPORecipe.pipeline_spec(), sdpo, SDPOReport), sdpo_steps()),
+        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
-            StreamRun(TOY_COMPUTED_STAGES, stage_configs(samples={"max_artifact_lag": 1}), job_samples=2),
+            StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),
             computed_steps(),
         ),
         "trace_manual_cap": (

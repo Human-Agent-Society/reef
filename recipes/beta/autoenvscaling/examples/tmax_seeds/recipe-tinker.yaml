@@ -1,9 +1,11 @@
-# The generated-task recipe of serve-tinker.yaml beside this file, with AutoEnvScaling as its task generator. Once
+# The recipe file of serve-tinker.yaml beside this file: generated tasks, with AutoEnvScaling as task generator. Once
 # Reef serves, mount it on the scenario that trains (REEF_AUTOENVSCALING_SEEDS_PATH comes from the shell):
 #   reef scenario mount autoenvscaling recipes/beta/autoenvscaling/examples/tmax_seeds/recipe-tinker.yaml
+# The model that the scenario serves and Tinker trains a LoRA of.
+model: Qwen/Qwen3.5-9B
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
-  report: reef.core.reports:ScoredRolloutReport
+  implementation: reef.plugins.samples:WeightTrainingRecipe
+  report: reef.plugins.samples:ScoredRolloutReport
   config:
     job_parameters:
       # AutoEnvScaling's Tinker algorithm (tinker.py): each rollout's reward minus its task's mean reward.
@@ -19,7 +21,7 @@ recipe:
         scaffold_tolerance: 8
         # The Reasoning Agent: the same agent as generator.agent.
         agent:
-          import_path: reef.samples.generator.terminus:VerifiedTerminus2
+          import_path: reef.plugins.task_generator:VerifiedTerminus2
           model_name: openai/{model}
           kwargs:
             api_base: "{base_url}/v1"
@@ -79,6 +81,6 @@ recipe:
 # of generated tasks a task job.
 pipeline:
   samples:
-    module: reef.samples.generated_tasks:GeneratedTaskSamples
+    module: reef.plugins.samples:GeneratedTaskSamples
   jobs:
-    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+    module: reef.plugins.samples:GeneratedTaskJobData

@@ -13,6 +13,7 @@ from typing import Any
 
 from reef.inference.chat import (
     CapturedGeneration,
+    EngineAnswerError,
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
@@ -20,11 +21,9 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
 )
-from reef.inference.http import RequestHeadersFactory
+from reef.inference.http import UpstreamRequestHeaders
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
-#: vLLM renders logprob tokens as ``token_id:N`` on this route.
-TOKEN_ID_PREFIX = "token_id:"
 
 
 def require_full_distribution_sampling(sampling: Mapping[str, Any]) -> None:
@@ -106,6 +105,13 @@ class VLLMGenerateClient(NativeGenerateClient):
         return native_payload
 
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
+        try:
+            return self.captured(response)
+        except ValueError as error:
+            raise EngineAnswerError(str(error)) from error
+
+    def captured(self, response: Mapping[str, Any]) -> CapturedGeneration:
+        """The capture of one vLLM answer; ``parse`` gives its ``ValueError``s the engine-answer form."""
         choices = response.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], Mapping):
             raise ValueError("vLLM generate response must carry exactly one choice")
@@ -201,7 +207,7 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
         force_reasoning: bool | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
         client: NativeGenerateClient | None = None,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
             upstream_url,

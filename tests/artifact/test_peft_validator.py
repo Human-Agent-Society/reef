@@ -10,8 +10,15 @@ from typing import Any
 
 import pytest
 
-from reef.artifact import AdapterArtifactError, Artifact, PEFTValidator, read_peft_config
-from reef.artifact.peft import ADAPTER_METADATA, METADATA_SCHEMA, read_adapter_metadata
+from reef.artifact.artifact import Artifact
+from reef.artifact.peft import (
+    ADAPTER_METADATA,
+    METADATA_SCHEMA,
+    AdapterArtifactError,
+    PEFTValidator,
+    read_adapter_metadata,
+    read_peft_config,
+)
 
 
 @contextmanager
@@ -201,3 +208,20 @@ def test_metadata_without_checksums_verifies_nothing(tmp_path: Path) -> None:
     metadata(Path(artifact.local_path), files={})
     with fail_on("verifies nothing"):
         PEFTValidator(BASE_MODEL).validate(artifact)
+
+
+def test_exported_metadata_reads_as_schema_one(tmp_path: Path) -> None:
+    from reef.artifact.peft import adapter_metadata_text
+
+    text = adapter_metadata_text(
+        base_model="m", tokenizer={"name": "t"}, peft={"r": 8}, dtype=None, rollout_id=3, files={"weights": "checksum"}
+    )
+    (tmp_path / "reef-adapter.json").write_text(text, encoding="utf-8")
+    assert read_adapter_metadata(tmp_path) == {
+        "schema": 1,
+        "base_model": {"name_or_path": "m", "tokenizer": {"name": "t"}},
+        "peft": {"r": 8},
+        "source": {"rollout_id": 3},
+        "files": {"weights": "checksum"},
+        "dtype": None,
+    }

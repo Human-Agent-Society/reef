@@ -39,7 +39,7 @@ testable with CPU torch alone.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from functools import partial
 from typing import Any
 
@@ -207,22 +207,33 @@ def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
     return schedule
 
 
-def _response_rows(logits: torch.Tensor, args: Any, total_lengths: list[int], response_lengths: list[int]) -> Any:
-    """Per sample, the tempered logit rows predicting its response tokens."""
+def _untempered_response_rows(
+    logits: torch.Tensor, total_lengths: list[int], response_lengths: list[int]
+) -> Iterator[torch.Tensor]:
+    """Per sample, the logit rows predicting its response tokens, in the dtype of ``logits`` and not tempered."""
     from megatron.core import mpu
 
     if mpu.get_context_parallel_world_size() > 1:
         raise NotImplementedError("the distill teacher pass supports context parallel = 1 only")
     if logits.size(0) != 1:
         raise ValueError(f"teacher logits must have batch size 1, got {logits.shape}")
-    tempered = logits.squeeze(0).float()
-    temperature = float(args.rollout_temperature)
-    if temperature != 1.0:
-        tempered = tempered / temperature
+    rows = logits.squeeze(0)
     offset = 0
     for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
-        yield tempered[offset + total_length - response_length - 1 : offset + total_length - 1]
+        yield rows[offset + total_length - response_length - 1 : offset + total_length - 1]
         offset += total_length
+
+
+def _tempered(rows: torch.Tensor, args: Any) -> torch.Tensor:
+    """``rows`` in float32, divided by ``--rollout-temperature``."""
+    temperature = float(args.rollout_temperature)
+    return rows.float() if temperature == 1.0 else rows.float() / temperature
+
+
+def _response_rows(logits: torch.Tensor, args: Any, total_lengths: list[int], response_lengths: list[int]) -> Any:
+    """Per sample, the tempered logit rows predicting its response tokens."""
+    for rows in _untempered_response_rows(logits, total_lengths, response_lengths):
+        yield _tempered(rows, args)
 
 
 def gather_teacher_log_probs(
@@ -271,38 +282,58 @@ def gather_teacher_topk(
     top_k: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Score teacher-selected or supplied top-K ids and the sampled response token; ``top_k`` is K, or
-    ``--distill-top-k`` when None."""
+    ``--distill-top-k`` when None.
+
+    The rows of a sample are scored in chunks of ``log_probs_chunk_size``, as the exact representation's are: a
+    response of tens of thousands of tokens then needs the memory of one chunk beside the logits, not several
+    tensors of the size of the logits. Each chunk is converted to float32 and tempered by itself, so ``logits``
+    can be in the dtype of the weights.
+    """
     from megatron.core import mpu
 
     tp_group = mpu.get_tensor_model_parallel_group()
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
     top_k = int(args.distill_top_k) if top_k is None else top_k
+    chunk_size = int(args.log_probs_chunk_size)
     topk_ids: list[torch.Tensor] = []
     topk_log_probs: list[torch.Tensor] = []
     sampled_log_probs: list[torch.Tensor] = []
     with torch.no_grad():
         for index, (rows, tokens, response_length) in enumerate(
             zip(
-                _response_rows(logits, args, total_lengths, response_lengths),
+                _untempered_response_rows(logits, total_lengths, response_lengths),
                 unconcat_tokens,
                 response_lengths,
                 strict=True,
             )
         ):
-            if topk_indices is None:
-                ids = native_topk_ids(rows, top_k, tp_group, tp_world, tp_rank)
-            else:
-                ids = topk_indices[index].to(device=rows.device, dtype=torch.long)
-                if ids.shape != (response_length, top_k):
-                    raise ValueError("selected top-K ids must match the sample's response length and K")
+            if topk_indices is not None and topk_indices[index].shape != (response_length, top_k):
+                raise ValueError("selected top-K ids must match the sample's response length and K")
             sampled = tokens[-response_length:].to(device=rows.device, dtype=torch.long)
-            at_ids = gather_log_probs_at_ids(
-                rows, torch.cat([ids, sampled[:, None]], dim=-1), tp_group, tp_world, tp_rank
-            )
-            topk_ids.append(ids.cpu())
-            topk_log_probs.append(at_ids[:, :-1].cpu())
-            sampled_log_probs.append(at_ids[:, -1].cpu())
+            step = max(rows.size(0), 1) if chunk_size <= 0 else chunk_size
+            chunk_ids: list[torch.Tensor] = []
+            chunk_at_ids: list[torch.Tensor] = []
+            for start in range(0, rows.size(0), step):
+                chunk = _tempered(rows[start : start + step], args)
+                if topk_indices is None:
+                    ids = native_topk_ids(chunk, top_k, tp_group, tp_world, tp_rank)
+                else:
+                    ids = topk_indices[index][start : start + step].to(device=rows.device, dtype=torch.long)
+                at_ids = gather_log_probs_at_ids(
+                    chunk, torch.cat([ids, sampled[start : start + step, None]], dim=-1), tp_group, tp_world, tp_rank
+                )
+                chunk_ids.append(ids.cpu())
+                chunk_at_ids.append(at_ids.cpu())
+            if chunk_ids:
+                sample_ids, sample_at_ids = torch.cat(chunk_ids, dim=0), torch.cat(chunk_at_ids, dim=0)
+            else:
+                # A sample without response tokens keeps empty rows of the same widths.
+                sample_ids = torch.empty((0, top_k), dtype=torch.long)
+                sample_at_ids = torch.empty((0, top_k + 1), dtype=torch.float32)
+            topk_ids.append(sample_ids)
+            topk_log_probs.append(sample_at_ids[:, :-1])
+            sampled_log_probs.append(sample_at_ids[:, -1])
     return torch.empty((0,), device=logits.device), {
         "distill_teacher_topk_ids": topk_ids,
         "distill_teacher_topk_log_probs": topk_log_probs,

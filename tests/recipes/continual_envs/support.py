@@ -8,14 +8,14 @@ from pathlib import Path
 from tests.support.task_service_stubs import task_for
 
 from recipes.beta.continual_envs.generation_service import (
+    GenerationRefusedError,
     GenerationRun,
     GenerationService,
-    GenerationServiceError,
     PublishedTask,
 )
-from reef.core import AgentRecord, RequestType
-from reef.core.tasks import write_harbor_task
-from reef.core.values import JsonValue
+from reef.core.tasks.harbor import write_harbor_task
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord, RequestType
 
 SCENARIO = "traffic"
 
@@ -110,7 +110,7 @@ class MemoryGenerationService(GenerationService):
                 [dict(source) for source in sources],
                 dict(params),
             ):
-                raise GenerationServiceError("POST /runs was refused (409): the request ID has another body")
+                raise GenerationRefusedError("POST", "/runs", 409, "the request ID has another body")
             return GenerationRun(run_id, self.ended.get(run_id, "queued"), "", 100.0)
         run_id = f"run-{len(self.started) + 1}"
         self.receipts[request_id] = run_id

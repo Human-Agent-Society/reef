@@ -18,13 +18,15 @@ from reef.inference.engines.process import (
     EngineStartup,
     PortConflictError,
     check_server_owner,
+    node_address_and_port,
     ports_in_use,
+    wait_ready,
 )
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.sglang.option_types import coerce_option_values, option_field_types
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.engines.sglang.process import launch_router, node_address_and_port, wait_ready
+from reef.inference.engines.sglang.process import launch_router
 
 logger = logging.getLogger(__name__)
 
@@ -71,17 +73,6 @@ class SGLangEngineGroup(EngineGroup):
         """Live engine actors; a ``None`` slot is an engine awaiting recovery."""
         return [engine for engine in self.all_engines if engine is not None]
 
-    def start_engines(self, cursors: dict[str, int]) -> dict[int, Any]:
-        """Launch an actor for every empty slot; return each new slot's pending ``init`` call.
-
-        ``cursors`` tracks the next free port range per host so engines on one
-        node never race for the same ports.
-        """
-        created = [index for index, engine in enumerate(self.all_engines) if engine is None]
-        for index in created:
-            self.all_engines[index] = self._launch_actor(index)
-        return self.init_engines(created, cursors)
-
     def init_engines(self, slots: list[int], cursors: dict[str, int]) -> dict[int, Any]:
         pending = {}
         width = 34 + int(self.config.options.get("dp_size") or 1)
@@ -103,7 +94,7 @@ class SGLangEngineGroup(EngineGroup):
             )
         return pending
 
-    def _launch_actor(self, index: int) -> Any:
+    def launch_actor(self, index: int) -> Any:
         """Start the actor of engine ``index`` on the bundle and the GPUs reserved for it."""
         devices = self.placement.gpu_ids
         width = self.config.gpus_per_engine
@@ -128,12 +119,6 @@ class SGLangEngineGroup(EngineGroup):
             )
             .remote(self.config, rank=index, base_gpu_id=base_gpu)
         )
-
-    def recover(self) -> None:
-        """Relaunch dead engines."""
-        startup = EngineStartup()
-        startup.start(self)
-        startup.wait()
 
 
 class SGLangCluster:

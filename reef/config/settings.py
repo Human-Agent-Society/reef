@@ -14,10 +14,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit
 
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.sources import ArtifactSourceReader
+from reef.config.recipe_settings import recipe_config_arguments
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
+from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
+from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
@@ -25,11 +29,11 @@ from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
 from reef.execution.sandbox.task_environment import checked_task_environment
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
+from reef.storage.data.job_directories import JOB_DATA_WRITERS, JOB_DIRECTORY_TTL_SECONDS
 from reef.storage.data.segments import SegmentStore
-from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, DataStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.data_service import DataServiceCredentials
 from reef.storage.scenario.records import RecordRetention
-from reef.storage.scenario.store import ScenarioStorage
 from reef.storage.sql.setup import postgres_url, validate_postgres_schema
 from reef.train.manager import TrainingManager
 
@@ -73,7 +77,8 @@ class ServiceSettings:
         help=(
             "URL at which a composite recipe's own evaluation calls reach the model routes (default: the "
             "bind address, loopback for a wildcard). Set it to the inference service's address in a split "
-            "deployment, or when the tasks run on another host; other recipes ignore it."
+            "deployment, or when the tasks run on another host. The src script of a recipe run's round calls the "
+            "model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it."
         ),
     )
     harness_inference_url: str | None = config_option(
@@ -118,9 +123,6 @@ class ServiceSettings:
         None,
         public_path=("inference", "url"),
         help="Reserved. Startup refuses a value, because Reef starts or names its engines itself.",
-    )
-    model_path: str | None = config_option(
-        None, public_path=("inference", "model_path"), help="Local model directory or Hugging Face repository ID."
     )
     inference_backend: str | None = config_option(
         None,
@@ -167,10 +169,7 @@ class ServiceSettings:
     inference_remote: Mapping[str, Any] = field(
         default_factory=dict,
         metadata=config_metadata(
-            (
-                "Run the engines that inference.backend names on a remote inference component, in "
-                "place of a local one."
-            ),
+            ("Run the engines that inference.backend names on a remote inference component, in place of a local one."),
             public_path=("inference", "remote"),
         ),
     )
@@ -253,27 +252,13 @@ class ServiceSettings:
             public_path=("training", "options"),
         ),
     )
-    #: The OpenAI-compatible provider no-update recipes proxy to (no ``/v1``
-    #: suffix), its credential, and the model name to request from it. The
-    #: only place the upstream is named: the Reef server forwards to it, and
-    #: the training side derives the model binding it hands to methods and
-    #: evaluation rollouts from it. ``upstream_model`` is a provider model
-    #: name, unlike ``model_path``, which is local weights for training: the
-    #: model of a scenario that names none, or None when each scenario names
-    #: its own.
+    #: The OpenAI-compatible provider that no-update recipes proxy to (no ``/v1`` suffix) and its credential. The
+    #: Reef server forwards each request to it, under the model that the request's scenario names.
     upstream_url: str | None = config_option(
         None, public_path=("inference", "upstream_url"), help="Upstream provider base URL, without the /v1 suffix."
     )
     upstream_api_key: str | None = config_option(
         None, public_path=("inference", "upstream_api_key"), help="Upstream provider credential."
-    )
-    upstream_model: str | None = config_option(
-        None,
-        public_path=("inference", "upstream_model"),
-        help=(
-            "Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario"
-            " names its model (the recipe file's model)."
-        ),
     )
     #: The provider's API dialect: ``openai`` (default), ``responses``, or ``anthropic``.
     upstream_api: str = config_option(
@@ -346,8 +331,7 @@ class ServiceSettings:
         0.05,
         public_path=("inference", "retry_initial_s"),
         help=(
-            "Initial retry delay for a routed request, in seconds. Greater than 0 and at most "
-            "inference.retry-max-s."
+            "Initial retry delay for a routed request, in seconds. Greater than 0 and at most inference.retry-max-s."
         ),
     )
     inference_retry_max_s: float = config_option(
@@ -358,12 +342,12 @@ class ServiceSettings:
         public_path=("inference", "retry_timeout_s"),
         help="Retry deadline for a routed request, in seconds. Unset takes inference.timeout-s.",
     )
-    #: ``git_lfs``, or a ``ConfigurableRepositoryBackendFactory`` plugin: ``package.module:ClassName`` or module
+    #: ``git_lfs``, or an ``ArtifactBackend`` plugin: ``package.module:ClassName`` or module
     #: and config.
     artifact_backend: str | Mapping[str, Any] = config_option(
         "git_lfs",
         public_path=("storage", "artifact_backend"),
-        help="Artifact backend: git_lfs, or a ConfigurableRepositoryBackendFactory plugin reference.",
+        help="Artifact backend: git_lfs, or an ArtifactBackend plugin reference.",
     )
     artifact_repository: str = config_option(
         ".reef/artifacts.git",
@@ -499,34 +483,45 @@ class ServiceSettings:
             " store, the SQLite coordination tables and the local segments are also under it."
         ),
     )
-    #: ``sqlite``, ``postgres``, or a ``ScenarioStorage`` plugin: ``package.module:ClassName`` or module and config.
-    record_backend: str | Mapping[str, Any] = config_option(
+    #: ``sqlite`` or ``postgres``: where Reef keeps the scenarios' records, commits, tasks and settings.
+    record_backend: str = config_option(
         "sqlite",
         public_path=("storage", "record_backend"),
-        help="Scenario storage backend: sqlite, postgres, or a ScenarioStorage plugin reference.",
+        help="Scenario storage backend: sqlite or postgres (storage.record-database-url).",
     )
-    #: ``sqlite``, ``postgres``, or a ``DataStore`` plugin: ``package.module:ClassName`` or module and config.
-    #: Unset follows ``record_backend``: ``postgres`` uses ``record_database_url`` and the schema ``reef_data``, and
-    #: a plugin record backend uses ``sqlite``.
-    data_store: str | Mapping[str, Any] | None = config_option(
+    #: ``sqlite`` or ``postgres``: where Reef keeps the deployment's data items. Unset follows ``record_backend``.
+    #: ``postgres`` uses ``data_database_url``, or ``record_database_url`` when that is unset, with
+    #: ``data_database_schema``.
+    data_store: str | None = config_option(
         None,
         public_path=("storage", "data_store"),
         help=(
-            "Data store of the deployment's items: sqlite, postgres, or a DataStore plugin reference."
-            " Unset follows storage.record-backend; postgres needs storage.record-backend postgres "
-            "and uses its URL with the schema reef_data."
+            "Data store of the deployment's items: sqlite or postgres. Unset follows storage.record-backend."
+            " postgres uses storage.data-database-url, or storage.record-database-url when that is unset."
         ),
     )
+    #: The PostgreSQL database of a ``postgres`` data store, when it is not the record database.
+    data_database_url: str | None = field(
+        default=None,
+        repr=False,
+        metadata=config_metadata(
+            "PostgreSQL connection URL of the data store. Unset uses storage.record-database-url.",
+            public_path=("storage", "data_database_url"),
+        ),
+    )
+    data_database_schema: str = config_option(
+        "reef_data",
+        public_path=("storage", "data_database_schema"),
+        help="PostgreSQL schema of the data store's tables.",
+    )
     #: ``sqlite`` or ``postgres``: where the coordination tables (served models, work queues, the control lease) live.
-    #: Unset follows a built-in ``record_backend``; a plugin record backend must name it, because every process of
-    #: the deployment must share these tables. ``postgres`` uses ``record_database_url``.
+    #: Unset follows ``record_backend``. ``postgres`` uses ``record_database_url``.
     coordination_backend: str | None = config_option(
         None,
         public_path=("storage", "coordination_backend"),
         help=(
             "Coordination tables of the services: sqlite (one host) or postgres "
-            "(storage.record-database-url). Unset follows storage.record-backend; a plugin record backend requires "
-            "this key."
+            "(storage.record-database-url). Unset follows storage.record-backend."
         ),
     )
     #: How many times a worker takes one work item before the item fails, for every queue. An attempt that ends
@@ -556,6 +551,15 @@ class ServiceSettings:
             "samples uses it again. Default: 7 days."
         ),
     )
+    job_data_writers: int = config_option(
+        JOB_DATA_WRITERS,
+        public_path=("storage", "job_data_writers"),
+        help=(
+            "Threads that control uses to read the samples of a training request when it writes the job's data "
+            "directory. Each thread holds one batch of samples in memory, and reads from the data store's database "
+            "and segments. Default: 4."
+        ),
+    )
     #: ``local``, or a ``TaskFileStore`` plugin: ``package.module:ClassName`` or module and config.
     task_file_backend: str | Mapping[str, Any] = config_option(
         "local",
@@ -583,6 +587,65 @@ class ServiceSettings:
         DEFAULT_MAX_TASK_ARCHIVE_BYTES,
         public_path=("data", "max_task_archive_bytes"),
         help="The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.",
+    )
+    data_url: str | None = config_option(
+        None,
+        public_path=("data", "url"),
+        help=(
+            "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
+            "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
+            "in the control process. The reads send the first token of reef.tokens."
+        ),
+    )
+    #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
+    data_credentials: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("data", "credentials"),
+        help=(
+            "Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which "
+            "gives a credential for each read's scenario. Unset sends the first token of reef.tokens."
+        ),
+    )
+    #: Unset, a key of ``RECIPE_HOSTS``, or a ``RecipeHost`` plugin: ``package.module:ClassName`` or module and config.
+    recipe_host: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("reef", "recipe_host"),
+        help=(
+            "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
+            "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
+            "service also makes each recipe's samples in a worker process of that host, not in its own process. "
+            "The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config "
+            "path), which a recipe's pipeline.source names."
+        ),
+    )
+    #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.
+    recipe_sources: str | Mapping[str, Any] | None = config_option(
+        None,
+        public_path=("reef", "recipe_sources"),
+        help=(
+            "Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a "
+            "recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset "
+            "uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none."
+        ),
+    )
+    #: Unset, or the URL at which a recipe's round scripts reach control's recipe API.
+    recipe_api_url: str | None = config_option(
+        None,
+        public_path=("reef", "recipe_api_url"),
+        help=(
+            "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
+            "sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. "
+            "Unset fails every round of a recipe run with an error that names this setting."
+        ),
+    )
+    #: The Harbor program that the evaluation service runs a recipe round with.
+    recipe_harbor: str = config_option(
+        "harbor",
+        public_path=("reef", "recipe_harbor"),
+        help=(
+            "The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or "
+            "a path. Each round runs in the sandbox provider of sandbox.tasks.provider."
+        ),
     )
     task_import_manifest: str | None = config_option(
         None,
@@ -705,6 +768,10 @@ class ServiceSettings:
             path=("harness",),
         ),
     )
+    #: The one model of a training backend whose deployment fixes it (``TrainingDeployment.configured_model``, such as
+    #: the repository of Spindle's ``base``), which ``reef serve`` writes to ``reef.model_path``; None for every other
+    #: deployment, whose scenarios each name their model (RFC #1972). No deployment file sets it.
+    model_path: str | None = field(default=None)
     #: The deployment's ``inference.runtime`` section, the runtime of a deployment that trains no weights (``type``
     #: and the factory's own keys), or None; ``reef.inference.registry.RuntimeRegistry`` builds it.
     inference_runtime: Mapping[str, Any] | None = field(default=None, repr=False)
@@ -763,7 +830,7 @@ class ServiceSettings:
         if self.artifact_backend != "git_lfs":
             if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
                 raise ValueError("storage.artifact_backend must be git_lfs or 'package.module:ClassName'")
-            ConfigurableRepositoryBackendFactory.reference(self.artifact_backend, setting="storage.artifact_backend")
+            ArtifactBackend.reference(self.artifact_backend, setting="storage.artifact_backend")
             if self.artifact_repository != ".reef/artifacts.git":
                 raise ValueError(
                     "storage.artifact_repository requires storage.artifact_backend: git_lfs; "
@@ -772,9 +839,7 @@ class ServiceSettings:
         for reader in self.artifact_sources:
             ArtifactSourceReader.reference(reader, setting="storage.artifact_sources")
         if self.record_backend not in ("sqlite", "postgres"):
-            if isinstance(self.record_backend, str) and ":" not in self.record_backend:
-                raise ValueError("storage.record_backend must be sqlite, postgres, or 'package.module:ClassName'")
-            ScenarioStorage.reference(self.record_backend, setting="storage.record_backend")
+            raise ValueError("storage.record_backend must be sqlite or postgres")
         if self.training_manager is not None:
             TrainingManager.reference(self.training_manager, setting="training.manager")
         max_jobs = self.training_max_jobs
@@ -806,21 +871,25 @@ class ServiceSettings:
             raise ValueError("storage.work_retention_s must be a positive number of seconds")
         if not math.isfinite(self.job_directory_ttl_s) or self.job_directory_ttl_s <= 0:
             raise ValueError("storage.job_directory_ttl_s must be a positive number of seconds")
+        if isinstance(self.job_data_writers, bool) or not isinstance(self.job_data_writers, int):
+            raise ValueError("storage.job_data_writers must be an integer")
+        if self.job_data_writers < 1:
+            raise ValueError("storage.job_data_writers must be at least 1")
         if self.coordination_backend not in (None, "sqlite", "postgres"):
             raise ValueError("storage.coordination_backend must be sqlite or postgres")
-        if self.coordination_backend is None and self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError(
-                "storage.record_backend is a plugin, so name where the services share their coordination tables: "
-                "set storage.coordination_backend to sqlite (processes on one host) or postgres"
-            )
         if self.data_store not in (None, "sqlite", "postgres"):
-            if isinstance(self.data_store, str) and ":" not in self.data_store:
-                raise ValueError("storage.data_store must be sqlite, postgres, or 'package.module:ClassName'")
-            DataStore.reference(self.data_store, setting="storage.data_store")
-        if self.data_store == "postgres" and self.record_backend != "postgres":
-            raise ValueError(
-                "storage.data_store: postgres uses storage.record_database_url, so it needs record_backend: postgres"
-            )
+            raise ValueError("storage.data_store must be sqlite or postgres")
+        data_store = self.data_store or self.record_backend
+        if data_store == "postgres":
+            if self.data_database_url is None and self.record_backend != "postgres":
+                raise ValueError(
+                    "storage.data_store: postgres needs storage.data_database_url, or record_backend: postgres"
+                )
+            if self.data_database_url is not None:
+                postgres_url(self.data_database_url, setting="data_database_url")
+            validate_postgres_schema(self.data_database_schema, setting="data_database_schema")
+        elif self.data_database_url is not None or self.data_database_schema != "reef_data":
+            raise ValueError("data_database_url and data_database_schema require storage.data_store: postgres")
         if self.segment_backend not in (None, "local"):
             if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
                 raise ValueError("storage.segment_backend must be local or 'package.module:ClassName'")
@@ -829,6 +898,22 @@ class ServiceSettings:
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
                 raise ValueError("storage.task_file_backend must be local or 'package.module:ClassName'")
             TaskFileStore.reference(self.task_file_backend, setting="storage.task_file_backend")
+        if self.data_credentials is not None:
+            if isinstance(self.data_credentials, str) and ":" not in self.data_credentials:
+                raise ValueError("data.credentials must be 'package.module:ClassName' or a module with its config")
+            DataServiceCredentials.reference(self.data_credentials, setting="data.credentials")
+        if self.recipe_host is not None:
+            RecipeHost.reference(self.recipe_host, setting="reef.recipe_host", builtins=RECIPE_HOSTS)
+        if self.recipe_sources is not None:
+            RecipeSources.reference(self.recipe_sources, setting="reef.recipe_sources", builtins=RECIPE_SOURCES)
+        if self.recipe_api_url is not None and (
+            urlsplit(self.recipe_api_url).scheme not in ("http", "https") or not urlsplit(self.recipe_api_url).hostname
+        ):
+            raise ValueError("reef.recipe_api_url must be an absolute http or https URL")
+        if not isinstance(self.recipe_harbor, str) or not self.recipe_harbor.strip():
+            raise ValueError("reef.recipe_harbor must name the Harbor program")
+        if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
+            raise ValueError("data.url must be a non-empty URL")
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError("data.max_task_archive_bytes must be a positive integer")
@@ -860,90 +945,6 @@ class ServiceSettings:
         )
 
 
-@dataclass(frozen=True)
-class RecipeSettings:
-    """The settings of one recipe object: the sections of a recipe file, which a scenario mounts
-    (``reef.config.parsing.mounted_recipe_settings``).
-
-    Values: ``recipe`` is ``recipe`` or a ``package.module:ClassName``; ``algorithm_options`` maps option names to
-    values; ``activation_settings`` and ``pipeline_settings`` are the ``activation`` and ``pipeline`` sections, or
-    None; ``report_setting`` is a ``package.module:ClassName`` or None; ``recipe_config`` holds the recipe's own keys
-    of the resolved ``reef`` section (``recipe.config`` and the recipe's config sections), which the recipe class
-    reads (``reef.config.training.training_recipe_config``), so their defaults live with the recipe.
-    Purpose: ``reef.api.assembly.server.recipe_of`` builds the ``Recipe`` of these settings with the deployment's
-    ``ServiceSettings``, such as its model path.
-    """
-
-    recipe: str = config_option(
-        "recipe",
-        public_path=("recipe", "implementation"),
-        help=(
-            "The recipe class of a recipe file: recipe, which only records, or a package.module:ClassName. A "
-            "scenario that mounts no recipe runs recipe."
-        ),
-    )
-    algorithm_options: Mapping[str, Any] = field(
-        default_factory=dict,
-        metadata=config_metadata(
-            (
-                "Options of the recipe's algorithm, by name. The recipe puts them in the parameters of each job "
-                "that trains its algorithm, as algorithm_options. On Slime, each option is the flag "
-                "<algorithm>-<name> of the job's algorithm. Other backends refuse a job with algorithm "
-                "options."
-            ),
-            public_path=("recipe", "algorithm"),
-        ),
-    )
-    #: The rule that activates the artifacts that training makes, for any recipe.
-    activation_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "Activation rule of new artifacts as a JSON/YAML object: module (always, never, evaluated"
-                " or a package.module:ClassName) and config (review_kinds for always, min_mean_score for "
-                "evaluated). A recipe file without it activates each new artifact at once, unless the evaluation "
-                "class of a weight recipe decides otherwise."
-            ),
-            path=("activation",),
-        ),
-    )
-    #: The classes that replace a weight-training recipe's own samples class and jobs class: ``samples`` and ``jobs``.
-    pipeline_settings: Mapping[str, Any] | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The recipe's samples class and jobs class as a JSON/YAML object: samples and jobs, each with an "
-                "optional module, a package.module:ClassName. Without module, the class is the recipe's own. A file "
-                "sets their config in recipe.samples and recipe.jobs."
-            ),
-            path=("pipeline",),
-        ),
-    )
-    #: The report type that replaces the recipe's own ``report``: a ``package.module:ClassName``.
-    report_setting: str | None = field(
-        default=None,
-        metadata=config_metadata(
-            (
-                "The report type of the recipe, a package.module:ClassName of a Report class. Omitted is the "
-                "recipe's own report type. A composite recipe sets it on each component."
-            ),
-            path=("report",),
-            public_path=("recipe", "report"),
-        ),
-    )
-    recipe_config: Mapping[str, Any] = field(default_factory=dict, repr=False)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.recipe, str) or not self.recipe.strip():
-            raise ValueError("recipe.implementation must be recipe or a package.module:ClassName")
-
-
-#: ``reef.*`` keys the Reef server consumes under a different field name. The
-#: server's vocabulary is ``ServiceSettings``' fields plus these, so the
-#: recipe-owned remainder of the section never includes them.
-SERVICE_CONFIG_ALIASES: Mapping[str, str] = {"token": "tokens"}
-
-
 def service_owned_keys() -> frozenset[str]:
     """Every ``reef.*`` key the Reef server consumes."""
     non_reef_fields = {"generator_settings", "harness_settings", "tracing_config", "training_settings", "wandb_config"}
@@ -951,7 +952,7 @@ def service_owned_keys() -> frozenset[str]:
         settings_field.name
         for settings_field in dataclasses.fields(ServiceSettings)
         if settings_field.name not in non_reef_fields
-    ) | frozenset(SERVICE_CONFIG_ALIASES)
+    )
 
 
 def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
@@ -959,13 +960,6 @@ def recipe_owned_config(section: Mapping[str, Any]) -> dict[str, Any]:
     (``service_owned_keys``) nor ``RecipeSettings`` consume."""
     consumed = service_owned_keys() | {argument.name for argument in recipe_config_arguments()}
     return {key: value for key, value in section.items() if key not in consumed}
-
-
-@lru_cache(maxsize=1)
-def recipe_config_arguments() -> tuple[ConfigArgument, ...]:
-    """The settings of a recipe file, which derive their types and defaults from ``RecipeSettings``; its
-    ``recipe_config`` is no setting of its own."""
-    return config_arguments(RecipeSettings)
 
 
 @lru_cache(maxsize=1)
@@ -982,14 +976,5 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
             "Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is "
             "external.",
             public_path=("reef", "routing_deployment"),
-        ),
-        ConfigArgument(
-            "token",
-            ("reef", "token"),
-            "str",
-            True,
-            None,
-            "One accepted bearer token. The Reef server also accepts each token of reef.tokens.",
-            public_path=("reef", "token"),
         ),
     )

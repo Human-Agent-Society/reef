@@ -85,11 +85,11 @@ Creates task items from Harbor task directories. A task name is its item ID and 
    reference : application/json
        ``{"tasks": [{"name", "digest"}], "metadata": {...}}``, at most 10 MiB. Each directory is already complete
        in the owner's partition of the task file store (``data/<owner>``), under the task's name. ``digest`` is its
-       64-character lowercase hex files digest (``reef.storage.data.tasks.TaskDirectoryDigest``). Reef copies no
+       64-character lowercase hex files digest (``reef.storage.data.local_tasks.TaskDirectoryDigest``). Reef copies no
        files and runs neither Harbor nor the limits.
 
-``metadata`` has ``kind`` ``task``. A ``train`` assignment needs a recipe that trains on imported tasks; ``eval``
-works with any recipe.
+``metadata`` has ``kind`` ``task``. A ``train`` assignment to a scenario that mounts a recipe file needs a
+recipe that trains on imported tasks. ``eval``, and a scenario that mounts none, take any task.
 
 **Response:** 201 with ``{owner, items, synced}``, sorted by name.
 
@@ -158,7 +158,10 @@ Creates record and artifact items.
 
    artifact : kind artifact
        ``content`` is ``{source_uri, kind, component}``: the files' directory; ``model``, ``model_adapter``,
-       ``harness``, ``harness_plugin`` or null; and null. No ``origin``. An `artifact import
+       or ``harness`` (or null); and null. No ``origin``. For a harness tree, set ``metadata.adapter`` to use the
+       item in an evaluation. Reef accepts the old input spelling ``harness_plugin`` and returns ``harness`` for both
+       spellings. The digest covers the stored spelling, which stays compatible with earlier evaluators.
+       An `artifact import
        <http-api-artifacts.rst#post-reef-scenarios-scenario-artifacts>`__ with ``{"item": "<id>"}`` uses it.
 
 **Response:** 201 with ``{owner, items, synced}``.

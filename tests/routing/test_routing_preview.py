@@ -21,16 +21,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import reef.routing.preview as routing_preview
-from reef.routing.manifest import (
-    RoutingAdapter,
-    RoutingDecision,
-    RoutingRequestError,
-    RoutingScenario,
-    RoutingSnapshot,
-)
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
+from reef.routing.manifest import PREVIEW_BODY_LIMIT_BYTES, RoutingRequestError, RoutingScenario, RoutingSnapshot
 from reef.routing.preview import (
     EXPECTED_HASH_HEADER,
-    PREVIEW_BODY_LIMIT_BYTES,
     PREVIEW_PATH,
     RETURNED_HASH_HEADER,
     PreviewSettings,

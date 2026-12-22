@@ -19,37 +19,37 @@ from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdSamples, threshold_pipeline
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import SnapshotRef
-from reef.control.trainers.pipeline import REQUEST_BATCH_SAMPLES, TrainingPipeline
+from reef.control.recipe.classic import REQUEST_BATCH_SAMPLES
+from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import JobReservation, PipelineStores
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobOutcome, WrittenSamples
-from reef.core.tasks import write_harbor_task
+from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_request import TrainingRequest
-from reef.samples import (
+from reef.core.trajectory.index import RecordLink
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, JobOutcome
+from reef.samples.base import NoSamples, Samples, SampleStage
+from reef.samples.context import PipelineContext
+from reef.samples.reports import (
     GroupDecision,
-    NoSamples,
-    RecordSet,
     ReportContext,
     ReportGrouping,
     ReportSamples,
     ReportStage,
-    SampleResult,
-    Samples,
-    SampleStage,
-    SingleRecordSet,
     SkippedReport,
 )
-from reef.samples.service import Selection
+from reef.samples.service.worker import Selection
+from reef.samples.sets import RecordSet, SingleRecordSet
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.coordination.work_queue import WorkLeaseLostError
-from reef.storage.data.job_data import job_data_key
-from reef.storage.data.store import MAX_QUERY_LIMIT, NewItem
+from reef.storage.data.items import NewItem
+from reef.storage.data.job_data import JobDataRef, LocalJobData, StoredJobData, WrittenSamples, job_data_key
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
-from reef.train import PipelineContext
-from reef.train.jobs import Jobs, JobsSettings
-from reef.train.types import JobData, Sample, TaskSample, TrajectorySample
+from reef.train.jobs.base import Jobs, JobsSettings
 
 
 class RecordingSamples(EachRecordSamples):
@@ -76,7 +76,7 @@ class RecordingStage(EachRecordStage):
         self.pending = False
         self.closed = False
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.ended.add(record.agent_record_id)
             return
@@ -112,10 +112,10 @@ class RecordingJobData(Jobs):
 class RecordingPipeline(TrainingPipeline):
     """Sends records through ``RecordingSamples`` and ``RecordingJobData``. It never becomes ready."""
 
-    def __init__(self, context: PipelineContext) -> None:
+    def __init__(self, context: PipelineContext, stores: PipelineStores | None = None) -> None:
         self.recording = RecordingSamples()
         self.batches = RecordingJobData(context)
-        super().__init__(context, samples=self.recording, jobs=self.batches)
+        super().__init__(context, stores=stores, samples=self.recording, jobs=self.batches)
 
 
 class LaterSamples(Samples):
@@ -144,7 +144,7 @@ class LaterStage(SampleStage):
         super().__init__(samples)
         self.waiting: dict[str, AgentRecord] = {}
 
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.request_type is not RequestType.INFERENCE:
             self.terminal.add(record.agent_record_id)
             return
@@ -161,11 +161,16 @@ class LaterStage(SampleStage):
 class WaitingPipeline(TrainingPipeline):
     """Holds each inference record as one set whose tasks ``LaterSamples`` makes later; jobs of ``job_samples``."""
 
-    def __init__(self, context: PipelineContext | None = None, job_samples: int | None = None) -> None:
+    def __init__(
+        self,
+        context: PipelineContext | None = None,
+        stores: PipelineStores | None = None,
+        job_samples: int | None = None,
+    ) -> None:
         context = PipelineContext("s") if context is None else context
         self.later_tasks = LaterSamples()
         self.batches = RecordingJobData(context, job_samples)
-        super().__init__(context, samples=self.later_tasks, jobs=self.batches)
+        super().__init__(context, stores=stores, samples=self.later_tasks, jobs=self.batches)
 
 
 class DroppingThresholdSamples(ThresholdSamples):
@@ -177,15 +182,15 @@ class DroppingThresholdSamples(ThresholdSamples):
 
 
 class DroppingStage(ReportStage):
-    def push(self, record: AgentRecord) -> None:
+    def push(self, record: AgentRecord, link: RecordLink | None = None) -> None:
         if record.agent_record_id.startswith("drop"):
             self.end_report(record)
             return
         super().push(record)
 
 
-def dropping_pipeline(context: PipelineContext) -> TrainingPipeline:
-    return threshold_pipeline(context, job_samples=1, samples=DroppingThresholdSamples(context))
+def dropping_pipeline(context: PipelineContext, stores: PipelineStores | None = None) -> TrainingPipeline:
+    return threshold_pipeline(context, stores=stores, job_samples=1, samples=DroppingThresholdSamples(context))
 
 
 class PairGrouping(ReportGrouping):
@@ -263,16 +268,16 @@ def test_the_pipeline_keeps_requests_and_sends_records_through_its_stage() -> No
     processor.queue_requests(
         [TrainingRequest.from_json({"text": "train-1", "session": "s-1", "artifact_id": "r-1"}, request_id="train-1")]
     )
-    assert processor.samples.assembled == ["i1"]
-    assert len(processor.training_requests) == 1
-    assert processor.stage.releasable_record_ids() == {"drop-1"}
+    assert processor.classic_recipe.samples.assembled == ["i1"]
+    assert len(processor.requests.queued) == 1
+    assert processor.classic_recipe.stage.releasable_record_ids() == {"drop-1"}
 
 
 @pytest.mark.unit
 def test_the_pipeline_adds_its_stages_background_work_and_status_and_closes_them() -> None:
     processor = RecordingPipeline(PipelineContext("s", training_mode="manual"))
     assert not processor.background_jobs_running()
-    processor.stage.pending = True
+    processor.classic_recipe.stage.pending = True
     assert processor.background_jobs_running()
     assert processor.status() == {
         "ready_samples": 0,
@@ -280,7 +285,7 @@ def test_the_pipeline_adds_its_stages_background_work_and_status_and_closes_them
         "ended_records": 0,
     }
     processor.close()
-    assert processor.stage.closed
+    assert processor.classic_recipe.stage.closed
 
 
 @pytest.mark.unit
@@ -296,15 +301,17 @@ def test_a_record_the_stage_ends_is_consumed_by_the_next_commit_and_then_release
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None
-    prepared = trainer.prepare_commit(result)
+    prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {"i1", "r1", "drop-1", consumed_sample_id(stage_item_id("s", "r1:0"))}
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     assert "drop-1" in trainer.consumed_record_ids
-    assert "drop-1" in trainer.pipeline.stage.releasable_record_ids(), "the commit does not reach the stage"
+    assert (
+        "drop-1" in trainer.pipeline.classic_recipe.stage.releasable_record_ids()
+    ), "the commit does not reach the stage"
     make_samples(trainer)
-    assert not trainer.pipeline.stage.releasable_record_ids()
+    assert not trainer.pipeline.classic_recipe.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -313,7 +320,7 @@ def test_the_trainer_reports_the_stages_background_work() -> None:
     processor = trainer.pipeline
     assert isinstance(processor, RecordingPipeline)
     assert not trainer.pipeline.background_jobs_running()
-    processor.stage.pending = True
+    processor.classic_recipe.stage.pending = True
     assert trainer.pipeline.background_jobs_running()
 
 
@@ -327,8 +334,9 @@ def test_a_retry_in_a_taken_slot_is_terminal_and_released() -> None:
     processor.push(slotted("r3", "i3", "b"))
     batch = processor.build_job_data(1)
     assert task_names(batch) == ["r1", "r3"]
-    assert {"r2", "i2"} <= processor.stage.releasable_record_ids()
-    assert "r2" not in processor.stage.set_samples
+    stage = processor.classic_recipe.stage
+    assert {"r2", "i2"} <= stage.releasable_record_ids()
+    assert "r2" not in stage.set_samples
 
 
 @pytest.mark.unit
@@ -339,7 +347,7 @@ def test_a_failed_assembly_keeps_the_report_and_leaves_its_slot_free() -> None:
     processor.pair_tasks.fail_assembly = True
     with pytest.raises(ValueError, match="broken training data"):
         processor.push(slotted("r1", "i1", "a"))
-    assert not processor.stage.releasable_record_ids() & {"r1", "i1"}
+    assert not processor.classic_recipe.stage.releasable_record_ids() & {"r1", "i1"}
     processor.pair_tasks.fail_assembly = False
     processor.push(slotted("r1", "i1", "a"))
     processor.push(slotted("r2", "i2", "b"))
@@ -351,7 +359,7 @@ def test_a_skipped_report_is_released_and_never_batched() -> None:
     processor = PairPipeline()
     processor.push(inference("i1"))
     processor.push(slotted("skip-1", "i1", "a"))
-    assert {"skip-1", "i1"} <= processor.stage.releasable_record_ids()
+    assert {"skip-1", "i1"} <= processor.classic_recipe.stage.releasable_record_ids()
     assert not processor.ready(1)
 
 
@@ -365,12 +373,13 @@ def test_a_batch_holds_the_tasks_of_every_report_in_a_group_in_arrival_order() -
     batch = processor.build_job_data(1)
     assert task_names(batch) == ["r2", "r1"]
     # The ready group's records are consumed when its samples are stored; the job data consumes the samples.
-    assert {"i1", "i2", "r1", "r2"} <= processor.stage.releasable_record_ids()
-    assert processor.acknowledge(batch.data_id) == {
+    stage = processor.classic_recipe.stage
+    assert {"i1", "i2", "r1", "r2"} <= stage.releasable_record_ids()
+    assert processor.job_data.acknowledge(batch.data_id) == {
         consumed_sample_id(stage_item_id("s", "r2:0")),
         consumed_sample_id(stage_item_id("s", "r1:0")),
     }
-    assert not processor.stage.set_samples
+    assert not stage.set_samples
 
 
 class LostLease(Selection):
@@ -440,7 +449,7 @@ def test_a_sample_that_the_samples_service_marks_stale_stays_stored_and_never_tr
         (stage_item_id("s", "r1:0"), True),
         (stage_item_id("s", "r2:0"), False),
     ]
-    assert {"r1", "i1"} <= processor.stage.releasable_record_ids()
+    assert {"r1", "i1"} <= processor.classic_recipe.stage.releasable_record_ids()
     # The judgment is stored once; judging again against the same artifacts changes nothing.
     assert processor.store.judged_commit(processor.staleness_rule) == 3
     assert not processor.mark_stale(ServedArtifacts(("e:1", "e:2"), commit_number=3))
@@ -450,18 +459,19 @@ def test_a_sample_that_the_samples_service_marks_stale_stays_stored_and_never_tr
     assert [stored.stale for stored in processor.store.read([stage_item_id("s", "r3:0")])] == [True]
     # A request can still name the stale sample: the client chose it.
     assert [
-        stored.sample_id for stored, _ in processor.request_entries(training_request(stage_item_id("s", "r1:0")))
+        stored.sample_id
+        for stored, _ in processor.sample_reads.request_entries(training_request(stage_item_id("s", "r1:0")))
     ] == [stage_item_id("s", "r1:0")]
 
 
 @pytest.mark.unit
 def test_the_default_pipeline_makes_no_sample_and_no_batch() -> None:
     processor = TrainingPipeline(PipelineContext("s"))
-    assert isinstance(processor.samples, NoSamples)
+    assert isinstance(processor.classic_recipe.samples, NoSamples)
     processor.push(inference("i1"))
     processor.push(report("r1", "i1"))
-    assert processor.stage.take_ready_units() == ()
-    assert not processor.ready(1) and not processor.stage.releasable_record_ids()
+    assert processor.classic_recipe.stage.take_ready_units() == ()
+    assert not processor.ready(1) and not processor.classic_recipe.stage.releasable_record_ids()
 
 
 @pytest.mark.unit
@@ -472,7 +482,7 @@ def test_a_waiting_set_holds_its_records_and_settles_when_its_result_comes_back(
     assert not processor.ready(1) and processor.background_jobs_running()
     processor.later_tasks.finish("i2", SampleResult.skipped())
     processor.produce()
-    assert not processor.ready(1) and processor.stage.releasable_record_ids() == {"i2"}
+    assert not processor.ready(1) and processor.classic_recipe.stage.releasable_record_ids() == {"i2"}
     processor.later_tasks.finish("i1", SampleResult.ready((named_task("t1"),)))
     processor.produce()
     assert processor.ready(1), "the result alone makes a batch, without another record"
@@ -492,13 +502,13 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert trainer.holds_untrained_records(), "the trainer keeps polling while the set waits"
     processor = trainer.pipeline
     assert isinstance(processor, WaitingPipeline)
     processor.later_tasks.finish("i1", SampleResult.ready((named_task("t1"),)))
     make_samples(trainer)
-    assert trainer.advance_job() is not None
+    assert trainer.jobs.advance_job() is not None
     batch = trainer.pending_job_data
     assert batch is not None and task_names(batch) == ["t1"]
 
@@ -542,25 +552,25 @@ def test_uploaded_trajectories_train_in_store_order_and_count_as_one_sample_each
 
     batch = processor.build_job_data(2)
     assert batch.samples == (TRAJECTORY, TRAJECTORY)
-    processor.release_job_data(batch.data_id)
+    processor.job_data.release(batch.data_id)
     batch = processor.build_job_data(2)
     assert batch.samples == (TRAJECTORY, TRAJECTORY)
-    assert processor.acknowledge(batch.data_id) == {"sample:t1", "sample:t2"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:t1", "sample:t2"}
 
     # A trained trajectory that is uploaded again does not queue again; job data takes the samples in store order.
     upload(processor.store.store, "t1", "t3")
     batch = processor.build_job_data(1)
     assert task_names(batch) == ["i1"] and batch.samples[0].source_agent_record_ids == ("i1",)
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i1:0"}
     batch = processor.build_job_data(1)
     assert batch.samples == (TRAJECTORY,)
-    assert processor.acknowledge(batch.data_id) == {"sample:t3"}
-    assert "i1" in processor.stage.releasable_record_ids()
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:t3"}
+    assert "i1" in processor.classic_recipe.stage.releasable_record_ids()
     assert not processor.ready(1)
 
 
-def upload_pipeline(context: PipelineContext) -> TrainingPipeline:
-    return TrainingPipeline(context, jobs=UploadJobData(context, None, 1))
+def upload_pipeline(context: PipelineContext, stores: PipelineStores | None = None) -> TrainingPipeline:
+    return TrainingPipeline(context, stores=stores, jobs=UploadJobData(context, None, 1))
 
 
 @pytest.mark.unit
@@ -593,7 +603,7 @@ def test_each_trainer_skips_only_the_samples_that_its_own_component_trained() ->
             samples=samples.for_trainer(component),
             root=STUB_ROOT,
         )
-        consumed[component] = trainer.prepare_commit(trainer.advance_job()).consumed_ids
+        consumed[component] = trainer.jobs.prepare_commit(trainer.jobs.advance_job()).consumed_ids
     # Component a trained t1, so its next job takes t2; component b has not trained t1 yet.
     assert consumed == {"a": {consumed_sample_id("t2")}, "b": {consumed_sample_id("t1")}}
     session.close()
@@ -629,7 +639,7 @@ def test_producing_collects_later_results_without_reserving_or_replacing_a_batch
     processor.produce()
     processor.advance()
     assert processor.build_job_data(2) is batch
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i1:0", "sample:s.i1:1"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i1:0", "sample:s.i1:1"}
     assert processor.status()["ready_samples"] == 1
     assert task_names(processor.build_job_data(1)) == ["c"]
 
@@ -652,7 +662,7 @@ def test_samples_beyond_the_buffer_size_wait_and_stale_samples_leave_the_buffer(
     # Both units are stored and their records consumed; the buffer takes one sample, and the other waits.
     assert processor.status()["ready_samples"] == 1
     assert len(processor.store.page()) == 2
-    assert processor.stage.releasable_record_ids() == {"i1", "i2"}
+    assert processor.classic_recipe.stage.releasable_record_ids() == {"i1", "i2"}
     # Trajectories without a producing artifact become stale once the served artifact is known.
     processor.mark_stale(ServedArtifacts(("e:1",)))
     assert not processor.ready(1)
@@ -712,7 +722,7 @@ def test_a_batch_takes_the_buffer_size_in_store_order_and_the_rest_of_each_unit_
     # Units go to the store in the order they became ready. The second unit passes the buffer size; the batch
     # keeps it whole and leaves the third unit held.
     assert task_names(batch) == ["c", "b1", "b2"]
-    assert processor.acknowledge(batch.data_id) == {"sample:s.i3:0", "sample:s.i2:0", "sample:s.i2:1"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.i3:0", "sample:s.i2:0", "sample:s.i2:1"}
     assert processor.status()["ready_samples"] == 2
     assert task_names(processor.build_job_data(2)) == ["a1", "a2"]
 
@@ -734,14 +744,14 @@ def test_samples_beyond_the_buffer_size_wait_for_the_next_job_data() -> None:
     processor.advance()
     # The reserved job data stays, nothing is dropped, and the buffer holds buffer_size samples of one kind.
     assert processor.build_job_data(1) is reserved
-    assert {"i1", "i2", "i3", "i4", "i5"} <= processor.stage.releasable_record_ids()
+    assert {"i1", "i2", "i3", "i4", "i5"} <= processor.classic_recipe.stage.releasable_record_ids()
     assert processor.status()["ready_samples"] == 2
-    assert processor.acknowledge(reserved.data_id) == {"sample:s.i1:0"}
+    assert processor.job_data.acknowledge(reserved.data_id) == {"sample:s.i1:0"}
     # Each later job data takes the next buffer_size samples in store order; the uploads wait for their own kind.
     jobs = []
     while processor.ready(1):
         batch = processor.build_job_data(1)
-        jobs.append(sorted(processor.acknowledge(batch.data_id)))
+        jobs.append(sorted(processor.job_data.acknowledge(batch.data_id)))
     assert jobs == [
         ["sample:s.i2:0", "sample:s.i3:0"],
         ["sample:s.i4:0", "sample:s.i5:0"],
@@ -806,13 +816,27 @@ class MadeStage(RecordingStage):
 
 def auto_ids(pipeline: TrainingPipeline) -> tuple[str, ...]:
     """The IDs of the samples that the pipeline's next automatic job takes."""
-    return tuple(stored.sample_id for stored, _ in pipeline.auto_entries())
+    return tuple(stored.sample_id for stored, _ in pipeline.sample_reads.auto_entries())
 
 
 def training_request(*samples: str) -> TrainingRequest:
     """A queued request that names ``samples``."""
     payload = {"text": "train", "session": "s-1", "artifact_id": "r-1", "parameters": {"rollout": {}}}
     return TrainingRequest.from_json({**payload, **({"samples": list(samples)} if samples else {})}, request_id="t")
+
+
+@pytest.mark.unit
+def test_reservation_matches_the_written_rows_and_keeps_left_out_ids(tmp_path):
+    request = training_request("trained", "left")
+    data = StoredJobData("s:request:t", (), request=request, written_samples=WrittenSamples("trajectory", 1))
+    directory = JobDataRef(tmp_path.as_uri(), "key", data.data_id, 1, "trajectory", LocalJobData(tmp_path))
+    held = JobReservation(data, ("trained", "left"), {}, directory)
+    for change in ({"kind": "task"}, {"sample_count": 2}, {"data_id": "other"}):
+        with pytest.raises(ValueError, match="directory"):
+            replace(held, directory=replace(directory, **change))
+    for ids in ((), ("trained", "trained"), ("",), ("other",)):
+        with pytest.raises(ValueError, match="sample"):
+            replace(held, reserved_sample_ids=ids)
 
 
 @pytest.mark.unit
@@ -832,7 +856,7 @@ def test_samples_that_a_stage_made_from_no_record_set_are_stored_and_train() -> 
     assert stored.sample.source_agent_record_ids == ()
     built = processor.build_job_data(1)
     assert task_names(built) == ["a"]
-    assert processor.acknowledge(built.data_id) == {consumed_sample_id("s.made.a")}
+    assert processor.job_data.acknowledge(built.data_id) == {consumed_sample_id("s.made.a")}
     assert not processor.ready(1)
     outcome = JobOutcome("job", "stub", "finished")
     processor.job_ended(outcome)
@@ -876,15 +900,15 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         root=STUB_ROOT,
     )
     if replay_before_commit:
-        trainer.restore_consumed_records(frozenset())
+        trainer.data.restore_consumed_records(frozenset())
     make_samples(trainer)
-    result = trainer.advance_job()
+    result = trainer.jobs.advance_job()
     assert result is not None
     batch = trainer.pending_job_data
     assert batch is not None
     assert len(batch.samples) == 1
     assert batch.samples[0].source_agent_record_ids == ("valid", "valid-report")
-    prepared = trainer.prepare_commit(result)
+    prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {
         "valid",
         "valid-report",
@@ -892,9 +916,9 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         *references,
         consumed_sample_id(stage_item_id("s", "valid-report:0")),
     }
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     make_samples(trainer)
-    assert not trainer.pipeline.stage.releasable_record_ids()
+    assert not trainer.pipeline.classic_recipe.stage.releasable_record_ids()
 
     restored = Trainer.build(
         "s",
@@ -903,10 +927,10 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
         job_loop=counting_jobs(),
         root=STUB_ROOT,
     )
-    restored.restore_consumed_records(prepared.consumed_ids)
+    restored.data.restore_consumed_records(prepared.consumed_ids)
     records.append(report("later-report", "aborted"))
     make_samples(restored)
-    assert restored.advance_job() is None
+    assert restored.jobs.advance_job() is None
     assert "later-report" in restored.skipped_record_ids
     # Consumption changes training eligibility, not the stored diagnostic payload.
     assert records.read("s", "aborted") == aborted
@@ -919,19 +943,19 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train()
     upload(processor.store.store, "upload")
     processor.store.write_record_samples(None, ("r1",), (("r1:0", named_task("task")),))
     processor.store.store.for_trainer("other").write_record_samples(None, ("r2",), (("other:r2:0", TRAJECTORY),))
-    processor.check_request(training_request("upload"))
+    processor.sample_reads.check_request(training_request("upload"))
     with pytest.raises(ValueError, match="one kind"):
-        processor.check_request(training_request("upload", "s.r1:0"))
+        processor.sample_reads.check_request(training_request("upload", "s.r1:0"))
     with pytest.raises(ValueError, match="cannot train the samples"):
-        processor.check_request(training_request("s.other:r2:0"))
+        processor.sample_reads.check_request(training_request("s.other:r2:0"))
     with pytest.raises(ValueError, match="holds no samples"):
-        processor.check_request(training_request("missing"))
+        processor.sample_reads.check_request(training_request("missing"))
     with pytest.raises(ValueError, match="names no samples"):
-        processor.check_request(training_request())
+        processor.sample_reads.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.
-    assert [stored.sample_id for stored, _ in processor.request_entries(training_request("upload", "gone"))] == [
-        "upload"
-    ]
+    assert [
+        stored.sample_id for stored, _ in processor.sample_reads.request_entries(training_request("upload", "gone"))
+    ] == ["upload"]
 
 
 @pytest.mark.unit
@@ -959,17 +983,17 @@ def test_a_request_reads_its_samples_in_batches_and_a_poll_does_not_read_them_ag
     monkeypatch.setattr(SampleStore, "read", counted_read)
     request = training_request(*names)
     pages = [(MAX_QUERY_LIMIT, False), (1, False)]
-    processor.check_request(request)
+    processor.sample_reads.check_request(request)
     assert reads == pages, "the check reads the listing of the samples, one page at a time, without content"
     processor.queue_requests([request])
-    assert processor.holds_job_data(None) and processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None) and processor.sample_reads.holds_job_data(None)
     assert reads == pages * 2, "the pipeline decides once whether it takes a queued request"
     assert held == [], "a check reads no sample content"
     # A sample that left the scenario does not stop the pipeline from taking the request.
     gone = replace(training_request("gone", names[0]), id="with-gone")
-    processor.consume_request(request.id)
+    processor.job_data.discard_request(request.id)
     processor.queue_requests([gone])
-    assert processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None)
 
 
 class BatchedUploadJobData(UploadJobData):
@@ -1003,12 +1027,14 @@ def test_a_batching_stage_writes_a_requests_job_data_in_batches_and_holds_one(
     assert max(held) <= REQUEST_BATCH_SAMPLES, "every read holds one small batch of samples at a time"
     assert sum(held) == 2 * len(names), "the recipe's plan and the written rows each read the samples once"
     assert data.samples == (), "the rows are written, so the data holds none of them"
+    assert isinstance(data, StoredJobData)
+    assert StoredJobData.from_dict(data.to_dict()) == data
     assert data.written_samples == WrittenSamples("trajectory", len(names))
     assert (data.sample_count, data.sample_kind) == (len(names), "trajectory")
     # The job's parameters come from the kind of the written samples, which the data no longer holds.
-    assert processor.jobs.job_parameters(data) == {"rollout": {}}
+    assert processor.classic_recipe.jobs.job_parameters(data, ()) == {"rollout": {}}
 
-    directory = processor.pending_directory
+    directory = processor.job_data.pending.directory
     assert directory is not None and (directory.sample_count, directory.kind) == (len(names), "trajectory")
     rows = directory.read().samples
     assert [row.trajectory for row in rows] == [TRAJECTORY.trajectory] * len(names)
@@ -1027,9 +1053,14 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
     processor = TrainingPipeline(context, jobs=BatchedUploadJobData(context, None, None))
     names = [f"upload-{index}" for index in range(3)]
     upload(processor.store.store, *names)
-    processor.queue_requests([training_request(*names)])
+    request = training_request(*names)
+    other = replace(request, id="other")
+    processor.queue_requests([request, other])
     first = processor.build_job_data(None)
-    written = processor.pending_directory
+    with pytest.raises(ValueError, match="reserved"):
+        processor.job_data.discard_request(request.id)
+    assert processor.job_data.discard_request(other.id) == {other.id}
+    written = processor.job_data.pending.directory
 
     read, reads = SampleStore.read, []
 
@@ -1038,21 +1069,27 @@ def test_building_a_requests_job_data_again_reuses_its_directory_until_a_sample_
         return read(store, sample_ids)
 
     monkeypatch.setattr(SampleStore, "read", counted_read)
-    processor.release_job_data(first.data_id)
+    processor.job_data.release(first.data_id)
     again = processor.build_job_data(None)
 
     assert reads == [], "the poll reads no sample content again"
-    assert processor.pending_directory == written, "it submits the job with the directory that it wrote"
+    assert processor.job_data.pending.directory == written, "it submits the job with the directory that it wrote"
     assert (again.data_id, again.written_samples) == (first.data_id, first.written_samples)
-    assert processor.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
+    assert processor.job_data.pending.reserved_sample_ids == tuple(names), "its commit consumes the same samples"
 
     # A sample that changed gives another directory, so the job trains what the request names now.
-    processor.release_job_data(again.data_id)
+    processor.job_data.release(again.data_id)
     store = processor.store.store
     store.data.update(store.owner, [names[0]], {"group_id": "g1"})
-    processor.build_job_data(None)
+    changed = processor.build_job_data(None)
     assert reads, "a changed sample is read again"
-    assert processor.pending_directory != written, "and its rows give another directory"
+    assert processor.job_data.pending.directory != written, "and its rows give another directory"
+
+    # A refresh may omit a reserved request before acknowledgement, then return a stale list.
+    processor.queue_requests([])
+    assert request.id in processor.job_data.acknowledge(changed.data_id)
+    processor.queue_requests([request, other])
+    assert not processor.sample_reads.holds_job_data(None)
 
 
 @pytest.mark.unit
@@ -1068,13 +1105,13 @@ def test_the_data_of_a_failed_request_holds_no_sample_and_reads_none(monkeypatch
     monkeypatch.setattr(SampleStore, "read", refuse)
     # The queue gives the failure of a request that a client cancelled, or whose step failed.
     processor.queue_requests([request], {request.id: "cancelled by request"})
-    assert processor.holds_job_data(None)
+    assert processor.sample_reads.holds_job_data(None)
     data = processor.build_job_data(None)
     assert (data.data_id, data.samples, data.request) == (f"s:request:{request.id}", (), request)
-    # The trainer releases the data and consumes the request alone (``Trainer.skip_failed_request``).
-    processor.release_job_data(data.data_id)
-    assert processor.discard_request(request.id) == frozenset({request.id})
-    assert not processor.holds_job_data(None)
+    # The trainer releases the data and consumes the request alone (``TrainerJobs.skip_failed_request``).
+    processor.job_data.release(data.data_id)
+    assert processor.job_data.discard_request(request.id) == frozenset({request.id})
+    assert not processor.sample_reads.holds_job_data(None)
 
 
 class TaskJobData(RecordingJobData):
@@ -1100,8 +1137,11 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     )
 
     def pipeline(stage: type[RecordingJobData], **context: Any) -> TrainingPipeline:
-        built = PipelineContext("s", samples=samples.for_trainer(""), **context)
-        return TrainingPipeline(built, samples=RecordingSamples(), jobs=stage(built))
+        trainer_samples = samples.for_trainer("")
+        built = PipelineContext("s", sample_listing=trainer_samples.store, **context)
+        return TrainingPipeline(
+            built, samples=RecordingSamples(), jobs=stage(built), stores=PipelineStores(samples=trainer_samples)
+        )
 
     trains = pipeline(TaskJobData)
     assert trains.ready(1) and auto_ids(trains) == ("task-a",), "an eval task never trains"
@@ -1113,9 +1153,9 @@ def test_imported_train_tasks_are_buffer_samples_of_a_stage_that_trains_them(tmp
     manual.set_training_mode("manual")
     manual.queue_requests([training_request("task-a")])
     data = manual.build_job_data(1)
-    assert manual.jobs.job_parameters(data) == {"rollout": {}}
+    assert manual.classic_recipe.jobs.job_parameters(data, ()) == {"rollout": {}}
     with pytest.raises(ValueError, match="cannot train the samples"):
-        manual.check_request(training_request("held"))
+        manual.sample_reads.check_request(training_request("held"))
 
 
 @pytest.mark.unit
@@ -1123,7 +1163,6 @@ def test_the_pipeline_holds_its_samples_class_and_the_stage_that_the_class_names
     context = PipelineContext("s")
     samples = PairSamples(context)
     processor = TrainingPipeline(context, samples=samples, jobs=PairJobData(context, None, None))
-    assert processor.samples is samples
-    assert isinstance(processor.stage, ReportStage) and processor.stage.samples is samples
-    # The older name of the samples class, which an external caller may still read.
-    assert processor.samples is samples
+    recipe = processor.classic_recipe
+    assert recipe.samples is samples
+    assert isinstance(recipe.stage, ReportStage) and recipe.stage.samples is samples

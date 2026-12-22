@@ -27,13 +27,13 @@ its two complete files. The deployment file, ``serve.yaml``, runs the generator 
 
 The recipe file, ``recipe.yaml``, runs 20 rounds of generation and rolls out each task four times. Mount it with
 ``reef scenario mount my-agent recipe.yaml``
-(`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+(`Mount a recipe on a scenario <recipe-file.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:ScoredRolloutReport
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:ScoredRolloutReport
      config:
        job-parameters:
          objective: my_methods.tinker:MyAlgorithm
@@ -48,9 +48,9 @@ The recipe file, ``recipe.yaml``, runs 20 rounds of generation and rolls out eac
          module: recipes.beta.spade:SpadeTaskGenerator
    pipeline:
      samples:
-       module: reef.samples.generated_tasks:GeneratedTaskSamples
+       module: reef.plugins.samples:GeneratedTaskSamples
      jobs:
-       module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+       module: reef.plugins.samples:GeneratedTaskJobData
 
 What each part of the recipe does:
 
@@ -108,12 +108,26 @@ configuration. Both configurations use underscore keys.
    * - Score a verifier timeout
      - ``rollout.verifier_timeout_reward``
      - ``harbor.verifier_timeout_reward``
+   * - Fail the job when too many rollouts fail
+     - ``rollout.max_failed_fraction``, between 0 and 1
+     - Not available
 
 - Both backends exclude verifier timeouts by default. To score them, set the timeout reward to a number.
-- The agent defaults to ``terminus-2``. Its model calls must use text chat without tools.
+- A rollout fails when it has no score, for example when its sandbox did not start or the provider refused a call.
+  By default a job trains on the rollouts that have a score. A Tinker job trains a task only when at least two of
+  the task's rollouts give a training sample. When no task has two, the job reports its metrics and trains
+  nothing. Without ``max_failed_fraction``, a job does not fail for its failed rollouts. With it, a Tinker job
+  fails before it trains when a larger fraction of its rollouts failed. Its error gives the count of failed
+  rollouts and the limit; each rollout's own error stays in its trial. Such a job still reports the rewards of its
+  rollouts, so each of its tasks keeps the rewards that its rollouts earned. It reports no ``rollout_samples`` or
+  ``rollout_trained_tokens``, because it trains nothing. The job metrics ``failed_rollouts`` and ``scored_share``
+  report the counts on both backends.
+- The default agent is Terminus 2. Its model calls must use text chat without tools.
 - Set ``sandbox`` to the sandbox provider. Set ``agent_host`` when a sandboxed agent must reach the rollout host.
 
-To write a task generator, see `Task generators <../../developer-guide/write-a-recipe.rst#where-to-go-next>`__.
+To write a task generator, subclass ``TaskGenerator``. Its contract is in `generator.py
+<../../../reef/samples/generated_tasks/generator.py>`__, and the generators of SPADE, AutoEnvScaling and continual
+environments are examples.
 
 Results and code
 ----------------

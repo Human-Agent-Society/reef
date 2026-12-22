@@ -2,25 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, insert, literal, select
+from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select
 from sqlalchemy.engine import Connection
 
-from reef.core.values import canonical_json
-from reef.storage.data.store import (
-    HOLD_ITEM_KINDS,
-    MAX_QUERY_LIMIT,
-    ItemGroup,
-    ScenarioHold,
-    check_hold,
-    check_owner,
-    check_sets,
-    held_sets,
-)
-from reef.storage.data.task_collections import TaskCollection
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
+from reef.storage.data.items import ItemGroup
+from reef.storage.data.queries import check_sets
+from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
 from reef.storage.sql.data.database import SQLDataDatabase
 
 #: The name of the lock that serializes the writes of the holds of an owner and of the benchmarks of its items. No
@@ -28,15 +19,14 @@ from reef.storage.sql.data.database import SQLDataDatabase
 HOLDS_LOCK = "\x00benchmark-holds"
 
 
-class ItemSets:
+class ItemSets(ScenarioHolds):
     """The sets of the items of a data store, their holds by scenarios, and the task collections.
 
     Values: ``database`` is the data store's database. ``data_item_set`` has one row for each set of each item
-    (``held_sets``), ``data_scenario_hold`` one row for each hold of a set by a scenario in a split, and
-    ``data_collection`` one row for each ``TaskCollection`` of an owner. A write of a hold, or of the sets of an item,
-    holds ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``).
+    (``held_sets``), and ``data_scenario_hold`` one row for each hold of a set by a scenario in a split. A write of a
+    hold or of the sets of an item holds ``HOLDS_LOCK`` of the owner (``SQLDataDatabase.lock_scenarios``).
 
-    Purpose: ``SQLDataStore`` delegates the operations of ``DataStore`` on sets, holds and collections to it. The item
+    Purpose: ``SQLDataStore`` gives it as ``DataStore.holds``, and delegates the listing of sets to it. The item
     writes write the rows of the sets of their items with ``insert_sets``, and read the holds with ``holds_of``.
     """
 
@@ -50,9 +40,10 @@ class ItemSets:
         *,
         scenario: str | None = None,
         before: int | None = None,
+        before_name: str | None = None,
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ItemGroup, ...]:
-        check_sets(owner, kind, scenario, before, limit)
+        check_sets(owner, kind, scenario, before, before_name, limit)
         item_sets, uses = self.database.item_sets_table, self.database.uses_table
         first = func.min(item_sets.c.sequence)
         statement = (
@@ -66,10 +57,14 @@ class ItemSets:
                 uses.c.owner == owner, uses.c.item_id == item_sets.c.item_id, uses.c.scenario == scenario
             )
             statement = statement.where(used)
-        if before is not None:
-            statement = statement.having(first < before)
         with self.database.transaction(read_only=True) as connection:
-            found = connection.execute(statement.order_by(first.desc()).limit(limit)).all()
+            # Code point order, as the reference store sorts: SQLite compares bytes, PostgreSQL only under "C".
+            name = item_sets.c.name if connection.dialect.name == "sqlite" else item_sets.c.name.collate("C")
+            if before is not None and before_name is not None:
+                statement = statement.having(or_(first < before, and_(first == before, name > before_name)))
+            elif before is not None:
+                statement = statement.having(first < before)
+            found = connection.execute(statement.order_by(first.desc(), name).limit(limit)).all()
             metadata = self.database.metadata_of(connection, owner, [int(row[2]) for row in found])
         return tuple(
             ItemGroup(name, int(count), int(low), int(high), metadata[int(low)]) for name, count, low, high in found
@@ -129,33 +124,6 @@ class ItemSets:
             for benchmark, item_id in connection.execute(statement):
                 found[benchmark].add(item_id)
         return found
-
-    def collections(self, owner: str) -> tuple[TaskCollection, ...]:
-        check_owner(owner)
-        table = self.database.collections_table
-        statement = select(table.c.collection_json).where(table.c.owner == owner).order_by(table.c.name)
-        with self.database.transaction(read_only=True) as connection:
-            return tuple(
-                TaskCollection.from_json(json.loads(value)) for value in connection.execute(statement).scalars()
-            )
-
-    def write_collection(self, owner: str, collection: TaskCollection) -> None:
-        check_owner(owner)
-        table = self.database.collections_table
-        with self.database.transaction() as connection:
-            connection.execute(delete(table).where(table.c.owner == owner, table.c.name == collection.name))
-            connection.execute(
-                insert(table).values(
-                    owner=owner, name=collection.name, collection_json=canonical_json(collection.to_json())
-                )
-            )
-
-    def delete_collection(self, owner: str, name: str) -> bool:
-        check_owner(owner)
-        table = self.database.collections_table
-        with self.database.transaction() as connection:
-            removed = connection.execute(delete(table).where(table.c.owner == owner, table.c.name == name))
-            return removed.rowcount > 0
 
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
         """The number of items of ``owner`` in the set ``name`` of ``kind``."""
@@ -247,7 +215,7 @@ class ItemSets:
             )
             return ended > 0
 
-    def holds(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
+    def of_scenario(self, owner: str, scenario: str) -> tuple[ScenarioHold, ...]:
         check_owner(owner)
         holds = self.database.holds_table
         statement = (
@@ -265,7 +233,7 @@ class ItemSets:
             ScenarioHold(scenario, row.kind, row.name, row.split, counts[row.kind].get(row.name, 0)) for row in rows
         )
 
-    def holding_scenarios(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
+    def holders(self, owner: str, kind: str, names: Sequence[str]) -> tuple[str, ...]:
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
             holds = self.holds_of(connection, owner, {kind: names})

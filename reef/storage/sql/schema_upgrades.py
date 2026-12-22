@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from sqlalchemy import Column, Integer, MetaData, Table, delete, insert, inspect, select
 from sqlalchemy.engine import Connection
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 
 class SchemaStep(ABC):

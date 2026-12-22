@@ -12,18 +12,22 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 from reef.core.model_metadata import ModelMetadata
+from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import BUILTIN_ADAPTERS, available_adapters, get_adapter
 from reef.harness.adapters.codex.render import bundled_model_catalog
 from reef.harness.adapters.common.frontmatter import with_skill_frontmatter
-from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, load_descriptor
+from reef.harness.adapters.descriptor import AdapterDescriptor, AdapterRenderer, DescriptorError, RenderError
+from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.hermes.render import DEFAULT_IDENTITY
 from reef.harness.adapters.opencode.render import read_frontmatter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindingError
-from reef.harness.tree import HarnessTree, RenderError, render_tree, validate_tree
+from reef.harness.runs.run import headless_argv
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 GOLDENS = Path(__file__).parent / "data" / "harness_goldens"
 
@@ -690,7 +694,7 @@ def test_opencode_render_admits_the_model_binding(api: str) -> None:
     config_json = json.loads(files["opencode/opencode.json"])
     assert config_json["model"] == "reef/served"
     assert set(config_json["provider"]["reef"]["models"]) == {"served", "other/big"}
-    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.max_output_tokens
+    assert config_json["provider"]["reef"]["models"]["other/big"]["limit"]["output"] == binding.reply_tokens
 
 
 def test_opencode_validation_refuses_a_tree_that_copies_the_binding() -> None:
@@ -1088,16 +1092,17 @@ def test_adapter_renderer_steps_run_in_order_on_their_own_files() -> None:
         descriptor,
     )
     # Every config first, in target order; then each skill and command file; the model route sees them processed.
-    assert calls[:3] == [
+    assert calls[:4] == [
         ("process_config", "plugin/settings.json"),
         ("process_config", "pi-agent/settings.json"),
         ("process_config", "pi-agent/models.json"),
+        ("process_config", "pi-agent/mcp.json"),
     ]
-    assert sorted(calls[3:5]) == [
+    assert sorted(calls[4:6]) == [
         ("process_command", "plugin/prompts/summarize.md"),
         ("process_skill", "plugin/skills/notes/SKILL.md"),
     ]
-    assert calls[5:] == [
+    assert calls[6:] == [
         ("check_model_route", "# NOTES SKILL\n\nKEEP SHORT NOTES.\n plugin/prompts/summarize.md"),
         ("finalize_render", ""),
     ]
@@ -1193,13 +1198,43 @@ def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str,
         load_descriptor(write_descriptor(tmp_path, data))
 
 
-def test_opencodes_install_adds_rg_from_the_static_build_of_the_containers_cpu() -> None:
-    # Its skill, glob and grep tools run rg and download it when the PATH has none. claude and codex ship their own.
-    install = get_adapter("opencode").install
-    assert install is not None and install.packages == ("@vscode/ripgrep@1.18.0",)
-    assert install.commands == {
-        "rg": "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
-    }
+def test_opencode_requests_rg_separately_from_its_npm_package() -> None:
+    descriptor = get_adapter("opencode")
+    assert descriptor.deps == ("rg",)
+    assert descriptor.install is not None
+    assert not descriptor.install.packages and not descriptor.install.commands
+
+
+@pytest.mark.parametrize("adapter", ["python", "hermes", "pi"])
+def test_deps_do_not_depend_on_the_install_kind(tmp_path, adapter: str) -> None:
+    data = descriptor_data(adapter)
+    data["deps"] = ["rg"]
+    assert load_descriptor(write_descriptor(tmp_path, data)).deps == ("rg",)
+    data["deps"] = ["../rg"]
+    with pytest.raises(DescriptorError, match="supported commands"):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_claude_and_opencode_declare_how_to_continue_a_session(tmp_path) -> None:
+    assert sorted(name for name in BUILTIN_ADAPTERS if get_adapter(name).resume_argv) == ["claude", "opencode"]
+    for name in ("claude", "opencode"):
+        adapter = get_adapter(name)
+        first = headless_argv(adapter, name, "go on", tmp_path)
+        again = headless_argv(adapter, name, "go on", tmp_path, resume=True)
+        # The same run, with --continue after the first argument.
+        assert again == [*first[:2], "--continue", *first[2:]]
+    with pytest.raises(ProgramLaunchError, match="adapter 'codex' cannot continue a session"):
+        headless_argv(get_adapter("codex"), "codex", "go on", tmp_path, resume=True)
+
+
+def test_a_resume_invocation_of_an_agent_that_reads_stdin_has_the_task_in_tokens_of_its_own(tmp_path) -> None:
+    data = descriptor_data("opencode")
+    data["run"]["task"]["resume_argv"] = ["run", "--continue", "task: {task}"]
+    with pytest.raises(DescriptorError, match="'stdin' needs an instruction in resume_argv tokens that are"):
+        load_descriptor(write_descriptor(tmp_path, data))
+    data["run"]["task"]["resume_argv"] = "run --continue"
+    with pytest.raises(DescriptorError, match="run task 'resume_argv' must be a list of non-empty strings"):
+        load_descriptor(write_descriptor(tmp_path, data))
 
 
 def test_opencode_alone_of_the_bundled_adapters_reads_its_task_from_stdin() -> None:

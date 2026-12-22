@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 import shutil
 import tempfile
@@ -12,24 +11,34 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
-from urllib.parse import urlsplit
 
 from reef.artifact.artifact import (
     ARTIFACT_ID_METADATA_KEY,
+    MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
-    ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import GitClient
+from reef.artifact.git_lfs_contents import (
+    CONTENT_DIRECTORY,
+    DISCARDED_SUFFIX,
+    GitLFSContents,
+    check_tools,
+    manifest_metadata,
+    manifest_snapshot,
+    manifest_text,
+    materialized_metadata,
+    read_manifest,
+    token_config,
+)
 from reef.artifact.git_lfs_workspace import (
-    FETCH_BATCH_COMMITS,
     HUB_REFS,
     LFS_ATTRIBUTES,
     REEF_REFS,
@@ -37,146 +46,34 @@ from reef.artifact.git_lfs_workspace import (
     GitWorkspace,
     LocalLFSObjects,
     RefLayout,
+    encoded_scenario,
     local_directory,
     write_fresh,
 )
-from reef.artifact.repository import (
-    CachedRepositoryBackendFactory,
-    ConfigurableRepositoryBackendFactory,
-    RepositoryBackendContext,
-    StagedSnapshotRepositoryBackend,
-    StoredFiles,
-)
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
-
-#: The file of a snapshot commit that holds its parent revision, source and metadata (``ArtifactManifest``).
-MANIFEST_FILE = "reef-artifact.json"
-#: The directory of a content commit that holds the content's files, beside the backend's own LFS attributes.
-CONTENT_DIRECTORY = "content"
-#: A marker beside a cache entry ``<commit>`` of discarded content: ``<commit>.discarded``.
-DISCARDED_SUFFIX = ".discarded"
+from reef.core.snapshot import SnapshotRef
 
 
-def check_tools() -> None:
-    git = GitClient(Path())
-    git.run(("git", "--version"), source_error=True)
-    try:
-        git.run(("git", "lfs", "version"), source_error=True)
-    except ArtifactSourceError as exc:
-        raise ArtifactSourceError(f"{exc}; install the Git LFS system package before starting Reef") from exc
-
-
-def initialize_local_repository(repository: Path, git: GitClient) -> None:
-    repository.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
-    try:
-        git.run(("git", "init", "--bare", str(temporary)), source_error=True)
-        try:
-            temporary.rename(repository)
-        except OSError:
-            if not repository.is_dir():
-                raise
-    finally:
-        shutil.rmtree(temporary, ignore_errors=True)
-
-
-def token_config(repository: str, token: str) -> dict[str, str]:
-    """Git config that sends ``token`` as Basic authorization to the host of the ``https://`` ``repository`` only.
-
-    The Hugging Face Hub takes a token as the password of Basic authorization for Git, and refuses a Bearer token.
-    ``ValueError`` for a repository that is not an ``https://`` URL.
-    """
-    parts = urlsplit(repository)
-    if parts.scheme != "https" or not parts.netloc:
-        raise ValueError(f"a token authorizes an https:// repository, not {repository!r}")
-    credential = base64.b64encode(f"reef:{token}".encode()).decode()
-    return {f"http.https://{parts.netloc}/.extraHeader": f"Authorization: Basic {credential}"}
-
-
-def materialized_metadata(checkout: Path) -> Mapping[str, object]:
-    """The snapshot metadata recorded in a materialized checkout's manifest; a bootstrap tree has none."""
-    manifest_path = checkout / MANIFEST_FILE
-    if not manifest_path.is_file():
-        return {}
-    try:
-        manifest = json.loads(manifest_path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ArtifactMaterializationError(f"invalid artifact manifest in {checkout}") from exc
-    metadata = manifest.get("metadata", {}) if isinstance(manifest, Mapping) else None
-    if not isinstance(metadata, Mapping):
-        raise ArtifactMaterializationError(f"invalid artifact metadata in {checkout}")
-    return dict(metadata)
-
-
-class ArtifactManifest:
-    """Read and write the reef-artifact.json manifest inside a git work tree."""
-
-    def __init__(self, workspace: GitWorkspace) -> None:
-        self._workspace = workspace
-
-    @staticmethod
-    def text(
-        *,
-        parent_revision: str | None,
-        source: Mapping[str, object],
-        metadata: Mapping[str, object],
-    ) -> str:
-        manifest = {
-            "parent_revision": parent_revision,
-            "source": dict(source),
-            "metadata": dict(metadata),
-        }
-        return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-
-    def write(
-        self,
-        *,
-        parent_revision: str | None,
-        source: Mapping[str, object],
-        metadata: Mapping[str, object],
-    ) -> None:
-        write_fresh(
-            self._workspace.clone_dir / MANIFEST_FILE,
-            self.text(parent_revision=parent_revision, source=source, metadata=metadata),
-        )
-
-    def read(self, version: str, *, local: bool = False) -> Mapping[str, object]:
-        raw = (
-            self._workspace.git("show", f"{version}:{MANIFEST_FILE}")
-            if local
-            else self._workspace.show_file(version, MANIFEST_FILE)
-        )
-        try:
-            manifest = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}") from exc
-        if not isinstance(manifest, Mapping):
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}")
-        return manifest
-
-    def snapshot(self, version: str, *, local: bool = False) -> SnapshotRef:
-        manifest = self.read(version, local=local)
-        try:
-            parent_revision = manifest.get("parent_revision")
-            if parent_revision is not None and not isinstance(parent_revision, str):
-                raise TypeError("parent_revision must be a string or null")
-            return SnapshotRef(
-                revision=(
-                    self._workspace.git("rev-parse", version) if local else self._workspace.fetch_version(version)
-                ),
-                parent_revision=parent_revision,
-            )
-        except (KeyError, TypeError) as exc:
-            raise ArtifactSourceError(f"invalid artifact manifest at {version}") from exc
-
-
-class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
+class GitLFSRepositoryBackend(RepositoryBackend):
     """The snapshots of one scenario in a Git LFS repository.
 
-    The scenario's ref names its head. ``register`` pushes the scenario's root snapshot, a commit with no parent, to
-    that ref; each later snapshot is a descendant of the root. Scenarios of one repository share no snapshot.
+    The factory builds a backend for the scenario requested by a Repository. Its GitWorkspace
+    (``_workspace``) opens the configured repository under the work directory. The GitLFSContents
+    store (``contents``) shares that workspace, its lock and its checkout cache. Construction rejects
+    a repository that contains refs from the other supported layout.
+
+    Let ``encoded`` be the unpadded base64url encoding of the nonempty scenario name. In the
+    workspace's ref layout ``refs``, the head ``ref_name`` is ``refs.scenario(encoded)``.
+    The prefix ``artifact_ref_prefix`` is ``refs.fixed`` followed by ``artifacts/{encoded}/``.
+    Each artifact binding appends the hexadecimal SHA-256 of the artifact ID's UTF-8 bytes.
+
+    Registration returns the existing head if present. Otherwise it attempts to publish a parentless
+    root and returns the winning head. Later publications descend from that root. A temporary cache
+    failure after a push leaves the published snapshot available for a later checkout.
     """
+
+    contents: GitLFSContents
 
     def __init__(
         self,
@@ -188,35 +85,25 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         refs: RefLayout = REEF_REFS,
         git_config: Mapping[str, str] | None = None,
     ) -> None:
-        if not scenario:
-            raise ValueError("scenario must be non-empty")
         check_tools()
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
-        self.refs = refs
-        self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
-        self.content_ref_prefix = refs.contents(encoded)
-        self.ref_name = refs.scenario(encoded)
-        self.work_dir = Path(work_dir)
-        self.cache_dir = Path(cache_dir)
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._git_client = GitClient(self.work_dir / "repository", git_config)
-        local_repository = repository if isinstance(repository, Path) else None
-        if local_repository is not None and not local_repository.exists():
-            initialize_local_repository(local_repository, self._git_client)
-        self.repository = str(repository)
         self._workspace = GitWorkspace(
-            repository=self.repository,
-            work_dir=self.work_dir,
-            git_client=self._git_client,
+            scenario=scenario,
+            repository=repository,
+            work_dir=work_dir,
+            cache_dir=cache_dir,
+            git_config=git_config,
             refs=refs,
         )
-        self._manifest = ArtifactManifest(self._workspace)
-        self._open_repository()
+        encoded = self._workspace.encoded_scenario
+        self.artifact_ref_prefix = f"{refs.fixed}artifacts/{encoded}/"
+        self.ref_name = refs.scenario(encoded)
+        self.contents = GitLFSContents(self._workspace)
+        with self._workspace.lock:
+            self._workspace.open_repository()
         other = HUB_REFS if refs == REEF_REFS else REEF_REFS
-        if self._workspace.git("ls-remote", "origin", *other.patterns):
+        if self._workspace.client.git("ls-remote", "origin", *other.patterns):
             raise ArtifactSourceError(
-                f"artifact repository {self.repository} keeps its refs under {other.moving} and {other.fixed}; "
+                f"artifact repository {self._workspace.repository} keeps its refs under {other.moving} and {other.fixed}; "
                 "configure the storage.artifact_backend refs that match it"
             )
 
@@ -229,10 +116,10 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         cache_dir: Path,
         refs: RefLayout = REEF_REFS,
         git_config: Mapping[str, str] | None = None,
-    ) -> GitLFSRepositoryBackendFactory:
+    ) -> GitLFSArtifactBackend:
         """A factory of scenario backends over one repository."""
         check_tools()
-        return GitLFSRepositoryBackendFactory(
+        return GitLFSArtifactBackend(
             cls,
             repository,
             work_dir=work_dir,
@@ -243,13 +130,19 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         selector = revision.removeprefix("git+lfs://")
-        resolved_snapshot = self._workspace.ls_remote(self.refs.snapshot(selector))
+        resolved_snapshot = self._workspace.ls_remote(self._workspace.refs.snapshot(selector))
         if resolved_snapshot is None:
             try:
                 resolved_snapshot = self._workspace.fetch_version(selector)
             except ArtifactPublicationError as exc:
                 raise ArtifactNotFoundError(f"snapshot does not exist: {revision}") from exc
-        return self._manifest.snapshot(resolved_snapshot)
+        else:
+            resolved_snapshot = self._workspace.fetch_version(resolved_snapshot)
+        return self.local_snapshot(resolved_snapshot)
+
+    def local_snapshot(self, commit: str) -> SnapshotRef:
+        """Read the parent of a full commit ID already fetched into this workspace."""
+        return manifest_snapshot(commit, read_manifest(self._workspace, commit))
 
     def artifact_ref_name(self, artifact_id: str) -> str:
         """The Git ref that binds ``artifact_id`` to its snapshot commit in this scenario."""
@@ -257,14 +150,16 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
 
     def stored_snapshot(self, commit: str) -> Artifact:
         """The snapshot ``commit``, fetched already, with its metadata and without its files."""
-        manifest = self._manifest.read(commit, local=True)
-        metadata = manifest.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            raise ArtifactSourceError(f"invalid artifact metadata at {commit}")
-        return Artifact(self._manifest.snapshot(commit, local=True), None, metadata=metadata)
+        manifest = read_manifest(self._workspace, commit)
+        try:
+            metadata = manifest_metadata(manifest)
+        except ValueError as exc:
+            raise ArtifactSourceError(f"invalid artifact metadata at {commit}") from exc
+        return Artifact(manifest_snapshot(commit, manifest), None, metadata=metadata)
 
-    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[object, dict[str, object]]:
-        """The Git file objects and the metadata of the artifact, read without fetching weight bytes."""
+    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[dict[str, str], dict[str, object]]:
+        """The Git file objects and the metadata (``content_metadata``) of the artifact ``artifact_id`` in ``ref``,
+        read without fetching weight bytes."""
         commit = ref.revision
         snapshot = self.stored_snapshot(commit)
         components = artifact_components(snapshot)
@@ -274,7 +169,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         manifest = snapshot.components
         prefix = "" if component is None or manifest is None or manifest.single else f"{component}/"
         files: dict[str, str] = {}
-        for entry in self._workspace.git("ls-tree", "-r", "-z", commit).split("\0"):
+        for entry in self._workspace.client.git("ls-tree", "-r", "-z", commit).split("\0"):
             if not entry:
                 continue
             descriptor, path = entry.split("\t", 1)
@@ -283,27 +178,29 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
             files[path.removeprefix(prefix)] = descriptor
         return files, content_metadata(snapshot, component)
 
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> SnapshotRef | None:
-        return self.push_binding(artifact_id, ref, uploads_lfs=True)
-
-    def push_binding(self, artifact_id: str, ref: SnapshotRef, *, uploads_lfs: bool) -> SnapshotRef | None:
-        """Push the immutable binding ref of ``artifact_id`` unless it exists; fetch an existing one for comparison.
+    def bind_artifact_ids(self, snapshot: Artifact, *, uploads_lfs: bool = True) -> None:
+        """Bind each artifact ID of the stored ``snapshot`` to it, as ``artifact_snapshot`` states: push the
+        immutable binding ref of the ID unless it exists, and fetch an existing one to compare its content.
         ``uploads_lfs`` is as for ``GitWorkspace.push``."""
-        ref_name = self.artifact_ref_name(artifact_id)
-        existing = self._workspace.ls_remote(ref_name)
-        if existing is None:
-            try:
-                self._workspace.force_push_with_lease(
-                    f"--force-with-lease={ref_name}:", f"{ref.revision}:{ref_name}", uploads_lfs=uploads_lfs
-                )
-                return None
-            except ArtifactPublicationError:
-                existing = self._workspace.ls_remote(ref_name)
-                if existing is None:
-                    raise
-        if existing != ref.revision:
-            self._workspace.fetch_version(existing)
-        return self._manifest.snapshot(existing, local=True)
+        ref = snapshot.ref
+        for artifact_id in artifact_components(snapshot):
+            ref_name = self.artifact_ref_name(artifact_id)
+            existing = self._workspace.ls_remote(ref_name)
+            if existing is None:
+                try:
+                    self._workspace.push(
+                        f"{ref.revision}:{ref_name}", expected=(ref_name, ""), uploads_lfs=uploads_lfs
+                    )
+                    continue
+                except ArtifactPublicationError:
+                    existing = self._workspace.ls_remote(ref_name)
+                    if existing is None:
+                        raise
+            if existing == ref.revision:
+                continue
+            bound = self.local_snapshot(self._workspace.fetch_version(existing))
+            if self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id):
+                raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
 
     def artifact_snapshot(self, artifact_id: str) -> SnapshotRef:
         with self._workspace.lock:
@@ -311,7 +208,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
             if commit is None:
                 raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
             self._workspace.fetch_version(commit)
-            return self._manifest.snapshot(commit, local=True)
+            return self.local_snapshot(commit)
 
     def artifact_snapshots(self, artifact_ids: Collection[str]) -> dict[str, SnapshotRef]:
         """Read every binding of this scenario with one ``ls-remote``, and fetch their commits with one ``fetch``."""
@@ -323,49 +220,54 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 if self.artifact_ref_name(artifact_id) in bound
             }
             self._workspace.fetch_commits(set(commits.values()))
-            snapshots = {commit: self._manifest.snapshot(commit, local=True) for commit in set(commits.values())}
+            snapshots = {commit: self.local_snapshot(commit) for commit in set(commits.values())}
             return {artifact_id: snapshots[commit] for artifact_id, commit in commits.items()}
 
     def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
-        """Commit the files of ``root`` with no parent and push the commit to the scenario's ref.
+        """Register a local root directory and return the scenario head.
 
-        A ref that exists already refuses the unrelated commit, so the first registration wins and a later one
-        returns the winner's head. The registration also fills the root's cache entry, so the first
-        ``materialize`` links the files and pulls nothing.
+        Require an existing directory even when the scenario already has a head. In that case,
+        bind the head's artifact IDs and return it without replacing its files or metadata.
+        Otherwise push a parentless commit and cache its files. If a concurrent registration wins,
+        return the head read after the rejected push.
         """
         if root.local_path is None or not root.local_path.is_dir():
             raise ArtifactPublicationError("a root snapshot needs an existing local artifact directory")
         with self._workspace.lock:
             existing = self._workspace.ls_remote(self.ref_name)
             if existing is not None:
-                self._workspace.fetch_version(existing)
-                self.bind_artifact_ids(self.stored_snapshot(existing))
-                return self._manifest.snapshot(existing)
+                snapshot = self.stored_snapshot(self._workspace.fetch_version(existing))
+                self.bind_artifact_ids(snapshot)
+                return snapshot.ref
             self._workspace.orphan_checkout()
             self._workspace.replace_tree(root.local_path)
             self._workspace.write_lfs_attributes()
-            self._manifest.write(
-                parent_revision=None,
-                source={"kind": "root"},
-                metadata={**root.storage_metadata, **dict(metadata)},
+            write_fresh(
+                self._workspace.clone_dir / MANIFEST_FILE,
+                manifest_text(
+                    parent_revision=None,
+                    source={"kind": "root"},
+                    metadata={**root.storage_metadata, **dict(metadata)},
+                ),
             )
             # Identical roots registered in the same second still need distinct snapshot revisions.
             commit = self._workspace.commit(f"register scenario {uuid.uuid4().hex}")
             with self._workspace.writing_objects():
-                self.bind_artifact_ids(self.stored_snapshot(commit))
+                snapshot = self.stored_snapshot(commit)
+                self.bind_artifact_ids(snapshot)
                 try:
                     self._workspace.push(f"{commit}:{self.ref_name}")
                 except ArtifactPublicationError:
                     existing = self._workspace.ls_remote(self.ref_name)
                     if existing is None:
                         raise
-                    return self._manifest.snapshot(existing)
+                    return self.local_snapshot(self._workspace.fetch_version(existing))
             paths = tuple(
                 path
-                for path in self._workspace.git("ls-files", "-z").split("\0")
+                for path in self._workspace.client.git("ls-files", "-z").split("\0")
                 if path and path != MANIFEST_FILE and path != ".gitattributes"
             )
-            self._cache_snapshot(
+            self.cache_snapshot(
                 commit,
                 self._workspace.clone_dir,
                 paths,
@@ -374,48 +276,35 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                     MANIFEST_FILE: (self._workspace.clone_dir / MANIFEST_FILE).read_text(),
                 },
             )
-            return self._manifest.snapshot(commit)
+            self._workspace.fetch_version(commit)
+            return snapshot.ref
 
     def metadata(self) -> Mapping[str, object] | None:
         version = self._workspace.ls_remote(self.ref_name)
         if version is None:
             return None
-        manifest = self._manifest.read(version)
-        metadata = manifest.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            raise ArtifactSourceError(f"invalid artifact metadata at {version}")
+        with self._workspace.lock:
+            manifest = read_manifest(self._workspace, self._workspace.fetch_version(version))
+        try:
+            metadata = manifest_metadata(manifest)
+        except ValueError as exc:
+            raise ArtifactSourceError(f"invalid artifact metadata at {version}") from exc
         return {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
         version = self._workspace.ls_remote(self.ref_name)
         if version is None:
             raise ArtifactNotFoundError("repository has no current artifact")
-        return self._manifest.snapshot(version)
+        return self.local_snapshot(self._workspace.fetch_version(version))
+
+    def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
+        """The metadata in the snapshot's manifest, read from its commit without its LFS objects."""
+        with self._workspace.lock:
+            return self.stored_snapshot(self._workspace.fetch_version(ref.revision)).storage_metadata
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
-        destination = self.cache_dir / ref.revision
-        if destination.is_dir():
-            return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
-        temporary = Path(tempfile.mkdtemp(prefix=f".{ref.revision}-", dir=self.cache_dir))
-        checkout = temporary / "artifact"
-        try:
-            self._workspace.clone_for_materialize(checkout, ref.revision)
-            git_metadata = checkout / ".git"
-            if git_metadata.is_dir():
-                shutil.rmtree(git_metadata)
-            else:
-                git_metadata.unlink(missing_ok=True)
-            try:
-                checkout.rename(destination)
-            except OSError:
-                if not destination.is_dir():
-                    raise
-        except ArtifactPublicationError as exc:
-            raise ArtifactMaterializationError(f"failed to materialize artifact {ref.revision}: {exc}") from exc
-        finally:
-            shutil.rmtree(temporary, ignore_errors=True)
-        if not destination.is_dir():
-            raise ArtifactMaterializationError(f"artifact cache was not created: {ref.revision}")
+        destination = self._workspace.cache_dir / ref.revision
+        self._workspace.cache_checkout(destination, ref.revision)
         return Artifact(ref, None, local_path=destination, metadata=materialized_metadata(destination))
 
     def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
@@ -423,31 +312,14 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         of the other components are not fetched. A snapshot that is local as a whole, or that holds one component,
         answers from its whole checkout."""
         with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            snapshot = self.stored_snapshot(ref.revision)
+            snapshot = self.stored_snapshot(self._workspace.fetch_version(ref.revision))
         manifest = snapshot.components
-        if (self.cache_dir / ref.revision).is_dir() or manifest is None or manifest.single:
+        if (self._workspace.cache_dir / ref.revision).is_dir() or manifest is None or manifest.single:
             return self.materialize(ref).component(name)
         if name not in manifest.entries:
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds no component {name!r}")
-        destination = self.cache_dir / f"{ref.revision}.{name}"
-        if not destination.is_dir():
-            temporary = Path(tempfile.mkdtemp(prefix=f".{ref.revision}-", dir=self.cache_dir))
-            try:
-                self._workspace.clone_for_materialize(temporary / "artifact", ref.revision, (f"{name}/",))
-                # Git keeps no directory for a component with no file.
-                (temporary / "artifact" / name).mkdir(exist_ok=True)
-                try:
-                    (temporary / "artifact" / name).rename(destination)
-                except OSError:
-                    if not destination.is_dir():
-                        raise
-            except ArtifactPublicationError as exc:
-                raise ArtifactMaterializationError(
-                    f"failed to materialize component {name!r} of {ref.revision}: {exc}"
-                ) from exc
-            finally:
-                shutil.rmtree(temporary, ignore_errors=True)
+        destination = self._workspace.cache_dir / f"{ref.revision}.{name}"
+        self._workspace.cache_checkout(destination, ref.revision, component=name)
         return Artifact(
             snapshot.ref,
             None,
@@ -463,12 +335,11 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         checkout of the files ``paths`` alone: no other file, and no other LFS object, is fetched. ``paths`` None is
         ``materialize_component``. A snapshot that is local as a whole answers from its whole checkout."""
         if paths is None:
-            return super().materialize_component_files(ref, name, paths)
+            return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            snapshot = self.stored_snapshot(ref.revision)
-        if (self.cache_dir / ref.revision).is_dir():
-            return super().materialize_component_files(ref, name, paths)
+            snapshot = self.stored_snapshot(self._workspace.fetch_version(ref.revision))
+        if (self._workspace.cache_dir / ref.revision).is_dir():
+            return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         manifest = snapshot.components
         component = None if manifest is None or manifest.single else name
         if manifest is not None and component is not None and component not in manifest.entries:
@@ -477,29 +348,8 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
             raise ArtifactNotFoundError(f"snapshot {ref.revision!r} binds several components: name one")
         prefix = "" if component is None else f"{component}/"
         digest = hashlib.sha256("\0".join((prefix, *paths)).encode()).hexdigest()[:16]
-        destination = self.cache_dir / f"{ref.revision}.files-{digest}"
-        if not destination.is_dir():
-            temporary = Path(tempfile.mkdtemp(prefix=f".{ref.revision}-", dir=self.cache_dir))
-            try:
-                checkout = temporary / "artifact"
-                if paths:
-                    self._workspace.clone_for_materialize(
-                        checkout, ref.revision, tuple(f"{prefix}{path}" for path in paths)
-                    )
-                # Git keeps no directory for a component whose named files are all missing.
-                (checkout / prefix).mkdir(parents=True, exist_ok=True)
-                shutil.rmtree(checkout / ".git", ignore_errors=True)
-                try:
-                    (checkout / prefix).rename(destination)
-                except OSError:
-                    if not destination.is_dir():
-                        raise
-            except ArtifactPublicationError as exc:
-                raise ArtifactMaterializationError(
-                    f"failed to materialize files {list(paths)} of {ref.revision}: {exc}"
-                ) from exc
-            finally:
-                shutil.rmtree(temporary, ignore_errors=True)
+        destination = self._workspace.cache_dir / f"{ref.revision}.files-{digest}"
+        self._workspace.cache_checkout(destination, ref.revision, component=component, paths=paths)
         if manifest is None or component is None:
             return Artifact(snapshot.ref, None, local_path=destination, metadata=snapshot.storage_metadata)
         return Artifact(
@@ -527,7 +377,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 )
             files = {
                 ".gitattributes": LFS_ATTRIBUTES,
-                MANIFEST_FILE: ArtifactManifest.text(
+                MANIFEST_FILE: manifest_text(
                     parent_revision=expected_parent.revision,
                     source={"kind": "training"},
                     metadata=artifact.storage_metadata,
@@ -547,138 +397,31 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                     artifact.local_path,
                     paths,
                     parent=expected_parent.revision,
-                    carried_from=self.cache_dir / expected_parent.revision,
+                    carried_from=self._workspace.cache_dir / expected_parent.revision,
                     files=files,
                     message="publish artifact",
                 )
             with self._workspace.writing_objects():
-                self.push_snapshot(commit, expected_parent, advance_head)
+                published = self.push_snapshot(commit, expected_parent, advance_head)
             if not linked:
-                self._cache_snapshot(commit, artifact.local_path, paths, files)
-            return self._manifest.snapshot(commit)
+                self.cache_snapshot(commit, artifact.local_path, paths, files)
+            return published
 
     def push_snapshot(
         self, commit: str, expected_parent: SnapshotRef, advance_head: bool, *, uploads_lfs: bool = True
-    ) -> None:
+    ) -> SnapshotRef:
         """Bind the artifact IDs of the local snapshot ``commit`` and push it: to the scenario's ref when
         ``advance_head``, else under the snapshots namespace. The caller holds the workspace lock, and
-        ``uploads_lfs`` is as for ``GitWorkspace.push``."""
+        ``uploads_lfs`` is as for ``GitWorkspace.push``. Return the published snapshot reference."""
         snapshot = self.stored_snapshot(commit)
-        for artifact_id in artifact_components(snapshot):
-            bound = self.push_binding(artifact_id, snapshot.ref, uploads_lfs=uploads_lfs)
-            self.require_same_content(artifact_id, bound, snapshot.ref)
+        self.bind_artifact_ids(snapshot, uploads_lfs=uploads_lfs)
         if not advance_head:
             # A pending snapshot lives under the snapshots namespace; the scenario's ref and the head stay put.
-            self._workspace.push(f"+{commit}:{self.refs.snapshot(commit)}", uploads_lfs=uploads_lfs)
-            return
-        try:
-            self._workspace.force_push_with_lease(
-                f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
-                f"{commit}:{self.ref_name}",
-                uploads_lfs=uploads_lfs,
-            )
-        except ArtifactPublicationError as exc:
-            current = self._workspace.ls_remote(self.ref_name)
-            if current != expected_parent.revision:
-                raise ArtifactConflictError(f"repository advanced from {expected_parent.revision}") from exc
-            raise
-
-    def content_ref(self, name: str) -> str:
-        """The Git ref of the stored content ``name`` of this scenario."""
-        if not isinstance(name, str) or not name:
-            raise ValueError("a content's name is a non-empty string")
-        return self.content_ref_prefix + hashlib.sha256(name.encode()).hexdigest()
-
-    def store_content(self, name: str, directory: Path) -> None:
-        """Commit the files of ``directory`` under ``CONTENT_DIRECTORY``, with no parent, and push the commit to
-        the content's ref.
-
-        The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
-        are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
-        for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
-        object by a hard link (``GitWorkspace.write_tree``), and a local repository links it again. So the caller
-        must not change such a file in place afterwards; it may remove the file or replace it by a rename. The
-        push uploads the LFS objects before the ref moves, so content that exists has its objects on the remote.
-        Then the clone drops its links to them (``GitWorkspace.drop_objects``): the repository holds the bytes.
-        """
-        ref_name = self.content_ref(name)
-        if not directory.is_dir():
-            raise ArtifactPublicationError(f"content {name!r} needs an existing directory, not {directory}")
-        with self._workspace.lock:
-            paths = self._workspace.source_files(directory)
-            if any((directory / path).is_symlink() for path in paths):
-                # A symlinked tree is stored by its targets' bytes, which only a copy into the work tree resolves.
-                self._workspace.orphan_checkout()
-                self._workspace.replace_tree(directory, subdirectory=CONTENT_DIRECTORY)
-                self._workspace.write_lfs_attributes()
-                commit = self._workspace.commit("store content")
-            else:
-                commit = self._workspace.commit_trees(
-                    {CONTENT_DIRECTORY: self._workspace.write_tree(directory, paths)},
-                    parent=None,
-                    files={".gitattributes": LFS_ATTRIBUTES},
-                    message="store content",
-                )
-            with self._workspace.writing_objects():
-                self._workspace.push(f"+{commit}:{ref_name}")
-            self._workspace.drop_objects(commit)
-
-    def content_commit(self, name: str) -> str:
-        """The commit of the stored content ``name``; ``ArtifactNotFoundError`` when the repository has none."""
-        commit = self._workspace.ls_remote(self.content_ref(name))
-        if commit is None:
-            raise ArtifactNotFoundError(f"repository has no content {name!r}")
-        return commit
-
-    def materialize_content(self, name: str) -> Path:
-        with self._workspace.lock:
-            commit = self.content_commit(name)
-        path = self.materialize(SnapshotRef(commit, None)).local_path
-        if path is None:
-            raise ArtifactMaterializationError(f"content {name!r} was not made local")
-        # Git keeps no directory for content with no file.
-        (path / CONTENT_DIRECTORY).mkdir(exist_ok=True)
-        return path / CONTENT_DIRECTORY
-
-    def discard_content(self, name: str) -> None:
-        """Delete the content's ref, and mark its cache entry discarded (``mark_discarded``). The discard removes
-        no file: the LFS objects that only this content held, and its cache entry, stay until control's sweep
-        removes them (``GitLFSRepositoryBackendFactory.reclaim_discarded``)."""
-        ref_name = self.content_ref(name)
-        with self._workspace.lock:
-            commit = self._workspace.ls_remote(ref_name)
-            if commit is None:
-                return
-            try:
-                self._workspace.push(f":{ref_name}")
-            except ArtifactPublicationError:
-                # Another process can remove the ref between the two calls.
-                if self._workspace.ls_remote(ref_name) is not None:
-                    raise
-            self.mark_discarded((commit,))
-
-    def discard_all_content(self) -> None:
-        """Delete every content ref of the scenario, in groups that fit on a command line, and mark their cache
-        entries discarded (``mark_discarded``). Then remove the LFS objects of a local repository that no ref
-        references (``LocalLFSObjects.reclaim``), as control's sweep does: the cleanup of a deleted scenario calls
-        this, so its checkpoints do not wait for the next sweep. When a write runs meanwhile, the next sweep
-        removes them."""
-        with self._workspace.lock:
-            stored = self._workspace.ls_remote_prefix(self.content_ref_prefix)
-            names = sorted(stored)
-            for start in range(0, len(names), FETCH_BATCH_COMMITS):
-                self._workspace.push(*(f":{name}" for name in names[start : start + FETCH_BATCH_COMMITS]))
-            self.mark_discarded(stored.values())
-        if self._workspace.local_repository is not None:
-            LocalLFSObjects(self._workspace.local_repository).reclaim(self._git_client)
-
-    def mark_discarded(self, commits: Collection[str]) -> None:
-        """Write the marker ``<commit>.discarded`` beside each cache entry of the discarded content ``commits``.
-        Another process that shares the cache directory can still read the entry, so the discard does not remove
-        it: a later sweep does (``GitLFSRepositoryBackendFactory.reclaim_discarded``)."""
-        for commit in commits:
-            if (self.cache_dir / commit).is_dir():
-                (self.cache_dir / f"{commit}{DISCARDED_SUFFIX}").touch()
+            self._workspace.push(f"+{commit}:{self._workspace.refs.snapshot(commit)}", uploads_lfs=uploads_lfs)
+        else:
+            self.advance_head(commit, expected_parent, uploads_lfs=uploads_lfs)
+        self._workspace.fetch_version(commit)
+        return snapshot.ref
 
     def publish_parts(
         self,
@@ -692,7 +435,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
 
         The commit points at the Git trees and LFS pointers that the remote holds already. This clone fetches the
         commits of those trees, not their LFS objects, and it uploads none: the push of the content
-        (``store_content``), or of the snapshot that bound an artifact, uploaded them before its ref moved. A
+        (``GitLFSContents.store``), or of the snapshot that bound an artifact, uploaded them before its ref moved. A
         component's tree is carried byte for byte. At the root of a flat snapshot, the backend's own two files
         replace files of their names, as ``publish`` does. From the read of the trees to the push, the objects
         lock is held shared, so a reclamation does not take the objects of content discarded meanwhile.
@@ -710,7 +453,7 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 parent=expected_parent.revision,
                 files={
                     ".gitattributes": LFS_ATTRIBUTES,
-                    MANIFEST_FILE: ArtifactManifest.text(
+                    MANIFEST_FILE: manifest_text(
                         parent_revision=expected_parent.revision,
                         source={"kind": "training"},
                         metadata=metadata,
@@ -719,22 +462,21 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 removed=removed,
                 message="publish artifact",
             )
-            self.push_snapshot(commit, expected_parent, advance_head, uploads_lfs=False)
-            return self._manifest.snapshot(commit)
+            return self.push_snapshot(commit, expected_parent, advance_head, uploads_lfs=False)
 
     def stored_tree(self, files: StoredFiles) -> tuple[str | None, bool]:
         """The fetched Git tree of ``files``, or None for no file, and whether it is the root of a flat snapshot,
         which also holds the backend's own two files."""
         if files.content is not None:
-            content = self.content_commit(files.content)
-            self._workspace.git("fetch", "origin", content)
-            holds_files = bool(self._workspace.git("ls-tree", content, CONTENT_DIRECTORY))
+            content = self.contents.commit(files.content)
+            self._workspace.client.git("fetch", "origin", content)
+            holds_files = bool(self._workspace.client.git("ls-tree", content, CONTENT_DIRECTORY))
             return (f"{content}:{CONTENT_DIRECTORY}" if holds_files else None), False
         artifact_id = str(files.artifact_id)
         commit = self._workspace.ls_remote(self.artifact_ref_name(artifact_id))
         if commit is None:
             raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
-        self._workspace.git("fetch", "origin", commit)
+        self._workspace.client.git("fetch", "origin", commit)
         snapshot = self.stored_snapshot(commit)
         components = artifact_components(snapshot)
         if artifact_id not in components:
@@ -744,40 +486,33 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
         if component is None or manifest is None or manifest.single:
             return f"{commit}^{{tree}}", True
         # Git keeps no directory for a component with no file.
-        if not self._workspace.git("ls-tree", commit, component):
+        if not self._workspace.client.git("ls-tree", commit, component):
             return None, False
         return f"{commit}:{component}", False
 
-    def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
-        """The metadata in the snapshot's manifest, read from its commit without its LFS objects."""
-        with self._workspace.lock:
-            self._workspace.fetch_version(ref.revision)
-            return self.stored_snapshot(ref.revision).storage_metadata
-
-    def _cache_snapshot(self, revision: str, source: Path, paths: Sequence[str], files: Mapping[str, str]) -> None:
+    def cache_snapshot(self, revision: str, source: Path, paths: Sequence[str], files: Mapping[str, str]) -> None:
         """Fill a just-published snapshot's cache entry from the staged tree it was committed from.
 
         The staged files hold the committed bytes, so the entry links them
         instead of cloning the snapshot and pulling its LFS objects back. An
         entry that cannot be filled is cloned by the first ``materialize``.
         """
-        destination = self.cache_dir / revision
+        destination = self._workspace.cache_dir / revision
         if destination.is_dir():
             return
-        temporary = Path(tempfile.mkdtemp(prefix=f".{revision}-", dir=self.cache_dir))
-        tree = temporary / "artifact"
         try:
-            tree.mkdir()
-            for path in paths:
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                link_or_copy(str(source / path), str(tree / path))
-            for path, text in files.items():
-                (tree / path).write_text(text, encoding="utf-8")
-            tree.rename(destination)
+            with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
+                tree = Path(temporary) / "artifact"
+                tree.mkdir()
+                for path in paths:
+                    (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(str(source / path), str(tree / path))
+                for path, text in files.items():
+                    (tree / path).write_text(text, encoding="utf-8")
+                tree.rename(destination)
         except OSError:
-            pass
-        finally:
-            shutil.rmtree(temporary, ignore_errors=True)
+            # Publication already succeeded. Materialization can fetch the snapshot later.
+            return
 
     def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
         with self._workspace.lock:
@@ -789,29 +524,26 @@ class GitLFSRepositoryBackend(StagedSnapshotRepositoryBackend):
                 return
             if current != expected_parent.revision:
                 raise ArtifactConflictError("repository head changed before the staged snapshot was committed")
-            try:
-                # The push of the staged snapshot uploaded its objects, and the clone may hold none of them.
-                self._workspace.force_push_with_lease(
-                    f"--force-with-lease={self.ref_name}:{expected_parent.revision}",
-                    f"{ref.revision}:{self.ref_name}",
-                    uploads_lfs=False,
-                )
-            except ArtifactPublicationError as exc:
-                current = self._workspace.ls_remote(self.ref_name)
-                if current == ref.revision:
-                    return
-                if current != expected_parent.revision:
-                    raise ArtifactConflictError("repository head changed while committing a staged snapshot") from exc
-                raise
+            self.advance_head(ref.revision, expected_parent, uploads_lfs=False)
 
-    def _open_repository(self) -> None:
-        with self._workspace.lock:
-            self._workspace.open_repository()
+    def advance_head(self, commit: str, parent: SnapshotRef, *, uploads_lfs: bool) -> None:
+        """Advance from parent under the workspace lock. A lost reply is success if the head reached commit."""
+        try:
+            self._workspace.push(
+                f"{commit}:{self.ref_name}", expected=(self.ref_name, parent.revision), uploads_lfs=uploads_lfs
+            )
+        except ArtifactPublicationError as exc:
+            current = self._workspace.ls_remote(self.ref_name)
+            if current == commit:
+                return
+            if current != parent.revision:
+                raise ArtifactConflictError(f"repository advanced from {parent.revision}") from exc
+            raise
 
 
 @dataclass(frozen=True)
 class GitLFSSettings(PluginSettings):
-    """The config of ``GitLFSRepositoryBackendFactory``."""
+    """The config of ``GitLFSArtifactBackend``."""
 
     repository: str = config_option(help="The Git repository: a local path, created on first use, or a remote URL.")
     refs: str = config_option(
@@ -832,7 +564,7 @@ class GitLFSSettings(PluginSettings):
             raise ValueError(f"refs must be one of {sorted(REF_LAYOUTS)}, got {self.refs!r}")
 
 
-class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, ConfigurableRepositoryBackendFactory):
+class GitLFSArtifactBackend(ArtifactBackend):
     """Scenario backends over one Git LFS repository; ``storage.artifact_backend: git_lfs`` selects it."""
 
     def __init__(
@@ -876,8 +608,8 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
             git_config=git_config,
         )
 
-    def _build_backend(self, scenario: str) -> GitLFSRepositoryBackend:
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+    def build_backend(self, scenario: str) -> GitLFSRepositoryBackend:
+        encoded = encoded_scenario(scenario)
         return self._backend_type(
             scenario,
             self._repository,
@@ -887,10 +619,10 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
             git_config=self._git_config,
         )
 
-    def _has_persisted_registration(self, scenario: str) -> bool:
+    def has_persisted_registration(self, scenario: str) -> bool:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+        encoded = encoded_scenario(scenario)
         ref_name = self._refs.scenario(encoded)
         output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
             ("git", "ls-remote", str(self._repository), ref_name),
@@ -903,7 +635,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         """Only a local bare repository can be renamed in place."""
         return isinstance(self._repository, Path)
 
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
         """Rename the scenario's ref into the layout's ``archived/<scenario>/<time>`` and drop its work clone.
 
         The commits stay reachable under the archived ref, so nothing the
@@ -913,7 +645,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         """
         if not isinstance(self._repository, Path):
             raise NotImplementedError("archiving a scenario needs a local artifact repository")
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+        encoded = encoded_scenario(scenario)
         archived: list[str] = []
         ref_name = self._refs.scenario(encoded)
         if self._repository.exists():
@@ -951,7 +683,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         refs, and each pending snapshot whose parent is one of them, with the entries of their components and
         files (``<commit>``, ``<commit>.<name>``). The repository keeps everything. A remote repository's
         snapshots are not listed, so their entries stay; a delete needs a local repository anyway."""
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+        encoded = encoded_scenario(scenario)
         local = local_directory(str(self._repository))
         if local is not None and self._cache_dir.is_dir():
             self.forget_cached_snapshots(local, encoded)
@@ -989,7 +721,7 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
     def reclaim_discarded(self) -> None:
         """Free what discarded content holds on this host, in two steps.
 
-        - Remove each cache entry whose marker (``GitLFSRepositoryBackend.mark_discarded``) is older than the start
+        - Remove each cache entry whose marker (``GitLFSContents.mark_discarded``) is older than the start
           of the previous call of this factory, unless a content ref names the entry's commit again. So an entry
           that a discard marked before one sweep goes in the next sweep, and a process that reads the entry has at
           least one sweep interval to finish. The first call after a start removes no entry.
@@ -1025,14 +757,14 @@ class GitLFSRepositoryBackendFactory(CachedRepositoryBackendFactory, Configurabl
         ``archive_registration`` writes before it deletes the scenario's ref, and nothing deletes."""
         if isinstance(self._repository, Path) and not self._repository.exists():
             return False
-        encoded = base64.urlsafe_b64encode(scenario.encode()).decode().rstrip("=")
+        encoded = encoded_scenario(scenario)
         output = GitClient(self._work_dir / ".registration-check", self._git_config).run(
             ("git", "ls-remote", str(self._repository), self._refs.archived(encoded, "*")),
             source_error=True,
         )
         return bool(output)
 
-    def _list_persisted_registrations(self) -> tuple[str, ...]:
+    def persisted_registrations(self) -> tuple[str, ...]:
         if isinstance(self._repository, Path) and not self._repository.exists():
             return ()
         output = GitClient(self._work_dir / ".registration-check", self._git_config).run(

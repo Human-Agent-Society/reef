@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,27 +15,23 @@ from threading import Event
 
 import pytest
 
-from reef.artifact import (
+from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactSourceError,
-    DefaultStart,
-    GitLFSRepositoryBackend,
-    GitLFSRepositoryBackendFactory,
-    InMemoryRepositoryBackend,
-    RepositoryBackend,
-    RepositoryBackendContext,
-    SnapshotRef,
-    StoredFiles,
 )
+from reef.artifact.backend import DefaultStart, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient
-from reef.artifact.git_lfs import token_config
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
+from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import HUB_REFS, GitWorkspace, LocalLFSObjects, local_directory, same_file
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.core.plugins import PluginConfigError
+from reef.core.snapshot import SnapshotRef
 
 
 def link_model_files(snapshot: Path, directory: Path) -> None:
@@ -206,9 +203,7 @@ def test_each_scenario_registers_its_own_root_snapshot_with_no_parent(tmp_path: 
 @pytest.mark.integration
 def test_configured_factory_registers_a_scenario_from_its_context(tmp_path: Path, fake_git_lfs: None) -> None:
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
-    factory = GitLFSRepositoryBackendFactory.from_config(
-        {"repository": str(tmp_path / "artifacts.git")}, context=context
-    )
+    factory = GitLFSArtifactBackend.from_config({"repository": str(tmp_path / "artifacts.git")}, context=context)
 
     backend = factory("math")
     assert factory.list_registrations() == ()
@@ -230,10 +225,10 @@ def test_configured_factory_reads_a_relative_repository_below_the_top_of_a_git_w
     monkeypatch.chdir(example)
     context = RepositoryBackendContext(work_dir=Path("work/artifact-work"), cache_dir=Path("work/artifact-cache"))
     config = {"repository": "work/artifacts.git"}
-    factory = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    factory = GitLFSArtifactBackend.from_config(config, context=context)
     factory("math").register(root_tree(tmp_path / "root", {"rules.md": "seed rules\n"}), metadata={})
 
-    restarted = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    restarted = GitLFSArtifactBackend.from_config(config, context=context)
 
     assert restarted.list_registrations() == ("math",)
     assert restarted.has_registration("math") and not restarted.has_registration("other")
@@ -244,7 +239,7 @@ def test_configured_factory_reads_a_relative_repository_below_the_top_of_a_git_w
 def test_configured_factory_keeps_a_remote_location(repository: str, tmp_path: Path, fake_git_lfs: None) -> None:
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
 
-    factory = GitLFSRepositoryBackendFactory.from_config({"repository": repository}, context=context)
+    factory = GitLFSArtifactBackend.from_config({"repository": repository}, context=context)
 
     assert factory._repository == repository
 
@@ -257,7 +252,7 @@ def test_configured_factory_refuses_an_invalid_config(config: dict[str, str], me
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
 
     with pytest.raises(PluginConfigError, match=message):
-        GitLFSRepositoryBackendFactory.from_config(config, context=context)
+        GitLFSArtifactBackend.from_config(config, context=context)
     assert not (tmp_path / "work").exists()
 
 
@@ -356,8 +351,9 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
     first.publish(candidate, expected_parent=root)
     second = GitLFSRepositoryBackend("scenario", remote, work_dir=work / ".", cache_dir=tmp_path / "cache")
     fetched, release, attempted, second_fetch = Event(), Event(), Event(), Event()
+    snapshot_fetches = []
     fetch_version = first._workspace.fetch_version
-    git = second._git_client.git
+    git = second._workspace.client.git
 
     def hold_metadata_fetch(version: str) -> str:
         resolved = fetch_version(version)
@@ -367,6 +363,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
 
     def observe_other_fetch(*args: str) -> str:
         if args[0] == "fetch":
+            snapshot_fetches.append(args)
             second_fetch.set()
         return git(*args)
 
@@ -375,7 +372,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
         return second.resolve_snapshot(root.revision)
 
     monkeypatch.setattr(first._workspace, "fetch_version", hold_metadata_fetch)
-    monkeypatch.setattr(second._git_client, "git", observe_other_fetch)
+    monkeypatch.setattr(second._workspace.client, "git", observe_other_fetch)
     with ThreadPoolExecutor(max_workers=2) as executor:
         metadata = executor.submit(first.metadata)
         try:
@@ -387,6 +384,7 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
             release.set()
         assert metadata.result(timeout=5) == {"generation": "new"}
         assert resolved.result(timeout=5) == root
+        assert len(snapshot_fetches) == 1
 
 
 @pytest.mark.integration
@@ -453,6 +451,10 @@ def test_git_lfs_repository_registers_publishes_and_materializes(
     with ThreadPoolExecutor(max_workers=8) as executor:
         copies = tuple(executor.map(fresh.materialize, (published,) * 8))
     assert all(copy.local_path.joinpath("adapter.safetensors").read_text() == "trained" for copy in copies)
+
+    # Re-registering after publication returns the advanced head, including its parent.
+    assert fresh.register(materialized, metadata={}) == published
+    assert backend.current() == published
 
     with pytest.raises(ArtifactConflictError):
         backend.publish(Artifact.local(candidate), expected_parent=math)
@@ -584,6 +586,21 @@ def test_a_published_file_is_linked_into_the_snapshot_cache_not_copied(tmp_path:
     materialized = backend.materialize(published)
     assert materialized.local_path == cached
     assert json.loads((cached / "reef-artifact.json").read_text())["parent_revision"] == head.revision
+
+
+@pytest.mark.integration
+def test_publish_survives_an_unavailable_cache(tmp_path: Path, fake_git_lfs: None) -> None:
+    cache = tmp_path / "cache"
+    backend = GitLFSRepositoryBackend("agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=cache)
+    head = backend.register(root_tree(tmp_path / "root"), metadata={})
+    source = tmp_path / "snapshot"
+    source.mkdir()
+    (source / "payload.txt").write_text("published")
+    cache.rename(tmp_path / "offline")
+    published = backend.publish(Artifact.local(source), expected_parent=head)
+
+    cache.mkdir()
+    assert (backend.materialize(published).local_path / "payload.txt").read_text() == "published"
 
 
 @pytest.mark.unit
@@ -744,14 +761,14 @@ def test_the_hub_layout_keeps_snapshots_on_tags_and_moving_refs_on_branches(
     assert factory.has_registration("math") and factory.list_registrations() == ("math",)
 
     # Stored content is replaced and deleted, so its ref is a branch; a snapshot of it is a tag as any other.
-    backend.store_content("job:1", candidate)
+    backend.contents.store("job:1", candidate)
     (content_ref,) = set(run_git("--git-dir", str(remote), "show-ref").split()[1::2]) - refs.keys()
     assert content_ref.startswith(f"refs/heads/reef/contents/{encoded}/")
     by_name = backend.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=published
     )
     assert by_name.parent_revision == published.revision and backend.current() == by_name
-    backend.discard_content("job:1")
+    backend.contents.discard("job:1")
     assert content_ref not in run_git("--git-dir", str(remote), "show-ref")
     assert factory.list_registrations() == ("math",)
 
@@ -776,6 +793,40 @@ def test_a_token_authorizes_its_https_host_only_and_stays_out_of_commands(tmp_pa
         token_config("git@huggingface.co:org/artifacts", token)
 
 
+def test_a_git_command_does_not_ask_a_terminal_for_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    client = GitClient(tmp_path)
+    shown = (sys.executable, "-c", "import os; print(os.environ['GIT_TERMINAL_PROMPT'])")
+    assert client.run(shown) == "0"
+    # The setting of the process, and then the setting of one call, replace the default.
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+    assert client.run(shown) == "1"
+    assert client.run(shown, environment={"GIT_TERMINAL_PROMPT": "0"}) == "0"
+
+
+def test_a_command_that_the_system_cannot_start_is_an_artifact_error(tmp_path: Path) -> None:
+    client = GitClient(tmp_path)
+    with pytest.raises(ArtifactPublicationError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",))
+    with pytest.raises(ArtifactSourceError, match="command failed: reef-no-such-command"):
+        client.run(("reef-no-such-command",), source_error=True)
+
+
+def test_a_failed_command_without_standard_error_names_the_system_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_run(*args: object, **kwargs: object) -> object:
+        raise subprocess.CalledProcessError(1, ["git", "status"], stderr="")
+
+    monkeypatch.setattr(subprocess, "run", failed_run)
+    with pytest.raises(
+        ArtifactPublicationError, match=r"Command '\['git', 'status'\]' returned non-zero exit status 1"
+    ):
+        GitClient(tmp_path).run(("git", "status"))
+
+
 def run_git_with(client: GitClient, *args: str) -> str:
     """``client``'s output of ``git args``, or empty when git finds nothing."""
     try:
@@ -796,13 +847,13 @@ def test_configured_factory_reads_the_ref_layout_and_the_token(
     }
     monkeypatch.delenv("HF_TOKEN", raising=False)
     with pytest.raises(ArtifactSourceError, match="needs the variable HF_TOKEN"):
-        GitLFSRepositoryBackendFactory.from_config(config, context=context)
+        GitLFSArtifactBackend.from_config(config, context=context)
     monkeypatch.setenv("HF_TOKEN", "hf_secret_token")
-    factory = GitLFSRepositoryBackendFactory.from_config(config, context=context)
+    factory = GitLFSArtifactBackend.from_config(config, context=context)
     assert factory._refs == HUB_REFS
     assert factory._git_config == token_config(config["repository"], "hf_secret_token")
     with pytest.raises(PluginConfigError, match="refs must be one of"):
-        GitLFSRepositoryBackendFactory.from_config({"repository": "a", "refs": "custom"}, context=context)
+        GitLFSArtifactBackend.from_config({"repository": "a", "refs": "custom"}, context=context)
 
 
 def files_of(directory: Path) -> dict[str, str]:
@@ -840,16 +891,16 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
 
     checkpoint = root_tree(tmp_path / "one", {"AGENTS.md": "first", "docs/notes.md": "n"}).local_path
     assert checkpoint is not None
-    training.store_content("job:0", checkpoint)
+    training.contents.store("job:0", checkpoint)
     # Storing a name again replaces its files; a symlink is stored as the file that it names.
     (checkpoint / "docs" / "notes.md").unlink()
     (checkpoint / "AGENTS.md").write_text("evolved")
     (tmp_path / "linked.md").write_text("linked")
     (checkpoint / "link.md").symlink_to(tmp_path / "linked.md")
-    training.store_content("job:0", checkpoint)
+    training.contents.store("job:0", checkpoint)
     shutil.rmtree(checkpoint)
     evolved = {"AGENTS.md": "evolved", "link.md": "linked"}
-    assert files_of(reader.materialize_content("job:0")) == evolved
+    assert files_of(reader.contents.materialize("job:0")) == evolved
 
     # A snapshot of several components: stored content for one, and the bound artifact of the other.
     files = {"weights": StoredFiles(artifact_id="w0"), "harness": StoredFiles(content="job:0")}
@@ -880,13 +931,13 @@ def test_a_backend_publishes_a_snapshot_of_stored_content_and_bound_artifacts_by
     assert files_of(reader.materialize(again).local_path) == evolved
 
     # Discarded content is gone, a second discard changes nothing, and every snapshot keeps its files.
-    control.discard_content("job:0")
-    training.discard_content("job:0")
+    control.contents.discard("job:0")
+    training.contents.discard("job:0")
     for missing in (StoredFiles(content="job:0"), StoredFiles(artifact_id="unknown")):
         with pytest.raises(ArtifactNotFoundError):
             control.publish_stored(missing, metadata={"artifact_id": "x"}, expected_parent=again)
     with pytest.raises(ArtifactNotFoundError):
-        reader.materialize_content("job:0")
+        reader.contents.materialize("job:0")
     assert control.current() == again
     assert files_of(backend("late").materialize(flat).local_path) == evolved
 
@@ -932,14 +983,14 @@ def test_a_checkpoint_on_one_host_is_stored_and_served_with_one_copy_of_its_weig
     export = tmp_path / "export"
     export.mkdir()
     (export / "model.safetensors").write_bytes(weights)
-    training.store_content("job:1", export)
+    training.contents.store("job:1", export)
     stored = next((tmp_path / "artifacts.git" / "lfs" / "objects").rglob("*/*/*"))
     assert same_file(stored, export / "model.safetensors")
     assert copies_of(tmp_path, byte_count) == 1
     published = control.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
-    control.discard_content("job:1")
+    control.contents.discard("job:1")
     shutil.rmtree(export)
     # Two services read the snapshot: each cache entry is a link to the stored object, not a copy.
     for reader in (inference, training):
@@ -979,8 +1030,8 @@ def test_a_weight_file_with_another_name_is_copied_and_both_ways_give_the_clean_
             "agent", remote, work_dir=tmp_path / f"{name}-work", cache_dir=tmp_path / f"{name}-cache"
         )
         backend.register(root_tree(tmp_path / f"{name}-root", {"config.json": "{}"}), metadata={})
-        backend.store_content("job:1", directory)
-        trees.append(run_git("rev-parse", f"{backend.content_commit('job:1')}^{{tree}}", cwd=remote))
+        backend.contents.store("job:1", directory)
+        trees.append(run_git("rev-parse", f"{backend.contents.commit('job:1')}^{{tree}}", cwd=remote))
         stored = next(path for path in (remote / "lfs" / "objects").rglob("*/*/*") if path.is_file())
         assert stored.read_bytes() == weights
         weight_files.append((stored, directory / "model.safetensors"))
@@ -997,7 +1048,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``publish_stored`` pushes without the LFS upload, so the objects must be on the remote already. The push of
-    ``store_content`` uploads them before it moves the content's ref: when the upload fails, the ref does not exist,
+    ``GitLFSContents.store`` uploads them before it moves the content's ref: when the upload fails, the ref does not exist,
     and a snapshot of that content cannot be published."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
@@ -1012,7 +1063,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
     shutil.rmtree(remote / "lfs", ignore_errors=True)
     (remote / "lfs").write_text("not a directory")
     with pytest.raises(ArtifactPublicationError):
-        training.store_content("job:1", export)
+        training.contents.store("job:1", export)
     assert "contents" not in run_git("--git-dir", str(remote), "show-ref")
     with pytest.raises(ArtifactNotFoundError, match="no content 'job:1'"):
         control.publish_stored(StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root)
@@ -1020,7 +1071,7 @@ def test_content_whose_upload_failed_is_not_stored_so_no_snapshot_names_its_miss
 
     # Once the upload works, the same call stores the content, and the snapshot's object is on the remote.
     (remote / "lfs").unlink()
-    training.store_content("job:1", export)
+    training.contents.store("job:1", export)
     published = control.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
@@ -1065,12 +1116,12 @@ def test_stored_content_and_a_carried_component_keep_every_file_also_one_named_a
     )
     checkpoint = root_tree(tmp_path / "checkpoint", {**own, "AGENTS.md": "evolved"}).local_path
     assert checkpoint is not None
-    training.store_content("job:1", checkpoint)
-    assert every_file(reader.materialize_content("job:1")) == {**own, "AGENTS.md": "evolved"}
+    training.contents.store("job:1", checkpoint)
+    assert every_file(reader.contents.materialize("job:1")) == {**own, "AGENTS.md": "evolved"}
     empty = tmp_path / "empty"
     empty.mkdir()
-    training.store_content("job:2", empty)
-    assert every_file(reader.materialize_content("job:2")) == {}
+    training.contents.store("job:2", empty)
+    assert every_file(reader.contents.materialize("job:2")) == {}
 
     # The weights change, and the harness h0 is carried with its own files of those names.
     weights = {**manifest, "weights": {"metadata": {}, "artifact_id": "w1"}}
@@ -1111,7 +1162,7 @@ def test_a_materialized_weight_file_cannot_be_written_into_the_repositorys_objec
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     (checkpoint / "model.safetensors").write_bytes(b"GOOD" * 1000)
-    training.store_content("job:1", checkpoint)
+    training.contents.store("job:1", checkpoint)
     published = training.publish_stored(
         StoredFiles(content="job:1"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
@@ -1190,11 +1241,53 @@ def object_bytes(repository: Path) -> int:
 
 
 @pytest.mark.unit
+def test_forgetting_an_empty_scenario_preserves_the_work_directory(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    clone = work / "existing" / "repository"
+    clone.mkdir(parents=True)
+    backend = GitLFSArtifactBackend(
+        GitLFSRepositoryBackend, tmp_path / "remote", work_dir=work, cache_dir=tmp_path / "cache"
+    )
+
+    with pytest.raises(ValueError, match="scenario must be non-empty"):
+        backend.forget_local_state("")
+
+    assert clone.is_dir()
+
+
+@pytest.mark.unit
 def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp_path: Path) -> None:
     assert local_directory(str(tmp_path)) == tmp_path
     assert local_directory(tmp_path.as_uri()) == tmp_path
     assert local_directory(str(tmp_path / "missing")) is None
+    assert local_directory((tmp_path / "missing").as_uri()) is None
     assert local_directory("https://huggingface.co/org/reef-artifacts") is None
+
+
+@pytest.mark.integration
+def test_discard_all_reclaims_only_weights_unused_by_other_scenarios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    remote = tmp_path / "artifacts.git"
+    backend = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    first, second = backend("first").contents, backend("second").contents
+    export = tmp_path / "export"
+    export.mkdir()
+    weights = export / "model.safetensors"
+    weights.write_bytes(b"shared")
+    first.store("shared", export)
+    second.store("shared", export)
+    weights.unlink()
+    weights.write_bytes(b"private")
+    first.store("private", export)
+    assert object_bytes(remote) == len(b"shared") + len(b"private")
+
+    first.discard_all()
+
+    assert object_bytes(remote) == len(b"shared")
+    assert (second.materialize("shared") / weights.name).read_bytes() == b"shared"
 
 
 @pytest.mark.integration
@@ -1202,19 +1295,22 @@ def test_a_repository_is_local_when_a_path_or_a_file_url_names_its_directory(tmp
 def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     named_by: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Five checkpoints are stored and one is committed. The trainer's clone keeps no object after a store. The
-    discards remove no file. The next sweep removes every object but the committed one, and the sweep after it
-    removes control's cache entries of the discarded content, which another process could still read."""
+    """Only the committed checkpoint survives reclamation.
+
+    The trainer keeps no copy. Discarding a checkpoint leaves its files available until the first sweep.
+    The second sweep removes local cache entries that another process could still read during the first.
+    """
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    byte_count = 4 * 1024 * 1024
+    byte_count = 64 * 1024 + 1  # Distinguish the weights from fixed-size Git files.
+    jobs = ("job:cached", "job:committed", "job:uncached")
     remote = tmp_path / "artifacts.git"
     repository: str | Path = remote
     if named_by == "file URL":
         run_git("init", "--bare", "-q", str(remote))
         repository = remote.as_uri()
 
-    def factory(name: str) -> GitLFSRepositoryBackendFactory:
+    def factory(name: str) -> GitLFSArtifactBackend:
         return GitLFSRepositoryBackend.factory(
             repository, work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
         )
@@ -1223,27 +1319,27 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
     training, control = training_factory("agent"), control_factory("agent")
     root = control.register(root_tree(tmp_path / "root", {"config.json": "{}"}), metadata={})
     export = tmp_path / "export"
-    for step in range(5):
+    for job in jobs:
         export.mkdir()
-        (export / "model.safetensors").write_bytes(os.urandom(byte_count))
-        training.store_content(f"job:{step}", export)
+        (export / "model.safetensors").write_bytes(job.encode().ljust(byte_count, b"0"))
+        training.contents.store(job, export)
         shutil.rmtree(export)
     assert copies_of(tmp_path / "training", byte_count) == 0
     published = control.publish_stored(
-        StoredFiles(content="job:2"), metadata={"artifact_id": "a1"}, expected_parent=root
+        StoredFiles(content="job:committed"), metadata={"artifact_id": "a1"}, expected_parent=root
     )
     # An admission check made a discarded checkpoint local in control.
-    committed = (control.materialize_content("job:2") / "model.safetensors").read_bytes()
-    control.materialize_content("job:0")
-    assert object_bytes(remote) == 5 * byte_count
-    assert copies_of(tmp_path, byte_count) == 5
+    committed = (control.contents.materialize("job:committed") / "model.safetensors").read_bytes()
+    control.contents.materialize("job:cached")
+    assert object_bytes(remote) == len(jobs) * byte_count
+    assert copies_of(tmp_path, byte_count) == len(jobs)
 
-    for step in range(5):
-        control.discard_content(f"job:{step}")
-    assert object_bytes(remote) == 5 * byte_count
+    for job in jobs:
+        control.contents.discard(job)
+    assert object_bytes(remote) == len(jobs) * byte_count
     control_factory.reclaim_discarded()
     assert object_bytes(remote) == byte_count
-    # The cache entry of job:0 keeps its bytes until the next sweep.
+    # The cache entry of job:cached keeps its bytes until the next sweep.
     assert copies_of(tmp_path / "control", byte_count) == 2
     control_factory.reclaim_discarded()
     assert copies_of(tmp_path / "control", byte_count) == 0
@@ -1258,7 +1354,7 @@ def test_discarded_content_leaves_no_lfs_object_and_no_copy_on_the_host(
 def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     writer: str, starts: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write makes a ref reference LFS objects: ``store_content`` uploads them and then moves its ref, and
+    """A write makes a ref reference LFS objects: ``GitLFSContents.store`` uploads them and then moves its ref, and
     ``publish_parts`` reads the trees of stored content and pushes a snapshot of them without an upload. A
     reclamation can see such objects with no ref: the new content's, the object that the upload found on the
     remote, or the object of content that is discarded after the publish read its trees. When the write holds the
@@ -1278,20 +1374,20 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     for name, weights in (("old", old_weights), ("new", new_weights)):
         (tmp_path / name).mkdir()
         (tmp_path / name / "model.safetensors").write_bytes(weights)
-    training.store_content("job:old", tmp_path / "old")
+    training.contents.store("job:old", tmp_path / "old")
     stores = writer.startswith("store")
     writer_work_dir = (tmp_path / ("training" if stores else "publisher") / "work").resolve()
 
     def write() -> None:
         if stores:
-            training.store_content("job:new", tmp_path / "new")
+            training.contents.store("job:new", tmp_path / "new")
         else:
             publisher.publish_stored(
                 StoredFiles(content="job:old"), metadata={"artifact_id": "a1"}, expected_parent=root
             )
 
     pushing, release = Event(), Event()
-    push, push_with_lease = GitWorkspace.push, GitWorkspace.force_push_with_lease
+    push = GitWorkspace.push
 
     def pause(workspace: GitWorkspace) -> None:
         if workspace.work_dir != writer_work_dir:
@@ -1306,14 +1402,12 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         pushing.set()
         assert release.wait(30)
 
-    def paused_push(workspace: GitWorkspace, *refs: str, uploads_lfs: bool = True) -> None:
+    def paused_push(
+        workspace: GitWorkspace, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True
+    ) -> None:
         if not any(ref.startswith(":") for ref in refs):
             pause(workspace)
-        push(workspace, *refs, uploads_lfs=uploads_lfs)
-
-    def paused_push_with_lease(workspace: GitWorkspace, lease: str, *refs: str, uploads_lfs: bool = True) -> None:
-        pause(workspace)
-        push_with_lease(workspace, lease, *refs, uploads_lfs=uploads_lfs)
+        push(workspace, *refs, expected=expected, uploads_lfs=uploads_lfs)
 
     def objects() -> set[str]:
         return {path.name for path in (remote / "lfs" / "objects").rglob("*/*/*")}
@@ -1332,7 +1426,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
         ) -> str:
             started = pool.submit(write)
             assert pushing.wait(30)
-            control.discard_content("job:old")
+            control.contents.discard("job:old")
             listed = super().run(
                 command, cwd=cwd, source_error=source_error, input_text=input_text, environment=environment
             )
@@ -1344,12 +1438,11 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
 
     lfs_objects = LocalLFSObjects(remote)
     monkeypatch.setattr(GitWorkspace, "push", paused_push)
-    monkeypatch.setattr(GitWorkspace, "force_push_with_lease", paused_push_with_lease)
     with ThreadPoolExecutor(1) as pool:
         if starts == "before the pass":
             started = pool.submit(write)
             assert pushing.wait(30)
-            control.discard_content("job:old")
+            control.contents.discard("job:old")
             held = objects()
             assert lfs_objects.reclaim(GitClient(tmp_path)) is None
             assert objects() == held
@@ -1363,7 +1456,7 @@ def test_a_reclamation_removes_no_object_that_a_write_makes_a_ref_reference(
     removed = lfs_objects.reclaim(GitClient(tmp_path))
     assert removed == ((hashlib.sha256(old_weights).hexdigest(),) if writer == "store of new bytes" else ())
     if stores:
-        assert (control.materialize_content("job:new") / "model.safetensors").read_bytes() == new_weights
+        assert (control.contents.materialize("job:new") / "model.safetensors").read_bytes() == new_weights
     else:
         published = backend("reader").materialize(control.current()).local_path
         assert published is not None and (published / "model.safetensors").read_bytes() == old_weights
@@ -1374,7 +1467,7 @@ def test_an_archived_scenario_id_stays_known_to_every_later_process(tmp_path: Pa
     """The archived ref records a deleted scenario's ID, so a factory of another process refuses to reuse it."""
     remote = tmp_path / "artifacts.git"
 
-    def factory(name: str) -> GitLFSRepositoryBackendFactory:
+    def factory(name: str) -> GitLFSArtifactBackend:
         return GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / name, cache_dir=tmp_path / f"{name}-cache")
 
     control = factory("control")
@@ -1384,3 +1477,26 @@ def test_an_archived_scenario_id_stays_known_to_every_later_process(tmp_path: Pa
     later = factory("later")
     assert later.has_archived_registration("math") and not later.has_registration("math")
     assert not later.has_archived_registration("code")
+
+
+@pytest.mark.integration
+def test_publish_recovers_when_git_loses_the_reply_after_advancing_head(tmp_path, fake_git_lfs, monkeypatch):
+    backend = GitLFSRepositoryBackend(
+        "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
+    )
+    parent = backend.register(root_tree(tmp_path / "root"), metadata={})
+    push = GitWorkspace.push
+    lost = []
+
+    def lose_reply(
+        workspace: GitWorkspace, *refs: str, expected: tuple[str, str] | None = None, uploads_lfs: bool = True
+    ) -> None:
+        push(workspace, *refs, expected=expected, uploads_lfs=uploads_lfs)
+        if expected == (backend.ref_name, parent.revision):
+            lost.append(expected)
+            raise ArtifactPublicationError("reply lost")
+
+    monkeypatch.setattr(GitWorkspace, "push", lose_reply)
+    published = backend.publish(root_tree(tmp_path / "next", {"model.txt": "new"}), expected_parent=parent)
+    assert lost == [(backend.ref_name, parent.revision)]
+    assert backend.current() == published

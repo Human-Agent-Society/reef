@@ -8,12 +8,12 @@
 reef:
   host: 127.0.0.1
   port: 8901
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: recipes/beta/reefine/examples/work/deployment/stack
 
 harness:
   adapter: pi
-  # No agent: the recipe's method, recipes.beta.reefine:ReefineMethod, answers a request in text, with the
+  # No agent: the recipe's method, the built-in reefine, answers a request in text, with the
   # skills, rules, commands and extensions a request may write on pi.
   agent: null
   # Each step's workspace (its tree, material, calls and output) and the history of every candidate, one

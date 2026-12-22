@@ -26,26 +26,30 @@ Queues a training request. A training commit uses it and stores ``training_reque
        method reads it with the traces that it selects.
 
    ``session``, ``artifact_id`` : string : required
-       Where the request comes from. Training uses the current committed state.
+       Where the request comes from; either can be empty. Training uses the current committed state.
 
    ``agent_record_id`` : string
-       The request's ID: an identical retry of a request that Reef still keeps returns it.
-
-   ``samples`` : list
-       Distinct IDs of samples of one kind for the job (``GET .../samples``). A stage that does not read requests
-       needs them or ``sets``. A request can train a sample again and ignores staleness. The check reads no sample
-       content, so the recipe leaves out an upload that the samples class cannot render, as in an automatic job.
+       A non-empty request ID. An identical retry returns the stored request while Reef keeps it.
+       Reef reserves IDs that start with ``recipe:`` or that start with ``training:`` and contain ``:recipe:``
+       for training requests that recipes file. Only a recipe can set the internal ``isolated`` field.
 
    ``sets`` : list
-       Distinct trajectory sets for the job, each ``{name, scenario?}``: the trajectories of the scenario's owner in
-       the set ``name``, only the ones that ``scenario`` uses when it is given. Reef adds them to ``samples`` when it
-       stores the request, so a trajectory that joins the set later does not train. A retry of the request keeps the
-       samples of the first send.
+       Required for data training. Send distinct trajectory sets, for example ``[{"name": "tickets", "scenario": "demo"}]``,
+       or benchmarks, for example ``[{"benchmark": "coding"}]``. A trajectory set belongs to the scenario's owner.
+       The optional ``scenario`` limits it to that scenario's trajectories. A benchmark selects only train tasks
+       of the training scenario. Every selection must be non-empty. Only a trainer that reads requests directly
+       can accept a text request without data.
+
+       Reef resolves the selection once when it accepts the request. Shared members train once. A retry must
+       keep the same references and uses the saved membership even after a set changes. Callers cannot submit
+       member IDs or supply their own source summaries.
 
    ``train_from`` : string
        The job's start; default the training start. Without it, jobs run one at a time and each checkpoint moves the
        training start. With it, the start stays, and jobs run at once when the backend and ``training.max-jobs``
-       allow (Tinker does). A waiting request blocks later ones.
+       allow (Tinker does). A waiting request blocks later ones. To use an isolated candidate for a live job,
+       first select it as the active artifact or the training start. Isolated jobs can build on one another
+       without changing either selection.
 
    ``parameters`` : object
        Weight recipes: job parameters over the recipe's, which are over the backend's own defaults, at most
@@ -53,6 +57,14 @@ Queues a training request. A training commit uses it and stores ``training_reque
        replace. The backend checks them: `SlimeJobParameters <../../reef/train/slime_backend/parameters.py>`__ and
        `TinkerJobParameters <../../reef/train/tinker_backend/parameters.py>`__ list the keys, and ``GET
        .../contract`` gives the schema.
+
+       Harness jobs: ``objective`` names the job's method, a built-in name (``ace``, ``gepa``, ``meta_harness``,
+       ``reasoning_bank`` or ``reefine``) or a ``package.module:Name`` reference; ``algorithm_options`` is the
+       method's config. It replaces the method of a harness recipe. The parameters choose the method only: the
+       job's evaluation and its tasks come from a harness recipe, and ``evaluation`` is refused. A scenario that runs
+       no recipe of its own needs ``objective``. Its job runs no evaluation of its own, and the scenario's activation
+       rule decides whether the tree serves. A method that evaluates its candidates, ``gepa``, needs a harness
+       recipe: without one, the job is refused.
 
    ``requires`` : list
        Up to eight things that the change needs where the harness runs: ``{name, kind, check, prompt}``, ``kind``
@@ -73,10 +85,10 @@ Queues a training request. A training commit uses it and stores ``training_reque
 
    400
        An empty or long ``text``; no ``session`` or ``artifact_id``; a credential, an instruction override or a
-       chat-template token in the text or ``requires`` (the error names the rule, not the text); missing ``samples``,
-       samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; a set that holds
-       no trajectory, or a set named twice; an unknown ``train_from``; ``parameters`` over 16 KiB; or no training
-       backend.
+       chat-template token in the text or ``requires`` (the error names the rule, not the text); missing ``sets`` for data training,
+       samples of two kinds, more than one job takes, or samples that do not train, such as eval tasks; an empty
+       selection, member IDs, or a set named twice; an unknown ``train_from``; ``parameters`` over 16 KiB; or no training
+       backend. An empty or reserved ``agent_record_id`` also returns 400.
    404
        An unknown scenario; a request never creates one.
    409
@@ -121,6 +133,10 @@ Lists the scenario's jobs in the jobs queue, oldest first.
 ``sample_count``, ``sample_kind``, ``train_from_artifact_id``, ``request`` (``{id, text, parameters}``),
 ``checkpoints`` (``{step, path, content, metrics, changed_parts}`` by step), ``result`` (``{state, metrics}``),
 ``error``, ``created_at``, ``started_at`` and ``ended_at`` (ISO 8601 UTC), and ``experiment``, the tracker's run.
+
+Jobs and requests that name datasets include ``sources``, a list of ``{kind, name, scenario?, count}``.
+The kind is ``set`` or ``benchmark``. Each count is the size at admission. Sources may overlap, so use
+``sample_count`` for the total. Older jobs and automatic jobs can lack this field.
 
 List training requests
 ----------------------
@@ -215,11 +231,14 @@ List samples
 
 Lists the samples in assignment order.
 
-**Request:** query ``after`` (default 0) and ``limit`` (1 to 1000, default 1000).
+**Request:** query ``after`` (default 0), ``limit`` (1 to 1000, default 1000) and ``kind`` (``trajectory`` or
+``task``; all kinds by default).
 
-**Response:** 200 with ``{scenario, samples, next}``. A sample has ``sample_id``, ``sequence``, ``kind``, ``split``,
-``component`` (its trainer: ``""`` for one trainer, null for an upload), ``group`` (one job trains a group),
-``held_set`` (the assigning set, one row per use) and ``train_counts`` (committed jobs per trainer).
+**Response:** 200 with ``{scenario, samples, next}``. A sample has ``sample_id``, ``sequence``, ``kind``, ``digest``
+(of its item; of a task, the digest of its files), ``split``, ``component`` (its trainer: ``""`` for one trainer,
+null for an upload), ``group`` (one job trains a group), ``held_set`` (the assigning set, one row per use),
+``train_counts`` (committed jobs per trainer) and ``stale`` (true when no automatic job takes it). 400 for another
+``kind``.
 
 Preview the next job
 --------------------
@@ -246,7 +265,9 @@ List sample processing tasks
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists control's sample processing tasks, newest first: each one runs the recipe's samples class.
+Lists control's sample processing tasks, newest first. Each task reads a trainer's new records, forms record sets,
+and stores the samples that the recipe's samples class made of them. When the samples service runs in another
+process, it makes the samples, and a later task of the trainer stores them. Its own work items are not tasks.
 
 **Request:** query ``state``, ``before``, ``limit`` (1 to 100, default 50) and ``changed=true``, which hides finished
 tasks that made nothing new (a page reads at most 5,000 tasks).

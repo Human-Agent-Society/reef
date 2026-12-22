@@ -1,12 +1,20 @@
 """Serving backend doubles and waits for the inference worker's published routes."""
 
-import time
+from tests.support.polling import wait_until
 
 from reef.control.dispatcher import Dispatcher
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ServedBesideArtifact
-from reef.inference.interfaces import InferenceBackend
-from reef.storage.coordination.served_models import SERVE_KIND_CONTRACT, ServePayload, ServeRequest
+from reef.core.messages import EmptyMessage
+from reef.core.work.inference import (
+    INFERENCE_OWNER_QUEUE,
+    SERVE_KIND_CONTRACT,
+    ServedBesideArtifact,
+    ServePayload,
+    ServeRequest,
+)
+from reef.core.work.queue import WorkItem
+from reef.inference.contracts import InferenceBackend
+from reef.storage.coordination.work_queue import WorkQueue
 
 
 class Engines(InferenceBackend):
@@ -58,6 +66,21 @@ class Engines(InferenceBackend):
         return [event for event in self.events if event[0] == "load"]
 
 
+def take_inference_owner(queue: WorkQueue, worker_id: str, *, now: float | None = None) -> WorkItem:
+    """Acquire the inference lease before publishing routes or completing a stop."""
+    queue.request(
+        INFERENCE_OWNER_QUEUE,
+        "inference",
+        INFERENCE_OWNER_QUEUE,
+        INFERENCE_OWNER_QUEUE,
+        EmptyMessage().to_json(),
+        now=now,
+    )
+    owner = queue.take(INFERENCE_OWNER_QUEUE, worker_id, [INFERENCE_OWNER_QUEUE], now=now)
+    assert owner is not None
+    return owner
+
+
 def serve_payload(
     artifact_id: str,
     *,
@@ -81,15 +104,21 @@ def serve_payload(
 
 def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
     """Wait for the current selection's published routes, or report its startup failure."""
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        item = dispatcher.coordination.served_models.current_request(scenario)
-        selected = dispatcher.get_or_create_scenario(scenario).artifact_selection()
+
+    def published() -> bool:
+        item = dispatcher.coordination.serving_requests.current_request(scenario)
+        selected = dispatcher.lifecycle.registry.get_or_create(scenario).artifact_selection()
         request = None if item is None else SERVE_KIND_CONTRACT.payload_of(item).request
         if item is not None and request is not None and request.selection == selected:
             if item.state == "finished":
-                return
+                return True
             if item.state == "failed":
                 raise AssertionError(f"inference startup failed: {item.error}")
-        time.sleep(0.01)
-    raise AssertionError(f"inference did not publish the selection for {scenario}")
+        return False
+
+    wait_until(
+        published,
+        timeout_seconds=5.0,
+        interval_seconds=0.01,
+        message=f"inference did not publish the selection for {scenario}",
+    )

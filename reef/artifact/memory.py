@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from threading import RLock
+from typing import Any, Self
 
 from reef.artifact.artifact import (
     ARTIFACT_ID_METADATA_KEY,
@@ -14,13 +15,14 @@ from reef.artifact.artifact import (
     ArtifactMaterializationError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
+from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import link_or_copy
+from reef.artifact.contents import StoredContents
 from reef.artifact.files import directory_checksum
-from reef.artifact.repository import CachedRepositoryBackendFactory, StagedSnapshotRepositoryBackend, StoredFiles
+from reef.core.snapshot import SnapshotRef
 
 
 class _InMemoryStorage:
@@ -33,9 +35,6 @@ class _InMemoryStorage:
         self.metadata: dict[str, dict[str, object]] = {}
         #: The snapshot that each artifact ID is bound to.
         self.artifacts: dict[str, SnapshotRef] = {}
-        #: The directories of each stored content, by its name: the last holds its files now, and those before
-        #: held the files that a later ``store_content`` replaced.
-        self.contents: dict[str, list[Path]] = {}
 
     def copy_artifact(self, source: Path, *, parent_revision: str | None) -> SnapshotRef:
         revision = uuid.uuid4().hex
@@ -50,21 +49,72 @@ class _InMemoryStorage:
         return ref
 
 
-class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
+class InMemoryContents(StoredContents):
+    """The stored content of one ``InMemoryRepositoryBackend`` (its ``contents``).
+
+    Values: the files of each store of a content are in a new directory under ``root``. ``lock`` is the lock of
+    the backend's storage, so a snapshot made of a content reads it in the same step.
+    """
+
+    def __init__(self, root: Path, lock: RLock) -> None:
+        self.root = root
+        self.lock = lock
+        #: The directories of each stored content, by its name: the last holds its files now, and those before
+        #: held the files that a later ``store`` replaced.
+        self.by_name: dict[str, list[Path]] = {}
+
+    def store(self, name: str, directory: Path) -> None:
+        if not isinstance(name, str) or not name:
+            raise ValueError("a content's name is a non-empty string")
+        destination = self.root / f"content-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(directory, destination)
+        except OSError as exc:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise ArtifactPublicationError(f"failed to store content {name!r} from {directory}: {exc}") from exc
+        with self.lock:
+            # A reader can hold the directory of the files before, so it stays until the content is discarded.
+            self.by_name.setdefault(name, []).append(destination)
+
+    def materialize(self, name: str) -> Path:
+        with self.lock:
+            stored = self.by_name.get(name)
+        if not stored:
+            raise ArtifactNotFoundError(f"repository has no content {name!r}")
+        return stored[-1]
+
+    def discard(self, name: str) -> None:
+        with self.lock:
+            stored = self.by_name.pop(name, [])
+        for path in stored:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def discard_all(self) -> None:
+        with self.lock:
+            stored = [path for paths in self.by_name.values() for path in paths]
+            self.by_name.clear()
+        for path in stored:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+class InMemoryRepositoryBackend(RepositoryBackend):
     """One scenario's snapshots in process memory, with their files under ``directory`` (a new temporary
     directory when ``None``)."""
+
+    contents: InMemoryContents
 
     def __init__(self, scenario: str, *, directory: Path | None = None) -> None:
         if not scenario:
             raise ValueError("scenario must be non-empty")
         self._storage = _InMemoryStorage(directory)
         self.root = self._storage.root
+        self.contents = InMemoryContents(self._storage.root, self._storage.lock)
         self._current: SnapshotRef | None = None
         self._metadata: dict[str, object] | None = None
 
     @classmethod
-    def factory(cls, *, directory: Path | None = None) -> CachedRepositoryBackendFactory:
-        return _InMemoryRepositoryBackendFactory(cls, directory)
+    def factory(cls, *, directory: Path | None = None) -> ArtifactBackend:
+        return _InMemoryArtifactBackend(cls, directory)
 
     def resolve_snapshot(self, revision: str) -> SnapshotRef:
         ref = self._storage.refs.get(revision)
@@ -79,7 +129,9 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
             raise ArtifactNotFoundError(f"repository has no artifact {artifact_id!r}")
         return ref
 
-    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[object, dict[str, object]]:
+    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[str, dict[str, object]]:
+        """The checksum of the files, and the metadata (``content_metadata``), of the artifact ``artifact_id`` in
+        ``ref``."""
         snapshot = self.materialize(ref)
         component = artifact_components(snapshot)[artifact_id]
         files = snapshot if component is None else snapshot.component(component)
@@ -87,12 +139,15 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
             raise ArtifactPublicationError("stored artifacts require local files")
         return directory_checksum(files.local_path), content_metadata(snapshot, component)
 
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> SnapshotRef | None:
-        with self._storage.lock:
-            existing = self._storage.artifacts.get(artifact_id)
-            if existing is None:
-                self._storage.artifacts[artifact_id] = ref
-            return existing
+    def bind_artifact_ids(self, snapshot: Artifact) -> None:
+        """Bind each artifact ID of the stored ``snapshot`` to it, as ``artifact_snapshot`` states."""
+        for artifact_id in artifact_components(snapshot):
+            with self._storage.lock:
+                bound = self._storage.artifacts.setdefault(artifact_id, snapshot.ref)
+            if bound != snapshot.ref and self.artifact_content(bound, artifact_id) != self.artifact_content(
+                snapshot.ref, artifact_id
+            ):
+                raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
 
     def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
         if root.local_path is None or not root.local_path.is_dir():
@@ -110,7 +165,7 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
 
     def forget_head(self) -> None:
         """Drop the head and its metadata, so ``metadata`` is None: the scenario's registration was archived. The
-        snapshots and the stored content stay, until ``discard_all_content`` removes the content."""
+        snapshots and the stored content stay, until ``InMemoryContents.discard_all`` removes the content."""
         with self._storage.lock:
             self._current = None
             self._metadata = None
@@ -158,39 +213,6 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
                 self._metadata = artifact.storage_metadata
             return ref
 
-    def store_content(self, name: str, directory: Path) -> None:
-        if not isinstance(name, str) or not name:
-            raise ValueError("a content's name is a non-empty string")
-        destination = self._storage.root / f"content-{uuid.uuid4().hex}"
-        try:
-            shutil.copytree(directory, destination)
-        except OSError as exc:
-            shutil.rmtree(destination, ignore_errors=True)
-            raise ArtifactPublicationError(f"failed to store content {name!r} from {directory}: {exc}") from exc
-        with self._storage.lock:
-            # A reader can hold the directory of the files before, so it stays until the content is discarded.
-            self._storage.contents.setdefault(name, []).append(destination)
-
-    def materialize_content(self, name: str) -> Path:
-        with self._storage.lock:
-            stored = self._storage.contents.get(name)
-        if not stored:
-            raise ArtifactNotFoundError(f"repository has no content {name!r}")
-        return stored[-1]
-
-    def discard_content(self, name: str) -> None:
-        with self._storage.lock:
-            stored = self._storage.contents.pop(name, [])
-        for path in stored:
-            shutil.rmtree(path, ignore_errors=True)
-
-    def discard_all_content(self) -> None:
-        with self._storage.lock:
-            stored = [path for paths in self._storage.contents.values() for path in paths]
-            self._storage.contents.clear()
-        for path in stored:
-            shutil.rmtree(path, ignore_errors=True)
-
     def publish_parts(
         self,
         parts: Mapping[str | None, StoredFiles],
@@ -207,7 +229,7 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
             sources: dict[str | None, Path] = {}
             for directory, part in parts.items():
                 if part.content is not None:
-                    sources[directory] = self.materialize_content(part.content)
+                    sources[directory] = self.contents.materialize(part.content)
                 else:
                     local_path = self.resolve_artifact(str(part.artifact_id)).local_path
                     if local_path is None:
@@ -256,7 +278,20 @@ class InMemoryRepositoryBackend(StagedSnapshotRepositoryBackend):
             self._metadata = dict(self._storage.metadata[ref.revision])
 
 
-class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
+class _InMemoryArtifactBackend(ArtifactBackend):
+    """Scenario backends whose store lives in this process; ``InMemoryRepositoryBackend.factory`` makes one.
+
+    A restart loses every registration, snapshot and deletion mark, and another process sees none of them. Thus no
+    deployment can name it in ``storage.artifact_backend``: ``from_config`` refuses.
+    """
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
+        raise ValueError(
+            "the in-memory artifact backend keeps nothing across a restart or between processes; "
+            "use git_lfs or a backend on durable storage"
+        )
+
     def __init__(self, backend_type: type[InMemoryRepositoryBackend], directory: Path | None) -> None:
         super().__init__()
         self._backend_type = backend_type
@@ -266,15 +301,15 @@ class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
         #: The backend that this factory built for each scenario: the store of its snapshots and content.
         self.built: dict[str, InMemoryRepositoryBackend] = {}
 
-    def _build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
+    def build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
         backend = self._backend_type(scenario, directory=self._directory)
         self.built[scenario] = backend
         return backend
 
     def archive_registration(self, scenario: str) -> tuple[str, ...]:
-        """Archive as ``CachedRepositoryBackendFactory.archive_registration`` does, and keep the scenario's backend
+        """Archive as ``ArtifactBackend.archive_registration`` does, and keep the scenario's backend
         with no head (``InMemoryRepositoryBackend.forget_head``): the backend is the only holder of the scenario's
-        stored content, so a later ``discard_all_content`` of the deleted scenario finds it."""
+        stored content, so a later ``InMemoryContents.discard_all`` of the deleted scenario finds it."""
         archived = super().archive_registration(scenario)
         with self._lock:
             backend = self.built.get(scenario)
@@ -288,7 +323,7 @@ class _InMemoryRepositoryBackendFactory(CachedRepositoryBackendFactory):
         with self._lock:
             self.built.pop(scenario, None)
 
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
         self.archived.add(scenario)
         return ()
 

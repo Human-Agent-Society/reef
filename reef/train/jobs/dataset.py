@@ -10,10 +10,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.job_data import JobData, Sample
 from reef.core.plugins import NoSettings
 from reef.core.values import deep_merge
-from reef.samples import Samples
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
 from reef.train.jobs.base import Jobs
 
@@ -51,7 +52,7 @@ class DatasetJobData(Jobs):
     def make_job_data(self, samples: tuple[Sample, ...], data_id: str) -> JobData:
         return JobData(data_id, ())
 
-    def job_parameters(self, data: JobData) -> Mapping[str, Any]:
+    def job_parameters(self, data: JobData, evaluation_tasks: tuple[str, ...]) -> Mapping[str, Any]:
         """The recipe's parameters, which every kind shares, with the request's ``parameters`` merged in."""
         defaults = self.context.job_parameters.get("trajectory") or {}
         overrides = {} if data.request is None else data.request.parameters

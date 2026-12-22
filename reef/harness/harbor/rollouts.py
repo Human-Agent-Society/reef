@@ -35,12 +35,16 @@ from typing import Any
 from reef_client.client import ReefClient, ReefClientError
 
 from reef.core.errors import InternalError, inference_aborted
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner, RolloutScore
-from reef.core.tasks import HarborTaskError, TaskSplitError, manifest_task_paths, primary_reward, read_harbor_task
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest, RolloutRunner
+from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
+from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
+from reef.execution.scheduler import AsyncRolloutScheduler
 from reef.harness.capture import CaptureObserver, CaptureProxy
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
 #: Terminus 2 with its model and endpoint left to the binding, the same placeholders the adapter descriptors use.
 #: LiteLLM routes to api_base only under a provider prefix and strips it before the call, so Reef sees the model name.
@@ -51,6 +55,8 @@ DEFAULT_AGENT: Mapping[str, object] = {
 }
 #: What the agent presents as its key: the proxy replaces it with Reef's bearer, so no trial directory holds the token.
 PLACEHOLDER_API_KEY = "reef"
+#: The file of a task directory that holds the task's own extra instructions.
+TASK_EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 #: A label rides every call as an ``x-reef-tag-<name>`` header; the service keeps the name in lower case.
 LABEL_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 RESERVED_LABELS = ("task", "rollout")
@@ -272,99 +278,6 @@ def unrecorded_call_failure(turns: Sequence[Mapping[str, object]]) -> str:
     return f"{len(failed)} model calls failed; the first answered {first.get('status')}: {detail}"
 
 
-@dataclass(frozen=True)
-class RolloutTurn:
-    """One answered model call of a rollout.
-
-    Values: ``(request, response)`` with ``request`` the JSON body the agent sent and ``response`` the JSON
-    body that Reef answered, with its ``training`` block.
-    Purpose: ``TaskRolloutRunner`` makes it for each answered call of a rollout (``call_answered``), in call
-    order; the rollout's caller assembles the rollout's training sample from them. A rollout is not
-    a record: Reef keeps no record of these calls.
-    """
-
-    request: Mapping[str, Any]
-    response: Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class TaskRollout:
-    """One Harbor task attempt and the score available to its caller.
-
-    ``task_path`` and ``name`` identify the task. ``rollout_id`` identifies the attempt, and ``trial_uri`` locates its
-    trial when Harbor returned a URI. ``rewards`` contains the verifier's original named values. The runner sets
-    ``reward`` to the finite primary value, the configured verifier timeout score, or None when neither exists.
-    Zero is a score. A training caller can clear ``reward`` and set ``error`` when a captured call invalidates the
-    attempt. The original ``rewards`` stay available even when training excludes the attempt.
-
-    ``receipts`` and ``report_agent_record_ids`` identify acknowledged calls and accepted reports. ``failed_calls``
-    counts calls the runner could not capture successfully in its recording mode. ``turns`` holds answered calls
-    in completion order when the runner keeps their bodies. Recorded rollouts keep receipts instead.
-
-    When the runner keeps turns for training, ``model_call_statuses`` holds integer HTTP statuses from 100
-    through 599 in completion order, including failed calls. It selects tool-bearing calls if any exist, otherwise
-    all calls. If the trial returned an error, the final call also counts. ``model_calls_answered`` has one entry
-    for each status: whether that call is answered (``call_answered``). Other runners leave both tuples empty.
-
-    ``aborted_calls`` counts the captured calls whose response reports an engine abort (``call_aborted``), an int
-    of at least 0. Such a call is not answered, so it is not in ``turns``; training reads the count because an
-    abort anywhere in the rollout, not only in its final call, means the engine stopped the rollout's policy.
-    """
-
-    task_path: Path
-    name: str
-    rollout_id: str
-    reward: float | None
-    rewards: Mapping[str, float]
-    error: str
-    receipts: tuple[str, ...]
-    failed_calls: int
-    report_agent_record_ids: tuple[str, ...]
-    trial_uri: str | None
-    turns: tuple[RolloutTurn, ...] = ()
-    model_call_statuses: tuple[int, ...] = ()
-    model_calls_answered: tuple[bool, ...] = ()
-    aborted_calls: int = 0
-
-    def __post_init__(self) -> None:
-        if isinstance(self.aborted_calls, bool) or not isinstance(self.aborted_calls, int) or self.aborted_calls < 0:
-            raise ValueError("the count of aborted model calls must be an integer of at least 0")
-        if not isinstance(self.model_call_statuses, tuple) or any(
-            not isinstance(status, int) or not 100 <= status <= 599 for status in self.model_call_statuses
-        ):
-            raise ValueError("the captured model statuses must be a tuple of HTTP statuses")
-        if (
-            not isinstance(self.model_calls_answered, tuple)
-            or any(not isinstance(answered, bool) for answered in self.model_calls_answered)
-            or len(self.model_calls_answered) != len(self.model_call_statuses)
-        ):
-            raise ValueError("the captured model calls need one boolean answered value for each status")
-        if any(
-            answered and status != 200
-            for status, answered in zip(self.model_call_statuses, self.model_calls_answered, strict=True)
-        ):
-            raise ValueError("only a call with HTTP status 200 can be answered")
-
-    @property
-    def is_infrastructure_failure(self) -> bool:
-        """True exactly when the attempt has no effective score and ``error`` gives the reason.
-
-        A run can fail before verification, or training can reject a verifier score after a model call failed.
-        """
-        return self.reward is None and bool(self.error)
-
-    def as_line(self) -> dict[str, object]:
-        """The JSON line the command prints for this task."""
-        return {
-            "task": self.name,
-            "reward": self.reward,
-            "receipts": len(self.receipts),
-            "failed_calls": self.failed_calls,
-            "reports": list(self.report_agent_record_ids),
-            "error": self.error,
-        }
-
-
 def rewards_of(rollouts: tuple[TaskRollout, ...]) -> tuple[float, ...]:
     """The rewards of the rollouts that ran, in order. A rollout that ran without a reward counts as 0."""
     return tuple(
@@ -383,6 +296,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     ``concurrency`` rollouts at a time. ``capture_observer``, when set, gets each model call of each rollout as it
     lands, failed calls too (``CaptureObserver``).
 
+    ``reef_url`` and ``model`` are None together, for an agent that calls no model, such as Harbor's ``oracle`` and
+    ``nop``. Then the runner starts no capture proxy, a rollout without a model call is no failure, and
+    ``is_unrecorded`` must be True: no record exists that a report could name.
+
     An unrecorded rollout (``is_unrecorded``) keeps the bodies of its answered calls as its ``turns`` while
     ``keeps_turns``. Without ``keeps_turns``, its proxy keeps no request body and no answered response body, and its
     ``turns`` are empty. ``keeps_turns`` changes nothing for a recorded rollout. In every mode, a call is answered
@@ -392,14 +309,20 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
     templates that exist (``environment_config``); a runner on another environment refuses it. ``task_images`` gives
     each trial of an ``e2b`` runner the prepared images of its task (``TaskImages.for_task``), which only a trusted
     caller gives; a runner on another environment refuses it.
+
+    Each trial's agent gets the task's instruction, then the content of each file of ``extra_instruction_paths``,
+    then the content of the task's own ``extra_instructions.md`` when the task directory has one, with a blank line
+    between them. The runner reads each file once for a rollout and gives the texts to Harbor, so the rollout holds
+    the texts that its agent received (``TaskRollout.extra_instructions``). A file that is empty or is not UTF-8
+    text fails the rollout's run with ``TaskRolloutError``.
     """
 
     def __init__(
         self,
         *,
-        reef_url: str,
+        reef_url: str | None,
         scenario: str,
-        model: str,
+        model: str | None,
         work_dir: Path,
         model_adapter: str | None = None,
         token: str | None = None,
@@ -418,11 +341,11 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         builds_templates: bool = True,
         task_images: TaskImages | None = None,
     ) -> None:
+        calls_model = reef_url is not None or model is not None
         for label, value in (
-            ("reef_url", reef_url),
             ("scenario", scenario),
-            ("model", model),
             ("environment", environment),
+            *((("reef_url", reef_url), ("model", model)) if calls_model else ()),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise TaskRolloutError(f"{label} must be a non-empty string")
@@ -430,23 +353,27 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             raise TaskRolloutError("concurrency must be an integer of at least 1")
         if is_unrecorded and is_reporting:
             raise TaskRolloutError("an unrecorded rollout reports nothing")
+        if not calls_model and (not is_unrecorded or model_adapter is not None):
+            raise TaskRolloutError("a rollout without a model is unrecorded and names no model adapter")
         if agent_host is not None and (not isinstance(agent_host, str) or not agent_host.strip()):
             raise TaskRolloutError("agent_host must be a non-empty host name or address")
         if not builds_templates and environment != "e2b":
             raise TaskRolloutError(f"only an e2b runner can refuse to build templates, not a {environment!r} runner")
         if task_images is not None and environment != "e2b":
             raise TaskRolloutError(f"only an e2b runner starts prepared images, not a {environment!r} runner")
-        self.reef_url = reef_url.rstrip("/")
+        self.reef_url = "" if reef_url is None else reef_url.rstrip("/")
         self.scenario = scenario
         self.model = model
-        # The model that reef_url serves, which every request must name.
-        self.policy_model = PolicyModel(model, model_adapter)
+        # The model that reef_url serves, which every request must name; None for an agent that calls no model.
+        self.policy_model = None if model is None else PolicyModel(model, model_adapter)
         self.token = token
         self.work_dir = Path(work_dir)
         self.agent: dict[str, object] = dict(agent) if agent is not None else dict(DEFAULT_AGENT)
         if not (self.agent.get("name") or self.agent.get("import_path")):
             raise TaskRolloutError("agent must carry a Harbor agent name or an import_path")
         self.agent_host = agent_host
+        self.application_overlay: Path | None = None
+        self.offline_agent = False
         self.environment = environment
         self.labels = checked_labels(dict(labels or {}))
         for path in extra_instruction_paths:
@@ -485,12 +412,16 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """Run one rollout of each request's task directory, ``concurrency`` at a time, in request order."""
 
         async def run_all() -> list[TaskRollout]:
-            return await self.run_rollouts_async(requests, asyncio.Semaphore(self.concurrency))
+            scheduler = AsyncRolloutScheduler(max_sandboxes=self.concurrency, max_model_calls=self.concurrency)
+            try:
+                return await self.run_rollouts_async(requests, scheduler)
+            finally:
+                await scheduler.close()
 
         return asyncio.run(run_all())
 
     async def run_rollouts_async(
-        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore
+        self, requests: Sequence[RolloutRequest], slots: asyncio.Semaphore | AsyncRolloutScheduler
     ) -> list[TaskRollout]:
         """``run_rollouts`` in a running event loop: each rollout holds one of ``slots`` while it runs.
 
@@ -512,7 +443,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if request.harness != self.harness:
                 raise ValueError(f"this runner runs the Harbor agent {self.agent_name!r} with no plugin")
             if request.model != self.policy_model:
-                raise ValueError(f"this runner serves {self.policy_model}, not {request.model}")
+                raise ValueError(f"this runner serves {self.policy_model or 'no model'}, not {request.model}")
             if request.record_dir is not None:
                 raise ValueError("this runner keeps each trial under its work_dir, not in a request's record_dir")
             if not (Path(request.task) / "task.toml").is_file():
@@ -521,10 +452,25 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 # The lookup raises for a task that the images do not list, before any rollout or build starts.
                 self.task_images.for_task(Path(request.task))
         task_paths = [Path(request.task) for request in requests]
-        builds = {
-            task_path: asyncio.ensure_future(self.build_task_environment(task_path, slots))
+        build_task_paths = [
+            task_path
             for task_path, count in Counter(task_paths).items()
             if count > 1 and self.builds_environment_first(task_path)
+        ]
+        # An external semaphore is the caller's concurrency bound; size the local cap so it never throttles below it.
+        external_limit = max(self.concurrency, len(task_paths) + len(build_task_paths))
+        scheduler = (
+            slots
+            if isinstance(slots, AsyncRolloutScheduler)
+            else AsyncRolloutScheduler(
+                max_sandboxes=external_limit,
+                max_model_calls=external_limit,
+                sandbox_semaphore=slots,
+            )
+        )
+        builds = {
+            task_path: asyncio.ensure_future(self.build_task_environment(task_path, scheduler))
+            for task_path in build_task_paths
         }
 
         async def run_one(task_path: Path) -> TaskRollout:
@@ -542,8 +488,11 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     report_agent_record_ids=(),
                     trial_uri=None,
                 )
-            async with slots:
+
+            async def execute_rollout() -> TaskRollout:
                 return await self.run_async(task_path)
+
+            return await scheduler.run_sandbox(execute_rollout)
 
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
@@ -555,6 +504,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             task_path,
             self.agent,
             builds_templates=self.builds_templates,
+            offline_agent=self.offline_agent,
             prepared_images=() if self.task_images is None else self.task_images.for_task(task_path),
         )
 
@@ -567,7 +517,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return False
         return self.task_images is None or not self.task_images.has_images(task_path)
 
-    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
+    async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore | AsyncRolloutScheduler) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
         The build gets the environment config of the task's rollouts (``trial_environment``).
@@ -575,8 +525,13 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         error = ""
         environment = self.trial_environment(task_path)
         for _ in range(2):
-            async with slots:
-                error = await self.lab.build_environment(task_path, overrides={"environment": environment})
+            if isinstance(slots, AsyncRolloutScheduler):
+                error = await slots.run_sandbox(
+                    lambda: self.lab.build_environment(task_path, overrides={"environment": environment})
+                )
+            else:
+                async with slots:
+                    error = await self.lab.build_environment(task_path, overrides={"environment": environment})
             if not error:
                 break
         return error
@@ -592,35 +547,39 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         task_path = Path(task_path)
         if not (task_path / "task.toml").is_file():
             raise TaskRolloutError(f"{task_path} is not a Harbor task directory: no task.toml")
+        extra_instruction_paths = list(self.extra_instruction_paths)
+        if (task_path / TASK_EXTRA_INSTRUCTIONS_FILE).is_file():
+            extra_instruction_paths.append(task_path / TASK_EXTRA_INSTRUCTIONS_FILE)
+        try:
+            extra_instructions = tuple(path.read_text(encoding="utf-8") for path in extra_instruction_paths)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise TaskRolloutError(f"cannot read the extra instructions of {task_path.name}: {exc}") from exc
+        if not all(extra_instructions):
+            raise TaskRolloutError(f"an extra instruction file of {task_path.name} is empty")
         rollout_id = uuid.uuid4().hex
         tags = {**self.labels, "task": task_path.name, "rollout": rollout_id}
-        listen_host = "0.0.0.0" if self.agent_host else "127.0.0.1"
-        proxy = CaptureProxy(
-            inference_url if inference_url is not None else self.reef_url,
-            self.scenario,
-            self.token,
-            tags=tags,
-            listen_host=listen_host,
-            is_unrecorded=self.is_unrecorded,
-            observer=self.capture_observer,
-            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
-        )
-        proxy.start()
-        try:
-            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
-            agent = bound_agent(self.agent, model=self.model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
-            # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
-            # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
-            overrides: dict[str, object] = {"environment": self.trial_environment(task_path)}
-            if self.extra_instruction_paths:
-                overrides["extra_instruction_paths"] = [str(path) for path in self.extra_instruction_paths]
-            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
-        finally:
-            turns = proxy.drain()
-            proxy.stop()
+        # The environment config reads the agent's own time limits, so a cloud sandbox lives for them. They are
+        # numbers, which bound_agent leaves as they are, so the task's build gets the same config.
+        environment = self.trial_environment(task_path)
+        overrides: dict[str, object] = {"environment": environment}
+        if self.application_overlay is not None:
+            overrides["environment"] = {**environment, "extra_docker_compose": [str(self.application_overlay)]}
+        # Harbor gets the texts that this read, not the paths: the rollout records what the agent received, also
+        # when a file changes after the read.
+        if extra_instructions:
+            overrides["extra_instructions"] = list(extra_instructions)
+        if self.policy_model is None:
+            row = await self.lab.run(task_path, self.agent, key=rollout_id, tags=tags, overrides=overrides)
+            turns: list[dict[str, Any]] = []
+        else:
+            row, turns = await self.captured_trial(
+                task_path, self.policy_model.name, rollout_id, tags, overrides, inference_url
+            )
         receipts: tuple[str, ...] = ()
         answered: tuple[RolloutTurn, ...] = ()
-        if self.is_unrecorded and self.keeps_turns:
+        if self.policy_model is None:
+            failed_calls, error = 0, row.error
+        elif self.is_unrecorded and self.keeps_turns:
             answered = tuple(
                 RolloutTurn(turn["request"], turn["response"])
                 for turn in turns
@@ -637,7 +596,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             receipts = tuple(str(turn["receipt"]) for turn in turns if turn.get("receipt") and turn["answered"])
             failed_calls = len(turns) - len(receipts)
             error = row.error or ("" if receipts else call_failure(turns))
-        if not turns and not row.error:
+        if self.policy_model is not None and not turns and not row.error:
             # An agent that ends before its first call leaves the reason in its own output.
             exited = agent_command_exit(row.trial_uri)
             if exited:
@@ -650,7 +609,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         report_ids: tuple[str, ...] = ()
         if self.is_reporting and reward is not None and receipts:
             try:
-                report_ids = self.report(task_path, rollout_id, reward, row, receipts)
+                report_ids = self.report(task_path, rollout_id, reward, row, receipts, extra_instructions)
             except TaskRolloutError as exc:
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
@@ -683,24 +642,66 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             model_call_statuses=statuses,
             model_calls_answered=calls_answered,
             aborted_calls=aborted_calls,
+            extra_instructions=extra_instructions,
         )
 
+    async def captured_trial(
+        self,
+        task_path: Path,
+        model: str,
+        rollout_id: str,
+        tags: Mapping[str, str],
+        overrides: Mapping[str, object],
+        inference_url: str | None,
+    ) -> tuple[RolloutRow, list[dict[str, Any]]]:
+        """Run the trial ``rollout_id`` with a capture proxy that sends the agent's calls to ``model`` on to
+        ``inference_url``, or to ``reef_url`` when it is None; return its row and the captured calls."""
+        proxy = CaptureProxy(
+            inference_url if inference_url is not None else self.reef_url,
+            self.scenario,
+            self.token,
+            tags=tags,
+            listen_host="0.0.0.0" if self.agent_host else "127.0.0.1",
+            is_unrecorded=self.is_unrecorded,
+            observer=self.capture_observer,
+            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
+        )
+        proxy.start()
+        try:
+            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
+            agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
+            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
+        finally:
+            turns = proxy.drain()
+            proxy.stop()
+        return row, turns
+
     def report(
-        self, task_path: Path, rollout_id: str, reward: float, row: RolloutRow, receipts: Sequence[str]
+        self,
+        task_path: Path,
+        rollout_id: str,
+        reward: float,
+        row: RolloutRow,
+        receipts: Sequence[str],
+        extra_instructions: Sequence[str] = (),
     ) -> tuple[str, ...]:
-        """Post the rollout's reward in one report against its last receipt, which ends its trajectory; the record id."""
+        """Post the rollout's reward in one report against its last receipt, which ends its trajectory; the record id.
+        ``metadata.rollout.extra_instructions`` holds ``extra_instructions`` when the rollout added any."""
+        rollout: dict[str, object] = {
+            "id": rollout_id,
+            "agent": self.agent_name,
+            "labels": dict(self.labels),
+            "rewards": dict(row.rewards),
+            "trial_uri": row.trial_uri,
+        }
+        if extra_instructions:
+            rollout["extra_instructions"] = list(extra_instructions)
         payload: dict[str, object] = {
             "score": reward,
             "feedback": f"verifier reward {reward} on {task_path.name}",
             "metadata": {
                 "task": task_identity(task_path),
-                "rollout": {
-                    "id": rollout_id,
-                    "agent": self.agent_name,
-                    "labels": dict(self.labels),
-                    "rewards": dict(row.rewards),
-                    "trial_uri": row.trial_uri,
-                },
+                "rollout": rollout,
             },
         }
         # The rollout's last call ends its trajectory; Reef expands it to the rollout's calls (RFC #1054).
@@ -713,6 +714,18 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         except OSError as exc:
             raise TaskRolloutError(f"the report for {task_path.name} did not reach {self.reef_url}: {exc}") from exc
         return (str(answer.get("agent_record_id", "")),)
+
+
+def rollout_line(rollout: TaskRollout) -> dict[str, object]:
+    """The JSON line the command prints for this task."""
+    return {
+        "task": rollout.name,
+        "reward": rollout.reward,
+        "receipts": len(rollout.receipts),
+        "failed_calls": rollout.failed_calls,
+        "reports": list(rollout.report_agent_record_ids),
+        "error": rollout.error,
+    }
 
 
 def parsed_labels(pairs: Sequence[str]) -> dict[str, str]:
@@ -796,7 +809,7 @@ def main(argv: Sequence[str] | None = None, *, lab: TaskLab | None = None) -> in
     is_complete = True
     for task_path in task_paths:
         try:
-            line = runner.run(task_path).as_line()
+            line = rollout_line(runner.run(task_path))
         except TaskRolloutError as exc:
             line = {"task": task_path.name, "error": str(exc)}
         print(json.dumps(line), flush=True)

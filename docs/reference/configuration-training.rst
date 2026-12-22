@@ -2,19 +2,19 @@ Slime training options and jobs
 ===============================
 
 This page covers Slime's native options under ``training.options`` of the deployment file (``serve.yaml``), and
-the Slime job parameters in the recipe file (``recipe.yaml``, `The recipe file <configuration-recipe.rst>`__). The
+the Slime job parameters in the recipe file (``recipe.yaml``, `The recipe file <../user-guide/recipes/recipe-file.rst>`__). The
 deployment file sets the GPUs and the layout of the workers. The recipe file sets the training hyperparameters of
 each job. To choose a training backend, see `Train <../user-guide/production.rst#train>`__.
 
 A minimal example
 -----------------
 
-This deployment file (``serve.yaml``) serves on four GPUs and trains on four other GPUs of an eight-GPU host:
+This deployment file (``serve.yaml``) serves on four GPUs and trains on four other GPUs of an eight-GPU host. It
+names no model: the recipe file of each scenario names the model that the scenario trains.
 
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      num-gpus: 4
    training:
      backend: slime
@@ -28,6 +28,7 @@ here of `SFT <../user-guide/recipes/sft.rst>`__, whose page has the whole file:
 
 .. code:: yaml
 
+   model: Qwen/Qwen3-8B
    recipe:
      config:
        job-parameters:
@@ -37,8 +38,9 @@ here of `SFT <../user-guide/recipes/sft.rst>`__, whose page has the whole file:
            num-rollout: 100000000
            lr: 1e-5
 
-For complete files, see the `minimal recipe's deployment file <../../recipes/minimal/examples/slime/serve.yaml>`__
-and its `recipe file <../../recipes/minimal/examples/slime/recipe.yaml>`__.
+For a complete deployment file, see the `minimal recipe's <../../recipes/minimal/examples/slime/serve.yaml>`__. The
+minimal recipe is a recipe directory: its rounds give each job the Slime options of its `config.json
+<../../recipes/minimal/examples/slime/config.json>`__, in ``job_parameters.options``.
 
 Set Slime's options
 -------------------
@@ -71,10 +73,6 @@ driver starts. A worker-specific error fails the job.
    * - ``lr``, ``optimizer``, ``advantage-estimator``, ``loss-type``
      - Job
      - The optimizer, the learning rate and the loss.
-   * - ``hf-checkpoint``
-     - Deployment
-     - The starting weights of a scenario that names no model. It must match ``inference.model-path``. Explicit
-       architecture flags override the model's Hugging Face config.
    * - ``actor-num-nodes``, ``actor-num-gpus-per-node``
      - Deployment
      - The training GPUs.
@@ -100,11 +98,16 @@ driver starts. A worker-specific error fails the job.
   to ``reef-scenarios-archive/``.
 - The deployment runs one Slime job at a time: the jobs of its scenarios take turns on the training GPUs. A task or
   dataset job of another scenario stops the rollout engines of the scenario before it.
-- A scenario that names another model (`The model <configuration-recipe.rst#the-model>`__) trains that model. Its
-  jobs load the model's Hugging Face config, tokenizer and weights in place of ``hf-checkpoint``, and Reef derives
-  the architecture flags from that config. Reef knows the layout of Llama, Mistral, Qwen2 and Qwen3 models, dense
-  and MoE; a job of another model type fails. Leave the architecture flags, such as ``num-layers`` or ``swiglu``,
-  out of ``training.options``: a job of another model fails its check while the deployment sets one.
+- Each scenario trains the model that it names (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). Its jobs load
+  the model's Hugging Face config, tokenizer and weights as ``hf-checkpoint``, and Reef derives the architecture
+  flags that ``training.options`` leaves out from that config. Reef knows the layout of Llama, Mistral, Qwen2 and
+  Qwen3 models, dense and MoE. ``training.options`` cannot set ``hf-checkpoint``.
+- The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
+  scenario. A model of another type than those above trains when ``training.options`` writes its layout,
+  ``swiglu`` and ``normalization``; else its job fails.
+
+- A job with a KL term (``kl-coef`` other than 0, or ``use-kl-loss``) takes its model as the reference model, unless
+  ``training.options`` names ``ref-load``.
 
 .. warning::
 
@@ -122,7 +125,7 @@ deployment file.
 
 - Upload trajectories with the `trajectory upload <http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__,
   or import records with ``POST /reef/records``.
-- Set the starting weights with ``inference.model-path``. The trainer uses the GPUs of
+- Name the starting weights with the recipe file's ``model``. The trainer uses the GPUs of
   ``training.options.actor-*``.
 - Leave out the inference engine settings, the ``teacher`` section and the ``generator`` section.
 - Mount no composite recipe on the scenarios.
@@ -148,8 +151,8 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:ScoredRolloutReport
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:ScoredRolloutReport
      config:
        job-parameters:
          objective: slime_dataset
@@ -167,9 +170,9 @@ Set the job parameters in the recipe file (``recipe.yaml``) that the scenario mo
            rollout-max-response-len: 2048
    pipeline:
      samples:
-       module: reef.samples.generated_tasks:GeneratedTaskSamples
+       module: reef.plugins.samples:GeneratedTaskSamples
      jobs:
-       module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+       module: reef.plugins.samples:GeneratedTaskJobData
 
 Name the built-in algorithm ``slime_dataset`` as the ``objective``. It accepts task and dataset jobs. Set the
 optimizer and learning-rate flags in ``options``. Leave task generation and scoring to Reef: custom data sources and
@@ -204,6 +207,9 @@ Sampling and chat
 - Slime supplies the temperature, top-p, top-k, stop conditions and the trial seed. Trial settings override matching
   agent options.
 - The smallest response-token limit of the agent, the trial and the job applies.
+- ``rollout-max-context-len`` and ``sglang-context-length`` limit the prompt and reply together. If both are set,
+  the smaller limit applies. When the prompt fills the window, the default agent stops and the verifier scores
+  its work so far.
 - A reply that ends at a ``rollout-stop`` string keeps that string, unlike an OpenAI reply. The text then matches the
   tokens that train.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
@@ -225,7 +231,7 @@ Hosts and credentials
 ~~~~~~~~~~~~~~~~~~~~~
 
 - Install Harbor and the selected environment on the host of the Ray actor.
-- Set ``agent_host`` for sandboxed agents.
+- Set ``harbor.agent_host`` for sandboxed agents.
 - The actor inherits from the training service the E2B credentials, API and sandbox URLs and domain, and the Modal
   credentials.
 
@@ -238,7 +244,7 @@ is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
+     implementation: reef.plugins.samples:WeightTrainingRecipe
      config:
        training-mode: manual
        job-parameters:
@@ -251,11 +257,10 @@ is ``DatasetJobData``, with the objective ``slime_dataset``. The recipe makes no
            global-batch-size: 256
    pipeline:
      jobs:
-       module: reef.train.jobs.dataset:DatasetJobData
+       module: reef.plugins.samples:DatasetJobData
 
-``DatasetJobData`` implements only ``manual``. A scenario that already trains in ``auto`` keeps that mode, so Reef
-refuses the recipe: first send ``{"training_mode": "manual"}`` in `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__.
+``DatasetJobData`` implements only ``manual``, so the recipe sets ``training-mode: manual``. Reef refuses the
+recipe with ``auto``.
 
 Send ``POST /reef/train`` with the dataset:
 

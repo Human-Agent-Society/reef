@@ -14,19 +14,13 @@ import pytest
 from tests.support.runtime_stubs import DeclaredFacts, StubInferenceRuntime
 from tests.support.serving import wait_for_serving
 
-from reef.artifact import (
-    Artifact,
-    ArtifactNotFoundError,
-    ArtifactPublicationError,
-    DefaultStart,
-    InMemoryRepositoryBackend,
-    Repository,
-)
-from reef.artifact.artifact import ArtifactValidator, SnapshotRef
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactPublicationError, ArtifactValidator
+from reef.artifact.backend import DefaultStart, StoredFiles
 from reef.artifact.components import AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.artifact.composite import compose_snapshot
-from reef.artifact.repository import StoredFiles
-from reef.control.dispatcher import Dispatcher
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
+from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.harness import harness_artifacts, harness_manifest
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.composite import CompositeRecipe
@@ -35,12 +29,13 @@ from reef.control.scenario.factory import FixedRecipe, ScenarioFactory
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError
+from reef.core.snapshot import SnapshotRef
 from reef.evaluation.activation import activation_reference
-from reef.observability import NullExperimentTracker
+from reef.observability.base import NullExperimentTracker
+from reef.protocol.base import ReefError
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.types import TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"
@@ -134,7 +129,7 @@ def test_materialized_snapshots_keep_their_manifest_and_composed_staging_carries
     assert TextFileTree().read_files(materialized.component(HARNESS)) == {"AGENTS.md": "seed"}
 
     # A snapshot staged by name: the evolved harness is stored content, and the weights are the bound artifact.
-    backend.store_content("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
+    backend.contents.store("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
     staged_manifest = SnapshotComponents({WEIGHTS: ComponentEntry("w0"), HARNESS: ComponentEntry("h1")})
     staged = repository.stage_stored(
         1,
@@ -162,7 +157,7 @@ def test_a_view_of_a_selection_has_no_file_until_it_is_read_and_a_discard_remove
     backend = InMemoryRepositoryBackend("agent", directory=tmp_path / "repository")
     manifest = SnapshotComponents({WEIGHTS: ComponentEntry("w0"), HARNESS: ComponentEntry("h0")})
     root_ref = backend.register(Artifact.local(root), metadata={COMPONENTS_METADATA_KEY: manifest.to_dict()})
-    backend.store_content("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
+    backend.contents.store("h1", tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
     backend.publish_stored(
         {WEIGHTS: StoredFiles(artifact_id="w0"), HARNESS: StoredFiles(content="h1")},
         metadata={
@@ -263,12 +258,12 @@ def two_component_live(
         runtime.answers_each_artifact = True
     return LiveObjects(
         runtime=runtime,
-        training_facts=DeclaredFacts(
+        training=DeclaredFacts(
             ComponentSpec() if weights is None else weights,
             DefaultStart(files={"adapter_config.json": "{}"}),
             name="weights",
         ),
-        harness_facts=DeclaredFacts(
+        harness=DeclaredFacts(
             ComponentSpec(files=TextFileTree()), DefaultStart(files={"AGENTS.md": "seed"}), name="harness"
         ),
     )
@@ -278,19 +273,19 @@ def two_component_live(
 def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp_path: Path) -> None:
     runtime = StubInferenceRuntime()
     recipe = two_component_recipe()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         components = scenario.components
-        base = scenario.repository.materialize(scenario.current_snapshot())
+        base = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert base.components is not None
         assert base.components.names == (WEIGHTS, HARNESS)
         base_weights = base.components.entries[WEIGHTS].artifact_id
@@ -301,8 +296,10 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
 
         # A harness step carries the weights forward and does not reload them.
         evolved = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "evolved"}))
-        scenario.commit(TrainingCommit(state={}, artifact=evolved, component=HARNESS), component=HARNESS)
-        after_harness = scenario.repository.materialize(scenario.current_snapshot())
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=evolved, component=HARNESS), component=HARNESS
+        )
+        after_harness = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert after_harness.components is not None
         assert after_harness.components.entries[WEIGHTS].artifact_id == base_weights
         assert after_harness.components.entries[HARNESS].artifact_id == evolved.artifact_id
@@ -315,8 +312,10 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         trained = Artifact.local(
             tree(tmp_path / "w1", {"adapter_config.json": '{"r": 8}'}), metadata={"runtime_load_id": "inc:1"}
         )
-        scenario.commit(TrainingCommit(state={}, artifact=trained, component=WEIGHTS), component=WEIGHTS)
-        after_weights = scenario.repository.materialize(scenario.current_snapshot())
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=trained, component=WEIGHTS), component=WEIGHTS
+        )
+        after_weights = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert after_weights.components is not None
         assert after_weights.components.entries[WEIGHTS].artifact_id == trained.artifact_id
         # The weights' trainer stamps the artifact that its step started from.
@@ -336,23 +335,23 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         ]
 
         # A publication naming no component replaces the committing trainer's own; unknown names are refused.
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=Artifact.local(tree(tmp_path / "h2", {"AGENTS.md": "x"}))),
             component=HARNESS,
         )
-        assert components.read_files(scenario.repository.materialize(scenario.current_snapshot())) == {
-            "AGENTS.md": "x"
-        }
+        assert components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        ) == {"AGENTS.md": "x"}
         with pytest.raises(ReefError, match="serves no component"):
-            scenario.commit(TrainingCommit(state={}, artifact=evolved, component="config"))
+            scenario.training_commits.commit(TrainingCommit(state={}, artifact=evolved, component="config"))
 
         # Activating the harness-only step's harness binds it to the weights served now: no weights reload.
         served_before = len(runtime.activated_ids)
         tip = scenario.repository.checkpoint_artifact
         assert tip is not None
-        activated = scenario.activate(evolved.artifact_id, HARNESS)
+        activated = scenario.artifact_changes.activate(evolved.artifact_id, HARNESS)
         assert activated.artifact_id == evolved.artifact_id
-        served = scenario.repository.materialize(scenario.current_snapshot())
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert served.component(HARNESS).artifact_id == activated.artifact_id
         assert served.components is not None
         assert served.components.entries[WEIGHTS].artifact_id == trained.artifact_id
@@ -367,11 +366,11 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         assert base_weights_id == base.component(WEIGHTS).artifact_id
         assert base_weights_id != scenario.repository.start_artifact.revision
         trained_weights = scenario.artifact_status()[WEIGHTS]["training_start"]
-        scenario.activate(base_weights_id, WEIGHTS)
+        scenario.artifact_changes.activate(base_weights_id, WEIGHTS)
         # The activation moves the weights' active artifact; their training start stays on the trained weights.
         assert scenario.artifact_status()[WEIGHTS] == {"active": base_weights_id, "training_start": trained_weights}
         assert trained_weights != base_weights_id
-        served = scenario.repository.materialize(scenario.current_snapshot())
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert served.components is not None
         assert served.components.entries[WEIGHTS].artifact_id == base_weights
         assert components.read_files(served) == {"AGENTS.md": "evolved"}
@@ -382,19 +381,19 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         # A harness step held for review is made on the chain tip; activating its harness binds it to the weights
         # served now.
         held = Artifact.local(tree(tmp_path / "h3", {"AGENTS.md": "held"}))
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
         )
-        assert components.read_files(scenario.repository.materialize(scenario.current_snapshot())) == {
-            "AGENTS.md": "evolved"
-        }
+        assert components.read_files(
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+        ) == {"AGENTS.md": "evolved"}
         held_record = scenario.store.history()[-1]
         held_ref = held_record.snapshot
         assert held_ref.parent_revision == tip.revision
         # The held artifact is the chain tip, the parent of the next publication, but does not serve.
         assert scenario.repository.checkpoint_artifact == held_ref and not held_record.activated
-        scenario.activate(held.artifact_id, HARNESS)
-        served = scenario.repository.materialize(scenario.current_snapshot())
+        scenario.artifact_changes.activate(held.artifact_id, HARNESS)
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert served.components is not None
         assert served.components.entries[WEIGHTS].artifact_id == base_weights
         assert components.read_files(served) == {"AGENTS.md": "held"}
@@ -404,14 +403,16 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         held_weights = Artifact.local(
             tree(tmp_path / "w3", {"adapter_config.json": '{"r": 32}'}), metadata={"runtime_load_id": "inc:3"}
         )
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=held_weights, component=WEIGHTS, changed_kinds=HELD), component=WEIGHTS
         )
         held_weights_snapshot = scenario.store.history()[-1].snapshot.revision
         newest = Artifact.local(tree(tmp_path / "h4", {"AGENTS.md": "newest"}))
-        scenario.commit(TrainingCommit(state={}, artifact=newest, component=HARNESS), component=HARNESS)
-        scenario.activate(held_weights.artifact_id, WEIGHTS)
-        served = scenario.repository.materialize(scenario.current_snapshot())
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=newest, component=HARNESS), component=HARNESS
+        )
+        scenario.artifact_changes.activate(held_weights.artifact_id, WEIGHTS)
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert served.components is not None
         assert served.components.entries[WEIGHTS].artifact_id == held_weights.artifact_id
         assert components.read_files(served) == {"AGENTS.md": "newest"}
@@ -423,7 +424,9 @@ def test_multi_component_scenario_commits_one_component_and_carries_the_rest(tmp
         assert catalog[-1]["artifact_id"] == newest.artifact_id
         assert f"{held_weights_snapshot}:{HARNESS}" not in {row["artifact_id"] for row in catalog}
         # The artifact listing marks each component's active artifact.
-        active = {row["component"]: row["artifact_id"] for row in scenario.artifacts() if row["active"]}
+        active = {
+            row["component"]: row["artifact_id"] for row in scenario.artifact_catalog.artifacts() if row["active"]
+        }
         assert active == {WEIGHTS: held_weights.artifact_id, HARNESS: newest.artifact_id}
     finally:
         dispatcher.close()
@@ -443,14 +446,14 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
         )
         with closing(factory.load_or_create("agent")) as scenario:
             initial = {name: state["active"] for name, state in scenario.artifact_status().items()}
-            scenario.commit(
+            scenario.training_commits.commit(
                 TrainingCommit(
                     state={}, artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "one"})), component=HARNESS
                 ),
                 component=HARNESS,
             )
             after_first = {name: state["active"] for name, state in scenario.artifact_status().items()}
-            scenario.commit(
+            scenario.training_commits.commit(
                 TrainingCommit(
                     state={},
                     artifact=Artifact.local(tree(tmp_path / "w1", {"adapter_config.json": '{"r":8}'})),
@@ -459,7 +462,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
                 component=WEIGHTS,
             )
             weights_id = scenario.artifact_status()[WEIGHTS]["active"]
-            scenario.commit(
+            scenario.training_commits.commit(
                 TrainingCommit(
                     state={},
                     artifact=Artifact.local(tree(tmp_path / "h2", {"AGENTS.md": "held"})),
@@ -470,32 +473,32 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             )
             starts = {name: state["training_start"] for name, state in scenario.artifact_status().items()}
             checkpoint = scenario.repository.require_checkpoint_artifact()
-            artifacts = {row["artifact_id"] for row in scenario.artifacts()}
+            artifacts = {row["artifact_id"] for row in scenario.artifact_catalog.artifacts()}
 
             def refuse_publication(*args: Any, **kwargs: Any) -> None:
                 pytest.fail("selecting existing artifacts must not publish storage")
 
             publish = scenario.repository.backend.publish
             monkeypatch.setattr(scenario.repository.backend, "publish", refuse_publication)
-            scenario.activate(initial[HARNESS], HARNESS)
+            scenario.artifact_changes.activate(initial[HARNESS], HARNESS)
             assert scenario.artifact_status()[WEIGHTS]["active"] == weights_id
-            scenario.serve(after_first[HARNESS], HARNESS)
-            assert scenario.restore(1) == after_first
+            scenario.artifact_changes.serve(after_first[HARNESS], HARNESS)
+            assert scenario.artifact_changes.restore(1) == after_first
             assert {name: state["training_start"] for name, state in scenario.artifact_status().items()} == starts
-            assert {row["artifact_id"] for row in scenario.artifacts()} == artifacts
+            assert {row["artifact_id"] for row in scenario.artifact_catalog.artifacts()} == artifacts
             assert scenario.repository.require_checkpoint_artifact() == checkpoint
-            scenario.commit(TrainingCommit(state={}))
-            active = scenario.current_snapshot()
+            scenario.training_commits.commit(TrainingCommit(state={}))
+            active = scenario.repository.require_current_artifact()
             assert active.selection_view
 
         # The next process has no materialized views. Only operation records and original artifact bytes survive.
         shutil.rmtree(tmp_path / "staged")
         with closing(factory.load_or_create("agent")) as recovered:
-            assert recovered.current_snapshot() == active
+            assert recovered.repository.require_current_artifact() == active
             assert recovered.repository.require_checkpoint_artifact() == checkpoint
             assert {name: state["active"] for name, state in recovered.artifact_status().items()} == after_first
             assert {name: state["training_start"] for name, state in recovered.artifact_status().items()} == starts
-            served = recovered.served_beside()[after_first[HARNESS]]
+            served = recovered.artifact_catalog.served_beside()[after_first[HARNESS]]
             beside = recovered.repository.select(served.selection)
             assert beside.component(WEIGHTS).artifact_id == weights_id
             assert beside.component(HARNESS).artifact_id == after_first[HARNESS]
@@ -507,7 +510,7 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
             ]
             # A later held checkpoint stores the current selection independently of the operation history.
             monkeypatch.setattr(recovered.repository.backend, "publish", publish)
-            recovered.commit(
+            recovered.training_commits.commit(
                 TrainingCommit(
                     state={},
                     artifact=Artifact.local(tree(tmp_path / "h3", {"AGENTS.md": "also held"})),
@@ -526,15 +529,15 @@ def test_selections_restore_and_recover_without_publishing_artifacts(tmp_path: P
                 recipes=FixedRecipe(two_component_recipe()),
             )
             with closing(checkpoint_factory.load_or_create("agent")) as recovered:
-                assert recovered.current_snapshot() == active
+                assert recovered.repository.require_current_artifact() == active
                 assert {name: state["active"] for name, state in recovered.artifact_status().items()} == after_first
-                view = recovered.repository.resolve(active)
+                view = recovered.repository.materialize(active)
                 assert view.component(WEIGHTS).artifact_id == after_first[WEIGHTS]
                 assert view.component(HARNESS).artifact_id == after_first[HARNESS]
                 with pytest.raises(ValueError, match="earlier operation history is unavailable"):
-                    recovered.restore(recovered.commit_number)
+                    recovered.artifact_changes.restore(recovered.commit_number)
                 # The creation remains a known selection even when the intervening operations were lost.
-                assert recovered.restore(0) == initial
+                assert recovered.artifact_changes.restore(0) == initial
 
 
 @pytest.mark.unit
@@ -565,11 +568,11 @@ def test_concurrent_first_readers_share_one_selection_view(tmp_path: Path, monke
 
     def second_reader() -> Artifact:
         second_started.set()
-        return recovered.resolve(reference)
+        return recovered.materialize(reference)
 
     monkeypatch.setattr("reef.artifact.repository.compose_snapshot", compose_once)
     with ThreadPoolExecutor(max_workers=2) as readers:
-        first = readers.submit(recovered.resolve, reference)
+        first = readers.submit(recovered.materialize, reference)
         try:
             assert entered.wait(timeout=5)
             second = readers.submit(second_reader)
@@ -603,7 +606,7 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
         )
         with closing(factory.load_or_create("agent")) as scenario:
             for step in (1, 2):
-                scenario.commit(
+                scenario.training_commits.commit(
                     TrainingCommit(
                         state={},
                         component=HARNESS,
@@ -611,8 +614,8 @@ def test_restoring_a_selection_does_not_readmit_unchanged_component_artifacts(tm
                     ),
                     component=HARNESS,
                 )
-            selected = scenario.restore(1)
-            view = scenario.repository.resolve(scenario.current_snapshot())
+            selected = scenario.artifact_changes.restore(1)
+            view = scenario.repository.materialize(scenario.repository.require_current_artifact())
             assert view.component(HARNESS).local_path.joinpath("AGENTS.md").read_text() == "harness 1"
             assert selected[WEIGHTS] == scenario.artifact_status()[WEIGHTS]["active"]
 
@@ -629,7 +632,7 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
             recipes=FixedRecipe(two_component_recipe()),
         )
         with closing(factory.load_or_create("agent")) as scenario:
-            scenario.commit(
+            scenario.training_commits.commit(
                 TrainingCommit(
                     state={},
                     artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"})),
@@ -639,23 +642,25 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
                 component=HARNESS,
             )
             checkpoint = scenario.repository.require_checkpoint_artifact()
-            selected_id = scenario.repository.resolve(checkpoint).component(HARNESS).artifact_id
-            previous = scenario.current_snapshot()
+            selected_id = scenario.repository.materialize(checkpoint).component(HARNESS).artifact_id
+            previous = scenario.repository.require_current_artifact()
 
             def interrupted(*args: Any, **kwargs: Any) -> None:
                 raise RuntimeError("process stopped after append")
 
             monkeypatch.setattr(scenario.repository, "activate", interrupted)
             with pytest.raises(RuntimeError, match="process stopped"):
-                scenario.activate(selected_id, HARNESS)
-            assert scenario.current_snapshot() == previous
+                scenario.artifact_changes.activate(selected_id, HARNESS)
+            assert scenario.repository.require_current_artifact() == previous
             assert scenario.store.history()[-1].selection is not None
         with closing(factory.load_or_create("agent")) as recovered:
             assert recovered.commit_number == 2
             assert recovered.artifact_status()[HARNESS]["active"] == selected_id
             assert recovered.repository.require_checkpoint_artifact() == checkpoint
             assert (
-                recovered.repository.resolve(recovered.current_snapshot()).component(HARNESS).artifact_id
+                recovered.repository.materialize(recovered.repository.require_current_artifact())
+                .component(HARNESS)
+                .artifact_id
                 == selected_id
             )
 
@@ -663,32 +668,34 @@ def test_selection_recovers_after_record_append_before_head_movement(tmp_path: P
 @pytest.mark.unit
 def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: Path) -> None:
     """An activation reads the active selection and the artifact's snapshot only: the creation's bytes may be gone."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         components = scenario.components
         assert components.files_component is not None
-        creation = scenario.repository.materialize(scenario.current_snapshot())
+        creation = scenario.repository.materialize(scenario.repository.require_current_artifact())
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
         )
         later = Artifact.local(
             tree(tmp_path / "w1", {"adapter_config.json": '{"r": 8}'}), metadata={"runtime_load_id": "inc:1"}
         )
-        scenario.commit(TrainingCommit(state={}, artifact=later, component=WEIGHTS), component=WEIGHTS)
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=later, component=WEIGHTS), component=WEIGHTS
+        )
         assert creation.local_path is not None
         shutil.rmtree(creation.local_path)
-        scenario.activate(held.artifact_id, HARNESS)
-        served = scenario.repository.materialize(scenario.current_snapshot())
+        scenario.artifact_changes.activate(held.artifact_id, HARNESS)
+        served = scenario.repository.materialize(scenario.repository.require_current_artifact())
         assert served.components is not None
         assert served.components.entries[WEIGHTS].artifact_id == later.artifact_id
         assert components.read_files(served) == {"AGENTS.md": "held"}
@@ -700,34 +707,40 @@ def test_a_held_artifact_activates_without_the_manifest_of_its_parent(tmp_path: 
 @pytest.mark.unit
 def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tmp_path: Path) -> None:
     """The tree a rejected step served is the last one named; activating the served artifact changes nothing."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(
                 state={}, artifact=Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "one"})), component=HARNESS
             ),
             component=HARNESS,
         )
-        first_harness_id = scenario.repository.resolve(scenario.current_snapshot()).component(HARNESS).artifact_id
+        first_harness_id = (
+            scenario.repository.materialize(scenario.repository.require_current_artifact())
+            .component(HARNESS)
+            .artifact_id
+        )
         weights = Artifact.local(
             tree(tmp_path / "w1", {"adapter_config.json": '{"r": 8}'}), metadata={"runtime_load_id": "inc:1"}
         )
-        scenario.commit(TrainingCommit(state={}, artifact=weights, component=WEIGHTS), component=WEIGHTS)
-        scenario.commit(TrainingCommit(state={}, metrics={"selected": False}), component=HARNESS)
+        scenario.training_commits.commit(
+            TrainingCommit(state={}, artifact=weights, component=WEIGHTS), component=WEIGHTS
+        )
+        scenario.training_commits.commit(TrainingCommit(state={}, metrics={"selected": False}), component=HARNESS)
         steps = scenario.commit_number
         # The first harness artifact serves already: activating it changes nothing.
-        assert scenario.activate(first_harness_id, HARNESS).artifact_id == first_harness_id
+        assert scenario.artifact_changes.activate(first_harness_id, HARNESS).artifact_id == first_harness_id
         assert scenario.commit_number == steps
-        rows = scenario.harness_rows()
+        rows = scenario.artifact_catalog.harness_rows()
         assert next(row["artifact_id"] for row in rows if row["active"]) == first_harness_id
         assert all("release_id" not in row and "snapshot" not in row for row in rows)
         # Newest first: the rejected step's row (named by the first harness artifact), that snapshot, the creation.
@@ -740,19 +753,19 @@ def test_an_activation_after_a_rejected_harness_step_adds_no_harness_artifact(tm
 def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: Any) -> None:
     """A stored artifact was admitted when it was stored and does not change, so selecting it checks nothing: no
     process fetches files to check them again."""
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=two_component_live(),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "store"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(two_component_recipe()),
-    )
+    ).start()
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         held = Artifact.local(tree(tmp_path / "h1", {"AGENTS.md": "held"}))
-        scenario.commit(
+        scenario.training_commits.commit(
             TrainingCommit(state={}, artifact=held, component=HARNESS, changed_kinds=HELD), component=HARNESS
         )
 
@@ -760,9 +773,9 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
             raise ReefError("refused by the validator")
 
         monkeypatch.setattr(AcceptAnyArtifact, "validate", refuse)
-        scenario.activate(held.artifact_id, HARNESS)
+        scenario.artifact_changes.activate(held.artifact_id, HARNESS)
         assert scenario.artifact_status()[HARNESS]["active"] == held.artifact_id
-        scenario.restore(0)
+        scenario.artifact_changes.restore(0)
         assert scenario.artifact_status()[HARNESS]["active"] != held.artifact_id
     finally:
         dispatcher.close()
@@ -813,3 +826,19 @@ def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Pa
         thread.join(timeout=10)
     assert [repr(error) for error in errors] == []
     assert artifact.component("weights").local_path == tmp_path / "snapshot" / "weights"
+
+
+def test_stored_snapshot_contract() -> None:
+    from reef.artifact.git_lfs_contents import manifest_metadata, manifest_parent, manifest_text
+    from reef.core.snapshot import SnapshotRef, decode_snapshot_ref
+
+    assert decode_snapshot_ref({"kind": "snapshot", "revision": "abc"}) == SnapshotRef("abc", None)
+    assert manifest_parent({}) is None
+    assert manifest_metadata({"source": {}}) == {}
+    assert manifest_text(parent_revision=None, source={}, metadata={"artifact_id": "old"}) == (
+        '{\n  "metadata": {\n    "artifact_id": "old"\n  },\n  "parent_revision": null,\n  "source": {}\n}\n'
+    )
+    with pytest.raises(ValueError, match="metadata"):
+        manifest_metadata({"metadata": None})
+    with pytest.raises(TypeError, match="parent_revision"):
+        manifest_parent({"parent_revision": 1})

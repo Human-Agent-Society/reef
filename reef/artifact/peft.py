@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.artifact.artifact import Artifact, ArtifactValidator
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 ADAPTER_CONFIG = "adapter_config.json"
 ADAPTER_WEIGHTS = ("adapter_model.safetensors", "adapter_model.bin")
@@ -28,13 +28,48 @@ ADAPTER_METADATA = "reef-adapter.json"
 #: Increase this when a field changes meaning. A reader that does not know
 #: the schema refuses the artifact instead of checking it against wrong rules.
 METADATA_SCHEMA = 1
-#: PEFT settings the metadata repeats from ``adapter_config.json``, so an
-#: export that disagrees with the config it wrote is caught before serving.
-_DECLARED_PEFT_KEYS = ("peft_type", "r", "lora_alpha", "lora_dropout", "target_modules")
 
 
 class AdapterArtifactError(ReefError):
     """An artifact does not carry a servable PEFT adapter."""
+
+
+def adapter_metadata(document: object) -> Mapping[str, object]:
+    """Read the schema marker before the artifact validator checks the files."""
+    if not isinstance(document, Mapping):
+        raise AdapterArtifactError(f"{ADAPTER_METADATA} must contain a JSON object")
+    schema = document.get("schema")
+    if schema != METADATA_SCHEMA:
+        raise AdapterArtifactError(
+            f"{ADAPTER_METADATA} declares schema {schema!r}, but this Reef understands {METADATA_SCHEMA}"
+        )
+    return document
+
+
+def adapter_metadata_text(
+    *,
+    base_model: str,
+    tokenizer: Mapping[str, str],
+    peft: Mapping[str, object],
+    dtype: str | None,
+    rollout_id: int,
+    files: Mapping[str, str],
+) -> str:
+    """Encode Reef training metadata with the checksums of the exported PEFT files."""
+    metadata = {
+        "schema": METADATA_SCHEMA,
+        "base_model": {"name_or_path": base_model, "tokenizer": dict(tokenizer)},
+        "peft": dict(peft),
+        "dtype": dtype,
+        "source": {"rollout_id": rollout_id},
+        "files": dict(files),
+    }
+    return json.dumps(metadata, indent=2, sort_keys=True) + "\n"
+
+
+#: PEFT settings the metadata repeats from ``adapter_config.json``, so an
+#: export that disagrees with the config it wrote is caught before serving.
+_DECLARED_PEFT_KEYS = ("peft_type", "r", "lora_alpha", "lora_dropout", "target_modules")
 
 
 def read_peft_config(local_path: Path) -> Mapping[str, Any]:
@@ -70,14 +105,7 @@ def read_adapter_metadata(local_path: Path) -> Mapping[str, Any] | None:
         document = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AdapterArtifactError(f"{ADAPTER_METADATA} is not readable JSON: {exc}") from exc
-    if not isinstance(document, Mapping):
-        raise AdapterArtifactError(f"{ADAPTER_METADATA} must contain a JSON object")
-    schema = document.get("schema")
-    if schema != METADATA_SCHEMA:
-        raise AdapterArtifactError(
-            f"{ADAPTER_METADATA} declares schema {schema!r}, but this Reef understands {METADATA_SCHEMA}"
-        )
-    return document
+    return adapter_metadata(document)
 
 
 def _comparable(value: Any) -> Any:
@@ -196,6 +224,7 @@ __all__ = [
     "METADATA_SCHEMA",
     "AdapterArtifactError",
     "PEFTValidator",
+    "adapter_metadata_text",
     "file_sha256",
     "read_adapter_metadata",
     "read_peft_config",

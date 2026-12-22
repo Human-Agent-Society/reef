@@ -10,17 +10,16 @@ from pathlib import Path
 import pytest
 from tests.support.stand_in_reef import StandInReef
 
-from reef.samples.generator import (
+from reef.core.http.generator import designer_request_document
+from reef.protocol.samples.generator import DesignerRequest, TaskGenerationRequest
+from reef.samples.generator.designer import (
     DesignerError,
     DesignerReplyError,
-    DesignerRequest,
     ReefDesigner,
     designer_messages,
     designer_prompt,
     parse_harbor_reply,
 )
-from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.generator.wire import designer_request_document
 
 pytestmark = pytest.mark.unit
 

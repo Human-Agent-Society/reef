@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any, Self
 from weakref import WeakValueDictionary
 
 from sqlalchemy import URL, Column, MetaData, Table, Text, create_engine
@@ -22,9 +21,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.pool import NullPool
 
 from reef.core.errors import ScenarioDeletedError
-from reef.core.plugins import NoSettings
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore
-from reef.storage.data.tasks import LocalTaskFileStore, TaskFileStore
+from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage
@@ -34,11 +33,14 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_r
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_pending_activation_table,
     evaluation_progress_table,
+    evaluation_recipe_call_table,
     evaluation_start_table,
+    evaluation_stop_reason_table,
     evaluation_table,
 )
-from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_table
+from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.setup import enable_wal
 from reef.storage.sql.tables import ScopedTable
@@ -56,10 +58,14 @@ _SCENARIO_SETTING = Table(
 )
 TASK_TABLES = task_tables(_METADATA)
 STAGE_RECORD_TABLE = ScopedTable(stage_record_table(_METADATA))
+STAGE_RECORD_LOG_TABLE = ScopedTable(stage_record_log_table(_METADATA))
 EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
+EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
+EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
+EVALUATION_PENDING_ACTIVATION_TABLE = evaluation_pending_activation_table(_METADATA)
 COMMIT_TABLE = ScopedTable(commit_table(_METADATA))
 
 
@@ -73,10 +79,15 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
     _WAL_SWITCH_TIMEOUT = 30.0
     _WAL_RETRY_INTERVAL = 0.01
 
-    def __init__(self, database: str | Path | None = None, *, memory_name: str | None = None) -> None:
+    def __init__(
+        self, database: str | Path | None = None, *, memory_name: str | None = None, prepared: bool = False
+    ) -> None:
         """``database`` is the file; without it the database is in memory. ``memory_name`` names a shared in-memory
         database: every database of one name in this process reads and writes the same state while one of them is
-        open. Transactions on one named memory database share a process-local lock across all instances."""
+        open. Transactions on one named memory database share a process-local lock across all instances.
+
+        ``prepared`` says that this process opened the same database before, so that its older rows are moved. The
+        constructor then reads whether the tables exist, and when they do it makes no table and moves no row."""
         if memory_name is not None and database is not None:
             raise ValueError("a database is in a file or in a named memory database, not both")
         self._database = ":memory:" if database is None else str(database)
@@ -111,7 +122,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         # The lock serializes all use across HTTP and training threads.
         self._connection = self._engine.connect()
         try:
-            self._initialize()
+            self._initialize(prepared)
         except BaseException:
             self.close()
             raise
@@ -129,12 +140,22 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             retry_seconds=self._WAL_RETRY_INTERVAL,
         )
 
-    def _initialize(self) -> None:
+    def _initialize(self, prepared: bool) -> None:
         with self.transaction_lock:
             if self._database != ":memory:":
                 self._enable_wal()
                 self._connection.exec_driver_sql("PRAGMA synchronous = FULL")
                 self._connection.commit()
+            if prepared:
+                # One read, without the write lock that the table creation takes.
+                names = tuple(_METADATA.tables)
+                placeholders = ", ".join("?" * len(names))
+                table_count = self._connection.exec_driver_sql(
+                    f"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", names
+                ).scalar_one()
+                self._connection.commit()
+                if table_count == len(names):
+                    return
             with self._connection.begin():
                 # Serialize the table creation across concurrent openers.
                 self._connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -151,6 +172,10 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             self._connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
             yield self._connection
 
+    def advance_owner_change(self, expected: ScenarioSettings) -> ScenarioSettings | None:
+        with self._transaction(write=True) as connection:
+            return self.advance_owner_change_in(connection, self._settings, expected)
+
     def _write_if_absent(
         self,
         connection: Connection,
@@ -165,12 +190,19 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 
     def training_state(self) -> SQLTrainingState:
         """Open the training state of the scenario in this database."""
-        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE)
+        return SQLTrainingState(self, COMMIT_TABLE, STAGE_RECORD_TABLE, STAGE_RECORD_LOG_TABLE)
 
     def evaluation_store(self) -> SQLEvaluationStore:
         """Open the artifact evaluations in this database."""
         return SQLEvaluationStore(
-            self, EVALUATION_TABLE, EVALUATION_START_TABLE, EVALUATION_DIGEST_TABLE, EVALUATION_PROGRESS_TABLE
+            self,
+            EVALUATION_TABLE,
+            EVALUATION_START_TABLE,
+            EVALUATION_DIGEST_TABLE,
+            EVALUATION_PROGRESS_TABLE,
+            EVALUATION_RECIPE_CALL_TABLE,
+            EVALUATION_STOP_REASON_TABLE,
+            EVALUATION_PENDING_ACTIVATION_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:
@@ -221,6 +253,8 @@ class SQLiteScenarioStorage(ScenarioStorage):
         #: Without a directory: per scenario, the name of its memory database and one open database that keeps it
         #: alive between sessions. An archive drops both, so the next session starts a new database.
         self._memory_anchors: dict[str, tuple[str, SQLiteScenarioDatabase]] = {}
+        #: The keys of the scenarios whose database file ``open`` has opened: their older rows are moved.
+        self._prepared_keys: set[str] = set()
         #: Without a directory: the keys of the scenarios that ``archive`` archived. Their ID is not opened again.
         self._memory_archived: set[str] = set()
         if task_files is None:
@@ -234,13 +268,6 @@ class SQLiteScenarioStorage(ScenarioStorage):
             if data is None
             else data
         )
-
-    @classmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        NoSettings.parse(config, plugin_class=cls)
-        return cls(directory, task_files=task_files, data=data)
 
     @property
     def durable(self) -> bool:
@@ -268,6 +295,22 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 return
             self._write_database_settings(self._directory / f"{key}.sqlite3", settings)
 
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        with self._lock:
+            self._ensure_open()
+            key = self._scenario_key(scenario)
+            if self._directory is None:
+                current = self._memory_settings.get(scenario)
+                changed = None if current is None else current.after_owner_step(expected)
+                if changed is not None:
+                    self._memory_settings[scenario] = changed
+                return changed
+            database = self._directory / f"{key}.sqlite3"
+            if database.exists():
+                with closing(SQLiteScenarioDatabase(database)) as opened:
+                    return opened.advance_owner_change(expected)
+            return None
+
     def refuse_archived(self, scenario: str, key: str) -> None:
         """Raise ``ScenarioDeletedError`` when ``archive`` archived ``scenario`` and no state of it exists, so no
         late writer makes a new store of a deleted scenario. A scenario ID is never used again after its delete. The
@@ -291,10 +334,14 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 if key not in self._memory_anchors:
                     name = f"reef-{key}-{uuid.uuid4().hex}"
                     self._memory_anchors[key] = (name, SQLiteScenarioDatabase(memory_name=name))
-                database = SQLiteScenarioDatabase(memory_name=self._memory_anchors[key][0])
+                # The anchor made the tables and keeps the database.
+                database = SQLiteScenarioDatabase(memory_name=self._memory_anchors[key][0], prepared=True)
                 owner = self._memory_settings.get(scenario, ScenarioSettings()).owner or scenario
             else:
-                database = SQLiteScenarioDatabase(self._directory / f"{key}.sqlite3")
+                database = SQLiteScenarioDatabase(
+                    self._directory / f"{key}.sqlite3", prepared=key in self._prepared_keys
+                )
+                self._prepared_keys.add(key)
             try:
                 if self._directory is not None:
                     owner = database.read_settings().owner or scenario
@@ -325,6 +372,7 @@ class SQLiteScenarioStorage(ScenarioStorage):
                 if anchor is not None:
                     anchor[1].close()
                 return archived_files
+            self._prepared_keys.discard(self._scenario_key(scenario))
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             destination = self._directory / "archived" / f"{self._scenario_key(scenario)}-{stamp}-{uuid.uuid4().hex}"
             moved: list[str] = []

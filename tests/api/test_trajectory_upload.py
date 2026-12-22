@@ -20,10 +20,10 @@ from tests.support.trajectory_uploads import (
     upload_trajectories,
 )
 
-from reef.api.app import create_app
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.train.types import TrajectorySample
+from reef.protocol.samples import TrajectorySample
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -43,7 +43,9 @@ async def create_scenario(client: TestClient) -> None:
 def sample_ids(dispatcher: Dispatcher) -> list[str]:
     return [
         stored.sample_id
-        for stored in dispatcher.storage.sample_store("s", dispatcher.get_or_create_scenario("s").store).page()
+        for stored in dispatcher.storage.sample_store(
+            "s", dispatcher.lifecycle.registry.get_or_create("s").store
+        ).page()
     ]
 
 
@@ -79,7 +81,7 @@ def test_trajectory_items_train_once_also_after_a_restart(tmp_path):
     dispatcher = dispatcher_for(tmp_path, recipe, factory)
     try:
         asyncio.run(create_and_train(dispatcher))
-        assert dispatcher.get_or_create_scenario("s").records.count("s") == 0
+        assert dispatcher.lifecycle.registry.get_or_create("s").records.count("s") == 0
     finally:
         dispatcher.close()
     dispatcher = dispatcher_for(tmp_path, recipe, factory)
@@ -102,7 +104,7 @@ def test_a_scenario_uses_a_trajectory_only_through_a_recipe_that_accepts_uploade
             response = await upload_trajectories(client, AUTH, "trajectory-1")
             assert response.status == 400
             assert "does not accept uploaded trajectories" in await response.text()
-            assert dispatcher.data_store.query("s", kind="trajectory") == ()
+            assert dispatcher.data.store.query("s", kind="trajectory") == ()
             assert sample_ids(dispatcher) == []
 
     try:
@@ -147,7 +149,7 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
             assert refused.status == 400 and "JSON Lines" in await refused.text()
             wrong = await client.post(f"{DATA}/trajectories", headers=AUTH, json=atif("t"))
             assert wrong.status == 415
-            assert dispatcher.data_store.query("s", kind="trajectory") == ()
+            assert dispatcher.data.store.query("s", kind="trajectory") == ()
 
     try:
         asyncio.run(run())

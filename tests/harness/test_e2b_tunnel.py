@@ -22,7 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from reef.execution.sandbox import relay as relay_module
-from reef.execution.sandbox.e2b import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
+from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
 from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramLaunchError,
@@ -769,7 +769,7 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
     e2b = pytest.importorskip("e2b")
 
     import reef.execution.sandbox.remote as remote_executor
-    from reef.execution.sandbox.e2b import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
+    from reef.execution.sandbox.e2b.executor import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
 
     asked: list[int] = []
     extended: list[int] = []
@@ -868,3 +868,33 @@ def test_an_e2b_relay_gets_the_sandboxs_traffic_token_when_the_service_returns_o
     # The relay at the sandbox's wildcard host gets the token when there is one, and nothing else: never the API key.
     tunnel_headers = {TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN} if traffic_access_token else {}
     assert started == [("https://21080-sandbox-id.agentenv.example", tunnel_headers)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target", ["local", "remote"])
+@pytest.mark.parametrize(
+    "header_lines",
+    [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
+    ids=["non-numeric", "negative"],
+)
+def test_relay_rejects_invalid_content_length_with_400(target: str, header_lines: bytes) -> None:
+    relay = Relay("test-secret")
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(relay.tunnel_handler())
+    try:
+        if target == "local":
+            port, path, extra = local_server.server_port, "/echo", b""
+        else:
+            port, path, extra = tunnel_server.server_port, "/reply/abc", b"x-relay-secret: test-secret\r\n"
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"POST {path} HTTP/1.1\r\n".encode() + b"Host: 127.0.0.1\r\n" + extra + header_lines + b"\r\n{}"
+            )
+            response = sock.recv(4096)
+    finally:
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+    status_line = response.split(b"\r\n", 1)[0]
+    assert b" 400 " in status_line, f"unexpected response: {response!r}"

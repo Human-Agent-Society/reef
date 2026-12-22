@@ -7,12 +7,12 @@ from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.app import create_app
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import AgentRecord, RequestType
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.records import RecordRetention
@@ -25,14 +25,14 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
     async def run():
         # The records are record items of the data store, which retention prunes.
         data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(None))
-        dispatcher = Dispatcher(
+        dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(),
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records", data=data),
             live=LiveObjects(data_store=data),
             coordination=memory_coordination(),
-        )
-        scenario = dispatcher.get_or_create_scenario("one")
-        other = dispatcher.get_or_create_scenario("two")
+        ).start()
+        scenario = dispatcher.lifecycle.registry.get_or_create("one")
+        other = dispatcher.lifecycle.registry.get_or_create("two")
         for name in ("consumed", "retired", "waiting"):
             scenario.records.append(
                 AgentRecord.create(
@@ -56,7 +56,7 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
         commit = CommitRecord(
             scenario="one",
             commit_number=1,
-            snapshot=scenario.current_snapshot(),
+            snapshot=scenario.repository.require_current_artifact(),
             checkpoint=False,
             algorithm_state={"private_state": "not part of the public history"},
             high_water_sequence=3,
@@ -132,7 +132,7 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
                 assert (await client.get(route, headers=headers)).status == 404
             for query in ("limit=0", "limit=101", "after_sequence=-1", "after_sequence=oops"):
                 assert (await client.get(f"/reef/scenarios/one/records?{query}", headers=headers)).status == 400
-            dispatcher.prune_record_archives(RecordRetention(max_bytes=1))
+            dispatcher.lifecycle.prune_record_archives(RecordRetention(max_bytes=1))
             assert (await client.get("/reef/scenarios/one/records/consumed", headers=headers)).status == 404
             assert before == 3
             assert scenario.records.count("one") == 0
@@ -149,11 +149,11 @@ def test_history_reads_preserve_compacted_bodies_and_isolate_scenarios(tmp_path)
 
 def test_record_list_filters_by_request_type(tmp_path):
     async def run():
-        dispatcher = build_default_dispatcher(
+        dispatcher = assemble_dispatcher(
             scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
             coordination=memory_coordination(),
-        )
-        scenario = dispatcher.get_or_create_scenario("one")
+        ).start()
+        scenario = dispatcher.lifecycle.registry.get_or_create("one")
         for name, request_type in (
             ("turn-1", RequestType.INFERENCE),
             ("ask-1", RequestType.REPORT),

@@ -9,22 +9,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.api.assembly.server import DeploymentRecipes, deployment_objects
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
-from reef.deploy import orchestrator
+from reef.core.errors import DeployConfigError
+from reef.deploy import stack
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS, command_line_config
-from reef.deploy.orchestrator import _Stack, resolve_deployment_config
+from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
+from reef.deploy.stack import _Stack
 
 OPENCLAW = "recipes.openclawrl.recipe:OpenClawRLRecipe"
 
 
 def method_config():
-    return {
-        "inference": {"model-path": "/models/policy"},
-        "training": {"backend": "slime", "options": {"micro-batch-size": 1}},
-    }
+    return {"training": {"backend": "slime", "options": {"micro-batch-size": 1}}}
 
 
 #: The recipe that a scenario mounts: OpenClaw-RL, whose process reward model is an external endpoint.
@@ -102,7 +100,7 @@ def test_reef_shutdown_and_startup_failure_leave_external_prm_running(tmp_path, 
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     closed = []
     monkeypatch.setattr(
-        orchestrator,
+        stack,
         "acquire_ray_runtime",
         lambda address: SimpleNamespace(address="127.0.0.1:6379", close=lambda: closed.append(True)),
     )

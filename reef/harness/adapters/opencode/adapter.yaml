@@ -30,12 +30,8 @@ install:
   package: "opencode-ai"
   version: "1.18.18"
   binary_path: "node_modules/.bin/opencode"
-  # The skill, glob and grep tools run rg, and opencode downloads it when the
-  # PATH has none. A task container can have no network: the bundle holds the
-  # static rg of VS Code's package, from its dependency for the container's CPU.
-  packages: ["@vscode/ripgrep@1.18.0"]
-  commands:
-    rg: "lib/node_modules/@vscode/ripgrep/node_modules/@vscode/ripgrep-linux-{cpu}/bin/rg"
+# OpenCode downloads rg for skill, glob and grep if it is missing from PATH.
+deps: [rg]
 renderer: reef.harness.adapters.opencode.render:OpencodeAdapterRenderer
 # What Reef may evolve: each kind of file, at the path where opencode reads it. A config/<target>.json
 # of the tree merges into that config file (config, below).
@@ -98,6 +94,8 @@ run:
   task:
     # "--" ends the options: an instruction that starts with "-" is the message, not an option.
     argv: ["run", "--format", "json", "--auto", "--", "{task}"]
+    # opencode run --continue goes on with the last session of its data directory.
+    resume_argv: ["run", "--continue", "--format", "json", "--auto", "--", "{task}"]
     # opencode run takes its message from stdin when the message argument is absent, and a Harbor run hands the
     # instruction that way: an instruction over 128 KiB is longer than Linux lets one argument be.
     stdin: true
@@ -106,6 +104,9 @@ run:
       # The Reef binding supplies the only enabled provider and its model metadata.
       OPENCODE_MODELS_PATH: "{root}/opencode/models.json"
       OPENCODE_DISABLE_MODELS_FETCH: "1"
+      # opencode asks for at most this many reply tokens, 32000 when unset (OUTPUT_TOKEN_MAX), whatever the model's
+      # output limit says. The binding's reply budget is that limit, so it is the one cap.
+      OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "1048576"
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
     skills: opencode/skills
     # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the config key, and the

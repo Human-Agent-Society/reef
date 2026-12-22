@@ -10,21 +10,34 @@ import pytest
 
 import reef
 from reef.control.recipe.errors import RecipeConfigError
-from reef.core import AgentRecord, RequestType
-from reef.core.errors import ConfigError, DeployConfigError, ReefError, RuntimeConfigError
+from reef.core.errors import ConfigError, DeployConfigError, RuntimeConfigError
 from reef.core.plugins import PluginConfigError
+from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import RecordConflictError, RecordStore
 
 
 @pytest.mark.unit
-def test_core_package_exports_protocol_and_record_types() -> None:
+def test_record_types_live_in_protocol_and_storage() -> None:
     assert tuple(RequestType) == (RequestType.INFERENCE, RequestType.REPORT)
-    assert AgentRecord.__module__ == "reef.core.records_types"
+    assert AgentRecord.__module__ == "reef.protocol.records"
     assert RecordStore.__module__ == "reef.storage.scenario.records"
     assert inspect.isabstract(RecordStore)
     assert issubclass(ItemRecordStore, RecordStore)
     assert all(symbol is not None for symbol in (RecordConflictError,))
+
+
+@pytest.mark.unit
+def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
+    from reef.core import weight_layout
+    from reef.inference import contracts
+    from reef.protocol.training import job_data
+    from reef.samples import base as stage
+
+    assert contracts.InferenceBackend.__module__ == "reef.inference.contracts"
+    assert contracts.WeightFiles is weight_layout.WeightFiles
+    assert stage.JobOutcome is job_data.JobOutcome
 
 
 @pytest.mark.unit

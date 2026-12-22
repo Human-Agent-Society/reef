@@ -6,32 +6,41 @@ import asyncio
 import io
 import json
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
-from aiohttp.test_utils import TestClient, TestServer
+import pytest
+from aiohttp.test_utils import TestClient
+from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
-from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import (
+    TOKEN,
+    UploadComponent,
+    UploadRecipe,
+    dispatcher_for,
+    served,
+    upload_trajectories,
+)
 
-from reef.api.app import create_app
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
-from reef.core.tasks import write_harbor_task
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.settings import ServiceSettings
+from reef.control.assembly import assemble_dispatcher
+from reef.control.recipe.base import Recipe
+from reef.core.tasks.harbor import write_harbor_task
+from reef.deploy.server.startup import data_credentials
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.service.records import ServiceRecordReader, TrainerRecords
+from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreReads
+from reef.storage.scenario.data_service import (
+    DataServiceCredentials,
+    DataServiceReads,
+    ServiceTaskReads,
+    StaticDataServiceCredentials,
+)
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-
-
-def served(dispatcher: Dispatcher, check) -> None:
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
-            await check(client)
-
-    try:
-        asyncio.run(run())
-    finally:
-        dispatcher.close()
 
 
 def test_a_scenario_created_with_an_owner_uses_that_owners_items_only(tmp_path: Path) -> None:
@@ -265,8 +274,7 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         assert (await (await client.delete(f"{held}/extra?split=eval", headers=AUTH)).json())["released"] is False
         tasks = (await (await client.get("/reef/scenarios/math/tasks", headers=AUTH)).json())["tasks"]
         assert {task["benchmark"] for task in tasks} == {"full", "lite"}
-        # This recipe trains no imported task, so its scenario holds a benchmark for evaluation only.
-        for body in ({"split": "train"}, {"split": "dev"}, {"split": "eval", "more": 1}, {}):
+        for body in ({"split": "dev"}, {"split": "eval", "more": 1}, {}):
             assert (await client.put(f"{held}/extra", headers=AUTH, json=body)).status == 400, body
 
         # A scenario holds trajectory sets too: it trains the trajectories of the set, with no mark on them.
@@ -302,6 +310,20 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
         assert [(found["name"], found["item_count"]) for found in listed["sets"]] == [("day-2", 1), ("day-1", 2)]
         assert listed["next"] is None
+        assert listed["next_name"] is None
+        # t2 is the first item of day-2 and of day-3. A page of one set splits the two, and the next page has day-3.
+        tied = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1", "day-2", "day-3"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=tied)).status == 200
+        names, page_query = [], ""
+        while True:
+            page = await (await client.get(f"{base}/sets/trajectory_set?limit=1{page_query}", headers=AUTH)).json()
+            names += [found["name"] for found in page["sets"]]
+            if page["next"] is None:
+                break
+            page_query = f"&before={page['next']}&before_name={page['next_name']}"
+        assert names == ["day-2", "day-3", "day-1"]
+        assert (await client.get(f"{base}/sets/trajectory_set?before_name=day-2", headers=AUTH)).status == 400
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         members = await (await client.get(f"{base}?trajectory_set=day-1", headers=AUTH)).json()
         assert [item["id"] for item in members["items"]] == ["t1", "t2"]
         # The trajectory before t2 in the set, and the items of an ID prefix.
@@ -333,13 +355,76 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
     served(dispatcher, check)
 
 
+def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        base = "/reef/namespaces/acme/data"
+        sets = f"{base}/sets/trajectory_set"
+        body = {
+            "source_key": "evaluation:e1",
+            "attributes": {"title": "E1 rollouts", "source": {"kind": "evaluation"}},
+        }
+        made = await client.post(sets, headers=AUTH, json=body)
+        assert made.status == 201, await made.text()
+        stored = await made.json()
+        assert stored["owner"] == "acme" and stored["kind"] == "trajectory_set" and len(stored["name"]) == 36
+        assert stored["source_key"] == "evaluation:e1" and stored["attributes"] == body["attributes"]
+        # A second create of the source answers the set that exists, and writes nothing.
+        again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
+        assert again.status == 200 and await again.json() == stored
+        found = await (await client.get(f"{sets}?source_key=evaluation:e1", headers=AUTH)).json()
+        assert found == {"owner": "acme", "sets": [{key: stored[key] for key in stored if key != "owner"}]}
+        assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
+        assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
+        # A read by names answers the stored sets among them.
+        named = await (await client.get(f"{sets}?name=none&name={stored['name']}", headers=AUTH)).json()
+        assert named == found
+        many = "&".join(f"name=n{index}" for index in range(1001))
+        assert (await client.get(f"{sets}?{many}", headers=AUTH)).status == 400
+
+        # The set has no item, so the listing of the sets that have items does not show it. An item joins it by name.
+        assert (await (await client.get(sets, headers=AUTH)).json())["sets"] == []
+        await upload_trajectories(client, AUTH, "t1", "t2", scenario=None, base=base)
+        joined = {"ids": ["t1"], "patch": {"trajectory_sets": [stored["name"]]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
+        plain = {"ids": ["t2"], "patch": {"trajectory_sets": ["day/1"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=plain)).status == 200
+        listed = (await (await client.get(sets, headers=AUTH)).json())["sets"]
+        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == [
+            ("day/1", 1, None),
+            (stored["name"], 1, "evaluation:e1"),
+        ]
+        assert listed[0]["attributes"] is None and listed[0]["created_at"] is None
+        assert listed[1]["attributes"] == body["attributes"] and listed[1]["created_at"] == stored["created_at"]
+
+        # A set that only its items name has no stored set until a create gives it one, under its own name.
+        assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404
+        named = await client.post(sets, headers=AUTH, json={"name": "day/1"})
+        assert named.status == 201 and (await named.json())["name"] == "day/1"
+        changed = await client.put(f"{sets}/day/1", headers=AUTH, json={"attributes": {"title": "Day 1"}})
+        assert changed.status == 200 and (await changed.json())["attributes"] == {"title": "Day 1"}
+        assert (await (await client.get(f"{sets}/day/1", headers=AUTH)).json())["attributes"] == {"title": "Day 1"}
+
+        assert (await client.put(f"{sets}/unknown", headers=AUTH, json={"attributes": {}})).status == 404
+        assert (await client.put(f"{sets}/day/1", headers=AUTH, json={"title": "x"})).status == 400
+        assert (await client.post(sets, headers=AUTH, json={"title": "x"})).status == 400
+        assert (await client.post(sets, headers=AUTH, json={"attributes": {"title": ""}})).status == 400
+        both = {"name": "day/1", "source_key": "evaluation:e1"}
+        assert (await client.post(sets, headers=AUTH, json=both)).status == 400
+        assert (await client.post(f"{base}/sets/group", headers=AUTH, json={})).status == 400
+        assert (await client.post(sets, json={})).status == 401
+
+    served(dispatcher, check)
+
+
 def test_a_deployment_without_a_data_store_serves_no_data_route(tmp_path: Path) -> None:
     (tmp_path / "initial").mkdir()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
-    )
+    ).start()
 
     async def check(client: TestClient) -> None:
         response = await client.get("/reef/namespaces/acme/data", headers=AUTH)
@@ -410,7 +495,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
         refused = await upload_trajectories(client, AUTH, lines=(json.dumps(trajectory) + "\n").encode(), base=data)
         assert refused.status == 400
         assert "item 't' holds an image" in await refused.text()
-        assert dispatcher.data_store.query("acme") == ()
+        assert dispatcher.data.store.query("acme") == ()
         assert (await client.post(data, headers=AUTH, json=record_item_body("r3", "q", {}))).status == 201
 
     served(dispatcher, check)
@@ -423,5 +508,235 @@ def test_a_recipe_that_trains_no_weights_stores_an_item_with_an_image(tmp_path: 
         body = record_item_body("r1", [IMAGE_PART], {})
         stored = await client.post("/reef/namespaces/acme/data", headers=AUTH, json=body)
         assert stored.status == 201, await stored.text()
+
+    served(dispatcher, check)
+
+
+def test_a_task_store_reads_its_generations_tasks_and_documents_without_loading_the_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        session = dispatcher.storage.open("math")
+        store = session.tasks.open("weights/generated-tasks")
+        store.begin_generation(generation=0, source_record_ids=("r1",))
+        directories = tuple(
+            write_harbor_task(task_for(name, "r1", port), tmp_path / "candidates")
+            for name, port in (("task-a", 9000), ("task-b", 9001))
+        )
+        store.write_candidates(generation=0, directories=directories)
+        published = store.publish_task(generation=0, index=0, split="train")
+        store.reject_task(generation=0, index=1, reason="the checks failed")
+        complete = store.complete_generation(generation=0)
+        store.begin_generation(generation=1, source_record_ids=())
+        store.write_document(key="rollout/task-a", document='{"rewards": [1.0]}')
+        store.write_document(key="delivered/0", document="{}")
+        store.write_state_document(key="generator/cursor", document="7")
+        session.close()
+        base = "/reef/scenarios/math/task-store"
+        name = {"name": "weights/generated-tasks"}
+
+        read = await (await client.get(base, headers=AUTH, params=name)).json()
+        assert read == {
+            "scenario": "math",
+            "store": "weights/generated-tasks",
+            "generations": [
+                complete.to_json(),
+                {"generation": 1, "source_record_ids": [], "candidates": None, "is_complete": False},
+            ],
+            "tasks": [published.to_json()],
+        }
+        assert GenerationState.from_json(read["generations"][0]) == complete
+        documents = await (
+            await client.get(f"{base}/documents", headers=AUTH, params={**name, "prefix": "rollout/"})
+        ).json()
+        assert documents["documents"] == {"rollout/task-a": '{"rewards": [1.0]}'}
+        state = await (await client.get(f"{base}/state-documents", headers=AUTH, params=name)).json()
+        assert state["documents"] == {"generator/cursor": "7"}
+        # A store that holds nothing yet is empty; a store needs a name, and the scenario must exist.
+        empty = await (await client.get(base, headers=AUTH, params={"name": "other"})).json()
+        assert (empty["generations"], empty["tasks"]) == ([], [])
+        assert (await client.get(base, headers=AUTH)).status == 400
+        assert (await client.get("/reef/scenarios/nowhere/task-store", headers=AUTH, params=name)).status == 404
+
+    served(dispatcher, check)
+
+
+def test_the_data_service_client_reads_a_task_store_as_the_store_does(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        session = dispatcher.storage.open("math")
+        store = session.tasks.open("generated-tasks")
+        store.begin_generation(generation=0, source_record_ids=("r1",))
+        store.write_candidates(
+            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
+        )
+        store.publish_task(generation=0, index=0, split="train")
+        store.complete_generation(generation=0)
+        store.write_document(key="rollout/task-a", document="{}")
+        store.write_state_document(key="generator/cursor", document="7")
+        url = str(client.make_url("")).rstrip("/")
+        reads = ServiceTaskReads(url, StaticDataServiceCredentials(TOKEN), "math").open("generated-tasks")
+
+        def read_all(source: TaskStoreReads) -> tuple:
+            return (
+                source.generations(),
+                source.generation(0),
+                source.generation(1),
+                source.tasks(split="train"),
+                source.tasks(split="eval"),
+                dict(source.documents()),
+                source.state_document("generator/cursor"),
+                source.state_document("missing"),
+                source.state_document_keys(prefix="generator/"),
+            )
+
+        # The client blocks, so it runs off the server's event loop.
+        assert await asyncio.to_thread(read_all, reads) == read_all(store)
+        # The sample listing of the data service lists what the sample store lists, one kind at a time.
+        uploaded = await upload_trajectories(client, AUTH, "t1", scenario="math", base="/reef/namespaces/math/data")
+        assert uploaded.status == 201, await uploaded.text()
+        listing = DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).sample_listing("math")
+        local = dispatcher.storage.sample_store("math", session)
+        assert local is not None
+        for kind in ("trajectory", "task", None):
+            listed = await asyncio.to_thread(listing.listing, after_sequence=0, limit=10, kind=kind)
+            assert listed == local.listing(after_sequence=0, limit=10, kind=kind)
+        assert [sample.sample_id for sample in listed] == ["t1"]
+        refused = await client.get("/reef/scenarios/math/samples", headers=AUTH, params={"kind": "report"})
+        assert refused.status == 400
+        # The records that a stage reads again come from the data service as the trainer reads them.
+        records = dispatcher.storage.open("math").records
+        written = [
+            records.append(
+                AgentRecord.create(scenario="math", request_type=RequestType.REPORT, payload={"score": float(index)})
+            )
+            for index in range(3)
+        ]
+        ids = [record.agent_record_id for record in written]
+        reader = ServiceRecordReader(url, StaticDataServiceCredentials(TOKEN), "math")
+        local = TrainerRecords(records, dispatcher.storage.sample_store("math", session))
+        assert await asyncio.to_thread(reader.read_many, [*ids, "missing"]) == local.read_many([*ids, "missing"])
+        too_many = [("record_id", f"r{index}") for index in range(101)]
+        assert (await client.get("/reef/scenarios/math/record-reads", headers=AUTH, params=too_many)).status == 400
+        session.close()
+        wrong = ServiceTaskReads(url, StaticDataServiceCredentials("wrong-token"), "math").open("generated-tasks")
+        with pytest.raises(TaskStoreError, match="401"):
+            await asyncio.to_thread(wrong.generations)
+
+    served(dispatcher, check)
+
+
+def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp_path: Path) -> None:
+    runtime = StubInferenceRuntime(shared_by_training_scenarios=True)
+    recipe = UploadRecipe()
+    live = replace(
+        live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
+        data_service=DataServiceReads(
+            url="http://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
+        ),
+    )
+    dispatcher = dispatcher_for(tmp_path, recipe, live=live)
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        with dispatcher.lifecycle.access.locked("math") as scenario:
+            reads = scenario.trainer.pipeline.context.task_reads
+        assert isinstance(reads, ServiceTaskReads)
+        opened = reads.open("generated-tasks")
+        assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
+            "http://data.internal:8000",
+            "data-token",
+            "math",
+        )
+        assert isinstance(scenario.trainer.pipeline.context.records, ServiceRecordReader)
+
+    served(dispatcher, check)
+
+
+class ScenarioCredentials(DataServiceCredentials):
+    """Gives ``TOKEN`` for the scenarios that ``config["scenarios"]`` names, and refuses every other scenario, as a
+    source of credentials for one scenario each does."""
+
+    def __init__(self, scenarios: list[str]) -> None:
+        self.scenarios = scenarios
+        self.asked: list[str] = []
+
+    @classmethod
+    def from_config(cls, config, *, environ):
+        return cls(list(config["scenarios"]))
+
+    def credential(self, scenario: str) -> str | None:
+        self.asked.append(scenario)
+        if scenario not in self.scenarios:
+            raise TaskStoreError(f"no credential for {scenario}")
+        return TOKEN
+
+
+def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    settings = ServiceSettings(
+        data_url="http://data.internal",
+        data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
+    )
+    credentials = data_credentials(settings, {})
+    assert isinstance(credentials, ScenarioCredentials) and credentials.scenarios == ["math"]
+    assert data_credentials(ServiceSettings(tokens=("t1",)), {}).credential("math") == "t1"
+
+    async def check(client: TestClient) -> None:
+        for name in ("math", "other"):
+            assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": name})).status == 201
+        url = str(client.make_url("")).rstrip("/")
+        reads = DataServiceReads(url, credentials)
+        assert await asyncio.to_thread(reads.task_reads("math").open("generated-tasks").generations) == ()
+        with pytest.raises(TaskStoreError, match="no credential for other"):
+            await asyncio.to_thread(reads.sample_listing("other").listing)
+        assert credentials.asked == ["math", "other"]
+
+    served(dispatcher, check)
+
+
+def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_service(tmp_path: Path) -> None:
+    from tests.support.recipe_files import generated_task_recipe
+
+    from reef.control.recipe.classic import ClassicRecipe
+    from reef.control.recipe.host import SubprocessHost
+    from reef.samples.context import PipelineContext
+
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    stages = generated_task_recipe({"pipeline": {"samples": {"config": {"rounds": 0}}}}).stages()
+
+    async def check(client: TestClient) -> None:
+        assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "math"})).status == 201
+        session = dispatcher.storage.open("math")
+        store = session.tasks.open("generated-tasks")
+        store.begin_generation(generation=0, source_record_ids=("r1",))
+        store.write_candidates(
+            generation=0, directories=(write_harbor_task(task_for("task-a", "r1", 9000), tmp_path / "candidates"),)
+        )
+        store.publish_task(generation=0, index=0, split="train")
+        store.complete_generation(generation=0)
+        url = str(client.make_url("")).rstrip("/")
+        asked: list[str] = []
+
+        class CountedCredentials(StaticDataServiceCredentials):
+            def credential(self, scenario: str) -> str | None:
+                asked.append(scenario)
+                return super().credential(scenario)
+
+        reads = DataServiceReads(url, CountedCredentials(TOKEN))
+        context = PipelineContext("math")
+        local = ClassicRecipe.from_stages(stages, replace(context, task_reads=session.tasks))
+        # The recipe process asks control for each credential, and reads the store through the data service. The
+        # client blocks, so it runs off the server's event loop.
+        channel = await asyncio.to_thread(SubprocessHost().start, stages, context, reads)
+        try:
+            remote_status = await asyncio.to_thread(channel.status)
+        finally:
+            await asyncio.to_thread(channel.close)
+        assert remote_status["task_store"] == local.status()["task_store"] != {}
+        assert asked and set(asked) == {"math"}
 
     served(dispatcher, check)

@@ -13,16 +13,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from reef.evaluation.harness import TaskEvaluationWorker, TaskScorer
-from reef.evaluation.harness.runner import TaskRun
+from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
+from reef.evaluation.harness.scoring import TaskScorer
 from reef.execution.sandbox.config import build_executor
-from reef.execution.sandbox.e2b import E2BExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
 from reef.execution.sandbox.process import ProgramTimeoutError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_E2B") != "1", reason="opt-in paid E2B/OpenRouter test")
 

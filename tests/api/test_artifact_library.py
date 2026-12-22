@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,18 +16,21 @@ from tests.support.polling import wait_until
 from tests.support.runtime_stubs import live_objects
 from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for
 
-from reef.api.app import create_app
-from reef.artifact import InMemoryRepositoryBackend
-from reef.artifact.artifact import SnapshotRef
 from reef.artifact.files import directory_checksum
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import ArtifactSources
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.data_service import DataWorker, copy_scenario_artifacts, data_jobs
 from reef.control.operations.data_transfer import ArchiveWriters
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.snapshot import SnapshotRef
+from reef.data.worker import ArtifactCopy, DataWorker
+from reef.deploy.server.startup import data_jobs
+from reef.storage.data.items import StoredItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.scenario.task_import import DataScenarioStorage
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -62,7 +66,7 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     data = SQLiteDataStore(tmp_path / "data", task_files)
     storage = SQLiteScenarioStorage(root / "records", task_files=task_files, data=data)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         UriBackend.factory(directory=root / "repository"),
         live=live_objects(runtime, runtime.inference, data_store=data),
         local_artifact_dir=root / "staged",
@@ -70,10 +74,10 @@ def cell(tmp_path: Path, name: str) -> Dispatcher:
         record_storage=storage,
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     dispatcher.workers.add(
         DataWorker(
-            dispatcher.queue,
+            dispatcher.coordination.work_queue,
             data_jobs(dispatcher, ArtifactSources.from_setting(()), ArchiveWriters()),
             worker_id="data-test",
         )
@@ -86,16 +90,25 @@ def client_of(dispatcher: Dispatcher, tmp_path: Path) -> TestClient:
     return TestClient(TestServer(create_app(dispatcher, artifact_imports=imports)))
 
 
+from tests.support.polling import async_wait_for_value
+
+
 async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:
     """The artifact item ``item_id`` once the data service copied it."""
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
+
+    async def read_item() -> dict[str, Any] | None:
         listing = await (await client.get(f"{DATA}?kind=artifact")).json()
         found = [item for item in listing["items"] if item["id"] == item_id]
         if found:
             return await (await client.get(f"{DATA}/{item_id}")).json()
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"the data service did not copy {item_id}")
+        return None
+
+    return await async_wait_for_value(
+        read_item,
+        timeout_seconds=10.0,
+        interval_seconds=0.05,
+        message=f"the data service did not copy {item_id}",
+    )
 
 
 @pytest.mark.integration
@@ -144,7 +157,7 @@ def test_a_scenarios_artifacts_enter_the_library_and_a_scenario_in_another_cell_
             # The data service copies the scenario's first artifact in the background: wait until it did.
             first_artifact = next(row for row in listed if not row["source"].get("item"))
             await library_item(other_cell, f"other/{first_artifact['artifact_id']}")
-            assert copy_scenario_artifacts(second, "other") == 0
+            assert ArtifactCopy(second.lifecycle.access, second.data, None).copy("other") == 0
             missing = await client.get(f"{DATA}/other/{receipt['artifact_id']}")
             assert missing.status == 404
 
@@ -221,11 +234,11 @@ def test_a_new_scenario_starts_from_an_artifact_item_of_its_owner(tmp_path: Path
                     "components": {imported["component"]: started},
                     "artifact_id": started,
                 }
-                scenario = cells[name].get_or_create_scenario(name)
+                scenario = cells[name].lifecycle.registry.get_or_create(name)
                 assert scenario is not None
                 assert (
                     directory_checksum(
-                        scenario.repository.resolve(scenario.repository.require_current_artifact()).local_path
+                        scenario.repository.materialize(scenario.repository.require_current_artifact()).local_path
                     )
                     == expected_checksum
                 )
@@ -270,7 +283,7 @@ def test_a_refused_start_leaves_no_scenario(tmp_path: Path) -> None:
                     "/reef/scenarios", json={"name": "refused", "owner": "acme", "artifact_id": item}
                 )
                 assert refused.status == status, await refused.text()
-                assert not dispatcher.has_scenario("refused")
+                assert not dispatcher.scenarios.has("refused")
                 assert (await (await client.get("/reef/scenarios")).json())["scenarios"] == []
             # The name is free again.
             assert (await client.post("/reef/scenarios", json={"name": "refused", "owner": "acme"})).status == 201
@@ -286,13 +299,100 @@ def test_a_new_owner_gets_the_artifact_items_that_a_copy_made_for_the_default_ow
     """The creation commit's copy can run before the scenario takes its owner; the owner's store still gets them."""
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     try:
-        scenario = dispatcher.get_or_create_scenario("s")
-        item_id = f"s/{scenario.artifacts()[0]['artifact_id']}"
-        store = dispatcher.data_store
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
+        item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
+        store = dispatcher.data.store
         assert store is not None
         wait_until(lambda: store.read("s", item_id) is not None, message="the data service did not copy the item")
-        dispatcher.set_scenario_owner("s", "acme")
+        dispatcher.settings.set_scenario_owner("s", "acme")
         wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_owner_copy_cannot_overwrite_a_successors_policy(tmp_path, monkeypatch):
+    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("s")
+        storage = dispatcher.lifecycle.registry.storage
+        policy = {"module": "never"}
+
+        def successor_updates_policy(scenario: str) -> None:
+            pending = storage.read_settings(scenario)
+            assert pending.owner_change_step == "copy"
+            storage.write_settings(scenario, replace(pending, activation=policy))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher.settings.work, "request_artifact_copy", successor_updates_policy)
+            dispatcher.settings.set_scenario_owner("s", "acme")
+        assert storage.read_settings("s").activation == policy
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("interrupted", ["reload", "copy"])
+def test_owner_retry_finishes_the_change_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: str
+) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    try:
+        current = dispatcher.lifecycle.registry.get_or_create("s")
+        item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
+        store = dispatcher.data.store
+        assert store is not None
+        wait_until(lambda: store.read("s", item_id) is not None)
+
+        def unavailable(scenario: str) -> None:
+            raise OSError("interrupted owner change")
+
+        with monkeypatch.context() as failure:
+            if interrupted == "reload":
+                failure.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
+            else:
+                failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+            with pytest.raises(OSError, match="interrupted owner change"):
+                dispatcher.settings.set_scenario_owner("s", "acme")
+
+        if interrupted == "copy":
+            monkeypatch.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
+        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=5)
+        assert dispatcher.lifecycle.registry.require("s") is not current
+        assert dispatcher.lifecycle.registry.storage.read_settings("s").owner_change_step is None
+        # A completed change must not enqueue another copy or replace the loaded instance.
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
+        monkeypatch.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+        dispatcher.settings.set_scenario_owner("s", "acme")
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_copy_reads_the_items_of_all_artifacts_in_one_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    try:
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
+        item_id = f"s/{scenario.artifact_catalog.artifacts()[0]['artifact_id']}"
+        store = dispatcher.data.store
+        assert store is not None
+        dispatcher.settings.set_scenario_owner("s", "acme")
+        wait_until(lambda: store.read("acme", item_id) is not None, message="the data service did not copy the item")
+        read, read_many = store.read, store.read_many
+        single_reads: list[str] = []
+        batched_reads: list[tuple[str, ...]] = []
+
+        def recorded_read(owner: str, read_id: str) -> StoredItem | None:
+            single_reads.append(read_id)
+            return read(owner, read_id)
+
+        def recorded_read_many(owner: str, item_ids: Sequence[str], *, content: bool = True) -> tuple[StoredItem, ...]:
+            batched_reads.append(tuple(item_ids))
+            return read_many(owner, item_ids, content=content)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "read", recorded_read)
+            patch.setattr(store, "read_many", recorded_read_many)
+            assert ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, None).copy("s") == 0
+        # The copy runs after each commit and the scenario lists every artifact it made: one read covers them all.
+        assert item_id not in single_reads and (item_id,) in batched_reads
     finally:
         dispatcher.close()
 
@@ -315,3 +415,48 @@ def test_an_artifact_item_without_a_source_uri_is_listed_but_not_imported(tmp_pa
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+@pytest.mark.integration
+def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monkeypatch):
+    from reef.control.workers.store_changes import ScenarioWork
+
+    backend = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+
+    def unavailable(self, scenario):
+        raise OSError("copy queue unavailable")
+
+    with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as first:
+        current = first.lifecycle.registry.get_or_create("s")
+        item_id = f"s/{current.artifact_catalog.artifacts()[0]['artifact_id']}"
+        wait_until(lambda: first.data.store.read("s", item_id) is not None)
+        with monkeypatch.context() as failure:
+            failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
+            with pytest.raises(OSError, match="copy queue unavailable"):
+                first.settings.set_scenario_owner("s", "acme")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(ScenarioWork, "request_artifact_copy", unavailable)
+        with dispatcher_for(tmp_path, UploadRecipe(), factory=backend) as second:
+            second.lifecycle.registry.get_or_create("s")
+            second.lifecycle.registry.reload("s")
+            failure.undo()
+            wait_until(lambda: second.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+
+
+@pytest.mark.integration
+def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change(tmp_path, monkeypatch):
+    def unavailable(scenario):
+        raise OSError("owner unavailable")
+
+    with dispatcher_for(tmp_path, UploadRecipe()) as dispatcher:
+        # Keep the watcher out until both failures have occurred.
+        with dispatcher.lifecycle.registry.lock_for("s"), monkeypatch.context() as failure:
+            failure.setattr(dispatcher.settings.work, "request_artifact_copy", unavailable)
+            original = dispatcher.lifecycle.registry.get_or_create("s")
+            item_id = f"s/{original.artifact_catalog.artifacts()[0]['artifact_id']}"
+            failure.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
+            with pytest.raises(OSError, match="owner unavailable"):
+                dispatcher.settings.set_scenario_owner("s", "acme")
+        wait_until(lambda: dispatcher.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+        assert dispatcher.lifecycle.registry.require("s") is not original

@@ -11,20 +11,20 @@ from tests.support.runtime_stubs import StubFacts, StubTrainingComponent
 from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.core.errors import InternalError, RuntimeConfigError
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
+from reef.core.work.jobs import job_id_for
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
-    JobStatus,
-    SavedCheckpoint,
+    JobFailedWithMetricsError,
     TrainingArtifactLayout,
     TrainingBackendFacts,
     TrainingComponent,
     TrainingComponentFactory,
-    TrainingJob,
-    job_id_for,
     training_backend_facts,
 )
-from reef.train.slime_backend.signals import PreparedJob
-from reef.train.types import JobData
+from reef.train.slime_backend.preparation import PreparedJob
 
 
 @pytest.mark.unit
@@ -167,14 +167,14 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     (adapter / ADAPTER_DIR).mkdir(parents=True)
     full_weights = StubTrainingComponent(artifact_format=ArtifactFormat("full"))
     with pytest.raises(ValueError, match=r"config\.json and weight files"):
-        StubFacts(full_weights).check_artifact(DirectoryFiles(full))
+        full_weights.facts.check_artifact(DirectoryFiles(full))
     (full / "config.json").write_text("{}")
     (full / "model-00001-of-00002.safetensors").write_bytes(b"w")
-    StubFacts(full_weights).check_artifact(DirectoryFiles(full))
+    full_weights.facts.check_artifact(DirectoryFiles(full))
 
     rank_8 = StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("q_proj", "v_proj")))
     with pytest.raises(ValueError, match="holds a PEFT adapter in adapter/"):
-        StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+        rank_8.facts.check_artifact(DirectoryFiles(adapter))
     (adapter / ADAPTER_DIR / "adapter_model.safetensors").write_bytes(b"a")
     for config, message in (
         ({"r": 16, "target_modules": ["q_proj"]}, "at most 8"),
@@ -183,15 +183,15 @@ def test_an_imported_artifact_must_have_the_layout_of_the_components_artifacts(t
     ):
         (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps(config))
         with pytest.raises(ValueError, match=message):
-            StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+            rank_8.facts.check_artifact(DirectoryFiles(adapter))
     (adapter / ADAPTER_DIR / "adapter_config.json").write_text(json.dumps({"r": 4, "target_modules": ["q_proj"]}))
-    StubFacts(rank_8).check_artifact(DirectoryFiles(adapter))
+    rank_8.facts.check_artifact(DirectoryFiles(adapter))
     # ``("all",)`` takes any target modules.
-    StubFacts(StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("all",)))).check_artifact(
+    StubTrainingComponent(artifact_format=ArtifactFormat("adapter", 8, ("all",))).facts.check_artifact(
         DirectoryFiles(adapter)
     )
     with pytest.raises(ValueError, match="takes no imported snapshots"):
-        StubFacts(StubTrainingComponent(artifact_format=None)).check_artifact(DirectoryFiles(full))
+        StubTrainingComponent(artifact_format=None).facts.check_artifact(DirectoryFiles(full))
 
 
 @pytest.mark.unit
@@ -203,24 +203,28 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
             return {"path": files.read_bytes("manifest.json").decode()}
 
     class Service(StubTrainingComponent):
+        def __init__(self):
+            super().__init__()
+            self.facts = NamingFacts(self)
+
         def check_remote_artifact(self, names):
             if names["path"] != "known":
                 raise ValueError(f"the service holds no {names['path']}")
 
     component = Service()
-    facts = NamingFacts(component)
+    facts = component.facts
     files = DirectoryFiles(tmp_path)
     # The facts refuse at once what the files show; nothing is asked then.
     with pytest.raises(ValueError, match=r"holds manifest\.json"):
         TrainingArtifactLayout(facts).check(files)
     (tmp_path / "manifest.json").write_text("known")
-    TrainingArtifactLayout(facts, component).check(files)
+    TrainingArtifactLayout(component).check(files)
     # A process with no way to the training service cannot finish the check, and says so with no refusal.
     with pytest.raises(InternalError, match="the control service checks an import"):
         TrainingArtifactLayout(facts).check(files)
     (tmp_path / "manifest.json").write_text("lost")
     with pytest.raises(ValueError, match="the service holds no lost"):
-        TrainingArtifactLayout(facts, component).check(files)
+        TrainingArtifactLayout(component).check(files)
     # A component whose facts name nothing is never asked.
     with pytest.raises(InternalError, match="checks no artifact on a service"):
         StubTrainingComponent().check_remote_artifact({})
@@ -230,18 +234,18 @@ def test_the_layout_asks_the_component_for_what_the_facts_leave_to_the_service(t
 @pytest.mark.parametrize("artifact_format", [ArtifactFormat("full"), ArtifactFormat("adapter", 8, ("q_proj",))])
 def test_a_base_root_is_admitted_exactly_for_the_default_start_that_it_names(tmp_path, artifact_format):
     component = StubTrainingComponent(artifact_format=artifact_format)
-    assert StubFacts(component).default_start_inputs == {"model": "stub"}
+    assert component.facts.default_start_inputs == {"model": "stub"}
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub"}).to_text())
-    StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+    component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "stub", "lora_rank": "8"}).to_text())
     with pytest.raises(ValueError, match=r"another default start than this deployment's \(lora_rank: '8', not None"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text(BaseRoot({"model": "other"}).to_text())
     with pytest.raises(ValueError, match="model: 'other', not 'stub'"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
     (tmp_path / BASE_FILE).write_text("{}")
     with pytest.raises(ValueError, match=r"the object \{format, inputs\}"):
-        StubFacts(component).check_artifact(DirectoryFiles(tmp_path))
+        component.facts.check_artifact(DirectoryFiles(tmp_path))
 
 
 #: The factory of the stand-in backend of ``tests.support.training_deployment``.
@@ -273,3 +277,78 @@ def test_every_factory_states_its_facts_and_stating_them_builds_no_component(tmp
     monkeypatch.setattr(type(component_factory), "facts", lambda *args: {"name": "local"})
     with pytest.raises(TypeError, match="must state TrainingBackendFacts"):
         training_backend_facts({"type": LOCAL_FACTORY}, model_path="m", environ={})
+
+
+class DataFacts(TrainingBackendFacts):
+    """Facts that set every data member and answer no start: a test changes one member at a time."""
+
+    name = "data"
+    artifact_format = None
+    shares_scenarios = False
+    concurrent_jobs = False
+    builtin_algorithms = frozenset({"sft"})
+    start_files = None
+
+    @property
+    def default_start_inputs(self):
+        return {}
+
+    def default_start(self):
+        raise NotImplementedError
+
+    def parameters_schema(self, kind):
+        return None
+
+    def check_root_start(self, root):
+        return None
+
+    def check_import_start(self, artifact_dir):
+        return None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("member", "value", "message"),
+    [
+        ("shares_scenarios", "yes", "Broken.shares_scenarios must be a bool"),
+        ("builtin_algorithms", frozenset({"pkg:Name"}), "Broken.builtin_algorithms must be None or a frozenset"),
+        ("name", "", "Broken.name must be a non-empty string"),
+        ("artifact_format", "full", "Broken.artifact_format must be an ArtifactFormat"),
+        ("start_files", ["a"], "Broken.start_files must be None or a tuple"),
+        ("algorithm_backend", "", "Broken.algorithm_backend must be None or a non-empty string"),
+    ],
+)
+def test_facts_whose_data_member_is_outside_its_domain_are_refused_where_they_enter(member, value, message):
+    DataFacts().check_data()
+    broken = type("Broken", (DataFacts,), {member: value})
+    with pytest.raises(TypeError, match=message):
+        TrainingArtifactLayout(broken())
+
+
+@pytest.mark.unit
+def test_facts_that_miss_a_data_member_are_refused_where_they_enter():
+    class Broken(TrainingBackendFacts):
+        # Every member but builtin_algorithms, which has no default.
+        name = "broken"
+        artifact_format = None
+        shares_scenarios = False
+        concurrent_jobs = False
+        start_files = None
+        default_start_inputs = DataFacts.default_start_inputs
+        default_start = DataFacts.default_start
+        parameters_schema = DataFacts.parameters_schema
+        check_root_start = DataFacts.check_root_start
+        check_import_start = DataFacts.check_import_start
+
+    with pytest.raises(TypeError, match="Broken sets no data member builtin_algorithms"):
+        TrainingArtifactLayout(Broken())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "metrics",
+    [{1: 0.5, "loss": 0.5}, {"rollout_rewards": {1: [1.0], "add": [0.0]}}, {"loss": float("nan")}],
+)
+def test_a_failed_job_refuses_metrics_that_its_result_file_cannot_hold(metrics):
+    with pytest.raises((TypeError, ValueError)):
+        JobFailedWithMetricsError("refused", metrics)

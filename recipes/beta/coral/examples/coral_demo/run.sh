@@ -18,7 +18,7 @@ if ! command -v "$CORAL_DEMO_RUNTIME_CLI" > /dev/null; then
     exit 1
 fi
 
-# Download the model on first run (serve.yaml expects it at work/model).
+# Download the model on first run (recipe.yaml names it at work/model).
 if [ ! -f work/model/config.json ]; then
     huggingface-cli download Qwen/Qwen3-8B --local-dir work/model
 fi

@@ -11,13 +11,14 @@ import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient
 
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.errors import DeployConfigError
-from reef.core.evaluation import RolloutScore, RolloutScores
-from reef.core.job_data import JobData, TaskSample, TrajectorySample
+from reef.core.plugins import class_reference
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
-from reef.train.component import TrainingJob
-from reef.train.objectives import class_reference
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.launch import spindle_full_settings
 from reef.train.spindle_backend.settings import SpindleFullSettings
@@ -31,10 +32,10 @@ from reef.train.tinker_backend.objectives.losses import (
     ImportanceSamplingLoss,
     ScoreCenteredLoss,
 )
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import ScoreCentering
-from reef.train.tinker_backend.signals import TrainingSignal
 
 CENTERING = ScoreCentering(top_k=2, min_tail_mass=1e-6, weight_low=1.0, weight_high=1.0)
 HEADS = {"topk_indices": [[7, 3, 4], [8, 1, 2]], "topk_log_probs": [[-0.1, -2.5, -3.0], [-0.2, -2.0, -4.0]]}
@@ -276,7 +277,7 @@ def test_a_task_job_samples_the_head_and_trains_score_centered_cispo(tmp_path, m
         component.submit(
             TrainingJob(
                 "job-0",
-                component.name,
+                component.facts.name,
                 component.base_start,
                 job_data_ref(JobData("d", (TaskSample(task, metadata={"task": {"name": "add"}}),))),
                 parameters,

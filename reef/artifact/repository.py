@@ -7,595 +7,27 @@ import logging
 import shutil
 import tempfile
 import uuid
-from abc import ABC, abstractmethod
-from collections import OrderedDict
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from collections.abc import Mapping
+from pathlib import Path
 from threading import Lock
-from time import monotonic
-from typing import Any, Self
 
 from reef.artifact.artifact import (
-    LOCAL_SNAPSHOT_PREFIX,
     Artifact,
     ArtifactConflictError,
     ArtifactError,
     ArtifactNotFoundError,
     ArtifactPublicationError,
     ArtifactRepository,
-    SnapshotRef,
     artifact_components,
     content_metadata,
 )
+from reef.artifact.backend import FileDownload, RepositoryBackend, StoredFiles, StoredTree
 from reef.artifact.composite import compose_snapshot
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
-from reef.core.plugins import Plugin
-from reef.core.snapshot import SELECTION_VIEW_PREFIX
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class FileDownload:
-    """One file of a snapshot that a client downloads straight from a repository backend's storage.
-
-    Values: ``path`` is the file's path in the snapshot, as the materialized snapshot names it: a relative POSIX
-    path, not empty, with no ``.`` or ``..`` part. ``byte_count`` is the file's size, at least 0. ``url`` is an
-    absolute ``https`` or ``http`` URL that opens the file with a GET and no Reef credential until ``expires_at``
-    (Unix seconds, positive).
-
-    Purpose: ``RepositoryBackend.file_downloads`` makes them, and the data service's artifact file list gives them
-    to clients, so that the bytes of a large artifact do not pass through a Reef process.
-    """
-
-    path: str
-    byte_count: int
-    url: str
-    expires_at: int
-
-    def __post_init__(self) -> None:
-        parts = PurePosixPath(self.path).parts if isinstance(self.path, str) else ()
-        if not parts or PurePosixPath(self.path).is_absolute() or any(part in (".", "..") for part in parts):
-            raise ValueError(f"a file download's path is a relative path in the snapshot, got {self.path!r}")
-        if isinstance(self.byte_count, bool) or not isinstance(self.byte_count, int) or self.byte_count < 0:
-            raise ValueError("a file download's byte_count is an int of at least 0")
-        if not isinstance(self.url, str) or not self.url.startswith(("https://", "http://")):
-            raise ValueError("a file download's url is an absolute http or https URL")
-        if isinstance(self.expires_at, bool) or not isinstance(self.expires_at, int) or self.expires_at <= 0:
-            raise ValueError("a file download's expires_at is a positive int of Unix seconds")
-
-
-@dataclass(frozen=True)
-class StoredFiles:
-    """The files of one artifact, named where a repository backend holds them already.
-
-    Values: exactly one of ``content`` and ``artifact_id`` is a non-empty string, and the other is None.
-    ``content`` names stored content of the repository (``RepositoryBackend.store_content``). ``artifact_id`` names
-    an artifact that a stored snapshot of the repository binds: the files are that snapshot's files of the
-    artifact, without the files that the backend adds to a snapshot.
-
-    Purpose: the committer makes them for the snapshot of a training commit, and
-    ``RepositoryBackend.publish_stored`` reads them, so that the process that commits a snapshot need not hold
-    its files.
-    """
-
-    content: str | None = None
-    artifact_id: str | None = None
-
-    def __post_init__(self) -> None:
-        named = [value for value in (self.content, self.artifact_id) if value is not None]
-        if len(named) != 1 or not isinstance(named[0], str) or not named[0]:
-            raise ValueError("stored files name exactly one of content and artifact_id, a non-empty string")
-
-
-#: The files of a snapshot to publish: of a flat snapshot, or of each component of a snapshot of several.
-StoredTree = StoredFiles | Mapping[str, StoredFiles]
-
-
-class RepositoryBackend(ArtifactRepository):
-    """Durable storage bound to one scenario repository.
-
-    A backend shares no snapshot between scenarios.
-
-    Besides its snapshots, the repository holds stored content: named file trees with no parent, no metadata and
-    no artifact ID, which no head moves to. The process that has a checkpoint's files stores them
-    (``store_content``), and another process commits them as a snapshot by name (``publish_stored``, whose
-    storage part a backend implements as ``publish_parts``). Content lives until ``discard_content``, and at most
-    until the scenario is deleted (``discard_all_content``); a snapshot made of it keeps its files after that.
-    """
-
-    @abstractmethod
-    def store_content(self, name: str, directory: Path) -> None:
-        """Store the files of ``directory`` as the content ``name``, a non-empty string.
-
-        Afterwards the content ``name`` holds exactly the files of ``directory``, by relative path and bytes,
-        whatever their names, also when ``name`` held other files before; so a repeated call after a failure is
-        safe. A symlink is stored as the file that it names. The change is atomic for a reader: a concurrent
-        ``publish_stored`` or ``materialize_content`` of ``name`` sees all the files of before or all the files of
-        after, and a directory that ``materialize_content`` returned keeps its files. No snapshot, head or
-        artifact ID changes. Raise ``ArtifactPublicationError`` when the files cannot be stored; the content
-        ``name`` is then as it was before.
-        """
-
-    @abstractmethod
-    def materialize_content(self, name: str) -> Path:
-        """A local directory that holds exactly the files of the content ``name``. The caller does not change
-        it. Raise ``ArtifactNotFoundError`` when the repository holds no content ``name``."""
-
-    @abstractmethod
-    def discard_content(self, name: str) -> None:
-        """Remove the content ``name``; a name that the repository does not hold changes nothing.
-
-        Every snapshot keeps its files. Raise ``ArtifactPublicationError`` when the content cannot be removed.
-        """
-
-    @abstractmethod
-    def discard_all_content(self) -> None:
-        """Remove every content of this scenario's repository, whatever its name. Every snapshot keeps its files.
-
-        Control's sweep calls it after the scenario was deleted, so content lives no longer than its scenario. The
-        scenario's registration is archived then (``CachedRepositoryBackendFactory.archive_registration``), so the
-        call must find the content of a scenario that has no registration; the sweep repeats a call that failed.
-        Raise ``ArtifactPublicationError`` when the content cannot be removed.
-        """
-
-    def publish_stored(
-        self,
-        files: StoredTree,
-        *,
-        metadata: Mapping[str, object],
-        expected_parent: SnapshotRef,
-        advance_head: bool = True,
-    ) -> SnapshotRef:
-        """Store a snapshot of files that the repository holds already, and return it; the caller reads no file.
-
-        The new snapshot has the parent ``expected_parent`` and the metadata ``metadata``, which is complete: it
-        holds the component manifest and the artifact IDs, as ``Artifact.storage_metadata`` gives them for
-        ``publish``. For one ``StoredFiles``, the snapshot's files are those files, at its root. For a mapping,
-        the snapshot holds the files of each value, byte for byte, in the directory that its key names; a value
-        with no files gives no file. The backend binds the artifact IDs of the metadata (``bind_artifact_ids``)
-        and moves the head as ``publish`` does for ``advance_head``. Every named content stays stored.
-
-        The head must be ``expected_parent``, also when ``advance_head`` is false: this method checks it first,
-        and a backend that moves the head checks it again in the same step as the move.
-
-        Raise ``ArtifactConflictError`` when the head is not ``expected_parent`` or an artifact ID of the
-        metadata names other content, ``ArtifactNotFoundError`` when the repository holds no such content or
-        binds no such artifact, and ``ArtifactPublicationError`` when the snapshot cannot be stored. The head
-        does not move then. A failure after the snapshot was stored can leave it stored with its artifact IDs
-        bound, and no head on it: a repeated call with the same artifact IDs and files is safe, and the committer
-        finds such a snapshot by its artifact ID.
-        """
-        current = self.current()
-        if current.revision != expected_parent.revision:
-            raise ArtifactConflictError(
-                f"repository is at {current.revision}, not expected parent {expected_parent.revision}"
-            )
-        parts: dict[str | None, StoredFiles] = {}
-        if isinstance(files, StoredFiles):
-            parts[None] = files
-        else:
-            parts.update(files)
-        return self.publish_parts(parts, metadata=metadata, expected_parent=expected_parent, advance_head=advance_head)
-
-    @abstractmethod
-    def publish_parts(
-        self,
-        parts: Mapping[str | None, StoredFiles],
-        *,
-        metadata: Mapping[str, object],
-        expected_parent: SnapshotRef,
-        advance_head: bool,
-    ) -> SnapshotRef:
-        """The backend's part of ``publish_stored``, which has checked the head once: store the snapshot of
-        ``parts`` and move the head for ``advance_head``. ``parts`` has the one key None for a flat snapshot,
-        else the directory of each component. Make the snapshot inside the storage, for example with a server-side
-        copy, so that the calling process downloads no file."""
-
-    def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
-        """The metadata that the stored snapshot ``ref`` was published or registered with.
-
-        The result is the snapshot's storage metadata (``Artifact.storage_metadata``). This default materializes
-        the snapshot. A backend whose snapshots hold large files reads the metadata without them. Raise
-        ``ArtifactError`` for a snapshot that the repository does not hold.
-        """
-        return self.materialize(ref).storage_metadata
-
-    @abstractmethod
-    def artifact_snapshot(self, artifact_id: str) -> SnapshotRef:
-        """The stored snapshot that ``artifact_id`` is bound to in this repository.
-
-        Raise ``ArtifactNotFoundError`` when this repository has no binding for the ID.
-        """
-
-    def artifact_snapshots(self, artifact_ids: Collection[str]) -> dict[str, SnapshotRef]:
-        """The stored snapshot of each of ``artifact_ids`` that has a binding; an ID without a binding is absent.
-
-        This default makes one lookup for each ID. A backend whose lookup is slow can look up all of them at once.
-        """
-        snapshots = {}
-        for artifact_id in artifact_ids:
-            try:
-                snapshots[artifact_id] = self.artifact_snapshot(artifact_id)
-            except ArtifactNotFoundError:
-                continue
-        return snapshots
-
-    def resolve_artifact(self, artifact_id: str, paths: tuple[str, ...] | None = None) -> Artifact:
-        """Materialize the component that ``artifact_id`` names, without a caller knowing its snapshot or path,
-        and without the files of the other components of that snapshot where the backend can
-        (``materialize_component_files``): all its files, or at least those of ``paths``.
-
-        Raise ``ArtifactNotFoundError`` when this repository has no binding for the ID.
-        """
-        ref = self.artifact_snapshot(artifact_id)
-        snapshot = Artifact(ref, None, metadata=self.snapshot_metadata(ref))
-        components = artifact_components(snapshot)
-        if artifact_id not in components:
-            raise ArtifactPublicationError(f"artifact binding does not contain {artifact_id!r}")
-        component = components[artifact_id]
-        manifest = snapshot.components
-        if component is None or manifest is None or manifest.single:
-            return self.materialize_component_files(ref, None, paths)
-        # Only the files of this artifact are made local, not the other components of its snapshot.
-        return self.materialize_component_files(ref, component, paths)
-
-    @abstractmethod
-    def bind_artifact_id(self, artifact_id: str, ref: SnapshotRef) -> SnapshotRef | None:
-        """Bind ``artifact_id`` to the stored snapshot ``ref`` unless it is bound already.
-
-        Return the snapshot that ``artifact_id`` was bound to before, or None when this call bound it. A binding
-        never changes. The backend stores it with the snapshot, so the ID names the same files and metadata after a
-        restart.
-        """
-
-    @abstractmethod
-    def artifact_content(self, ref: SnapshotRef, artifact_id: str) -> tuple[object, dict[str, object]]:
-        """A value of the files, and the metadata (``content_metadata``), of the artifact ``artifact_id`` in ``ref``.
-
-        Two snapshots give equal values for an artifact exactly when they hold the same files and metadata for it.
-        """
-
-    def bind_artifact_ids(self, snapshot: Artifact) -> None:
-        """Bind each artifact ID in the stored ``snapshot`` to it, before a head moves to it.
-
-        ``snapshot`` needs its metadata, not its files. An ID bound to a snapshot with the same content keeps that
-        binding. Raise ``ArtifactConflictError`` for an ID bound to other content. IDs bound before a failure stay
-        bound, so a repeated call completes the rest.
-        """
-        for artifact_id in artifact_components(snapshot):
-            self.require_same_content(artifact_id, self.bind_artifact_id(artifact_id, snapshot.ref), snapshot.ref)
-
-    def require_same_content(self, artifact_id: str, bound: SnapshotRef | None, ref: SnapshotRef) -> None:
-        """Raise ``ArtifactConflictError`` when ``bound``, the snapshot that ``artifact_id`` was bound to before
-        (``bind_artifact_id``), holds other files or metadata for the artifact than the snapshot ``ref``."""
-        if (
-            bound is not None
-            and bound != ref
-            and self.artifact_content(bound, artifact_id) != self.artifact_content(ref, artifact_id)
-        ):
-            raise ArtifactConflictError(f"artifact {artifact_id!r} already names different files or metadata")
-
-    def file_downloads(self, ref: SnapshotRef, expires_in_seconds: int) -> tuple[FileDownload, ...] | None:
-        """Every file of the snapshot ``ref``, in path order, each with a URL that opens it for ``expires_in_seconds``
-        seconds; the backend lists and signs them without materializing the snapshot.
-
-        None, the default, when this backend keeps no copy of its snapshots that a client can open; Reef then lists
-        the files of the materialized snapshot, and serves them itself. Raise ``ArtifactNotFoundError`` when the
-        backend holds no snapshot ``ref``.
-        """
-        return None
-
-    def snapshot_uri(self, ref: SnapshotRef) -> str | None:
-        """The URI of the directory of the snapshot ``ref``, as ``ArtifactSources`` reads it, ending with ``/``.
-
-        Another scenario imports the snapshot from this URI, also in another deployment that can read the backend's
-        storage. None, the default, when the backend keeps no copy that a URI names. Raise ``ArtifactNotFoundError``
-        when the backend holds no snapshot ``ref``.
-        """
-        return None
-
-    @abstractmethod
-    def resolve_snapshot(self, revision: str) -> SnapshotRef:
-        """The stored snapshot that the backend revision ``revision`` names in this repository.
-
-        Raise ``ArtifactNotFoundError`` for a snapshot the repository does not hold.
-        """
-
-    @abstractmethod
-    def register(self, root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef:
-        """Register the scenario with ``root`` as its root snapshot, and return the scenario's head.
-
-        ``root`` is an unpublished artifact whose ``local_path`` is a directory. When the scenario has no head, the
-        backend stores the files of ``root`` as a snapshot with no parent, with its artifact IDs and ``metadata``, and makes that snapshot the head in one atomic step. When the scenario has a head, also one
-        that another caller registered first, the backend stores nothing and returns that head. Raise
-        ``ArtifactPublicationError`` when the files cannot be stored.
-        """
-
-    @abstractmethod
-    def metadata(self) -> Mapping[str, object] | None: ...
-
-    @abstractmethod
-    def current(self) -> SnapshotRef: ...
-
-    @abstractmethod
-    def materialize(self, ref: SnapshotRef) -> Artifact: ...
-
-    @abstractmethod
-    def publish(
-        self,
-        artifact: Artifact,
-        *,
-        expected_parent: SnapshotRef,
-        advance_head: bool = True,
-    ) -> SnapshotRef: ...
-
-
-class StagedSnapshotRepositoryBackend(RepositoryBackend):
-    """Optional storage contract for publication followed by head promotion.
-
-    ``publish(advance_head=False)`` must store resolvable snapshot bytes and
-    metadata without moving the head. ``commit_snapshot`` then promotes that
-    snapshot without publishing its bytes again.
-    """
-
-    @abstractmethod
-    def commit_snapshot(self, ref: SnapshotRef, *, expected_parent: SnapshotRef) -> None:
-        """Advance a staged durable snapshot after the scenario commits it.
-
-        Implementations must accept an already-current snapshot so recovery can
-        repeat an interrupted post-commit mirror update without publishing new
-        bytes. They must reject an unrelated current head.
-        """
-        ...
-
-
-class RepositoryBackendFactory(ABC):
-    """Gives the ``RepositoryBackend`` of each scenario: a call with a scenario name returns that scenario's backend.
-
-    Reef calls no close method on a factory.
-    """
-
-    @abstractmethod
-    def __call__(self, scenario: str) -> RepositoryBackend: ...
-
-    def reclaim_discarded(self) -> None:
-        """Free the storage that discarded content still holds. Control's sweep calls it on its schedule
-        (``EndedWorkSweeper``). The default frees nothing: it fits a store whose discard frees the content's
-        storage at once. A store that keeps the files of discarded content after the discard, such as Git LFS
-        objects or a local cache, frees them here."""
-        return
-
-    def forget_scenario(self, scenario: str) -> None:
-        """Drop what this process keeps of ``scenario`` beside the store when the scenario was deleted: its backend
-        and its local state, such as a clone and the cached files of its snapshots. A scenario that was not deleted
-        keeps everything, so a caller may call it on any hint of a delete. Each service calls it when it learns of
-        the delete (``DeletedScenarioCleanup``, the training workers, ``DeletedScenarioFollower``). The default
-        keeps nothing, so it does nothing."""
-        return
-
-    def local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios of which this process keeps something beside the store, such as a cached backend or a
-        clone on disk; a process that starts lists those that an earlier run left. ``DeletedScenarioFollower``
-        forgets the deleted ones when it starts. The default keeps nothing, so it lists none."""
-        return ()
-
-
-class RegistrationAwareRepositoryBackendFactory(RepositoryBackendFactory):
-    """A factory that finds a stored scenario without making its backend.
-
-    ``has_registration(scenario)`` is true when the store holds the registration of ``scenario``, which
-    ``RepositoryBackend.register`` writes.
-    """
-
-    @abstractmethod
-    def has_registration(self, scenario: str) -> bool: ...
-
-
-class EnumerableRepositoryBackendFactory(RepositoryBackendFactory):
-    """A factory that lists the stored scenarios.
-
-    ``list_registrations()`` gives the name of each scenario whose registration the store holds. Control loads these
-    scenarios when it starts.
-    """
-
-    @abstractmethod
-    def list_registrations(self) -> tuple[str, ...]: ...
-
-
-@dataclass(frozen=True)
-class DefaultStart:
-    """The content of a new scenario's root snapshot when the scenario starts from the deployment's configuration.
-
-    Values:
-
-    - ``files`` maps relative POSIX paths inside the snapshot to the text of each file. No path is empty or
-      absolute, and none has a ``..`` part.
-    - ``inputs`` maps non-empty names to non-empty strings. They identify the configuration, for example the
-      configured model and the checksum of the configured seed.
-
-    The constructor raises ``ValueError`` for another value. The value holds text only: a start of weights names
-    its base model in a small file (a base root, ``reef.artifact.base_root``, or a reference,
-    ``reef.artifact.sources.REFERENCE_FILE``) and holds no weight file.
-
-    Purpose: a recipe or a training backend's facts make the value from configuration (``Recipe.default_start``,
-    ``TrainingBackendFacts.default_start``). ``ScenarioFactory`` writes it as the root snapshot of a scenario that
-    it creates without an artifact item. The root records ``inputs`` in its ``RootSource``, so a training component
-    that cannot import a snapshot (Slime) can compare them with its own configuration.
-    """
-
-    files: Mapping[str, str] = field(default_factory=dict)
-    inputs: Mapping[str, str] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        for relative, text in self.files.items():
-            path = PurePosixPath(relative)
-            if not relative or path.is_absolute() or ".." in path.parts:
-                raise ValueError(f"default start file {relative!r} must be a relative path inside the snapshot")
-            if not isinstance(text, str):
-                raise ValueError(f"default start file {relative!r} must hold text")
-        for name, value in self.inputs.items():
-            if not isinstance(name, str) or not name or not isinstance(value, str) or not value:
-                raise ValueError(f"default start input {name!r} must map a non-empty name to a non-empty string")
-
-    def write(self, directory: Path) -> None:
-        """Write each of ``files`` at its path under the directory ``directory``."""
-        for relative, text in self.files.items():
-            path = directory / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-
-
-@dataclass(frozen=True)
-class RepositoryBackendContext:
-    """The deployment values that a configured factory gets in addition to its own config.
-
-    ``work_dir`` and ``cache_dir`` are ``storage.artifact_work_dir`` and
-    ``storage.artifact_cache_dir``.
-    """
-
-    work_dir: Path
-    cache_dir: Path
-
-
-class ConfigurableRepositoryBackendFactory(RepositoryBackendFactory, Plugin):
-    """A repository backend factory that a deployment names in ``storage.artifact_backend``.
-
-    Optional capabilities are separate base classes. To find or list stored
-    scenarios, also inherit ``RegistrationAwareRepositoryBackendFactory`` or
-    ``EnumerableRepositoryBackendFactory``. ``CachedRepositoryBackendFactory``
-    gives both. To work with a scenario commit history, the backends must
-    subclass ``StagedSnapshotRepositoryBackend``.
-    """
-
-    @classmethod
-    @abstractmethod
-    def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
-        """Build the factory a deployment names.
-
-        ``config`` is the plugin's own configuration. Raise ``ValueError`` for
-        an invalid configuration.
-        """
-
-
-class CachedRepositoryBackendFactory(RegistrationAwareRepositoryBackendFactory, EnumerableRepositoryBackendFactory):
-    """Own per-scenario backend caching instead of hiding it in a closure."""
-
-    _REGISTRATION_MISS_TTL_SECONDS = 5.0
-    _REGISTRATION_MISS_CACHE_LIMIT = 1024
-
-    def __init__(self) -> None:
-        self._backends: dict[str, RepositoryBackend] = {}
-        self._registration_misses: OrderedDict[str, float] = OrderedDict()
-        self._lock = Lock()
-
-    def __call__(self, scenario: str) -> RepositoryBackend:
-        with self._lock:
-            backend = self._backends.get(scenario)
-            if backend is None:
-                backend = self._build_backend(scenario)
-                self._backends[scenario] = backend
-            self._registration_misses.pop(scenario, None)
-            return backend
-
-    def has_registration(self, scenario: str) -> bool:
-        """Check registration without constructing a new scenario backend."""
-        now = monotonic()
-        with self._lock:
-            backend = self._backends.get(scenario)
-            miss_expires_at = self._registration_misses.get(scenario)
-            if miss_expires_at is not None:
-                if miss_expires_at > now:
-                    self._registration_misses.move_to_end(scenario)
-                    return False
-                self._registration_misses.pop(scenario, None)
-
-        registered = (
-            backend.metadata() is not None if backend is not None else self._has_persisted_registration(scenario)
-        )
-        with self._lock:
-            if registered:
-                self._registration_misses.pop(scenario, None)
-            else:
-                self._registration_misses[scenario] = monotonic() + self._REGISTRATION_MISS_TTL_SECONDS
-                self._registration_misses.move_to_end(scenario)
-                while len(self._registration_misses) > self._REGISTRATION_MISS_CACHE_LIMIT:
-                    self._registration_misses.popitem(last=False)
-        return registered
-
-    def list_registrations(self) -> tuple[str, ...]:
-        """All scenario names registered with this factory's storage."""
-        with self._lock:
-            loaded = {name for name, backend in self._backends.items() if backend.metadata() is not None}
-        return tuple(sorted(loaded | set(self._list_persisted_registrations())))
-
-    def archive_registration(self, scenario: str) -> tuple[str, ...]:
-        """Forget the scenario's backend and move its durable registration aside; what was archived, by name.
-
-        After this the factory answers ``has_registration`` false,
-        ``list_registrations`` without the name, and ``has_archived_registration`` true, so
-        no later create registers the ID again. Content-addressed storage
-        the scenario shared with others stays.
-        """
-        with self._lock:
-            self._backends.pop(scenario, None)
-            self._registration_misses.pop(scenario, None)
-        return self._archive_persisted_registration(scenario)
-
-    def forget_scenario(self, scenario: str) -> None:
-        """When ``has_archived_registration(scenario)``, drop the cached backend of ``scenario`` and its local state
-        (``forget_local_state``); else nothing (``RepositoryBackendFactory.forget_scenario``)."""
-        if not self.has_archived_registration(scenario):
-            return
-        with self._lock:
-            self._backends.pop(scenario, None)
-        self.forget_local_state(scenario)
-
-    def local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios that have a cached backend, and those of ``persisted_local_scenarios``."""
-        with self._lock:
-            cached = set(self._backends)
-        return tuple(sorted(cached | set(self.persisted_local_scenarios())))
-
-    def persisted_local_scenarios(self) -> tuple[str, ...]:
-        """The scenarios whose local state an earlier run of this process left on disk. The default keeps none."""
-        return ()
-
-    def forget_local_state(self, scenario: str) -> None:
-        """Remove what this process keeps on disk or in memory for the deleted ``scenario`` beside its cached
-        backend. ``forget_scenario`` calls it. The default keeps nothing, so it does nothing."""
-        return
-
-    @abstractmethod
-    def has_archived_registration(self, scenario: str) -> bool:
-        """True exactly when ``archive_registration(scenario)`` has completed in any process that shares this
-        store, and never False again after that.
-
-        A deleted scenario's ID is never used again: the scenario factory refuses to register a scenario for which
-        this is true (``ScenarioDeletedError``). A backend whose store lives in one process answers for that
-        process; a durable backend reads its archive, so that every process refuses the ID.
-        """
-
-    @abstractmethod
-    def _build_backend(self, scenario: str) -> RepositoryBackend: ...
-
-    def _has_persisted_registration(self, scenario: str) -> bool:
-        return False
-
-    def _list_persisted_registrations(self) -> tuple[str, ...]:
-        return ()
-
-    @property
-    def archives_registrations(self) -> bool:
-        """Whether ``archive_registration`` can move a scenario's registration aside here. The default is true. A
-        caller asks before it starts to delete a scenario, so that the delete refuses before it changes anything."""
-        return True
-
-    def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
-        """Move the durable registration aside; nothing to do for a backend that registers in memory only."""
-        return ()
 
 
 def selection_digest(selection: ArtifactSelection) -> str:
@@ -607,6 +39,12 @@ class Repository(ArtifactRepository):
     """Scenario-scoped snapshot chain and persistence facade.
 
     ``start_artifact`` is the scenario's root snapshot, the snapshot that the scenario was created with.
+    ``current_artifact`` is the active artifact, the one that serves. ``checkpoint_artifact`` is the tip of the
+    published chain: the parent of the next publication. Publication of an activated artifact moves both; an
+    activation moves only ``current_artifact``.
+
+    The repository knows nothing about scenarios, trainers, or commit histories. Its caller, the scenario
+    committer, decides transaction ordering and records the outcome after each artifact operation.
     """
 
     def __init__(
@@ -736,12 +174,7 @@ class Repository(ArtifactRepository):
         if checkpoint.parent_revision is None:
             raise ArtifactConflictError("a committed checkpoint without a parent cannot repair a different head")
         parent = self.backend.resolve_snapshot(checkpoint.parent_revision)
-        self.require_staged_commit_support().commit_snapshot(checkpoint, expected_parent=parent)
-
-    def require_staged_commit_support(self) -> StagedSnapshotRepositoryBackend:
-        if not isinstance(self.backend, StagedSnapshotRepositoryBackend):
-            raise ArtifactPublicationError("repository backend must implement StagedSnapshotRepositoryBackend")
-        return self.backend
+        self.backend.commit_snapshot(checkpoint, expected_parent=parent)
 
     def materialize(self, ref: SnapshotRef) -> Artifact:
         local = self._local_artifacts.get(ref.revision)
@@ -755,14 +188,10 @@ class Repository(ArtifactRepository):
             return Artifact(ref, self, local_path=materialized.local_path, metadata=materialized.storage_metadata)
         return self.backend.materialize(ref).with_repository(self)
 
-    def resolve(self, ref: SnapshotRef) -> Artifact:
-        """Resolve an artifact reference to an Artifact materialized at a local path."""
-        return self.materialize(ref)
-
     def materialize_stored(self, staged: Artifact) -> Artifact:
         """The staged snapshot ``staged`` of ``stored_trees`` with its files in a local directory.
 
-        The files of stored content come from ``RepositoryBackend.materialize_content``, and the files of a bound
+        The files of stored content come from ``StoredContents.materialize``, and the files of a bound
         artifact from ``resolve_artifact``. A snapshot of several components is composed once under ``local_root``
         and kept until ``discard``.
         """
@@ -797,7 +226,7 @@ class Repository(ArtifactRepository):
     def stored_files(self, files: StoredFiles) -> Path:
         """A local directory with the files that ``files`` names; it need not exist when they are no files."""
         if files.content is not None:
-            return self.backend.materialize_content(files.content)
+            return self.backend.contents.materialize(files.content)
         path = self.backend.resolve_artifact(str(files.artifact_id)).local_path
         if path is None:
             raise ArtifactPublicationError(f"artifact {files.artifact_id!r} has no local files")
@@ -1086,7 +515,7 @@ class Repository(ArtifactRepository):
             if owned is not None:
                 # The snapshot keeps the files. A failure leaves content that no job item names.
                 try:
-                    self.backend.discard_content(owned)
+                    self.backend.contents.discard(owned)
                 except ArtifactError:
                     logger.warning("could not discard the stored content %s", owned)
         path = artifact.local_path

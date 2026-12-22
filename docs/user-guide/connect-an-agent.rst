@@ -49,24 +49,24 @@ the environment active:
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve --model openai/gpt-4o-mini
+   reef serve --provider openai
 
-With `Ollama <https://ollama.com>`__, run ``reef serve --model ollama/<model>``; it needs no key. ``reef serve`` stays
+With `Ollama <https://ollama.com>`__, run ``reef serve --provider ollama``; it needs no key. ``reef serve`` stays
 in the foreground: run the commands of this page in another terminal, with ``REEF_URL`` and ``REEF_TOKEN`` set.
 
-``--model openai/<model>`` sets ``inference.upstream-url`` and ``inference.upstream-model``, and takes the key from
-``REEF_UPSTREAM_API_KEY``. ``inference.upstream-model`` is the model of each scenario that names none; a scenario
-names its own model when it is created (`The model <../reference/configuration-recipe.rst#the-model>`__). A deployment file sets the same keys
-(`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__).
+``--provider openai`` sets ``inference.upstream-url``, and takes the key from ``REEF_UPSTREAM_API_KEY``. A deployment
+file sets the same keys (`recipes/basic/external-provider.yaml <../../recipes/basic/external-provider.yaml>`__). Each
+scenario names its model when it is created (`The model <recipes/recipe-file.rst#the-model>`__).
 ``inference.upstream-api`` says which API Reef speaks when it calls the model itself: ``openai`` (the default),
 ``responses`` or ``anthropic``.
 
-Then make the scenario. A scenario holds one workload: its records, its samples and its versions.
+Then make the scenario, with the model that serves it. A scenario holds one workload: its records, its samples and
+its versions.
 
 .. code:: bash
 
-   curl -fsS "$REEF_URL/reef/scenarios" \
-     -H "Authorization: Bearer $REEF_TOKEN" -H 'Content-Type: application/json' -d '{"name": "demo"}'
+   curl -fsS "$REEF_URL/reef/scenarios" -H "Authorization: Bearer $REEF_TOKEN" \
+     -H 'Content-Type: application/json' -d '{"name": "demo", "model": "gpt-4o-mini"}'
    curl -fsS "$REEF_URL/reef/scenarios/demo/inference/status" -H "Authorization: Bearer $REEF_TOKEN"
 
 Repeat the second request until ``state`` is ``ready``. When it is ``failed``, ``error`` says why. A scenario that
@@ -177,19 +177,20 @@ scenario serves.
 You need three things:
 
 - A deployment with a ``harness`` section, whose ``harness.adapter`` names the agent (the default is ``pi``). The
-  ``--model`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
+  ``--provider`` server of `How a client talks to Reef`_ has none, so ``connect`` answers that the scenario serves no
   files.
 - A scenario that mounts a harness recipe. The model behind Reef must answer the agent's API (`The adapters`_).
 - A machine with Linux or macOS, Python 3.10 or later, and Node.js: ``connect`` installs a missing agent with npm.
 
 The ReasoningBank example has both files (`Evolve a harness: ReasoningBank <evolve-your-harness-memory.rst>`__).
-Its deployment file expects ``qwen3-8b`` at ``http://127.0.0.1:8000``; ``--model`` puts Reef in front of OpenAI
-instead. In the first terminal, from the checkout root, with the environment active:
+Its deployment file expects a model server at ``http://127.0.0.1:8000``, and its recipe file names the model
+``qwen3-8b``. ``--provider openai`` and ``mount --model`` put Reef in front of OpenAI instead. In the first terminal,
+from the checkout root, with the environment active:
 
 .. code:: bash
 
    export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve -c recipes/reasoning_bank/examples/serve.yaml --model openai/gpt-4o-mini
+   reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai
 
 In a second terminal, from the checkout root, with the environment active, mount the recipe on ``demo`` and connect
 pi:
@@ -197,7 +198,7 @@ pi:
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
-   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --url "$REEF_URL"
+   reef scenario mount demo recipes/reasoning_bank/examples/recipe.yaml --model gpt-4o-mini --url "$REEF_URL"
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
 
@@ -307,7 +308,8 @@ places: an evaluation run in Reef, a Harbor task in its container, and a person'
 
 The file answers four questions about the agent. ``evolve`` says which kinds of file Reef may change, and where the
 agent reads each one. ``run.task`` says how to run one task headless: ``{task}`` is the text of the task, and
-``{root}`` the directory of the run. ``model`` says, for each provider API, how to point the agent at the model, with
+``{root}`` the directory of the run. Its optional ``resume_argv`` gives the arguments of a run that continues the
+agent's last session in the same directory. ``model`` says, for each provider API, how to point the agent at the model, with
 ``{base_url}``, ``{api_key}`` and ``{model}``. ``sessions`` says where the agent writes its session log and which
 reader parses it. ``config`` holds the agent's config files and their defaults, and needs at least the target
 ``primary``. The rest is optional: ``install`` pins the agent's version, ``dirs`` moves the agent's directories into

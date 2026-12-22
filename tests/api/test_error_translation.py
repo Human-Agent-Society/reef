@@ -1,7 +1,7 @@
 """The error-to-status table is the service's whole error contract.
 
 Every route raises domain errors and lets ``translate_errors`` answer, so the
-table in ``reef/api/errors.py`` decides what a client sees. Two properties
+table in ``reef/core/http/errors.py`` decides what a client sees. Two properties
 carry the contract and neither is visible from a single route test: the table's
 most-specific-first ordering (a subclass must not inherit its base's status),
 and the upstream relay, which passes a provider's own 4xx through so an agent
@@ -17,20 +17,35 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.errors import translate_error, translate_errors
-from reef.artifact.artifact import ArtifactConflictError, ArtifactNotFoundError, ArtifactSourceError
-from reef.artifact.snapshot_chain import SnapshotNotRestorableError
+from reef.artifact.artifact import (
+    ArtifactConflictError,
+    ArtifactNotFoundError,
+    ArtifactSourceError,
+    SnapshotNotRestorableError,
+)
+from reef.control.data_access import DataStoreUnavailableError
 from reef.core.errors import (
     CommitPendingError,
     InferenceUnavailableError,
     InternalError,
-    ReefError,
+    RequestStatusError,
+    ScenarioCapacityFullError,
+    ScenarioDeletedError,
+    ScenarioLimitReachedError,
     ScenarioNotFoundError,
     TrainingStartRefusedError,
     UpstreamLimit,
     UpstreamStatusError,
 )
+from reef.core.http.errors import translate_error, translate_errors
 from reef.evaluation.service.artifact_endpoint import refusal_limit
+from reef.inference.api.routed_inference import InferenceRetryTimeoutError
+from reef.protocol.base import ReefError
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError
+from reef.storage.data.sets import SetNotFoundError
+from reef.storage.data.task_collections import CollectionNotFoundError
+from reef.storage.data.tasks import TaskConflictError, TaskFilesNotFoundError
+from reef.storage.scenario.evaluations import EvaluationStartConflictError, EvaluationStateConflictError
 from reef.storage.scenario.records import RecordConflictError
 
 
@@ -38,18 +53,30 @@ from reef.storage.scenario.records import RecordConflictError
 @pytest.mark.parametrize(
     ("error", "status"),
     [
-        # ArtifactNotFoundError and ArtifactConflictError precede ArtifactError: a
-        # missing or conflicting artifact is the caller's answer, not the
-        # 503 that its base class reports for unreachable storage.
+        # Missing-resource and conflict markers precede service-unavailable even when
+        # the concrete exception retains ArtifactError as its first base class.
         (ArtifactNotFoundError("no such artifact"), 404),
         (ArtifactConflictError("artifact moved under you"), 409),
         (ArtifactSourceError("source unreachable"), 503),
         (ScenarioNotFoundError("no such scenario"), 404),
+        (ItemNotFoundError("no such item"), 404),
+        (SetNotFoundError("no such set"), 404),
+        (CollectionNotFoundError("no such collection"), 404),
+        (TaskFilesNotFoundError("no task files"), 404),
+        (ItemConflictError("item id already used"), 409),
+        (DataStoreUnavailableError("no data store"), 503),
+        (ScenarioDeletedError("scenario already deleted"), 409),
+        (ScenarioLimitReachedError("too many scenarios"), 409),
+        (ScenarioCapacityFullError("loaded scenario capacity full"), 503),
         (SnapshotNotRestorableError("snapshot has no durable bytes"), 400),
         (CommitPendingError("a training result waits for its commit"), 409),
         (TrainingStartRefusedError("the trainer cannot start from this snapshot"), 400),
         (RecordConflictError("record id already used"), 409),
+        (EvaluationStartConflictError("evaluation id already used"), 409),
+        (EvaluationStateConflictError("evaluation already ended"), 409),
+        (InferenceRetryTimeoutError("inference deadline exceeded"), 503),
         (InferenceUnavailableError("this deployment serves no inference requests"), 503),
+        (TaskConflictError("task is already published"), 400),
         (ReefError("generic reef failure"), 400),
         (ValueError("bad field"), 400),
     ],
@@ -61,6 +88,26 @@ def test_domain_errors_translate_to_their_status(error: Exception, status: int) 
     assert translated.status == status
     # The message travels: agents read these bodies to repair the next attempt.
     assert str(error) in translated.text
+
+
+@pytest.mark.unit
+def test_scenario_capacity_keeps_its_retry_after_wait() -> None:
+    translated = translate_error(ScenarioCapacityFullError("loaded scenario capacity full", retry_after_seconds=17))
+
+    assert translated is not None and translated.status == 503
+    assert translated.headers["Retry-After"] == "17"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "code", "max_body_bytes"),
+    [(500, "refused", None), (400, "", None), (413, "too_large", None), (413, "too_large", 0), (400, "refused", 1)],
+)
+def test_explicit_request_errors_reject_undefined_responses(
+    status: int, code: str, max_body_bytes: int | None
+) -> None:
+    with pytest.raises(ValueError):
+        RequestStatusError("refused", code=code, status=status, max_body_bytes=max_body_bytes)
 
 
 @pytest.mark.unit
@@ -216,7 +263,7 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
             crashed = await client.get("/internal")
             assert crashed.status == 500
             assert "the engine went down" not in await crashed.text()
-            assert not [record for record in caplog.records if record.name == "reef.api.errors"]
+            assert not [record for record in caplog.records if record.name == "reef.core.http.errors"]
         finally:
             await client.close()
 

@@ -22,13 +22,13 @@ The deployment file, ``serve.yaml``, trains with Slime:
 The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparameters of each job
 (`Set Slime's options <../../reference/configuration-training.rst#set-slime-s-options>`__). Mount it with
 ``reef scenario mount my-agent recipe.yaml``
-(`Mount a recipe on a scenario <../../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__):
+(`Mount a recipe on a scenario <recipe-file.rst#mount-a-recipe-on-a-scenario>`__):
 
 .. code:: yaml
 
    recipe:
-     implementation: reef.control.recipe:WeightTrainingRecipe
-     report: reef.core.reports:TeacherContextReport
+     implementation: reef.plugins.samples:WeightTrainingRecipe
+     report: reef.plugins.samples:TeacherContextReport
      config:
        job-parameter-kinds: [trajectory]
        job-parameters:
@@ -45,9 +45,9 @@ The recipe file, ``recipe.yaml``, makes SFT and sets Slime's training hyperparam
        job-samples: 64
    pipeline:
      samples:
-       module: reef.samples.sft:SFTSamples
+       module: reef.plugins.samples:SFTSamples
      jobs:
-       module: reef.train.jobs.sft:SFTJobData
+       module: reef.plugins.samples:SFTJobData
 
 What each part of SFT does:
 
@@ -97,7 +97,10 @@ These keys are in the recipe file:
 To train on whole conversations,
 `upload ATIF trajectories <../../reference/http-api-data-upload.rst#post-reef-namespaces-owner-data-trajectories>`__:
 
-- Agent turns train, except turns with ``is_copied_context: true``.
+- Agent turns train, except turns with ``is_copied_context: true`` and turns whose call ended abnormally:
+  ``metrics.extra.finish_reason`` is a truncation (``length``, ``max_tokens``, ``max_output_tokens``,
+  ``model_context_window_exceeded``), ``abort``, ``content_filter``, ``refusal``, ``error``, ``failed`` or
+  ``cancelled``. These turns stay in the conversation as context. A turn without a finish reason trains.
 - Reef refuses images.
 - A trajectory with a segment over ``max_tokens`` does not train. SFT skips untrainable ones with a warning.
 

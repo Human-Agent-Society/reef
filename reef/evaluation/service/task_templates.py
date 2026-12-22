@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from reef.core.plugins import ConfiguredPlugin
-from reef.execution.sandbox.prepared_images import PreparedImageJson
+from reef.core.work.images import PreparedImageJson
 
 
 class TaskTemplateBuilder(ConfiguredPlugin, ABC):
@@ -64,7 +64,7 @@ class DockerfileTemplateBuilder(TaskTemplateBuilder):
         task_digest: str | None,
     ) -> list[PreparedImageJson] | None:
         # The e2b extra is optional, and only an evaluation on e2b needs it.
-        from reef.execution.sandbox.e2b import build_task_template
+        from reef.execution.sandbox.e2b.trial import build_task_template
 
         await build_task_template(task_directory)
         return None

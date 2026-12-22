@@ -12,6 +12,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from tests.support.stub_engine import bare_worker
 
 from reef.core.weight_layout import WeightFiles

@@ -75,7 +75,7 @@ Start a shell in the image, from the checkout root:
 - ``--network host`` lets Reef, the inference engine and Ray reach each other on ``127.0.0.1``. ``--ipc host
   --shm-size 32g`` gives the training stack its shared memory.
 - The image installs Reef from ``/workspace/Reef``, so the mounted checkout is the code that runs.
-- ``~/models`` of the host is ``/root/models`` in the image: the ``~/models`` that the example deployment files name.
+- ``~/models`` of the host is ``/root/models`` in the image: the ``~/models`` that the example recipe files name.
 - Run every ``reef`` and ``python`` command of the guides in this shell. The image needs no virtual environment.
 - When a guide says "in a second terminal", open a second shell in the same container:
   ``docker exec -it reef-gpu bash``.

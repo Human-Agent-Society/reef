@@ -1,9 +1,11 @@
-# The generated-task recipe of serve.yaml beside this file, with SPADE as its task generator. Once Reef serves,
+# The recipe file of serve.yaml beside this file: generated tasks, with SPADE as the task generator. Once Reef serves,
 # mount it on the scenario that trains:
 #   reef scenario mount spade recipes/beta/spade/examples/tinker/recipe.yaml
+# The model that the scenario serves and Tinker trains a LoRA of.
+model: Qwen/Qwen3-8B
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
-  report: reef.core.reports:ScoredRolloutReport
+  implementation: reef.plugins.samples:WeightTrainingRecipe
+  report: reef.plugins.samples:ScoredRolloutReport
   config:
     job_parameters:
       # The algorithm that trains the rollouts. Replace this reference with a TinkerAlgorithm that you provide,
@@ -51,6 +53,6 @@ recipe:
 # of generated tasks a task job.
 pipeline:
   samples:
-    module: reef.samples.generated_tasks:GeneratedTaskSamples
+    module: reef.plugins.samples:GeneratedTaskSamples
   jobs:
-    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+    module: reef.plugins.samples:GeneratedTaskJobData

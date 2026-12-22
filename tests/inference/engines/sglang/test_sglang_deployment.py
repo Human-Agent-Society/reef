@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.inference.engines.sglang.executor import SGLangExecutor
 from reef.inference.engines.sglang.service import SGLangInferenceService
 

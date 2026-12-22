@@ -30,19 +30,20 @@ from tests.support.harness_jobs import (
 from tests.support.harness_service import backend_step
 from tests.support.strategies import resolve_task_scorer
 
-from reef.evaluation.harness import TaskEvaluationWorker
-from reef.evaluation.harness.runner import TaskRun
+from reef.evaluation.harness.runner import TaskEvaluationWorker, TaskRun
 from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskRunError, TrajectoryKeepError, run_task
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
 from reef.harness.tree.checks import RECORD_TEXT_CAP
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.records import JobRecord
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 # A harness shaped like the native loop: the root session, one delegated checker
 # turn under agents/, and the rendered rules echoed into the header for the scorer.

@@ -11,7 +11,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from reef.routing.manifest import RoutingAdapter, RoutingDecision, RoutingScenario
+from reef.routing.adapter import RoutingAdapter, RoutingDecision
+from reef.routing.manifest import RoutingScenario
 
 #: The message of a readiness selection. Any selection valid for the Scenario passes, whichever rule it names.
 READINESS_TEXT = "Reef routing readiness check."

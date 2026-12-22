@@ -279,6 +279,8 @@ def test_basic_harness_waits_for_inference_after_it_creates_the_scenario(monkeyp
 
         def post(self, path: str, scenario: str, payload: dict[str, str]) -> None:
             requests.append(("POST", path))
+            # The deployment files name no model: the harness names its own.
+            assert payload == {"name": "basic-arithmetic", "model": "gpt-4o"}
 
         def get(self, path: str) -> dict[str, str | None]:
             requests.append(("GET", path))
@@ -287,6 +289,7 @@ def test_basic_harness_waits_for_inference_after_it_creates_the_scenario(monkeyp
 
     agent = object.__new__(agent_module.HarborAgent)
     agent._client = Client()
+    agent.model_name = "gpt-4o"
 
     if failure is None:
         asyncio.run(agent.setup(_Environment()))

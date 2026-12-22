@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
@@ -30,9 +31,7 @@ from .run_controller import GuidanceRunController, GuidanceRunIdentity, Guidance
 from .scorer import SOURCE_FILES, JudgeScorer
 
 CONFIG = RunConfig.load()
-SERVICE_URL = CONFIG.service_url
 SCENARIO = CONFIG.scenario
-TOKEN = CONFIG.token
 CLIENT_TIMEOUT_S = 28_800.0
 VERIFIER_TIMEOUT_S = CONFIG.verifier_timeout_s
 TASK_DIR = CONFIG.task_dir
@@ -57,7 +56,9 @@ class HarborAgent(BaseAgent):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._client = ReefClient(SERVICE_URL, token=TOKEN, timeout_s=CLIENT_TIMEOUT_S)
+        self.service_url = os.environ["GUIDANCE_SERVICE_URL"]
+        self.token = os.environ["GUIDANCE_SERVICE_TOKEN"]
+        self._client = ReefClient(self.service_url, token=self.token, timeout_s=CLIENT_TIMEOUT_S)
 
     @staticmethod
     def name() -> str:
@@ -136,9 +137,9 @@ class HarborAgent(BaseAgent):
             harness=harness,
             library=library,
             progress=StatusTrainingProgress(
-                SERVICE_URL,
+                self.service_url,
                 SCENARIO,
-                token=TOKEN,
+                token=self.token,
                 timeout_s=TRAIN_TIMEOUT_S,
                 poll_interval_s=TRAIN_POLL_S,
             ),

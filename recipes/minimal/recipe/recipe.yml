@@ -1,0 +1,22 @@
+# The minimal recipe: fine-tune the served model on the agent runs that pass the client's check.
+# Each round reads the reports that came since the round before. When enough runs passed, it registers them as a
+# trajectory set and trains the built-in sft objective on it; the next round proposes the trained artifact, and a
+# recipe without tests serves it. See README.md.
+schema: reef.recipe/1
+name: minimal
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round waits for its training job only as long as Reef keeps no other round open; the job runs on after it.
+  timeout_sec: 600
+config:
+  # A run trains when its check scores it at least min_score.
+  min_score: 1.0
+  # A job starts when job_samples runs that passed wait.
+  job_samples: 4
+  # The parameters of each training job, which the training backend checks, such as Slime's options.
+  job_parameters: {}
+permissions:
+  actions: [register_set, train]
+  objectives: [sft]

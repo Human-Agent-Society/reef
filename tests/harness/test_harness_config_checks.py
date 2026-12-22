@@ -7,7 +7,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from tests.support.harness_render import descriptor_data, write_descriptor
 
 import reef.harness.adapters
@@ -17,10 +16,12 @@ from reef.harness.adapters.descriptor import (
     AdapterDescriptor,
     AdapterRenderer,
     DescriptorError,
-    load_descriptor,
+    RenderError,
 )
+from reef.harness.adapters.descriptor_parser import load_descriptor
 from reef.harness.adapters.matchers import ABSENT, parse_matcher
-from reef.harness.tree import HarnessTree, RenderError, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 OPENCODE = "plugin/config.json"
 

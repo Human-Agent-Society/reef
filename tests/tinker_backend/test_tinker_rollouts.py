@@ -12,22 +12,29 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 from tests.support.job_data import job_data_ref
 
-from reef.core.evaluation import RolloutScore, RolloutScores
-from reef.core.job_data import JobData, TaskSample, TrajectorySample, trajectories
 from reef.core.trajectory.atif import trajectory_reward
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.integration.tinker.sampling import SampleResult, TinkerSampler
-from reef.train.component import TrainingJob
-from reef.train.task_rollouts import ChatEndpoint, RolloutTokens, TaskJobRollouts, run_train_tasks
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.storage.data.training_job import TrainingJob
+from reef.train.objectives import TrainingSignal
+from reef.train.task_rollouts import (
+    ChatEndpoint,
+    RolloutTokens,
+    TaskJobRollouts,
+    TooManyRolloutsFailedError,
+    run_train_tasks,
+)
 from reef.train.tinker_backend import component as component_module
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
+from reef.train.tinker_backend.client import SingleModelClients, TinkerClient
 from reef.train.tinker_backend.component import ROLLOUTS_FILE, TinkerTrainingComponent
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 from reef.train.tinker_backend.parameters import rollout_settings
 from reef.train.tinker_backend.rollouts import SamplerChat
 from reef.train.tinker_backend.settings import TinkerSettings
-from reef.train.tinker_backend.signals import TrainingSignal
 
 MODEL = "Qwen/Qwen3-8B"
 ROLLOUT = {"rollouts_per_task": 2, "concurrency": 2}
@@ -118,12 +125,38 @@ def test_a_rollout_samples_each_task_on_the_start_sampler_and_groups_its_samples
         {"task": "broken", "scores": ["failed", "failed"]},
         {"task": "unscored", "scores": ["failed", "failed"]},
     ]
-    assert rollouts.metrics()["removed_rollouts"] == 4
+    metrics = rollouts.metrics()
+    assert (metrics["removed_rollouts"], metrics["failed_rollouts"], metrics["scored_share"]) == (4, 4, 0.5)
     training = rollouts.samples[0].training
     assert (training["tokens"], training["rollout_log_probs"]) == ([1, 2, 3, 7, 8], [-0.1, -0.2])
     # Every call sampled the job's start, so the sample names it as the policy that produced its tokens.
     assert training["artifact_id"] == "tinker://start"
     assert trajectory_reward(rollouts.samples[0]) == 1.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("limit", "fails"), [(None, False), (0.5, False), (1 / 3, False), (0.25, True)])
+def test_a_task_job_fails_when_more_rollouts_fail_than_its_limit_allows(tmp_path, limit, fails):
+    # The sandbox of "broken" does not start, so 2 of the 6 rollouts fail: a third, which a limit of a third allows.
+    tasks = tuple(harbor_task(tmp_path, name) for name in ("add", "sort", "broken"))
+    settings = rollout_settings({"rollout": {**ROLLOUT, "max_failed_fraction": limit}})
+    lab = AgentLab({"add": 1.0, "sort": 0.0}, failing=frozenset({"broken"}))
+
+    def run() -> TaskJobRollouts:
+        chat = SamplerChat(Sampler(), None, model=MODEL, runtime_load_id="tinker:start", topk_logprobs=0)
+        return run_train_tasks(tasks, settings, chat, model=MODEL, work_dir=tmp_path / "work", start="s", lab=lab)
+
+    if fails:
+        with pytest.raises(TooManyRolloutsFailedError) as refused:
+            run()
+        # The error names no rollout's error, which belongs to the task "broken" only.
+        assert str(refused.value) == "too many rollouts failed: 2 of 6 (33%), over the limit of 25%"
+        # The job reports each task's rewards, so the tasks whose rollouts have a score keep them; it trained nothing.
+        metrics = refused.value.metrics
+        assert metrics["rollout_rewards"] == {"add": [1.0, 1.0], "sort": [0.0, 0.0], "broken": []}
+        assert not metrics.keys() & {"rollout_samples", "rollout_tokens", "rollout_trained_tokens"}
+    else:
+        assert run().metrics()["failed_rollouts"] == 2
 
 
 class StreamingAgentLab(AgentLab):
@@ -296,7 +329,7 @@ def test_rollouts_on_e2b_start_the_prepared_images_of_the_deployments_file(tmp_p
     images_file.parent.mkdir()
     # The deployment names the task by the path that the job reads; a redundant part of the path does not count.
     images_file.write_text(json.dumps({f"{task.task_path.parent}/./add": [image]}))
-    monkeypatch.setenv("REEF_AGENTENV_TASK_IMAGES", str(images_file))
+    monkeypatch.setenv("REEF_TASK_IMAGES", str(images_file))
     settings = replace(rollout_settings({"rollout": ROLLOUT}), sandbox="e2b")
     lab = EnvironmentAgentLab({"add": 1.0, "sort": 0.0})
 
@@ -356,6 +389,8 @@ def test_the_sampler_chat_answers_a_bad_request_and_a_sampler_failure_with_their
         (None, "needs the rollout parameter"),
         ({"rollouts_per_task": 1}, "rollouts_per_task must be an int of at least 2"),
         ({"rollouts_per_task": 2, "concurrency": 0}, "concurrency must be an int of at least 1"),
+        ({"rollouts_per_task": 2, "max_failed_fraction": 1}, "max_failed_fraction must be a number between 0 and 1"),
+        ({"rollouts_per_task": 2, "max_failed_fraction": True}, "max_failed_fraction must be a number between"),
         ({"rollouts_per_task": 2, "provider": "docker"}, r"takes no \['provider'\]"),
         ({}, "incomplete"),
     ],
@@ -425,7 +460,7 @@ TASK_OBJECTIVE = f"{__name__}:RewardObjective"
 @pytest.mark.unit
 def test_a_task_job_of_two_tasks_with_one_name_is_refused(tmp_path):
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), Client(), sampler=Sampler()
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
     )
     component.start_jobs()
     try:
@@ -457,7 +492,7 @@ def test_a_task_job_trains_its_rollouts_and_a_resumed_job_trains_the_same_ones(t
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     client = Client()
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), client, sampler=Sampler()
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, client, Sampler())
     )
     component.start_jobs()
     try:
@@ -496,7 +531,7 @@ def test_a_task_job_reports_its_rollout_tokens_and_a_resumed_job_keeps_them(tmp_
     )
     monkeypatch.setattr(component_module, "run_train_tasks", lambda tasks, settings, chat, **options: counted)
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), Client(), sampler=Sampler()
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
     )
     component.start_jobs()
     try:
@@ -528,7 +563,9 @@ def test_a_task_job_is_checked_at_submit(tmp_path):
     task = harbor_task(tmp_path, "add")
     method = {"objective": TASK_OBJECTIVE}
     trajectory = grouped(tmp_path).samples[0]
-    without_sampler = TinkerTrainingComponent(MODEL, TinkerSettings(state_dir=str(tmp_path / "a")), Client())
+    without_sampler = TinkerTrainingComponent(
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "a")), SingleModelClients(MODEL, Client())
+    )
     without_sampler.start_jobs()
     try:
         with pytest.raises(ValueError, match="no sampler"):
@@ -545,7 +582,7 @@ def test_a_task_job_is_checked_at_submit(tmp_path):
     finally:
         without_sampler.close()
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "b")), Client(), sampler=Sampler()
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "b")), SingleModelClients(MODEL, Client(), Sampler())
     )
     component.start_jobs()
     try:
@@ -596,7 +633,7 @@ def test_a_task_job_waits_for_its_start_sampler_before_the_rollouts(tmp_path, mo
 
     monkeypatch.setattr(component_module, "run_train_tasks", fake_roll_out)
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), Client(), sampler=sampler
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), sampler)
     )
     component.start_jobs()
     try:
@@ -624,7 +661,7 @@ def test_a_task_job_waits_for_its_start_sampler_before_the_rollouts(tmp_path, mo
 @pytest.mark.unit
 def test_a_task_job_without_an_objective_is_refused(tmp_path):
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), Client(), sampler=Sampler()
+        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), SingleModelClients(MODEL, Client(), Sampler())
     )
     try:
         with pytest.raises(ValueError, match="needs the objective parameter"):
@@ -638,10 +675,12 @@ def test_a_task_job_without_an_objective_is_refused(tmp_path):
 def test_a_sampler_that_never_answers_fails_the_warm_up_at_its_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(component_module, "SAMPLER_WARM_TIMEOUT_S", 0.0)
     component = TinkerTrainingComponent(
-        MODEL, TinkerSettings(state_dir=str(tmp_path / "state")), Client(), sampler=ColdSampler(cold=5)
+        MODEL,
+        TinkerSettings(state_dir=str(tmp_path / "state")),
+        SingleModelClients(MODEL, Client(), ColdSampler(cold=5)),
     )
     try:
         with pytest.raises(TimeoutError, match="starting"):
-            component.warm_sampler("tinker://base/sampler")
+            component.warm_sampler(MODEL, "tinker://base/sampler")
     finally:
         component.close()

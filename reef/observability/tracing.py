@@ -67,7 +67,7 @@ class TracingSettings:
     )
     service_name: str = config_option("reef", help="The service.name resource attribute of the spans.")
 
-    #: Environment fallback for ``authorization``, read by :func:`reef.observability.build_record_observer`.
+    #: Environment fallback for ``authorization``, read by :func:`reef.observability.factory.build_record_observer`.
     AUTHORIZATION_ENVIRONMENT_VARIABLE = "REEF_TRACING_AUTHORIZATION"
 
     def __post_init__(self) -> None:

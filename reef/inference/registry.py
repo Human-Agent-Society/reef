@@ -13,8 +13,18 @@ from typing import Any
 
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import RuntimeConfigError
-from reef.core.plugins import PluginConfigError, resolve_plugin_class
-from reef.inference.interfaces import InferenceRuntime
+from reef.core.plugins import PluginConfigError
+from reef.inference.contracts import InferenceRuntime
+
+
+#: Bundled kinds, as references so that importing this module loads no integration.
+BUILTIN_FACTORIES = {
+    "inference_proxy": "reef.inference.http:InferenceProxyRuntimeFactory",
+    "local_engine": "reef.inference.local_engine:LocalEngineRuntimeFactory",
+    "none": "reef.inference.null:NullRuntimeFactory",
+    "remote_serving": "reef.inference.remote.runtime:RemoteServingRuntimeFactory",
+    "tinker": "reef.inference.tinker:TinkerInferenceRuntimeFactory",
+}
 
 
 class RuntimeFactory(ConfiguredFactory):
@@ -22,8 +32,12 @@ class RuntimeFactory(ConfiguredFactory):
 
     ``__call__`` receives ``(config, model_path, recipe_config, environ)``
     and returns an :class:`InferenceRuntime`. ``RuntimeRegistry`` selects the
-    factory by the section's ``type``.
+    factory by the section's ``type``: a bundled kind or a ``package.module:ClassName`` reference
+    (``ConfiguredFactory.named``).
     """
+
+    SETTING = "runtime type"
+    BUILTINS = BUILTIN_FACTORIES
 
     @abstractmethod
     def __call__(
@@ -36,33 +50,8 @@ class RuntimeFactory(ConfiguredFactory):
         """Build the serving runtime that ``config`` describes."""
 
 
-#: Bundled kinds, as references so that importing this module loads no integration.
-BUILTIN_FACTORIES = {
-    "inference_proxy": "reef.inference.http:InferenceProxyRuntimeFactory",
-    "none": "reef.inference.null:NullRuntimeFactory",
-    "remote_serving": "reef.inference.remote.runtime:RemoteServingRuntimeFactory",
-    "tinker": "reef.inference.tinker:TinkerInferenceRuntimeFactory",
-}
-
-
-def runtime_factory_for(kind: str) -> RuntimeFactory:
-    """The runtime factory that the ``runtime.type`` value ``kind`` selects.
-
-    A kind is a bundled name or a ``package.module:ClassName`` reference to a
-    ``RuntimeFactory`` subclass that Reef does not bundle. The class is made
-    with no arguments. Raise ``PluginConfigError`` for any other kind.
-    """
-    factory_class = resolve_plugin_class(
-        kind,
-        builtins=BUILTIN_FACTORIES,
-        base=RuntimeFactory,  # type: ignore[type-abstract]  # the base is a value; the result is concrete
-        setting="runtime type",
-    )
-    return factory_class()
-
-
 class RuntimeRegistry:
-    """Build serving runtimes from config sections; injected factories shadow the kinds of ``runtime_factory_for``."""
+    """Build serving runtimes from config sections; injected factories shadow the kinds of ``RuntimeFactory.named``."""
 
     def __init__(self, factories: Mapping[str, RuntimeFactory] | None = None) -> None:
         self._factories: dict[str, RuntimeFactory] = dict(factories or {})
@@ -87,7 +76,7 @@ class RuntimeRegistry:
         factory = self._factories.get(runtime_type)
         if factory is None:
             try:
-                factory = runtime_factory_for(runtime_type)
+                factory = RuntimeFactory.named(runtime_type)
             except PluginConfigError as exc:
                 raise RuntimeConfigError(str(exc)) from exc
         values = os.environ if environ is None else environ

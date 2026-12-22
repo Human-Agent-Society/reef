@@ -20,16 +20,17 @@ from tests.support.config_helpers import load_harness_deployment as load_config
 from tests.support.harness_jobs import configured_component, objects_of
 
 from recipes.beta import reefine
-from recipes.beta.reefine import AnswerScorer, ReefineMethod, ReefineRecipe
-from recipes.beta.reefine import answer as reefine_answer
+from recipes.beta.reefine import AnswerScorer, ReefineRecipe
 from recipes.beta.reefine.recipe import SEED_DIRECTORY
 from recipes.beta.reefine.scorer import grade_text
 from reef.config.parsing import service_config_from_mapping
 from reef.control.ingest import training_request_refusal
 from reef.control.scenario.live_objects import LiveObjects
 from reef.evaluation.activation import AlwaysActivate
-from reef.harness.tree import HarnessTree
 from reef.harness.tree.checks import directive_shaped, secret_shaped
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.methods.reefine import answer as reefine_answer
+from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TUTORIAL = REPO_ROOT / "recipes" / "beta" / "reefine" / "examples"
@@ -53,7 +54,7 @@ DROPPED_WORDS = (
 @pytest.fixture
 def run_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """recipes/beta/reefine/examples/run.py as a module, loaded from its path: it is a script, not a package."""
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     spec = importlib.util.spec_from_file_location("harness_requests_run", TUTORIAL / "run.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("run.py could not be loaded")
@@ -66,11 +67,11 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     """The demos use the built-in recipe with tutorial-local state, no agent, training_mode manual (one step per
     accepted instruction and no failure driven step between them) and the evaluation's floor over the one health task,
     so a change publishes when the tree still works and an extension still waits."""
-    from reef.api.assembly.server import DeploymentRecipes, deployment_objects
     from reef.deploy.scenario_cli import read_recipe_file, recipe_object
+    from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
     monkeypatch.setenv("REEF_UPSTREAM_URL", "http://127.0.0.1:8000")
-    monkeypatch.setenv("REEF_UPSTREAM_MODEL", "provider/model-a")
+    monkeypatch.setenv("REEFINE_MODEL", "provider/model-a")
     monkeypatch.setenv("REEF_UPSTREAM_API_KEY", "dummy")
     monkeypatch.setenv("REEF_PYTHON", sys.executable)
     monkeypatch.setenv("PWD", str(REPO_ROOT))
@@ -104,7 +105,7 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert config["run_dir"].startswith("recipes/beta/reefine/examples/work/")
     # The step workspaces and the history stay with the run's state.
     assert config["harness"]["state_dir"].startswith("recipes/beta/reefine/examples/work/")
-    assert config["reef"]["port"] == 8901 and config["reef"]["token"] == "reef-local"
+    assert config["reef"]["port"] == 8901 and config["reef"]["tokens"] == ("reef-local",)
 
     # run.sh mounts recipe-demo.yaml on the demo's scenario; the scenario loads it with the deployment's settings.
     service = service_config_from_mapping(load_deployment(path))

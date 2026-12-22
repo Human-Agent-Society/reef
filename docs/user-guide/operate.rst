@@ -65,11 +65,14 @@ Over HTTP, send the recipe in ``recipe`` of
 
    curl -sS -X POST -H "Authorization: Bearer $REEF_TOKEN" \
      -H "Content-Type: application/json" \
-     -d '{"recipe": {"implementation": "recipes.minimal.recipe:MinimalRecipe", "jobs": {"job-samples": 4}}}' \
+     -d '{"recipe": {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "jobs": {"job-samples": 4}}}' \
      "$REEF_URL/reef/scenarios/demo/update"
 
 ``{"recipe": null}`` unmounts the recipe: the scenario keeps its records and trains nothing.
-`The recipe file <../reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
+`The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key and check.
+
+A recipe directory, such as ``minimal``, is not mounted: ``reef recipe run demo <directory>`` starts it on the
+scenario, and ``reef recipe stop`` stops it (`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
 
 Hold new versions back
 ----------------------
@@ -92,15 +95,21 @@ Mount the file again. Or set the rule of one scenario with ``POST .../update``:
 
 Result: after the next job, the new artifact has ``active: false`` in the artifact list.
 
+The rule applies to the versions of a mounted recipe file and of `POST /reef/train
+<../reference/http-api-training.rst#post-reef-train>`__. A version that a recipe directory trained serves only when
+its round is decided for it. To hold such versions back, give the directory `tests
+<../developer-guide/write-a-recipe.rst#the-manifest>`__.
+
 - ``always``: each new version serves at once. Its config ``review_kinds`` lists kinds of harness file, such as
   ``[skill]``: a new harness version that changes one of them waits until you serve it. Without an ``activation``
   section, the recipe decides the rule, and ``always`` is its default
-  (`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__).
+  (`The activation section <recipes/recipe-file.rst#the-activation-section>`__).
 - ``never``: you `set what the scenario serves <#set-what-a-scenario-serves>`__.
 - ``evaluated``: a version serves when its evaluation mean score reaches ``min_mean_score``. It needs the
-  evaluation of the next section.
+  evaluation of the next section. A mean score can come from few rollouts when most of them failed. To require a
+  share of scored rollouts, also set ``min_scored_share``, from 0 to 1; the default 0 sets no limit.
 
-See `The activation section <../reference/configuration-recipe.rst#the-activation-section>`__ for each rule's
+See `The activation section <recipes/recipe-file.rst#the-activation-section>`__ for each rule's
 config.
 
 Serve only evaluated versions
@@ -169,7 +178,8 @@ Result: Reef answers before the engines start. Poll
 
 Runtime limits:
 
-- How many versions a scenario serves at once: any number on Tinker, and one on an engine of this host's GPUs.
+- How many versions a scenario serves at once: any number on Tinker's sampler. On engines of your GPUs, one with
+  adapters, and with full weights as many as the engine groups that the GPUs hold.
 - Each version of full weights needs its own engine group, on GPUs of its own. The deployment's GPUs hold as many
   groups as `Share the GPUs among scenarios
   <../reference/configuration-inference.rst#share-the-gpus-among-scenarios>`__ describes, for all scenarios together.
@@ -289,7 +299,7 @@ A report does not train
   samples do not train again.
 - **400:** the body names the failed check. **409:** send the same content again, or use another
   ``agent_record_id``.
-- **Failed job:** read its traceback, and check the recipe's loss flags.
+- **Failed job:** read its traceback, and check the loss flags in ``recipe.config.job-parameters`` of the recipe file.
 - **Disk full:** see `the checkpoint limits <#set-the-checkpoint-cadence>`__. Move files that Reef does not own out
   of the checkpoint directory.
 - **Work repeats after a restart:** only saved checkpoints keep progress.

@@ -8,10 +8,12 @@ from pathlib import Path
 import pytest
 from tests.support.harness_jobs import build_harness_backend, harness_recipe
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest
-from reef.evaluation.harness import EvaluationWorkerPool, TaskScorer, evaluation_selection
-from reef.execution.executor import ExecutorFailedError, WorkerSpec
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
+from reef.evaluation.harness.runner import EvaluationWorkerPool, evaluation_selection
+from reef.evaluation.harness.scoring import TaskScorer
+from reef.execution.executor.base import WorkerSpec
 from reef.execution.executor.config import ExecutorSettings
+from reef.execution.executor.failure import ExecutorFailedError
 
 
 def run_requests(evaluator, *pairings):
@@ -70,6 +72,19 @@ def test_pool_reuses_workers_preserves_order_and_drains_business_failures(backen
     with pytest.raises(RuntimeError, match="closed"):
         pool.run([("new", 0)], None)
     assert not {row[0] for row in first} & {child.pid for child in multiprocessing.active_children()}
+
+
+def test_a_batch_gives_the_runs_that_finished_beside_the_first_error():
+    pool = make_pool("mp")
+    try:
+        batch = pool.run_batch([("first", 0), ("bad", 0), ("third", 0)], None)
+        assert [(position, row[2]) for position, row in sorted(batch.finished.items())] == [(0, "first"), (2, "third")]
+        assert isinstance(batch.error, ValueError)
+        with pytest.raises(ValueError, match="scorer rejected"):
+            batch.scored()
+        assert pool.run_batch([], None).scored() == []
+    finally:
+        pool.close()
 
 
 def test_pool_failure_is_not_restarted_or_replayed():

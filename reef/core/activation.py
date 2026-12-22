@@ -3,7 +3,8 @@
 Training makes artifacts and never activates one. A scenario's ``ActivationRule`` decides for each new
 artifact: activate it at once, after its evaluation, or never. The committer asks the rule when a training step
 publishes an artifact, and the training record keeps the result (``CommitRecord.activated``). The artifact
-evaluation service asks the rule when an evaluation of an artifact finishes. A deployment names the rule in its
+evaluation service asks the rule when an evaluation of an artifact finishes. The rule is not asked about an artifact
+that a recipe round trained: the round decides (``reef.control.recipe.activation``). A deployment names the rule in its
 ``activation`` section, and a scenario can select a built-in rule for itself (``ScenarioSettings.activation``).
 """
 
@@ -14,8 +15,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from reef.core.evaluation import Evaluation, PolicyEvaluation, VersionScores
+from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.plugins import ConfiguredPlugin
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
 
 
 @dataclass(frozen=True)

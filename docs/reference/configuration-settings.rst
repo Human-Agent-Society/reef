@@ -15,7 +15,7 @@ Keys accept hyphens or underscores unless stated otherwise.
 Deployment file
 ---------------
 
-The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
+The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file <configuration.rst>`__ for the sections and the value syntax.
 
 Server
 ~~~~~~
@@ -37,13 +37,25 @@ The Reef server: its address, authentication and scenario limits.
        Serve without bearer tokens on an address that other machines can reach. When false, startup refuses a reef.host that is not loopback unless a token is set.
 
    ``reef.served-url`` : string : unset
-       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host; other recipes ignore it.
+       URL at which a composite recipe's own evaluation calls reach the model routes (default: the bind address, loopback for a wildcard). Set it to the inference service's address in a split deployment, or when the tasks run on another host. The src script of a recipe run's round calls the model that its scenario serves at this URL too (default: reef.recipe_api_url). Other recipes ignore it.
 
    ``reef.console-origins`` : list : []
        Exact HTTP(S) origins of the browser consoles that may call the Reef server, as a JSON/YAML list, with no path or wildcard. Empty allows no console.
 
    ``reef.routing-manifest`` : string : unset
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
+
+   ``reef.recipe-host`` : plugin : unset
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The subprocess host takes config.sources, a store of uploaded recipe code (module directory, config path), which a recipe's pipeline.source names.
+
+   ``reef.recipe-sources`` : plugin : unset
+       Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none.
+
+   ``reef.recipe-api-url`` : string : unset
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
+
+   ``reef.recipe-harbor`` : string : harbor
+       The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
 
    ``reef.allow-implicit-scenario-creation`` : boolean : true
        Let a report or a record import create a scenario that does not exist yet. When false, such a request gets HTTP 404.
@@ -62,9 +74,6 @@ The Reef server: its address, authentication and scenario limits.
 
    ``reef.routing-deployment`` : object : {}
        Semantic Router settings as a JSON/YAML object; reef serve owns the router unless the lifecycle is external.
-
-   ``reef.token`` : string : unset
-       One accepted bearer token. The Reef server also accepts each token of reef.tokens.
 
    ``reef.run-dir`` : string : .reef/run
        Log directory of the processes that reef serve starts.
@@ -129,7 +138,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 .. container:: config
 
    ``storage.artifact-backend`` : plugin : git_lfs
-       Artifact backend: git_lfs, or a ConfigurableRepositoryBackendFactory plugin reference.
+       Artifact backend: git_lfs, or an ArtifactBackend plugin reference.
 
    ``storage.artifact-repository`` : string : .reef/artifacts.git
        Git LFS artifact repository location, for storage.artifact-backend git_lfs. Startup refuses another value than the default with a plugin backend.
@@ -146,14 +155,20 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.agent-record-dir`` : string : .reef/agent-record
        Directory of the SQLite scenario storage: records, commits and settings. The SQLite data store, the SQLite coordination tables and the local segments are also under it.
 
-   ``storage.record-backend`` : plugin : sqlite
-       Scenario storage backend: sqlite, postgres, or a ScenarioStorage plugin reference.
+   ``storage.record-backend`` : string : sqlite
+       Scenario storage backend: sqlite or postgres (storage.record-database-url).
 
-   ``storage.data-store`` : plugin : unset
-       Data store of the deployment's items: sqlite, postgres, or a DataStore plugin reference. Unset follows storage.record-backend; postgres needs storage.record-backend postgres and uses its URL with the schema reef_data.
+   ``storage.data-store`` : string : unset
+       Data store of the deployment's items: sqlite or postgres. Unset follows storage.record-backend. postgres uses storage.data-database-url, or storage.record-database-url when that is unset.
+
+   ``storage.data-database-url`` : string : unset
+       PostgreSQL connection URL of the data store. Unset uses storage.record-database-url.
+
+   ``storage.data-database-schema`` : string : reef_data
+       PostgreSQL schema of the data store's tables.
 
    ``storage.coordination-backend`` : string : unset
-       Coordination tables of the services: sqlite (one host) or postgres (storage.record-database-url). Unset follows storage.record-backend; a plugin record backend requires this key.
+       Coordination tables of the services: sqlite (one host) or postgres (storage.record-database-url). Unset follows storage.record-backend.
 
    ``storage.work-max-attempts`` : integer : 3
        Attempts of one work item (a job, a selection, a rollout, a data task) before it fails. An attempt that ends because its service stops does not count.
@@ -163,6 +178,9 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
 
    ``storage.job-directory-ttl-s`` : number : 604800
        Seconds that the data store keeps a job data directory that no training job used; a job of the same samples uses it again. Default: 7 days.
+
+   ``storage.job-data-writers`` : integer : 4
+       Threads that control uses to read the samples of a training request when it writes the job's data directory. Each thread holds one batch of samples in memory, and reads from the data store's database and segments. Default: 4.
 
    ``storage.task-file-backend`` : plugin : local
        Store of the files of generated tasks: local, or a TaskFileStore plugin reference.
@@ -185,6 +203,12 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``data.max-task-archive-bytes`` : integer : 536870912
        The most bytes of the body of a task archive upload (POST and PUT .../data/tasks). Default: 512 MiB.
 
+   ``data.url`` : string : unset
+       Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task store of a generated-task trainer, so the reads load the data service, not control. Unset reads them in the control process. The reads send the first token of reef.tokens.
+
+   ``data.credentials`` : plugin : unset
+       Where the reads of data.url take their bearer token: a DataServiceCredentials plugin reference, which gives a credential for each read's scenario. Unset sends the first token of reef.tokens.
+
 **storage.artifact-backend.config.** With ``module: git_lfs``.
 
 .. container:: config
@@ -198,27 +222,7 @@ Deployment storage. Select a built-in backend name or a plugin with ``module`` a
    ``storage.artifact-backend.config.token-env`` : string : unset
        The environment variable of a token that authorizes an https:// repository, such as HF_TOKEN.
 
-**storage.record-backend.config.** With ``module: postgres``.
-
-.. container:: config
-
-   ``storage.record-backend.config.database-url`` : string : required
-       PostgreSQL connection URL.
-
-   ``storage.record-backend.config.schema`` : string : reef_records
-       Dedicated SQL schema of this deployment.
-
-**storage.data-store.config.** With ``module: postgres``.
-
-.. container:: config
-
-   ``storage.data-store.config.database-url`` : string : required
-       PostgreSQL connection URL.
-
-   ``storage.data-store.config.schema`` : string : reef_data
-       SQL schema of the data store's tables.
-
-**storage.artifact-sources[].config.** With ``module: reef.artifact.sources:S3Reader``.
+**storage.artifact-sources[].config.** With ``module: reef.plugins.artifact_backend:S3Reader``.
 
 .. container:: config
 
@@ -234,9 +238,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.url`` : string : unset
        Reserved. Startup refuses a value, because Reef starts or names its engines itself.
-
-   ``inference.model-path`` : string : unset
-       Local model directory or Hugging Face repository ID.
 
    ``inference.backend`` : string : unset
        Managed inference engine: sglang (default), vllm, or none. none trains without an inference engine.
@@ -273,9 +274,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.upstream-api-key`` : string : unset
        Upstream provider credential.
-
-   ``inference.upstream-model`` : string : unset
-       Model name requested from the upstream provider for a scenario that names no model. Unset, each scenario names its model (the recipe file's model).
 
    ``inference.upstream-api`` : string : openai
        Provider API dialect: openai (Chat Completions), responses (OpenAI Responses) or anthropic (Anthropic Messages).
@@ -316,9 +314,6 @@ Request providers and engines that serve trained weights.
 
    ``inference.remote.startup-timeout-s`` : number : 3600
        Deadline of one engine start on the component, in seconds, including the model download.
-
-   ``inference.remote.model-path`` : string : unset
-       Model that the component loads: a Hugging Face repository ID or a path on the component's host. Unset takes inference.model-path as written.
 
    ``inference.remote.shared-filesystem`` : boolean : false
        Whether the components see the control plane's files at the same paths. A full-weight load then sends the path instead of uploading the files; each component must run with --shared-filesystem. reef serve sets it for the component that it starts on its own host.
@@ -361,8 +356,30 @@ Request providers and engines that serve trained weights.
    ``inference.runtime.timeout-s`` : number : 300
        Sampling request timeout in seconds.
 
+   ``inference.runtime.max-concurrent-samples`` : integer : 64
+       Most Tinker samples that one inference process waits for at once; a further request waits.
+
    ``inference.runtime.parameterization`` : string : lora
        lora: each snapshot is a LoRA's manifest; full: Spindle's full-parameter snapshots.
+
+**inference.runtime.** With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` on a deployment that trains no weights.
+
+.. container:: config
+
+   ``inference.runtime.command`` : list : []
+       The engine's command line, with {model_path} and {served_model_name}.
+
+   ``inference.runtime.base-url`` : string : empty
+       The engine's HTTP address.
+
+   ``inference.runtime.health-path`` : string : /health
+       The path that answers 200 when the engine is ready.
+
+   ``inference.runtime.ready-timeout-s`` : number : 3600
+       Seconds that the engine gets to start.
+
+   ``inference.runtime.timeout-s`` : number : 300
+       Inference request timeout in seconds.
 
 Training
 ~~~~~~~~
@@ -618,7 +635,7 @@ The generator process, which writes, checks and runs Harbor tasks.
        The token for designer-url.
 
    ``generator.designer-model`` : string : unset
-       The served model the designer asks for; the deployment's by default.
+       The model the designer asks for; by default the model that the proposal names, else the scenario's.
 
    ``generator.designer-timeout-s`` : number : 1800
        Seconds one designer call may take; inference.timeout-s must allow it too.
@@ -734,7 +751,7 @@ Experiment tracking and record tracing.
 Recipe file
 -----------
 
-The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for the sections and for mounting.
+The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for the sections and for mounting.
 
 Recipe
 ~~~~~~
@@ -763,7 +780,7 @@ Recipe selection, artifact activation and pipeline stages.
 .. container:: config
 
    ``recipe.config.training-mode`` : string : auto
-       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) changes it, a new recipe does not.
+       auto starts a job when job_samples untrained samples wait; manual starts a job only for a POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that it mounts: mount a recipe with another mode to change it.
 
    ``recipe.config.job-parameters`` : object : unset
        Job parameters that the recipe sends with every job, over its default parameters; the training component refuses a parameter it does not take.
@@ -810,6 +827,13 @@ Recipe selection, artifact activation and pipeline stages.
 
    ``recipe.samples.max-teacher-tokens`` : integer : 0
        The longest teacher sequence the trainer scores; a longer sample does not train. 0 is no limit.
+
+**recipe.samples.** The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.
+
+.. container:: config
+
+   ``recipe.samples.context-template`` : string : "This is an example for a response to the question:\n{context}\n\nNow answer with a response of your own, including the thinking process."
+       The text added to the final user message; {context} marks the demonstration.
 
 **recipe.samples.** The samples class ``SFTSamples``.
 
@@ -897,14 +921,14 @@ Recipe selection, artifact activation and pipeline stages.
 Harness evolution
 ~~~~~~~~~~~~~~~~~
 
-The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
+The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEvolutionRecipe``: what each job of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.
 
 **recipe.config.evolution.**
 
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: a harness recipe without one refuses to load.
+       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
        The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
@@ -952,6 +976,9 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.floor-score`` : number : 1
        The score every floor run must reach. It must be positive.
 
+   ``recipe.config.evolution.evaluation.min-scored-share`` : number : 0
+       The least share of runs that must have a score, from 0 to 1: of each task's runs for floor, and of the task pairings for compare. Below it, the candidate is not kept. 0 sets no limit. A job whose evaluation class is no floor or compare policy fails its check with a share above 0.
+
    ``recipe.config.evolution.evaluation.repeats`` : integer : 1
        The runs per task and tree.
 
@@ -976,7 +1003,7 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
    ``recipe.config.evolution.evaluation.max-collected-per-client`` : integer : 5
        The most prompts collection adds per tagged client (the x-reef-tag-client tag, else the session tag); 0 sets no per-client limit. Untagged traffic has no per-client limit.
 
-**recipe.config.evolution.method.config.** With ``method.module: reef.train.harness_backend.agent:AgentMethod``.
+**recipe.config.evolution.method.config.** With ``method.module: reef.plugins.training_backend:AgentMethod``.
 
 .. container:: config
 
@@ -985,3 +1012,97 @@ The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:Harnes
 
    ``recipe.config.evolution.method.config.model`` : string : served
        The model the agent runs on: served, or an harness.models name.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: ace``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.model`` : string : served
+       The model binding of the Reflector and the Curator.
+
+   ``recipe.config.evolution.method.config.sections`` : list : ["Strategies and insights", "Code and commands", "Common mistakes to avoid", "Others"]
+       The playbook's sections; each new bullet goes in one.
+
+   ``recipe.config.evolution.method.config.max-bullets`` : integer : 100
+       The most bullets that the playbook keeps.
+
+   ``recipe.config.evolution.method.config.prune-margin`` : integer : 2
+       Remove a bullet when its harmful count exceeds its helpful count by this many or more.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs (traces with a score or a reply) that one job reads. 0 sets no limit.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: gepa``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.minibatch-size`` : integer : 3
+       The examples a parent and its child are compared on.
+
+   ``recipe.config.evolution.method.config.seed`` : integer : 0
+       The seed of the random generator that draws parents and minibatches.
+
+   ``recipe.config.evolution.method.config.skip-perfect-score`` : boolean : true
+       Skip an iteration whose parent scored perfect_score on every example.
+
+   ``recipe.config.evolution.method.config.perfect-score`` : number : 1
+       The score that counts as perfect.
+
+   ``recipe.config.evolution.method.config.max-metric-calls`` : integer : unset
+       The metric-call budget. None sets no budget.
+
+   ``recipe.config.evolution.method.config.components`` : list : ["rules", "skill"]
+       The parts of the tree GEPA may rewrite.
+
+   ``recipe.config.evolution.method.config.trainset-size`` : integer : unset
+       Plan each iteration over a training set of this size, in GEPA's order.
+
+   ``recipe.config.evolution.method.config.reflection-model`` : string : reflection
+       The model that reflects. The served model reflects when none has this name.
+
+   ``recipe.config.evolution.method.config.feedback`` : plugin : unset
+       The Feedback that explains each example to the reflection model. None restates the score.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: meta_harness``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.mode`` : string : full_history
+       full_history branches from any candidate; incumbent_only from the served one.
+
+   ``recipe.config.evolution.method.config.model`` : string : proposer
+       The harness.models binding that proposes; never the served model.
+
+   ``recipe.config.evolution.method.config.components`` : list : []
+       The parts of the tree a proposal may change; none means every part.
+
+   ``recipe.config.evolution.method.config.max-files`` : integer : 32
+       The most files of one proposed tree.
+
+   ``recipe.config.evolution.method.config.max-runs`` : integer : 16
+       The most evaluation runs whose records one prompt shows.
+
+   ``recipe.config.evolution.method.config.run-chars`` : integer : 4000
+       The most characters one prompt shows of one run's records.
+
+**recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
+
+.. container:: config
+
+   ``recipe.config.evolution.method.config.judge-model`` : string : served
+       The model that labels a run without a score.
+
+   ``recipe.config.evolution.method.config.extract-model`` : string : served
+       The model that writes the memory items of a run.
+
+   ``recipe.config.evolution.method.config.success-score`` : number : 1
+       A run scored at least this is a success, and a run with a lower score is a failure.
+
+   ``recipe.config.evolution.method.config.max-items-per-trace`` : integer : 3
+       The most memory items that one run adds.
+
+   ``recipe.config.evolution.method.config.max-items`` : integer : 50
+       The most items the bank keeps; the oldest go first. 0 sets no limit.
+
+   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
+       The most runs that one job learns from, in trace order. 0 sets no limit.

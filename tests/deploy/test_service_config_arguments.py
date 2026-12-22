@@ -10,16 +10,19 @@ import pytest
 import yaml
 
 from reef.cli import main as cli_main
-from reef.config.loading import DeployConfigError, interpolate_environment, load_config
+from reef.config.loading import interpolate_environment, load_config
 from reef.config.parsing import (
     normalize_service_config,
     parse_service_arguments,
     recipe_settings_from_mapping,
     service_config_from_mapping,
 )
-from reef.config.settings import ServiceSettings, recipe_config_arguments, service_config_arguments
-from reef.deploy import inference, load_service_settings, orchestrator
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.core.errors import DeployConfigError
+from reef.deploy import inference, orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_parser
+from reef.deploy.orchestrator import load_service_settings
 
 
 @pytest.mark.parametrize(
@@ -27,9 +30,9 @@ from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_pars
     [
         ("port", 9123, "9123"),
         ("inference_timeout_s", 12.5, "12.5"),
-        ("upstream_model", "00123", "00123"),
-        ("upstream_model", "true", "true"),
-        ("upstream_model", "null", "null"),
+        ("upstream_api_key", "00123", "00123"),
+        ("upstream_api_key", "true", "true"),
+        ("upstream_api_key", "null", "null"),
         ("routing_manifest", "routing/manifest.yaml", "routing/manifest.yaml"),
         ("allow_implicit_scenario_creation", False, "false"),
         ("tokens", ["first", "second"], '["first", "second"]'),
@@ -43,7 +46,7 @@ from reef.deploy.cli import _apply_overrides, _parse_overrides, build_serve_pars
     ],
 )
 def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
-    yaml_values = parse_service_arguments({"reef": {name: yaml_value}})
+    yaml_values = normalize_service_config({"reef": {name: yaml_value}})["reef"]
     flag = next(argument.flags[0] for argument in service_config_arguments() if argument.name == name)
     cli_values = vars(build_serve_parser().parse_args([f"{flag}={cli_value}"]))
     assert yaml_values[name] == cli_values[name]
@@ -51,12 +54,27 @@ def test_yaml_and_cli_use_the_same_field_types(name, yaml_value, cli_value):
 
 
 def test_parser_defaults_come_from_settings():
-    defaults = parse_service_arguments({})
+    defaults, supplied = parse_service_arguments({})
+    assert not supplied
     for argument in service_config_arguments():
-        if argument.name in {"token", "routing_deployment"}:
+        if argument.name == "routing_deployment":
             continue
         field = next(field for field in fields(ServiceSettings) if field.name == argument.name)
         assert defaults[argument.name] == getattr(ServiceSettings(), field.name)
+
+
+@pytest.mark.parametrize("retry", [None, 3.0])
+def test_child_settings_preserve_an_omitted_or_explicit_retry_timeout(retry):
+    section = {"inference_timeout_s": "${timeouts.request}"}
+    if retry is not None:
+        section["inference_retry_timeout_s"] = retry
+    config = {"reef": section, "timeouts": {"request": 12.5}}
+
+    normalized = normalize_service_config(config)
+    assert normalized["reef"] == {**section, "inference_timeout_s": 12.5}
+    assert section["inference_timeout_s"] == "${timeouts.request}"
+    settings = service_config_from_mapping(normalized)
+    assert settings.inference_retry_timeout_s == (12.5 if retry is None else retry)
 
 
 def test_recipe_setting_has_one_flag():
@@ -158,7 +176,8 @@ def test_non_reef_objects_and_generic_recipe_overrides_keep_their_ownership():
     assert settings.training_settings == {"global_batch_size": 2}
     assert settings.wandb_config == {"enabled": False}
     assert recipe_settings_from_mapping(normalized).recipe_config["batch_size"] == 4
-    assert "batch_size" not in parse_service_arguments(normalized)
+    values, _ = parse_service_arguments(normalized)
+    assert "batch_size" not in values
     assert normalized["execution"] == {"services": {"backend": "uni"}}
 
 
@@ -192,7 +211,9 @@ def test_cli_help_exposes_public_fields_without_optional_runtimes():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
-    assert "--inference.upstream-model" in result.stdout
+    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
+    # Each scenario names its model, so no flag names the deployment's model.
+    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
     assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
 
 
@@ -220,7 +241,7 @@ def test_launcher_passes_typed_cli_values_to_commands_and_child(tmp_path: Path, 
         yaml.safe_dump(
             {
                 "reef": {"port": 9000, "tokens": ["old"], "run-dir": str(tmp_path / "run")},
-                "inference": {"upstream-url": "http://localhost:8000", "upstream-model": "old"},
+                "inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": "old"},
             }
         )
     )
@@ -234,7 +255,7 @@ def test_launcher_passes_typed_cli_values_to_commands_and_child(tmp_path: Path, 
                 str(path),
                 "--reef.port",
                 "8123",
-                "--inference.upstream-model",
+                "--inference.upstream-api-key",
                 "001",
                 "--reef.tokens",
                 "[]",
@@ -246,7 +267,7 @@ def test_launcher_passes_typed_cli_values_to_commands_and_child(tmp_path: Path, 
     for config in captured.values():
         settings = service_config_from_mapping(config)
         assert settings.port == 8123
-        assert settings.upstream_model == "001"
+        assert settings.upstream_api_key == "001"
         assert settings.tokens == ()
         assert settings.console_origins == ("http://127.0.0.1:3000",)
 
@@ -258,7 +279,7 @@ def test_invalid_cli_setting_fails_before_download_or_spawn(tmp_path, monkeypatc
     monkeypatch.setattr(orchestrator, "resolve_model_paths", unexpected)
     monkeypatch.setattr(orchestrator, "_Stack", unexpected)
     path = tmp_path / "stack.yaml"
-    path.write_text("inference: {upstream-url: http://localhost:8000, upstream-model: demo}\n")
+    path.write_text("inference: {upstream-url: http://localhost:8000}\n")
     with pytest.raises(SystemExit) as caught:
         cli_main(["serve", "-c", str(path), "--reef.port", "credential-like-invalid-port"])
     assert caught.value.code == 2
@@ -315,7 +336,7 @@ def test_load_service_settings_reads_the_file_as_reef_serve(tmp_path: Path, monk
         tmp_path / "stack.yaml",
         {
             "reef": {"port": 9123},
-            "inference": {"upstream-url": "${DEMO_UPSTREAM_URL}", "upstream-model": "demo"},
+            "inference": {"upstream-url": "${DEMO_UPSTREAM_URL}"},
         },
     )
     overrides = {"reef.port": "9234"}
@@ -337,9 +358,9 @@ def test_load_service_settings_adds_no_process_and_downloads_no_model(
     monkeypatch.setattr(orchestrator, "assemble_training_processes", refuse)
     config_path = write_config(
         tmp_path / "training.yaml",
-        {"inference": {"model-path": "Qwen/Qwen3-8B"}, "training": {"backend": "slime"}},
+        {"training": {"backend": "slime"}, "teacher": {"model-path": "Qwen/Qwen3-8B"}},
     )
-    assert load_service_settings(config_path).model_path == "Qwen/Qwen3-8B"
+    assert load_service_settings(config_path).teacher_model_path == "Qwen/Qwen3-8B"
     # reef serve reads the same file and then assembles its training processes.
     with pytest.raises(AssertionError, match="must not assemble"):
         orchestrator.load_deployment(str(config_path), None)

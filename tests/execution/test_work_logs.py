@@ -10,11 +10,12 @@ from contextlib import closing
 
 import pytest
 
+from reef.core.work.queue import MAX_LOG_LINES, NewWork
 from reef.execution import work_logs
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, SupportsReceipt
 from reef.execution.workers import QueueWorker
-from reef.storage.coordination.work_queue import MAX_LOG_LINES, NewWork
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 logger = logging.getLogger("reef.test.work_logs")
 
@@ -53,12 +54,12 @@ def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, capl
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, error=RuntimeError("judge down")).run_once()
         assert LoggingWorker(queue).run_once()
-    first = queue.read_log("jobs", "a", 1)
+    first = queue.logs.read("jobs", "a", 1)
     assert [line.message for line in first[:2]] == ["line 0", "line 1"]
     assert first[-1].level == "ERROR" and "RuntimeError: judge down" in first[-1].message
     assert "Traceback" in first[-1].message
     assert all("another thread" not in line.message for line in first)
-    second = queue.read_log("jobs", "a", 2)
+    second = queue.logs.read("jobs", "a", 2)
     assert [line.message for line in second] == ["line 0", "line 1"]
 
 
@@ -67,7 +68,7 @@ def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(qu
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 5)
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, lines=9).run_once()
-    lines = queue.read_log("jobs", "a", 1)
+    lines = queue.logs.read("jobs", "a", 1)
     assert [line.number for line in lines] == list(range(6))
     assert lines[-1].message == "the log was cut after 5 lines"
 
@@ -79,7 +80,7 @@ def test_a_worker_without_a_log_keeps_nothing(queue, caplog):
 
     with caplog.at_level(logging.INFO, logger="reef"):
         assert Quiet(queue).run_once()
-    assert queue.read_log("jobs", "a", 1) == ()
+    assert queue.logs.read("jobs", "a", 1) == ()
     assert MAX_LOG_LINES == 2000
 
 
@@ -109,7 +110,7 @@ def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_a
     try:
         with caplog.at_level(logging.INFO, logger="reef"):
             assert Submitting(queue).run_once()
-            assert [line.message for line in queue.read_log("jobs", "a", 1)] == ["submit"]
+            assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit"]
             judge.release.set()
             while not background.poll():
                 time.sleep(0.01)
@@ -117,4 +118,4 @@ def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_a
             work_logs.FLUSHER.flush()
     finally:
         background.close()
-    assert [line.message for line in queue.read_log("jobs", "a", 1)] == ["submit", "judged r1"]
+    assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit", "judged r1"]

@@ -18,14 +18,16 @@ recipes/basic/run.sh
 `run.sh` starts `reef serve` with `external-provider.yaml` and its state in `work/`, waits for `/healthz`, and runs
 `run.py`. `run.py` prints `rollout reward: ...`. The service log is `work/reef.log`.
 
-`reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine with
-`Qwen/Qwen2.5-7B-Instruct`.
+`reef serve -c recipes/basic/local-sglang.yaml` starts the same record-only deployment on a local SGLang engine. Set
+`MODEL` in `run.py` to a Hugging Face repository or a model directory, such as `Qwen/Qwen2.5-7B-Instruct`. The engine
+starts with that model when the scenario first serves, and serves only that model.
 
 ## How it works
 
 The task asks for `17 * 23` in `/workspace/answer.txt`. The verifier writes reward 1 for `391`, else 0.
 
-The harness sends the task to Reef's `/v1/chat/completions` in the scenario `basic-arithmetic`, and writes the answer.
+The harness creates the scenario `basic-arithmetic` with `run.py`'s `MODEL`: neither deployment file names a model.
+It sends the task to Reef's `/v1/chat/completions` in that scenario, and writes the answer.
 Then it posts the reward as a report that references the receipt. The example mounts no recipe on its scenario, so
 the scenario only records: Reef keeps the call and the report, and trains nothing.
 

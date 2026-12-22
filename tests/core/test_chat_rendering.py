@@ -7,10 +7,11 @@ from typing import Any
 import pytest
 from tests.support.chat_templates import CharTemplate
 
-from reef.core.job_data import JobData, TrajectorySample
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 def step(source: str, message: str, **fields: Any) -> dict[str, Any]:
@@ -55,6 +56,21 @@ def test_copied_context_trains_nothing_and_the_steps_after_the_last_trained_turn
     assert rendered.loss_mask == [1]
 
 
+def test_a_turn_whose_call_ended_abnormally_is_context_and_trains_nothing() -> None:
+    truncated = {"extra": {"finish_reason": "length"}}
+    (rendered,) = render_trajectory(
+        CharTemplate(),
+        trajectory(
+            step("user", "q"),
+            step("agent", "a", metrics=truncated),
+            step("user", "r"),
+            step("agent", "b", metrics={"extra": {"finish_reason": "stop"}}),
+        ),
+    )
+    assert rendered.tokens == [2, 213, 9, 197, 2, 214, 9, 198]
+    assert rendered.loss_mask == [1]
+
+
 def test_the_agent_tools_render_with_every_part() -> None:
     template = CharTemplate()
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
@@ -66,6 +82,7 @@ def test_the_agent_tools_render_with_every_part() -> None:
     ("steps", "error"),
     [
         ((step("user", "q"), step("agent", "a", is_copied_context=True)), "agent steps to train"),
+        ((step("user", "q"), step("agent", "a", metrics={"extra": {"finish_reason": "abort"}})), "ended abnormally"),
         ((step("agent", "a"),), "before its first trained agent step"),
         ((step("user", "q"), step("agent", "a", is_copied_context="yes")), "must be a boolean"),
     ],
@@ -119,6 +136,117 @@ def test_a_teacher_reads_its_request_then_the_students_reply_tokens() -> None:
     assert "teacher_tokens" not in plain.training
 
 
+def test_sampled_ids_apply_only_to_a_teacher_scoring_the_same_single_call() -> None:
+    steps = (
+        step("user", "q"),
+        step("agent", "a", is_copied_context=True),
+        step("user", "r"),
+        step("agent", "b", metrics={"prompt_token_ids": [31, 32], "completion_token_ids": [41, 42]}),
+    )
+    own = teacher_sample(TeacherRequest(max_tokens=4), *steps)
+    requested = [{"payload": {"return_token_ids": True}}]
+    exact = own.with_metadata(records=requested)
+    demonstration = TeacherRequest([{"role": "user", "content": "hint"}])
+    samples = (
+        exact,
+        exact.with_metadata(max_tokens=3),
+        exact.with_metadata(teacher=TeacherRequest(max_tokens=3).as_json()),
+        teacher_sample(None, *steps).with_metadata(records=requested),
+        teacher_sample(demonstration, *steps).with_metadata(records=requested),
+        teacher_sample(TeacherRequest(), *steps),
+        teacher_sample(TeacherRequest(), *steps).with_metadata(records=[{"payload": {"return_token_ids": False}}]),
+        teacher_sample(TeacherRequest(), *steps).with_metadata(records=requested * 2),
+    )
+    data, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
+    assert left_out == (1, 2)
+    sampled, *text_samples = data.samples
+    assert sampled.training["tokens"] == sampled.training["teacher_tokens"] == [31, 32, 41, 42]
+    assert sampled.training["loss_mask"] == [1, 1]
+    for sample in text_samples:
+        assert sample.training["tokens"] == [2, 213, 9, 197, 2, 214, 9, 198]
+
+
+def test_sampled_ids_apply_to_teacher_candidates_that_all_read_the_students_own_sequence() -> None:
+    steps = (
+        step("user", "q"),
+        step("agent", "b", metrics={"prompt_token_ids": [31, 32], "completion_token_ids": [41, 42]}),
+    )
+    requested = [{"payload": {"return_token_ids": True}}]
+    anchor = {"hint": "", **TeacherRequest().as_json()}
+    hinted = {"hint": "h", **TeacherRequest([{"role": "user", "content": "qh"}]).as_json()}
+    base = TrajectorySample(trajectory(*steps)).with_metadata(records=requested)
+    anchors = base.with_metadata(teacher_candidates=[anchor])
+    mixed = base.with_metadata(teacher_candidates=[hinted, anchor])
+    data, left_out = rendered_job_data(JobData("d", (anchors, mixed)), CharTemplate())
+    assert left_out == ()
+    sampled, text = data.samples
+    # An anchor alone scores the student's own sampled tokens, as a singular own-sequence teacher does.
+    assert sampled.training["tokens"] == [31, 32, 41, 42]
+    assert sampled.training["teacher_candidates"] == [{"hint": "", "teacher_tokens": [31, 32, 41, 42]}]
+    # With a hint among them, the student renders from the template, as before.
+    assert text.training["tokens"] == [2, 213, 9, 198]
+
+
+@pytest.mark.parametrize("reason", ["abort", "content_filter", "refusal", "error"])
+def test_failed_replies_do_not_train_even_with_sampled_ids(reason: str) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2], "extra": {"finish_reason": reason}}
+    sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
+    sample = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
+    data, left_out = rendered_job_data(JobData("d", (sample,)), CharTemplate())
+    assert left_out == (0,) and data.samples == ()
+
+
+@pytest.mark.parametrize("field", ["prompt_token_ids", "completion_token_ids"])
+@pytest.mark.parametrize("ids", [None, [], [True], [-1]])
+def test_requested_token_ids_cannot_silently_fall_back_to_text(field: str, ids: list[int] | None) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2], field: ids}
+    sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
+    sample = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
+    data, left_out = rendered_job_data(JobData("d", (sample, teacher_sample(TeacherRequest()))), CharTemplate())
+    assert left_out == (0,) and len(data.samples) == 1
+
+
+@pytest.mark.parametrize(("index", "bad_step"), [(0, {}), (1, {}), (0, None), (0, {"source": 42})])
+def test_a_malformed_step_only_excludes_its_own_sample_when_using_token_ids(index: int, bad_step: object) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
+    steps = [step("user", "q"), step("agent", "a", metrics=metrics)]
+    requested = [{"payload": {"return_token_ids": True}}]
+    good = teacher_sample(TeacherRequest(), *steps).with_metadata(records=requested)
+    malformed = trajectory(*steps)
+    malformed["steps"][index] = bad_step
+    bad = TrajectorySample(malformed).with_metadata(teacher=TeacherRequest().as_json(), records=requested)
+
+    data, left_out = rendered_job_data(JobData("d", (bad, good)), CharTemplate())
+
+    assert left_out == (0,)
+    (kept,) = data.samples
+    assert kept.training["tokens"] == kept.training["teacher_tokens"] == [1, 2]
+
+
+@pytest.mark.parametrize("record", [None, {"payload": None}])
+def test_a_malformed_captured_record_only_excludes_its_own_sample(record: object) -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
+    sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
+    bad = sample.with_metadata(records=[record])
+    good = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
+
+    data, left_out = rendered_job_data(JobData("d", (bad, good)), CharTemplate())
+
+    assert left_out == (0,)
+    (kept,) = data.samples
+    assert kept.training["tokens"] == kept.training["teacher_tokens"] == [1, 2]
+
+
+def test_a_single_record_needs_one_final_agent_reply_to_train_on_sampled_ids() -> None:
+    metrics = {"prompt_token_ids": [1], "completion_token_ids": [2]}
+    steps = (step("user", "q"), step("agent", "a"), step("user", "r"), step("agent", "b", metrics=metrics))
+    requested = [{"payload": {"return_token_ids": True}}]
+    several = teacher_sample(TeacherRequest(), *steps).with_metadata(records=requested)
+    missing = teacher_sample(TeacherRequest(), step("user", "q")).with_metadata(records=requested)
+    data, left_out = rendered_job_data(JobData("d", (several, missing)), CharTemplate())
+    assert left_out == (0, 1) and data.samples == ()
+
+
 def test_a_teacher_sequence_over_its_limit_and_an_unrenderable_trajectory_are_left_out() -> None:
     samples = (
         teacher_sample(TeacherRequest(max_tokens=4)),
@@ -157,3 +285,23 @@ def test_a_sample_renders_with_the_template_arguments_of_its_recorded_request() 
     template = CharTemplate()
     _, left_out = rendered_job_data(JobData("d", (make_trajectory((record,), 1.0),)), template)
     assert left_out == () and template.arguments == {"enable_thinking": False}
+
+
+def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> None:
+    def record(finish_reason: str) -> AgentRecord:
+        return AgentRecord.create(
+            agent_record_id=f"call-{finish_reason}",
+            scenario="s",
+            request_type=RequestType.INFERENCE,
+            payload={
+                "messages": [{"role": "user", "content": "q"}],
+                "response": {
+                    "choices": [{"message": {"role": "assistant", "content": "a"}, "finish_reason": finish_reason}]
+                },
+            },
+        )
+
+    samples = (make_trajectory((record("stop"),), 1.0), make_trajectory((record("length"),), 1.0))
+    assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
+    rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
+    assert left_out == (1,) and len(rendered.samples) == 1

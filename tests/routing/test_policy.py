@@ -36,17 +36,15 @@ from tests.routing.routing_fakes import (
     write_domain_classifier,
 )
 
-import reef.routing.manifest as routing_module
-from reef.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
-from reef.api.lifecycle import REQUEST_ACCEPTANCE, LifecycleSettings
-from reef.api.request_handling import RequestHandling
 from reef.config.settings import ServiceSettings
-from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.routing.managed.deployment_controller import (
-    RoutingDeploymentController,
-    RoutingDeploymentError,
-    RoutingReadinessTimeoutError,
-)
+from reef.control.api.app import CONTROL_APPLICATION, REQUEST_HANDLING_KEY, RoutingPublication, create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.routing.adapter import RoutingAdapter
+from reef.routing.lifecycle import LifecycleSettings
+from reef.routing.lifecycle_app import REQUEST_ACCEPTANCE
+from reef.routing.managed.deployment_controller import RoutingDeploymentController
+from reef.routing.managed.deployment_controller_policy import RoutingDeploymentError, RoutingReadinessTimeoutError
 from reef.routing.managed.policy import (
     PolicyState,
     PolicyStateStore,
@@ -58,7 +56,7 @@ from reef.routing.managed.policy import (
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, RoutingControlError, RoutingControlTimeoutError
 from reef.routing.managed.renderer import ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import RoutingAdapter, RoutingSnapshot
+from reef.routing.manifest import RoutingSnapshot
 
 pytestmark = pytest.mark.unit
 
@@ -366,7 +364,7 @@ def started_case(tmp_path: Path, source: Path, *, resolved_image: str | None = N
     router.controller = controller
     controller.management = RouterManagementClient(router.port, MANAGEMENT_TOKEN, timeout_seconds=1)
     # The child already serves the verified startup runtime.
-    control.router_config_hash = controller.check_router_policy()
+    control.router_config_hash = controller.policy_updates.check_router_policy()
     control.accepting = True
     try:
         yield PolicyCase(controller, control, router, source, actions, startup.version)
@@ -814,7 +812,10 @@ def test_a_lost_readiness_reply_is_read_again_and_the_put_is_never_sent_again(
     candidate = current + "# candidate\n"
     case.router.lost_ready_replies = lost_replies
     started = time.monotonic()
-    assert case.controller.replace_router_document(management, candidate, etag(current), etag(candidate)) == outcome
+    assert (
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
+        == outcome
+    )
     assert case.router.puts == [candidate]
     # Lost replies are read again only until the observation deadline.
     assert time.monotonic() - started < 3
@@ -828,7 +829,7 @@ def test_an_unknown_writer_is_refused_while_readiness_replies_are_lost(case: Pol
     case.router.lost_ready_replies = 10**6
     case.router.writer_at_lost_ready = "written: elsewhere\n"
     with pytest.raises(RoutingDeploymentError, match="unknown writer"):
-        case.controller.replace_router_document(management, candidate, etag(current), etag(candidate))
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
     assert case.router.puts == [candidate] and case.router.document == "written: elsewhere\n"
 
 
@@ -891,7 +892,10 @@ def test_a_trickling_router_holds_neither_a_reopening_nor_an_update_past_its_pha
     current = case.router.document
     candidate = current + "# candidate\n"
     started = time.monotonic()
-    assert case.controller.replace_router_document(management, candidate, etag(current), etag(candidate)) == "timeout"
+    assert (
+        case.controller.policy_updates.replace_router_document(management, candidate, etag(current), etag(candidate))
+        == "timeout"
+    )
     assert time.monotonic() - started < 1
     # The PUT was sent once and applied although its reply never arrived: a timeout does not prove it failed.
     assert case.router.puts == [candidate] and case.router.document == candidate
@@ -948,9 +952,34 @@ def test_another_writer_stops_the_update_closed_without_overwriting_it(case: Pol
     assert case.state()["pending"]["snapshot_version"] != case.startup_version
 
 
-def test_publication_failure_stays_closed_with_the_activated_pair_committed(case: PolicyCase) -> None:
+@pytest.mark.parametrize("failure", ["before_activation", "after_activation", "final_write"])
+def test_publication_failure_stays_closed_with_the_activated_pair_committed(
+    case: PolicyCase, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     write_source(case.source, keyword="escalate")
-    case.control.activation_error = RoutingControlError("REEF lifecycle returned HTTP 409", status_code=409)
+    original = case.control.request
+
+    def request(action: str | None = None, **kwargs) -> LifecycleStatus:
+        if action == "activate" and failure != "final_write":
+            if failure == "after_activation":
+                original(action, **kwargs)
+            raise RoutingControlTimeoutError("activation reply lost")
+        if action is None and "control:close" in case.actions:
+            case.control.active_requests = 0
+            case.actions.append("request finished")
+        return original(action, **kwargs)
+
+    if failure == "final_write":
+        write = PolicyStateStore.write
+
+        def fail_after_activation(store: PolicyStateStore, state: PolicyState) -> None:
+            if state.pending is None:
+                raise OSError("disk full")
+            write(store, state)
+
+        monkeypatch.setattr(PolicyStateStore, "write", fail_after_activation)
+    monkeypatch.setattr(case.control, "request", request)
+    case.control.active_requests = 1
     with pytest.raises(RoutingDeploymentError, match="publication or persistence"):
         reload(case)
     assert "control:open" not in case.actions
@@ -960,6 +989,10 @@ def test_publication_failure_stays_closed_with_the_activated_pair_committed(case
     assert state["committed"]["router_etag"] == etag(case.router.document)
     assert state["committed"]["snapshot_version"] == state["pending"]["snapshot_version"]
     assert RoutingSnapshot.load(case.controller.startup_source()).version == state["committed"]["snapshot_version"]
+    case.controller.shutdown()
+    assert case.actions.index("control:close") < case.actions.index("request finished") < case.actions.index("remove")
+    assert case.control.forced_requests == 0 and not case.controller.failed
+    assert case.controller.snapshot_version == case.control.snapshot_version
 
 
 @pytest.mark.parametrize("failing_write", [1, 2, 3])
@@ -990,6 +1023,11 @@ def test_journal_write_failures_never_reopen(
         assert "control:activate" not in case.actions
     else:
         assert state["pending"]["phase"] == "publishing" and "control:activate" in case.actions
+        assert case.controller.snapshot_version == case.control.snapshot_version != case.startup_version
+        case.control.active_requests = 1
+        case.controller.drain(recovery=False)
+        assert "control:close" in case.actions
+        assert case.control.active_requests == 0 and case.control.forced_requests == 1
 
 
 def test_stop_during_activation_takes_priority_over_opening(case: PolicyCase) -> None:
@@ -1045,10 +1083,10 @@ def test_owner_restart_after_an_interrupted_update_recovers_the_committed_policy
     # Not retired before this generation's router runs the committed policy.
     case.router.activation_status, case.router.active = "pending", "loading"
     with pytest.raises(RoutingControlError):
-        case.controller.check_router_policy()
+        case.controller.policy_updates.check_router_policy()
     assert case.state()["pending"] == {"to_etag": '"b"'}
     case.router.active = case.router.generated
-    case.controller.check_router_policy()
+    case.controller.policy_updates.check_router_policy()
     assert "pending" not in case.state()
     assert case.state()["committed"]["generation"] == "generation-one"
     assert case.events()[-1] == "pending_policy_recovered"
@@ -1085,7 +1123,9 @@ def test_reopening_requires_the_committed_runtime_active_and_ready(case: PolicyC
     case.controller.ready_deadline = time.monotonic() + 0.3
     with pytest.raises(RoutingDeploymentError):
         # Rollback with the committed ETag, then the reopening check used by every path.
-        case.controller.restore_committed(case.controller.management, committed, "timeout", '"candidate"')
+        case.controller.policy_updates.restore_committed(
+            case.controller.management, committed, "timeout", '"candidate"'
+        )
         case.controller.wait_ready(initial=False)
     assert "control:open" not in case.actions
 
@@ -1243,7 +1283,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
                             json={"score": 1, "references": [receipt]},
                         )
                         assert report.status == 200
-                    records = dispatcher.get_or_create_scenario("coding").records.replay("coding")
+                    records = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                     selections = [
                         (routing["snapshot_version"], routing["router_config_hash"], routing["rule_name"])
                         for routing in (
@@ -1268,7 +1308,7 @@ def test_child_publishes_policy_only_closed_and_drained_and_rejects_the_old_dige
 
 
 def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_full_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dispatcher_stack, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     built: list[tuple[str, float, bool]] = []
 
@@ -1276,12 +1316,14 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
         """Records each new handler's endpoint, timeout and whether it sends a credential."""
 
         def __init__(
-            self, upstream_url: str, *, request_headers: RequestHeadersFactory | None = None, timeout_s: float = 300.0
+            self, upstream_url: str, *, request_headers: UpstreamRequestHeaders | None = None, timeout_s: float = 300.0
         ) -> None:
             built.append((upstream_url, timeout_s, request_headers is not None))
             super().__init__(upstream_url, request_headers=request_headers, timeout_s=timeout_s)
 
-    monkeypatch.setattr(routing_module, "HttpInferenceHandler", RecordingHandler)
+    from reef.routing import adapter as routing_adapter
+
+    monkeypatch.setattr(routing_adapter, "HttpInferenceHandler", RecordingHandler)
     # The child's startup environment: one variable the first policy uses, one it does not.
     environment = {"STUDENT_KEY": "student-secret", "SPARE_KEY": "spare-secret"}
     first = write_source(tmp_path / "first.json", api_key_env="STUDENT_KEY")
@@ -1290,7 +1332,7 @@ def test_a_published_catalog_gets_new_handlers_with_the_startup_credentials_and_
     # A variable set after startup never reaches the running child.
     environment["LATE_KEY"] = "late-secret"
     built.clear()
-    with contextlib.closing(routing_dispatcher(tmp_path)) as dispatcher:
+    with contextlib.closing(dispatcher_stack.enter_context(routing_dispatcher(tmp_path))) as dispatcher:
         publication = RoutingPublication(RequestHandling(dispatcher, routing=old))
         moved = write_source(tmp_path / "moved.json", url="http://127.0.0.1:12", api_key_env="SPARE_KEY")
         publication.publish(str(moved), RoutingSnapshot.load(moved).version, "5" * 64)

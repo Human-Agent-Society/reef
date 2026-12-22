@@ -18,10 +18,14 @@ import pytest
 from tests.support.trajectories import policy_trajectory
 
 from reef.core.trajectory.atif import source_record_id
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
-from reef.train.slime_backend.objectives.distill import DistillAlgorithm, DistillAlgorithmSettings, settings_from_args
+from reef.protocol.samples import TrajectorySample
+from reef.train.slime_backend.objectives.distill.algorithm import (
+    DistillAlgorithm,
+    DistillAlgorithmSettings,
+    settings_from_args,
+)
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
-from reef.train.types import TrajectorySample
+from reef.train.slime_backend.preparation import to_slime_rollout_data
 
 STUDENT_TOKENS = [5, 6, 7, 1, 2, 3]  # three prompt ids, three response ids
 STUDENT_LOSS_MASK = [1, 1, 1]

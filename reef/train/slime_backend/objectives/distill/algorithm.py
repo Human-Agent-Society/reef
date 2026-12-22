@@ -1,6 +1,6 @@
-"""The driver side of a distillation family: its settings, its wire row and the base every recipe subclasses.
+"""The driver side of a distillation family: its settings, its wire row and the base every family subclasses.
 
-A recipe's family is a thin subclass of :class:`DistillAlgorithm`: it names
+A distillation family, such as the built-in ``sdft``, ``opd`` and ``sdpo``, is a thin subclass of :class:`DistillAlgorithm`: it names
 itself (``loss_family``), carries its defaults in a :class:`DistillAlgorithmSettings`
 subclass, and its worker module forwards the worker hooks to
 :mod:`.objective` or writes them with that module's step functions.
@@ -22,23 +22,22 @@ workers the other two.
 
 from __future__ import annotations
 
-import math
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
-from numbers import Integral, Real
+from numbers import Integral
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm
+from reef.protocol.samples import TrajectorySample
+from reef.train.slime_backend.objectives.base import PolicyGradientWeight, SlimeAlgorithm, is_finite_number
 from reef.train.slime_backend.objectives.distill.teacher_engine import (
     ENGINE_TEACHER_BATCH_KEYS,
     TeacherEngine,
     validate_teacher_tokenizer,
 )
 from reef.train.slime_backend.policy_rows import build_policy_rollout_data
-from reef.train.types import TrajectorySample
 
 #: ``self``: the student's own weights read a privileged prefix (the current
 #: weights at update rate 1, an EMA of them below 1, a frozen snapshot at 0).
@@ -122,7 +121,7 @@ class DistillAlgorithmSettings:
             raise ValueError("distill top_k_distribution must be renormalized or tail")
         if self.importance_sampling_level not in ("sequence", "token"):
             raise ValueError("distill importance_sampling_level must be sequence or token")
-        if not _is_finite(self.advantage_clip) or self.advantage_clip < 0:
+        if not is_finite_number(self.advantage_clip) or self.advantage_clip < 0:
             raise ValueError("distill advantage_clip must be a finite number >= 0 (0 disables clipping)")
         if self.advantage_clip > 0 and (
             self.exact or self.divergence != "reverse" or self.top_k_distribution != "renormalized"
@@ -130,13 +129,13 @@ class DistillAlgorithmSettings:
             raise ValueError(
                 "distill advantage_clip requires sampled reverse KL with top_k > 0 and renormalized support"
             )
-        if not _is_finite(self.teacher_update_rate) or not 0 <= self.teacher_update_rate <= 1:
+        if not is_finite_number(self.teacher_update_rate) or not 0 <= self.teacher_update_rate <= 1:
             raise ValueError("distill teacher_update_rate must be a number in [0, 1]")
         if not isinstance(self.teacher_checkpoint, str):
             raise ValueError("distill teacher_checkpoint must be a path string")
         if not isinstance(self.teacher_url, str) or not isinstance(self.teacher_model_path, str):
             raise ValueError("teacher_url and teacher_model_path must be strings")
-        if not _is_finite(self.teacher_timeout) or self.teacher_timeout <= 0:
+        if not is_finite_number(self.teacher_timeout) or self.teacher_timeout <= 0:
             raise ValueError("teacher_timeout must be finite and positive")
         if self.teacher_url:
             address = urlsplit(self.teacher_url)
@@ -157,13 +156,13 @@ class DistillAlgorithmSettings:
             raise ValueError("teacher_model_path requires teacher_url")
         if self.teacher == "separate" and not self.teacher_checkpoint.strip() and not self.teacher_url:
             raise ValueError("distill teacher 'separate' needs teacher_checkpoint, the teacher's checkpoint directory")
-        if not _is_finite(self.importance_sampling_cap) or self.importance_sampling_cap < 0:
+        if not is_finite_number(self.importance_sampling_cap) or self.importance_sampling_cap < 0:
             raise ValueError(
                 "distill importance_sampling_cap must be a finite number >= 0 (0 disables the correction)"
             )
         if not _is_integer(self.skip_response_tokens) or self.skip_response_tokens < 0:
             raise ValueError("distill skip_response_tokens must be a non-negative integer")
-        if not _is_finite(self.jsd_beta) or not 0 < self.jsd_beta < 1:
+        if not is_finite_number(self.jsd_beta) or not 0 < self.jsd_beta < 1:
             raise ValueError("distill jsd_beta must be a number in (0, 1)")
 
     @property
@@ -191,10 +190,6 @@ class DistillAlgorithmSettings:
 
 def _is_integer(value: object) -> bool:
     return isinstance(value, Integral) and not isinstance(value, bool)
-
-
-def _is_finite(value: object) -> bool:
-    return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
 
 
 ROW_SHAPE = "[source_id, tokens, loss_mask, rollout_log_probs, reward, teacher_tokens, sample_weight]"
@@ -226,7 +221,7 @@ def build_distill_rollout_data(payload: Mapping[str, Any], samples: Sequence, sp
     for index, row in enumerate(samples):
         if not isinstance(row, Sequence) or isinstance(row, str | bytes) or len(row) != 7:
             raise ValueError(f"{name} sample {index} must be {ROW_SHAPE}")
-        if not _is_finite(row[6]) or row[6] < 0:
+        if not is_finite_number(row[6]) or row[6] < 0:
             raise ValueError(f"{name} sample {index} sample_weight must be a finite number >= 0")
         base_rows.append(list(row[:5]))
         teacher_rows.append(row[5])
@@ -282,7 +277,9 @@ class DistillAlgorithm(SlimeAlgorithm):
     names the caller in the errors. It raises ``RuntimeError`` unless a rollout has one optimizer step (None
     or 0 selects one), unless per-token loss (``--calculate-per-token-loss``) skips no response tokens, and
     unless student-selected top-K has zero attention and hidden dropout. It raises ``ValueError`` for invalid
-    ``distill_*`` settings, and for a teacher engine without rollout temperature 1 or a matching tokenizer.
+    ``distill_*`` settings, and for a teacher engine without rollout temperature 1 or a matching tokenizer. It
+    compares the tokenizers only for arguments that name the student model (``--hf-checkpoint``): those of a
+    deployment that names no model name none until each job's driver adds its scenario's model.
     """
 
     loss_type = "custom_loss"
@@ -297,8 +294,9 @@ class DistillAlgorithm(SlimeAlgorithm):
         "distill_teacher_topk_log_probs": "float32",
         "distill_teacher_sampled_log_probs": "float32",
     }
-    external_batch_keys = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
-    rollout_log_skip_keys = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
+    # The two tuples have an open length, so a distillation algorithm with a batch key of its own extends them.
+    external_batch_keys: tuple[str, ...] = ("distill_sample_weights", *TEACHER_BATCH_KEYS)
+    rollout_log_skip_keys: tuple[str, ...] = ("teacher_tokens", "distill_sample_weights", *TEACHER_BATCH_KEYS)
     # A distillation recipe names both: the teacher's pass before training, and the loss that reads it.
     required_worker_functions = ("loss", "before_train")
     #: The recipe's settings type, with its defaults.
@@ -338,7 +336,11 @@ class DistillAlgorithm(SlimeAlgorithm):
                 raise ValueError(
                     "a teacher engine requires --rollout-temperature 1: SGLang's input log-probs are untempered"
                 )
-            validate_teacher_tokenizer(args.hf_checkpoint, settings.teacher_model_path)
+            # The training service checks a deployment that names no model with stand-in arguments, without
+            # --hf-checkpoint. Each job's driver parses the arguments again with its scenario's model and runs
+            # this check before its workers start, so a teacher of another vocabulary fails the job there.
+            if args.hf_checkpoint is not None:
+                validate_teacher_tokenizer(args.hf_checkpoint, settings.teacher_model_path)
         # The student's top-K ids come from a forward-only pass before the
         # step; the training forward must put the same distribution at them,
         # so dropout would let the loss compare the teacher against ids the

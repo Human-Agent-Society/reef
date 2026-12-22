@@ -46,17 +46,36 @@ def open_storage(request, tmp_path):
     return lambda: memory
 
 
+def test_owner_progress_only_advances_the_matching_step(open_storage):
+    with closing(open_storage()) as storage:
+        reload = ScenarioSettings(owner="acme", owner_change_step="reload")
+        assert storage.advance_owner_change("math", reload) is None
+        storage.write_settings("math", reload)
+        storage.advance_owner_change("math", reload)
+        pending = ScenarioSettings(owner="acme", owner_change_step="copy")
+        assert storage.read_settings("math") == pending
+        updated = ScenarioSettings(owner="acme", owner_change_step="copy", artifact_evaluation=EVALUATION)
+        storage.write_settings("math", updated)
+        assert storage.advance_owner_change("math", reload) is None
+        other = ScenarioSettings(owner="other", owner_change_step="copy")
+        assert storage.advance_owner_change("math", other) is None
+        assert storage.read_settings("math") == updated
+        storage.advance_owner_change("math", pending)
+        assert storage.read_settings("math") == ScenarioSettings(owner="acme", artifact_evaluation=EVALUATION)
+
+
 def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage = open_storage()
     assert storage.read_settings("math") == ScenarioSettings()
     settings = ScenarioSettings(
-        training_mode="manual",
+        owner="acme",
+        owner_change_step="reload",
         artifact_evaluation=EVALUATION,
         activation={"module": "evaluated", "config": {"min_mean_score": 0.5}},
         serving_config=ServingConfig({"weights": {"temperature": 0.6, "min_replicas": 1}}),
         samples_config={"records": {"window": 2, "steps": [{"keep_score": {"min": 1.0}}]}},
         recipe={
-            "implementation": "reef.control.recipe:WeightTrainingRecipe",
+            "implementation": "reef.plugins.samples:WeightTrainingRecipe",
             "config": {"job_parameters": {"marker": "mounted"}},
             "jobs": {"job_samples": 2},
             "activation": {"module": "never"},
@@ -65,8 +84,22 @@ def test_settings_default_replace_and_stay_per_scenario(open_storage):
     storage.write_settings("math", settings)
     assert open_storage().read_settings("math") == settings
     assert open_storage().read_settings("code") == ScenarioSettings()
-    storage.write_settings("math", ScenarioSettings(training_mode="auto"))
-    assert open_storage().read_settings("math") == ScenarioSettings(training_mode="auto")
+    storage.write_settings("math", ScenarioSettings(owner="acme"))
+    assert open_storage().read_settings("math") == ScenarioSettings(owner="acme")
+
+
+def test_replacing_settings_retires_the_old_scenario_training_mode(tmp_path):
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("INSERT INTO scenario_setting (name, value_json) VALUES ('training_mode', ?)", ('"auto"',))
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        settings = storage.read_settings("math")
+        assert settings == ScenarioSettings(owner="acme")
+        storage.write_settings("math", settings)
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT name FROM scenario_setting").fetchall() == [("owner",)]
 
 
 def test_opening_a_sqlite_database_moves_the_older_samples_config_name(tmp_path):
@@ -155,8 +188,8 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
-                    "report": "reef.core.reports:TeacherContextReport",
+                    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+                    "report": "reef.plugins.samples:TeacherContextReport",
                     "config": {
                         "job_parameters": {"save_interval": 50, "objective": "sft"},
                         "job_parameter_kinds": ["trajectory"],
@@ -178,7 +211,7 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         "algorithm": {"eps-clip": "0.2", "max-artifact-lag": 2},
     }
     dataset = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         "config": {
             "training-mode": "manual",
             # The class gave its algorithm's options to each job; the staleness bound stays for control.
@@ -186,22 +219,37 @@ def test_opening_a_store_moves_the_older_recipes(backend, request, tmp_path):
         },
         "algorithm": {"max-artifact-lag": 2},
         "pipeline": {
-            "samples": {"module": "reef.samples:NoSamples"},
+            "samples": {"module": "reef.plugins.samples:NoSamples"},
             "jobs": {"module": "reef.train.jobs.dataset:DatasetJobData"},
         },
     }
 
+    custom = {
+        "implementation": "custom:Recipe",
+        "config": {
+            "evolution": {"method": "reef.samples:NoSamples"},
+            "components": {"x": {"implementation": "reef.samples:NoSamples"}},
+        },
+    }
+    harness = {
+        "implementation": "reef.plugins.recipe_host:HarnessEvolutionRecipe",
+        "config": {"evolution": {"method": "reef.train.harness_backend.methods.gepa:GEPA"}},
+    }
     with closing(open_storage()) as storage:
-        storage.write_settings("math", ScenarioSettings(training_mode="manual", recipe=older_composite))
+        storage.write_settings("harness", ScenarioSettings(recipe=harness))
+        storage.write_settings("custom", ScenarioSettings(recipe=custom))
+        storage.write_settings("math", ScenarioSettings(recipe=older_composite))
         storage.write_settings("data", ScenarioSettings(recipe=older_dataset))
         storage.write_settings("code", ScenarioSettings(recipe=dataset))
 
     for _ in range(2):
         # A store that opens again finds nothing more to move.
         with closing(open_storage()) as storage:
-            assert storage.read_settings("math") == ScenarioSettings(training_mode="manual", recipe=composite)
+            assert storage.read_settings("math") == ScenarioSettings(recipe=composite)
             assert storage.read_settings("data").recipe == dataset
             assert storage.read_settings("code").recipe == dataset
+            assert storage.read_settings("custom").recipe == custom
+            assert storage.read_settings("harness").recipe == harness
 
 
 @pytest.mark.parametrize(
@@ -267,12 +315,17 @@ def test_settings_reject_values_of_the_wrong_type(value):
     with pytest.raises(ValueError):
         ScenarioSettings(artifact_evaluation=value)
     with pytest.raises(ValueError):
-        ScenarioSettings(training_mode=value)
+        ScenarioSettings(owner="acme", owner_change_step=value)
+
+
+def test_pending_owner_change_requires_an_owner():
+    with pytest.raises(ValueError, match="requires an owner"):
+        ScenarioSettings(owner_change_step="copy")
 
 
 def test_postgres_restart_on_an_empty_directory_finds_commits_and_settings(postgres_config, tmp_path):
     url, schema = postgres_config
-    settings = ScenarioSettings(artifact_evaluation=EVALUATION, training_mode="manual")
+    settings = ScenarioSettings(artifact_evaluation=EVALUATION, owner="acme", owner_change_step="copy")
     with closing(PostgresScenarioStorage(url, tmp_path / "first", schema=schema)) as storage:
         with closing(storage.open("math")) as store:
             store.append_commit(expected_commit_number=0, commit=committed())

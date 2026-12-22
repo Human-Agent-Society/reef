@@ -6,25 +6,25 @@ import time
 
 import pytest
 
-from reef.core.messages import MessageError
-from reef.samples.service import (
-    BACKGROUND_POLL_SECONDS,
+from reef.core.work.queue import NewWork
+from reef.core.work.samples import (
     RECORD_SELECTION_KIND,
     RECORD_SELECTION_KIND_CONTRACT,
     SAMPLES_CONTRACT,
     SAMPLES_QUEUE,
     ProducedSamples,
     RecordSelection,
-    SampleProducers,
-    SamplesWorker,
     SelectionProgress,
-    request_selection,
     running_progress,
     selection_key,
     selection_triggers,
 )
-from reef.storage.coordination.work_queue import NewWork
-from reef.storage.sql.coordination.store import SQLiteCoordinationDatabase, SQLWorkQueue, memory_coordination
+from reef.protocol.base import MessageError
+from reef.samples.service.worker import BACKGROUND_POLL_SECONDS, SampleProducers, SamplesWorker, request_selection
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 
 
 class Producers(SampleProducers):
@@ -128,29 +128,30 @@ def test_a_selection_that_fails_is_retried_then_fails():
     assert failed.state == "failed" and "judge down" in failed.error
 
 
-class FlakyQueue(SQLWorkQueue):
-    """A queue that fails once, as a database that drops a connection, and then stops its worker."""
+class FlakyMaintenance(SQLWorkMaintenance):
+    """Queue maintenance that fails once, as a database that drops a connection, and then stops its worker."""
 
-    def __init__(self) -> None:
-        super().__init__(SQLiteCoordinationDatabase(None))
+    def __init__(self, work_queue: SQLWorkQueue) -> None:
+        super().__init__(work_queue)
         self.calls = 0
         self.worker: SamplesWorker | None = None
 
-    def requeue_expired(self, *, now=None):
+    def requeue_expired(self, *, now=None, limit=None):
         self.calls += 1
         if self.calls == 1:
             raise ConnectionError("the database dropped the connection")
         self.worker.stopped.set()
-        return super().requeue_expired(now=now)
+        return super().requeue_expired(now=now, limit=limit)
 
 
 @pytest.mark.unit
 def test_a_worker_keeps_running_after_the_store_fails_for_a_moment():
-    queue = FlakyQueue()
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None))
+    queue.maintenance = maintenance = FlakyMaintenance(queue)
     worker = SamplesWorker(queue, Producers(), worker_id="samples-1", poll_seconds=0.01)
-    queue.worker = worker
+    maintenance.worker = worker
     worker.run()  # returns only because the second look stops it
-    assert queue.calls == 2
+    assert maintenance.calls == 2
 
 
 @pytest.mark.unit

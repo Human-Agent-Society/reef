@@ -20,5 +20,5 @@ export REEF_WORK REEF_MODEL REEF_PI_BINARY REEF_GEPA_WORKERS REEF_GEPA_EXECUTOR
 # deployment with recipe.yaml's recipe on an ephemeral port), runs the
 # minibatch runs against it, reports every score, and seals the two test
 # passes under ./work. The repository root on PYTHONPATH exposes
-# recipes.gepa, the recipe recipe.yaml names.
+# the checkout's reef, whose built-in method gepa recipe.yaml names.
 PYTHONPATH=../../../.. python3 run.py "$@"

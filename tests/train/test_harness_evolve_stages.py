@@ -17,21 +17,22 @@ from tests.support.harness_stages import harness_stages
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import TaskSample
-from reef.core.reports import ReportValidationError
-from reef.core.tasks import write_harbor_task
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import write_harbor_task
 from reef.core.trajectory.atif import recorded_payload, recorded_payloads, source_record_id
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import ReportValidationError
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportSamples
 from reef.samples.traces import InferenceSamples
-from reef.storage.data.store import NewItem
+from reef.storage.data.items import NewItem
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id
 from reef.train.jobs.traces import TraceJobData, TrainTaskJobData
-from reef.train.types import JobData
 
 
 def _inference(agent_record_id: str, payload: dict) -> AgentRecord:
@@ -61,11 +62,14 @@ def _processor() -> TrainingPipeline:
 
 def test_the_default_stages_train_reports_and_the_inference_stages_train_records() -> None:
     reported = TrainingPipeline.of(harness_stages(buffer_size=6, job_samples=2), PipelineContext("s"))
-    assert (type(reported.samples), type(reported.jobs)) == (ReportSamples, TraceJobData)
-    assert reported.buffer_size == 6
+    assert (type(reported.classic_recipe.samples), type(reported.classic_recipe.jobs)) == (ReportSamples, TraceJobData)
+    assert reported.facts.buffer_size == 6
     recorded = TrainingPipeline.of(harness_stages(inference=True, job_samples=2), PipelineContext("s"))
-    assert (type(recorded.samples), type(recorded.jobs)) == (InferenceSamples, TraceJobData)
-    assert recorded.buffer_size == 2, "the buffer takes one job's data"
+    assert (type(recorded.classic_recipe.samples), type(recorded.classic_recipe.jobs)) == (
+        InferenceSamples,
+        TraceJobData,
+    )
+    assert recorded.facts.buffer_size == 2, "the buffer takes one job's data"
 
 
 @pytest.mark.parametrize("stage", [TraceJobData, TrainTaskJobData])
@@ -89,8 +93,8 @@ def test_trace_processor_batches_a_failed_trace() -> None:
     assert source_record_id(sample) == "inf-1"
     assert sample.metadata.get("reward") == 0.0
     assert recorded_payload(sample)["messages"][0]["content"] == "skill"
-    processor.acknowledge(batch.data_id)
-    retention = processor.stage.releasable_record_ids()
+    processor.job_data.acknowledge(batch.data_id)
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert "rep-1" in retention
 
 
@@ -200,10 +204,10 @@ def test_record_driven_processor_batches_every_n_inferences_unscored() -> None:
     assert {s.metadata.get("reward") for s in batch.samples} == {None}
 
     # The stored samples consume their records; the job data consumes the samples.
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert retention == frozenset({"inf-1", "inf-2"})
 
-    consumed = processor.acknowledge(batch.data_id)
+    consumed = processor.job_data.acknowledge(batch.data_id)
     assert consumed == frozenset({"sample:s.inf-1:0", "sample:s.inf-2:0"})
     assert not processor.ready(2)
 
@@ -212,7 +216,7 @@ def test_record_driven_processor_releases_reports_untouched() -> None:
     processor = _record_processor()
     processor.push(_report("rep-1", 0.0, ["inf-0"], feedback="ignored"))
     assert not processor.ready(1)
-    retention = processor.stage.releasable_record_ids()
+    retention = processor.classic_recipe.stage.releasable_record_ids()
     assert retention == frozenset({"rep-1"})
 
     processor.push(_inference("inf-1", {"messages": []}))
@@ -228,7 +232,7 @@ def test_record_driven_processor_overflow_stays_pending_for_the_next_batch() -> 
         processor.push(_inference(f"inf-{index}", {"messages": []}))
     batch = processor.build_job_data(2)
     assert [source_record_id(s) for s in batch.samples] == ["inf-0", "inf-1"]
-    assert processor.acknowledge(batch.data_id) == {"sample:s.inf-0:0", "sample:s.inf-1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:s.inf-0:0", "sample:s.inf-1:0"}
     # The overflow sample waits for the next job data.
     assert processor.status()["ready_samples"] == 1
     assert not processor.ready(2)
@@ -248,8 +252,13 @@ def add_tasks(samples: SampleStore, root: Path, split: str, *names: str) -> None
 
 def offline_pipeline(samples: SampleStore, *, job_samples: int, buffer_size: int | None = None) -> TrainingPipeline:
     """An offline pipeline of the scenario whose samples are ``samples``, in ``auto``."""
-    context = PipelineContext("offline", samples=samples.for_trainer(""))
-    return TrainingPipeline(context, jobs=TrainTaskJobData(context, buffer_size, job_samples))
+    trainer_samples = samples.for_trainer("")
+    context = PipelineContext("offline", sample_listing=trainer_samples.store)
+    return TrainingPipeline(
+        context,
+        jobs=TrainTaskJobData(context, buffer_size, job_samples),
+        stores=PipelineStores(samples=trainer_samples),
+    )
 
 
 def task_names(data: JobData) -> list[str]:
@@ -262,12 +271,12 @@ def test_imported_train_tasks_reach_the_job_data_through_the_buffer_and_each_tra
     add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-b", "task-c")
     add_tasks(samples, tmp_path / "tasks", "eval", "held-out")
     pipeline = offline_pipeline(samples, job_samples=2)
-    assert pipeline.accepts_imported_tasks and not TraceJobData.accepts_imported_tasks
+    assert pipeline.facts.accepts_imported_tasks and not TraceJobData.accepts_imported_tasks
 
     data = pipeline.build_job_data(2)
     assert task_names(data) == ["task-a", "task-b"]
     assert all(sample.task_path.is_dir() for sample in data.samples if isinstance(sample, TaskSample))
-    assert pipeline.acknowledge(data.data_id) == {consumed_sample_id("task-a"), consumed_sample_id("task-b")}
+    assert pipeline.job_data.acknowledge(data.data_id) == {consumed_sample_id("task-a"), consumed_sample_id("task-b")}
     # One train task is left; an eval task never trains, since an evaluation runs it.
     assert not pipeline.ready(2)
 
@@ -275,7 +284,7 @@ def test_imported_train_tasks_reach_the_job_data_through_the_buffer_and_each_tra
     add_tasks(samples, tmp_path / "tasks", "train", "task-a", "task-d")
     data = pipeline.build_job_data(2)
     assert task_names(data) == ["task-c", "task-d"]
-    pipeline.acknowledge(data.data_id)
+    pipeline.job_data.acknowledge(data.data_id)
     assert not pipeline.ready(1)
     pipeline.close()
     session.close()
@@ -283,11 +292,13 @@ def test_imported_train_tasks_reach_the_job_data_through_the_buffer_and_each_tra
 
 def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     session, samples = open_sample_store(tmp_path / "records", "s")
-    context = PipelineContext("s", samples=samples.for_trainer(""))
+    trainer_samples = samples.for_trainer("")
+    context = PipelineContext("s", sample_listing=trainer_samples.store)
     pipeline = TrainingPipeline(
         context,
         samples=ReportSamples(context),
         jobs=TrainTaskJobData(context, 4, 1),
+        stores=PipelineStores(samples=trainer_samples),
     )
     pipeline.push(_inference("inf-1", {"messages": []}))
     pipeline.push(_report("rep-1", 0.0, ["inf-1"]))
@@ -296,7 +307,7 @@ def test_one_job_holds_traces_or_train_tasks_never_both(tmp_path: Path) -> None:
     # The buffer takes up to four samples, but the trace came first, so its job holds the trace alone.
     traces = pipeline.build_job_data(1)
     assert [source_record_id(sample) for sample in traces.samples] == ["inf-1"]
-    pipeline.acknowledge(traces.data_id)
+    pipeline.job_data.acknowledge(traces.data_id)
     tasks = pipeline.build_job_data(1)
     assert task_names(tasks) == ["task-a", "task-b"]
     pipeline.close()
@@ -318,12 +329,12 @@ def test_a_restart_reads_the_store_back_and_trains_the_tasks_that_no_durable_com
             algorithm_state={},
             high_water_sequence=0,
             high_water_offset=0,
-            consumed_ids=first.acknowledge(durable.data_id),
+            consumed_ids=first.job_data.acknowledge(durable.data_id),
         ),
     )
     # The second step's commit never becomes durable.
     lost = first.build_job_data(1)
-    first.acknowledge(lost.data_id)
+    first.job_data.acknowledge(lost.data_id)
     first.close()
 
     (trained,) = samples.read(("task-a",))
@@ -333,7 +344,7 @@ def test_a_restart_reads_the_store_back_and_trains_the_tasks_that_no_durable_com
     while restarted.ready(1):
         data = restarted.build_job_data(1)
         rest.append(task_names(data))
-        restarted.acknowledge(data.data_id)
+        restarted.job_data.acknowledge(data.data_id)
     # The step whose commit never became durable trains its task again.
     assert rest == [task_names(lost), ["task-c"]] == [["task-b"], ["task-c"]]
     restarted.close()

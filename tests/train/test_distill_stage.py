@@ -12,17 +12,18 @@ from typing import Any
 import pytest
 from tests.support.chat_templates import CharTemplate
 
+from tests.support.records import teacher_context_report
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TeacherRequest, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.distill import DistillSamples, DistillSamplesSettings
-from reef.samples.samples import recorded_response
-from reef.train import PipelineContext
-from reef.train.jobs import DistillJobData
-from reef.train.types import JobData
+from reef.samples.recorded import recorded_response
+from reef.train.jobs.distill import DistillJobData
 
 QUESTION = "What is the boiling point of water?"
 REPLY = "About 90 degrees."
@@ -60,19 +61,6 @@ def inference_record(agent_record_id: str, *, question: str = QUESTION) -> Agent
     )
 
 
-def report_record(
-    agent_record_id: str, references: tuple[str, ...], teacher_context: str = "100 degrees Celsius."
-) -> AgentRecord:
-    body = TeacherContextReport(teacher_context=teacher_context).to_dict(references=references)
-    return AgentRecord.create(
-        scenario="science",
-        request_type=RequestType.REPORT,
-        payload=body,
-        agent_record_id=agent_record_id,
-        references=references,
-    )
-
-
 def distill_pipeline(samples_type: type[DistillSamples] = DistillSamples, **config: Any) -> TrainingPipeline:
     context = PipelineContext("science", TeacherContextReport)
     return TrainingPipeline(
@@ -86,7 +74,7 @@ def distill_pipeline(samples_type: type[DistillSamples] = DistillSamples, **conf
 def test_by_default_the_teacher_reads_the_request_as_recorded() -> None:
     processor = distill_pipeline()
     processor.push(inference_record("i1"))
-    processor.push(report_record("r1", ("i1",), teacher_context=""))
+    processor.push(teacher_context_report("r1", ("i1",), teacher_context=""))
 
     batch = processor.build_job_data(1)
 
@@ -108,7 +96,7 @@ def test_by_default_the_teacher_reads_the_request_as_recorded() -> None:
 def test_a_recipe_composes_the_teacher_request_from_the_response_and_the_context() -> None:
     processor = distill_pipeline(FeedbackSamples)
     processor.push(inference_record("i1"))
-    processor.push(report_record("r1", ("i1",), teacher_context="Too low."))
+    processor.push(teacher_context_report("r1", ("i1",), teacher_context="Too low."))
 
     batch = processor.build_job_data(1)
 
@@ -135,9 +123,9 @@ def test_a_teacher_sequence_over_the_window_is_left_out_when_the_component_rende
     window = len(short_prompt) + 1 + len(REPLY)
     processor = distill_pipeline(max_teacher_tokens=window)
     processor.push(inference_record("i1"))
-    processor.push(report_record("r1", ("i1",)))
+    processor.push(teacher_context_report("r1", ("i1",)))
     processor.push(inference_record("i2", question=short_question))
-    processor.push(report_record("r2", ("i2",), teacher_context="ok"))
+    processor.push(teacher_context_report("r2", ("i2",), teacher_context="ok"))
 
     batch = processor.build_job_data(2)
 
@@ -154,7 +142,7 @@ def test_the_processor_requires_one_recorded_request_per_report() -> None:
     processor.push(inference_record("i2"))
 
     with pytest.raises(ValueError, match="one recorded request per report"):
-        processor.push(report_record("r1", ("i1", "i2")))
+        processor.push(teacher_context_report("r1", ("i1", "i2")))
 
 
 @pytest.mark.unit

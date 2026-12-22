@@ -7,50 +7,45 @@ backend updates model weights.
 
 from __future__ import annotations
 
+import functools
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Self, cast
 
-from reef.artifact.artifact import Artifact, ArtifactValidator
-from reef.artifact.components import AcceptAnyArtifact
-from reef.artifact.repository import DefaultStart
+from reef.artifact.backend import DefaultStart
 from reef.control.recipe.config_fields import ConfigReader, config_field, reader_field
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.stages import PipelineSettings, PipelineSpec, check_max_artifact_lag
+from reef.control.recipe.stages import NamedStage, PipelineSettings, PipelineSpec, check_max_artifact_lag
 from reef.core.activation import ActivationRule
 from reef.core.config import Settings
-from reef.core.evaluation import Evaluation
-from reef.core.job_data import SAMPLE_KINDS, SampleKind
-from reef.core.plugins import PluginConfigError, PluginReference
-from reef.core.reports import Report
+from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.evaluation.activation import AlwaysActivate, EvaluationActivation, build_activation_rule
-from reef.samples import NoSamples, Samples
-from reef.train.jobs import DistillJobData, Jobs, NoJobData
+from reef.protocol.evaluation.selection import Evaluation
+from reef.protocol.reports import Report
+from reef.protocol.samples import SAMPLE_KINDS, SampleKind
+from reef.samples.base import NoSamples, Samples
+from reef.train.jobs.base import Jobs, NoJobData
+from reef.train.jobs.distill import DistillJobData
 from reef.train.objectives import AlgorithmDeclaration, declared_classes, declared_max_artifact_lag, job_objective
 
 
-@dataclass(frozen=True)
-class EveryCheck(ArtifactValidator):
-    """Admit an artifact only when every check admits it, in order."""
-
-    checks: tuple[ArtifactValidator, ...]
-
-    def validate(self, artifact: Artifact) -> None:
-        for check in self.checks:
-            check.validate(artifact)
+#: The older place of the staleness bound: a key of the samples class's config (``recipe.samples.max-artifact-lag``,
+#: or a scenario's ``samples_config``). ``Recipe.stages`` reads it as the bound.
+OLDER_LAG_KEYS = ("max_artifact_lag", "max-artifact-lag")
 
 
-def every_check(*checks: ArtifactValidator) -> ArtifactValidator:
-    """One check that admits an artifact only when each of ``checks`` does; a check that admits anything is left out."""
-    kept = tuple(check for check in checks if not isinstance(check, AcceptAnyArtifact))
-    if not kept:
-        return AcceptAnyArtifact()
-    return kept[0] if len(kept) == 1 else EveryCheck(kept)
+@functools.cache
+def warn_older_lag_key() -> None:
+    """Log once in a process that a recipe still sets the staleness bound under its older key."""
+    logging.getLogger(__name__).warning(
+        "recipe.samples.max-artifact-lag moved to recipe.algorithm.max-artifact-lag; Reef reads it there"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
-class Recipe:
-    """Default inference recipe and base contract for update recipes.
+class Recipe(Plugin):
+    """A stateless, configured recipe.
 
     Instantiating ``Recipe`` directly records traffic without producing job
     data. Specialized recipes are frozen dataclasses over this base: they
@@ -73,6 +68,15 @@ class Recipe:
     ``config_sections``, ``refused_sections`` and ``section_defaults``. The deployment's ``activation`` section
     gives :meth:`activation_rule`.
     """
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """Read a named recipe's config with the same field rules as a mounted recipe."""
+        from reef.control.recipe.config import recipe_fields
+        from reef.control.recipe.loading import load_recipe
+
+        fields = recipe_fields(config, cls.config_sections, cls.__name__)
+        return cast(Self, load_recipe(cls, fields, {}))
 
     trained_component: ClassVar[str | None] = None
     """The name of the scenario component that the recipe's jobs train: ``weights`` for a weight recipe,
@@ -114,9 +118,8 @@ class Recipe:
         "auto",
         help=(
             "auto starts a job when job_samples untrained samples wait; manual starts a job only for a "
-            "POST /reef/train request. A request trains in both modes. A scenario with no mode yet takes this mode "
-            "when it first loads with a recipe that trains, and keeps it: a scenario update (training_mode) "
-            "changes it, a new recipe does not."
+            "POST /reef/train request. A request trains in both modes. A scenario runs the mode of the recipe that "
+            "it mounts: mount a recipe with another mode to change it."
         ),
     )
     #: The deployment's ``pipeline`` section over :meth:`pipeline_spec`; None is the recipe's stages with no config.
@@ -155,13 +158,21 @@ class Recipe:
 
     def stages(self) -> PipelineSettings:
         """The pipeline's stage classes and their configs, with the recipe's staleness bound
-        (:attr:`max_artifact_lag`, ``PipelineSettings.with_max_artifact_lag``)."""
+        from the algorithm. Read the former samples key only here for saved recipes and scenario overrides."""
         try:
             if self.pipeline_stages is not None:
                 stages = self.pipeline_stages
             else:
                 stages = PipelineSettings.from_setting(None, spec=type(self).pipeline_spec(), environ={})
-            return stages.with_max_artifact_lag(self.max_artifact_lag)
+            bound = self.max_artifact_lag
+            samples = stages.samples
+            if any(key in samples.config for key in OLDER_LAG_KEYS):
+                config = dict(samples.config)
+                older = [config.pop(key) for key in OLDER_LAG_KEYS if key in config]
+                warn_older_lag_key()
+                bound = check_max_artifact_lag(older[-1], "recipe.samples.max-artifact-lag")
+                samples = replace(samples, config=config)
+            return replace(stages, samples=samples, max_artifact_lag=bound)
         except PluginConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
 
@@ -170,7 +181,12 @@ class Recipe:
         (``PipelineSettings.with_samples_config``). An empty ``config`` returns this recipe."""
         if not config:
             return self
-        return replace(self, pipeline_stages=Recipe.stages(self).with_samples_config(config))
+        # Merge before decoding. Reading stages first would discard a saved samples override.
+        stages = self.pipeline_stages or Recipe.stages(self)
+        if any(key in config for key in OLDER_LAG_KEYS):
+            remaining = {key: value for key, value in stages.samples.config.items() if key not in OLDER_LAG_KEYS}
+            stages = replace(stages, samples=replace(stages.samples, config=remaining))
+        return replace(self, pipeline_stages=stages.with_samples_config(config))
 
     @property
     def report_type(self) -> type[Report] | None:
@@ -234,7 +250,7 @@ class WeightTrainingRecipe(Recipe):
     of another kind trains only for a request that gives its parameters.
 
     ``algorithm_options`` are the options of the recipe's :attr:`algorithm`, from the ``algorithm`` section of the
-    config (the deployment's ``recipe.algorithm``): a mapping from a non-empty option name to a string, a number or a
+    config (``recipe.algorithm`` of the recipe file): a mapping from a non-empty option name to a string, a number or a
     boolean. :meth:`parameters_by_kind` puts them in the parameters of each job that trains that algorithm, as
     ``algorithm_options``, and the job's training component applies them. A recipe without an algorithm takes no
     options.
@@ -277,7 +293,8 @@ class WeightTrainingRecipe(Recipe):
     its ``prepare_job`` decides whether the job trains, and gives the advantages and the algorithm's state; at each
     optimizer step, the class gives the loss and what the loss needs. None gives a job no default algorithm.
     A job names a built-in algorithm by its name, and a class by the reference of the class for the deployment's
-    backend (``reef.train.objectives.job_objective``); the backend imports that class."""
+    backend (``reef.train.objectives.job_objective``); the backend imports that class. A mount refuses a name that
+    the backend does not have (``TrainingBackendFacts.builtin_algorithms``)."""
 
     evaluation: ClassVar[type[Evaluation]] = AlwaysActivate
     """Evaluation: the class that decides whether a version that training made serves, an ``Evaluation`` class.
@@ -333,7 +350,7 @@ class WeightTrainingRecipe(Recipe):
         if set(options) - {MAX_ARTIFACT_LAG_OPTION} and type(self).algorithm is None:
             raise RecipeConfigError(
                 f"{type(self).__name__} names no algorithm, so recipe.algorithm has no algorithm to configure: "
-                "remove recipe.algorithm, or give the options in each request's algorithm_options"
+                "name the algorithm in job-parameters.objective and its options in job-parameters.algorithm_options"
             )
         self.activation_rule()
 
@@ -383,9 +400,15 @@ class WeightTrainingRecipe(Recipe):
     @property
     def trains_task_jobs(self) -> bool:
         """Whether every job of the recipe is a task job: the ``task_jobs_only`` of the pipeline's jobs class, the
-        ``pipeline`` section's class or else the recipe's :attr:`jobs`."""
-        jobs = type(self).jobs if self.pipeline_stages is None else Jobs.referenced_class(self.pipeline_stages.jobs)
-        return jobs.task_jobs_only
+        ``pipeline`` section's class or else the recipe's :attr:`jobs`. False for a jobs class of a recipe source
+        (``NamedStage``), which control does not import: the recipe reports it (``RecipeFacts.task_jobs_only``),
+        applies its staleness rule itself (``ClassicRecipe.from_stages``), and the mount check checks it
+        (``reef.control.scenario.live_objects.check_source_recipes``)."""
+        if self.pipeline_stages is None:
+            return type(self).jobs.task_jobs_only
+        if isinstance(self.pipeline_stages.jobs, NamedStage):
+            return False
+        return Jobs.referenced_class(self.pipeline_stages.jobs).task_jobs_only
 
     @property
     def max_artifact_lag(self) -> int | None:

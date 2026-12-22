@@ -27,7 +27,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 #: The Node release that every build below is of.
 NODE_VERSION = "v22.23.4"

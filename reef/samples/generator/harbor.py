@@ -28,11 +28,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reef.core.errors import InternalError
-from reef.core.tasks import HarborTask, primary_reward
+from reef.core.tasks.harbor import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
+from reef.execution.sandbox.harbor_cli import FAILURE_OUTPUT_CHARS, failure_output, harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import environment_config
-from reef.samples.generator.designer import SKILL_PATTERN, HarborReply
+from reef.protocol.samples.generator import SKILL_PATTERN, OracleResult
+from reef.samples.generator.designer import HarborReply
 
 DEFAULT_VERIFIER_TIMEOUT_S = 300
 CATEGORIES = (
@@ -84,6 +85,10 @@ ORACLE_TIMEOUT_S = 1800.0
 STOP_GRACE_S = 30.0
 JOBS_DIRECTORY = ".harbor-jobs"
 STDERR_FILE = "harbor-stderr.txt"
+STDOUT_FILE = "harbor-stdout.txt"
+#: The characters of the error of a harbor run that could not run: room for its first words and both tails of
+#: ``failure_output``.
+ERROR_CHARS = 200 + 2 * FAILURE_OUTPUT_CHARS
 
 
 @dataclass(frozen=True)
@@ -121,16 +126,6 @@ class GeneratedHarborTask:
         """The task directory name: unique per generation and index, readable by skill when there is one."""
         name = f"harbor-{self.generation:05d}-{self.index:03d}"
         return name if self.skill is None else f"{name}-{self.skill}"
-
-
-@dataclass(frozen=True)
-class OracleResult:
-    """What Harbor made of a task: the oracle's reward, the nop agent's reward, and the verdict."""
-
-    is_solvable: bool
-    reason: str
-    oracle_reward: float | None = None
-    nop_reward: float | None = None
 
 
 class OracleUnavailableError(InternalError, RuntimeError):
@@ -362,44 +357,12 @@ def run_harbor_agent(
     """Run ``agent`` on the task through the harbor command line in Harbor's ``environment``, and read the trial.
 
     The child runs in its own process group and inherits this process's environment, so the credentials of the
-    environment (``reef.execution.sandbox.task_environment``) reach Harbor. On ``e2b``, the child gets the
-    environment class, the sandbox lifetime and the prepared images of an in-process trial (``environment_config``).
-    ``-e e2b`` would select Harbor's own class, so ``-e`` names the import path of the class that deletes the sandbox
-    at its timeout, and each ``--ek`` gives it one keyword argument. Harbor's command line makes an environment config
-    with that import path and no type. ``agent`` is an agent name with no time limit of its own, so the lifetime comes
-    from the task's time limits.
-
-    ``task_images``, when given, holds the prepared images of the task (``TaskImages.for_task``). The trial then
-    starts each environment that has an image from it, and builds no template for it. Raise ``ValueError`` when
+    environment (``reef.execution.sandbox.task_environment``) reach Harbor. ``harbor_command`` makes the command
+    line, with the environment class, sandbox lifetime and prepared images of an ``e2b`` trial. ``agent`` is an agent
+    name with no time limit of its own, so the lifetime comes from the task's time limits. Raise ``ValueError`` when
     ``task_images`` lists no entry for ``task_path``, or when it is given for an environment other than ``e2b``.
     """
-    environment_spec = environment
-    environment_kwargs: list[str] = []
-    if task_images is not None and environment != "e2b":
-        raise ValueError(f"only an e2b trial starts from prepared images, not a {environment!r} trial")
-    if environment == "e2b":
-        prepared_images = () if task_images is None else task_images.for_task(task_path)
-        config = environment_config(environment, task_path, prepared_images=prepared_images)
-        environment_spec = config["import_path"]
-        for name, value in config.get("kwargs", {}).items():
-            # Harbor reads each value as JSON, and as a string when it is not JSON.
-            text = value if isinstance(value, str) else json.dumps(value)
-            environment_kwargs += ["--ek", f"{name}={text}"]
-    command = [
-        harbor,
-        "run",
-        "-p",
-        str(task_path),
-        "-a",
-        agent,
-        "-e",
-        environment_spec,
-        "-o",
-        str(jobs_path),
-        "-n",
-        "1",
-        *environment_kwargs,
-    ]
+    command = harbor_command(harbor, task_path, agent, jobs_path, environment=environment, task_images=task_images)
     scope = CURRENT_PROCESS_SCOPE.get()
     if scope is None:
         scope = ProcessScope()
@@ -411,7 +374,6 @@ def run_harbor_agent(
                 env=dict(os.environ),
                 timeout_seconds=timeout_s,
                 grace_seconds=STOP_GRACE_S,
-                capture_stdout=False,
             )
         )
     except ProcessScopeClosedError as exc:
@@ -423,7 +385,10 @@ def run_harbor_agent(
     if result.exit_code != 0:
         jobs_path.mkdir(parents=True, exist_ok=True)
         (jobs_path / STDERR_FILE).write_text(result.stderr, encoding="utf-8")
-        raise RuntimeError(f"harbor run -a {agent} exited {result.exit_code}: {result.stderr.strip()[-500:]}")
+        (jobs_path / STDOUT_FILE).write_text(result.stdout, encoding="utf-8")
+        raise RuntimeError(
+            f"harbor run -a {agent} exited {result.exit_code}: {failure_output(result.stdout, result.stderr)}"
+        )
     return trial_outcome(jobs_path)
 
 
@@ -461,7 +426,7 @@ def oracle_check(
             task_images=task_images,
         )
     except (RuntimeError, ValueError, OSError) as exc:
-        raise OracleUnavailableError(str(exc)[:500]) from exc
+        raise OracleUnavailableError(str(exc)[:ERROR_CHARS]) from exc
     if oracle.reward is None or oracle.reward < 1.0:
         # A task the reference solution does not solve is refused here; the nop run would only cost a build.
         reason = f"the reference solution scored {oracle.reward}, not 1"
@@ -481,7 +446,7 @@ def oracle_check(
             task_images=task_images,
         )
     except (RuntimeError, ValueError, OSError) as exc:
-        raise OracleUnavailableError(str(exc)[:500]) from exc
+        raise OracleUnavailableError(str(exc)[:ERROR_CHARS]) from exc
     if nop.reward is None or nop.reward >= 1.0:
         reason = f"doing nothing scored {nop.reward}, not below 1"
         if nop.exception is not None:

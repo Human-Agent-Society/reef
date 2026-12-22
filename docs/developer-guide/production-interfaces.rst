@@ -1,16 +1,18 @@
 Production interfaces
 =====================
 
-This page gives the contract of each point where a deployment plugs its own infrastructure into Reef. Read it to
-write a class of your own, or to know what a built-in option guarantees.
-`Run Reef in production <../user-guide/production.rst>`__ is the task guide for the same choices.
+Use this reference to connect a model server, training backend, sandbox or store to Reef.
+For setup instructions, see `Run Reef in production <../user-guide/production.rst>`__.
+
+To define which examples train or how to score a version, start with
+`Python protocols <../reference/python-protocols.rst>`__.
 
 The deployment file, ``serve.yaml`` (`The deployment file <../reference/configuration.rst>`__), holds the setting
 of each plug point except the activation rule. The recipe file holds that one, so each scenario can have its own
-(`The recipe file <../reference/configuration-recipe.rst>`__).
+(`The recipe file <../user-guide/recipes/recipe-file.rst>`__).
 
 .. figure:: ../assets/production-interfaces-light.svg
-   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.record-backend, ScenarioStorage; storage.artifact-backend, ConfigurableRepositoryBackendFactory; storage.data-store, DataStore; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
+   :alt: The plug points of a Reef deployment around its seven services. On the left, any client calls inference with POST /v1/chat/completions and control with POST /reef/report: the client contract. A coding agent connects to the harness service with reef-client harness connect. On the right, each plug point has a setting and a base class. The deployment file holds each setting, except activation: the recipe file that a scenario mounts holds it. Inference calls the serving runtime: inference.serving, RuntimeFactory. Control calls the activation rule: activation in the recipe file, ActivationRule. Training calls the training backend: training.backend, TrainingDeployment. Evaluation and training run tasks in a sandbox: sandbox, RemoteExecutor. The harness service gives the tree of the harness adapter: harness.adapter, AdapterDescriptor. Below, every service reads and writes the stores: storage.artifact-backend, ArtifactBackend; storage.segment-backend, SegmentStore; storage.task-file-backend, TaskFileStore.
 
 .. list-table::
    :header-rows: 1
@@ -22,7 +24,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - Base class to write your own
    * - `The client contract <#the-client-contract-http>`__
      - inference and control answer the client
-     - The client's base URL and token; ``reef.token``
+     - The client's base URL and token from ``reef.tokens``
      - Any OpenAI, Responses or Anthropic client; ``reef-client``
      - None: two HTTP calls
    * - `Serving runtime <#serving-runtime>`__
@@ -54,8 +56,7 @@ of each plug point except the activation rule. The recipe file holds that one, s
      - Every service
      - ``storage``
      - SQLite, PostgreSQL, a Git LFS repository, local directories
-     - ``ScenarioStorage``, ``ConfigurableRepositoryBackendFactory``, ``DataStore``, ``SegmentStore``,
-       ``TaskFileStore``
+     - ``ArtifactBackend``, ``SegmentStore``, ``TaskFileStore``
 
 Each section below has the same five parts, in this order:
 
@@ -65,6 +66,19 @@ Each section below has the same five parts, in this order:
 - **Minimal example:** the smallest class of your own, and the setting that names it.
 - **Guarantees and limits:** what Reef checks and tests, and what it does not do.
 
+Import from the module of a plugin kind
+---------------------------------------
+
+Each kind of plugin has one module, ``reef.plugins.<kind>``, which lists its base classes, their values, their
+errors and its built-ins (`plugin catalog <../reference/plugins.rst>`__). Import from there, and the values of a
+recipe or an algorithm from ``reef.protocol``. For example, ``reef.plugins.inference_runtime`` has
+``InferenceRuntime`` and ``RuntimeFactory``, ``reef.plugins.data_store`` has ``DataStore`` and
+``TaskFileStore``, and ``reef.protocol.samples`` has ``TaskFiles``.
+
+Each section below links the file that defines a class, so you can read its docstrings. Do not import from that
+file: Reef can move or rename a module that no kind lists. When your code needs a name that no kind lists, open an
+issue.
+
 Name a class in a setting
 -------------------------
 
@@ -72,7 +86,9 @@ A setting that takes a class of your own takes one of these forms:
 
 - A built-in name, such as ``training.backend: tinker``.
 - A reference ``package.module:ClassName``. The module must import in every Reef process: install its package, or
-  put its directory on ``PYTHONPATH``.
+  put its directory on ``PYTHONPATH``. Name a class of Reef through the module of its kind, such as
+  ``reef.plugins.samples:SFTSamples``, and not through the module that defines it. Reef can move the class to
+  another module, and the path of its kind stays.
 - A mapping with ``module``, the reference, and ``config``. Reef gives ``config`` to the class method
   ``from_config``. The ``activation`` section of the recipe file and the ``storage`` settings take this form.
 - The name of an installed entry point, for the two settings that have an entry point group:
@@ -102,7 +118,7 @@ run that the call belongs to.
 
 The inference service answers each model call, stores it as a record, and returns the record's ID: the receipt.
 Control answers each report, and checks it with the recipe's
-`report type <../reference/recipe-classes.rst#report>`__. In a
+`report type <../user-guide/recipes/recipe-classes.rst#report>`__. In a
 `split deployment <../user-guide/production.rst#split-the-services>`__ the two services have their own addresses.
 
 **Base class.** None: a client needs no Reef package. This table is the whole contract; the
@@ -124,7 +140,7 @@ Control answers each report, and checks it with the recipe's
    * - ``Authorization: Bearer <token>``
      - Both calls: request header
      - Yes, when the deployment sets a token
-     - A token of ``reef.token`` or ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
+     - One entry in ``reef.tokens``. ``x-api-key`` holds it for a client that sends no
        ``Authorization`` header.
    * - ``x-reef-scenario``
      - Both calls: request header
@@ -181,7 +197,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      host: 0.0.0.0
      port: 8900
      # Use tokens: [...] to accept several credentials during rotation.
-     token: ${REEF_TOKEN}
+     tokens: ["${REEF_TOKEN}"]
 
 .. list-table::
    :header-rows: 1
@@ -203,7 +219,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      - The client's host
      - ``pip install reef-client``; it has no dependency
      - The token, as ``ReefClient(url, token=...)``
-     - Reef pins version 0.4.4 or later
+     - Reef pins version 0.5.0 or later
      - Fake: `test_reef_client.py <../../tests/reef_client/test_reef_client.py>`__ calls a stand-in HTTP server
    * - ``reef-client harness connect``
      - A person's machine, with Claude Code, Codex, OpenCode or pi
@@ -248,7 +264,7 @@ process, the engine owner, calls ``activate_checkpoint`` before traffic goes to 
 answers requests through the runtime's handler.
 
 **Base class.** ``RuntimeFactory`` (`reef/inference/registry.py <../../reef/inference/registry.py>`__). Its call
-builds an ``InferenceRuntime`` (`reef/inference/interfaces.py <../../reef/inference/interfaces.py>`__), the contract
+builds an ``InferenceRuntime`` (`reef/inference/contracts.py <../../reef/inference/contracts.py>`__), the contract
 of the serving itself.
 
 .. list-table::
@@ -280,14 +296,31 @@ of the serving itself.
      - The inference service publishes the route of a version
      - ``ServedArtifact(artifact_id, url, model_name)``, or ``None`` when the runtime does not serve the
        weights of this version now
-   * - ``InferenceRuntime.endpoint_model_name(scenario)``
+   * - ``InferenceRuntime.endpoint_model_name(scenario, model=None)``
      - For versions without weights, such as a harness tree
-     - The inference service routes a version that has no weight component
+     - The inference service routes a version that has no weight component. ``model`` is the model that the
+       scenario names, or ``None`` for the runtime's configured model.
      - The model name at ``base_url``. The default, ``None``, refuses such versions.
-   * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``shutdown``
+   * - ``serving_config(override)``, ``apply_serving_config(scenario, override)``
      - No
-     - The engine owner starts, takes over after a restart, and stops
-     - See the docstring of each in ``interfaces.py``
+     - A scenario sets its own serving fields: control checks them, and the inference service applies them before
+       each activation
+     - The fields that a scenario may set, with their values. The default has the handler's fields only, and
+       applies no engine field.
+   * - ``serving_slots``
+     - No
+     - The inference service starts its serving worker
+     - How many serving works run at once. The default is 1; with more, the runtime locks what they share.
+   * - ``serves_any_artifact``, ``served_weight_kind``, ``per_scenario_adapters`` and the other capability
+       properties
+     - No
+     - Reef plans what the runtime serves, before it activates a version
+     - What the runtime can serve. The defaults describe a runtime that serves the full weights of one model to one
+       scenario. The docstring of ``InferenceRuntime`` lists each capability.
+   * - ``open``, ``adopt``, ``handler_for``, ``stop_serving``, ``release_unreferenced_artifacts``, ``shutdown``
+     - No
+     - The engine owner starts, takes over after a restart, releases what no route uses, and stops
+     - See the docstring of each in ``contracts.py``
 
 **Setting.** The ``inference`` section of the deployment file, ``serve.yaml``, selects the runtime
 (`local-sglang.yaml <../../recipes/basic/local-sglang.yaml>`__):
@@ -295,7 +328,6 @@ of the serving itself.
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen2.5-7B-Instruct
      backend: sglang
      tensor-parallel-size: 1
 
@@ -312,10 +344,10 @@ of the serving itself.
      - ``sglang``, ``vllm``, ``none``
      - ``sglang``
    * - ``inference.remote``
-     - ``url`` and the names of two token variables: the engines run on another host
+     - ``components``, each with its ``url``, and the names of two token variables: the engines run on other
+       hosts
      - Unset: the engines run on this host
-   * - ``inference.upstream-url``, ``inference.upstream-model``, ``inference.upstream-api``,
-       ``inference.upstream-api-key``
+   * - ``inference.upstream-url``, ``inference.upstream-api``, ``inference.upstream-api-key``
      - An HTTP provider, for a recipe that trains no weights. ``upstream-api`` is ``openai``, ``responses`` or
        ``anthropic``.
      - Unset
@@ -394,7 +426,6 @@ The deployment file names the factory by its reference
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      # The serving runtime: a RuntimeFactory class. The factory gets serving-config as its config.
      serving: tests.support.training_deployment:LocalServingFactory
      serving-config:
@@ -404,7 +435,8 @@ The deployment file names the factory by its reference
 
 - Reef has no serving runtime for Modal, and none for another hosted GPU service. A deployment serves on its own GPU
   hosts, on Tinker's sampler, on Spindle, or on an upstream provider.
-- ``inference.backend`` takes ``sglang`` and ``vllm`` only. Another engine needs a ``RuntimeFactory``.
+- Reef's engines serve versions on ``sglang`` and ``vllm`` only: a deployment that serves with ``engines`` refuses
+  another ``inference.backend``. Another engine needs a ``RuntimeFactory``.
 - No test of CI loads weights into a real engine. The checks with real engines are opt-in.
 - Serving the adapters of Tinker on SGLang (``training.backend: tinker`` with ``inference.backend: sglang``) is
   tested with a stand-in engine only.
@@ -442,10 +474,20 @@ process: the subclass names only its factory.
      - A Reef process builds the component or reads its facts
      - The config of the component. Its ``type`` is the reference of the factory. It names no algorithm of the
        recipe: each job's ``objective`` parameter names the algorithm that trains it.
+   * - ``trains_scenario_models``, ``configured_model(settings)``
+     - One of the two
+     - ``reef serve`` reads the deployment file
+     - Whether the backend trains the model that each scenario names; else the one model that its training options
+       name, such as Spindle's ``base``. ``reef serve`` refuses a backend that does neither.
    * - ``default_serving``, ``trainer_serving_config(settings)``, ``engine_weights(settings)``
      - No
      - Reef selects the serving of a deployment that names none
      - ``engines`` or ``trainer``; the config of the backend's own serving runtime; how engines get weights
+   * - ``requires_local_model``, ``supports_teacher_engine``, ``http_environment(settings)``
+     - No
+     - ``reef serve`` reads the deployment file and starts the Reef server
+     - Whether the host needs the model on disk (default ``True``); whether the backend runs the ``teacher``
+       engine (default ``False``); the variables of the Reef server process (default none)
    * - ``TrainingComponentFactory.__call__(config, model_path, environ)``
      - Yes
      - The training service starts
@@ -454,10 +496,24 @@ process: the subclass names only its factory.
      - Yes
      - Any service needs the backend's name, artifact format or start rules
      - A ``TrainingBackendFacts``. It builds no component and makes no network call.
-   * - ``TrainingComponent.name``, ``artifact_format``
+   * - ``TrainingBackendFacts.name``, ``artifact_format``, ``shares_scenarios``, ``concurrent_jobs``,
+       ``parameters_schema(kind)``
+     - Yes
+     - Control and inference read what the backend is, without its component
+     - What the backend is. The component holds equal facts as ``TrainingComponent.facts`` and states these
+       only there. The four values without arguments are data, not methods: the facts class sets each as a class
+       attribute, or when it makes a value
+   * - ``TrainingBackendFacts.default_start_inputs``, ``default_start()``, ``start_files``,
+       ``check_root_start(root)``, ``check_import_start(artifact_dir)``
+     - Yes
+     - Control makes the root version of a new scenario, and checks a start before a job trains from it
+     - The files and the inputs of a new scenario's start; the files that the checks read (data, as ``name``
+       is). A check raises exactly when the component's ``root_start`` or ``import_start`` would raise
+   * - ``TrainingComponent.facts``
      - Yes
      - Reef reads what the backend is and what its checkpoints hold
-     - The backend's name; the format of the weights, or ``None`` for checkpoints without weight files
+     - The ``TrainingBackendFacts`` of the component's settings, which the component gets when it is made
+       (``super().__init__(facts)``)
    * - ``TrainingComponent.submit(job)``, ``status(job_id)``, ``cancel(job_id)``
      - Yes
      - The training service runs a job, polls it, and stops it
@@ -484,6 +540,13 @@ process: the subclass names only its factory.
        ``tinker`` for Tinker and Spindle. A job names the recipe's class of that key by its
        ``package.module:Class`` reference, and the backend imports it. Reef refuses a recipe that has no class of
        that key. The default, ``None``, is a backend that runs only its built-in algorithms
+   * - ``TrainingBackendFacts.builtin_algorithms``
+     - Yes
+     - Reef mounts a weight recipe
+     - Data, as ``name`` is. The names that a job's ``objective`` can give, such as ``sft`` and ``tttd``: the names of the table that
+       the component resolves an objective with. Reef refuses a recipe whose jobs name another algorithm by a
+       name. ``None`` for a backend whose names depend on each job, which checks a job's objective when it admits
+       the job; Reef then checks no name at mount
    * - ``TrainingBackendFacts.job_defaults(kind)``
      - No
      - Before each job of that kind is submitted
@@ -522,16 +585,16 @@ the two hosted backends.
      - The `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
        with ``reef-infra[slime]``
      - None
-     - One scenario for each deployment, and one job at a time. Trains all parameters or LoRA.
+     - One job at a time: the scenarios take turns on the training GPUs. Trains all parameters or LoRA.
      - Fake: `tests/slime_backend/ <../../tests/slime_backend>`__ replaces the GPU workers. Real runs on GPUs
-       are in the results of the recipes, such as `SAO <../../recipes/sao/README.md>`__ and
+       are in the results of the examples, such as `SAO <../../recipes/sao/README.md>`__ and
        `TTT-Discover <../../recipes/tttd/README.md>`__.
    * - ``tinker``
      - The Tinker service. The Reef host needs no GPU.
      - ``reef-infra[tinker]``
      - ``TINKER_API_KEY``
-     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``, and
-       TTT-Discover. Refuses a job with ``algorithm_options``, so a recipe file for it sets no
+     - LoRA only. A recipe trains on it when its algorithm has a Tinker class: the built-in ``sft``,
+       ``group_mean_baseline`` and ``tttd`` (TTT-Discover). Refuses a job with ``algorithm_options``, so a recipe file for it sets no
        ``recipe.algorithm``.
      - Fake: `tests/tinker_backend/ <../../tests/tinker_backend>`__ replaces the Tinker SDK. Real, opt-in:
        `tutorials/tinker/smoke.py <../../tutorials/tinker/smoke.py>`__ trains one step, and costs Tinker credits.
@@ -539,8 +602,8 @@ the two hosted backends.
      - A Spindle service that you deploy on Modal
      - ``reef-infra[tinker]`` and ``reef-infra[modal]``
      - The Spindle key in ``TINKER_API_KEY``, ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``, ``HF_TOKEN``
-     - All parameters. One engine and one scenario for each base model. Each job pays for the GPU startup and
-       the export. Refuses a job with ``algorithm_options``, as Tinker does.
+     - All parameters of one base model, ``training.options.base``, which the scenarios share. Each job pays for
+       the GPU startup and the export. Refuses a job with ``algorithm_options``, as Tinker does.
      - Fake: `test_spindle_full.py <../../tests/spindle_backend/test_spindle_full.py>`__ replaces the SDK, Modal
        and the Hugging Face Hub
 
@@ -573,6 +636,8 @@ Its deployment class:
 
        component_type = "tests.support.training_deployment:component_factory"
        default_serving = "trainer"
+       # Each scenario names the model that it trains.
+       trains_scenario_models = True
 
        def trainer_serving_config(self, settings):
            return {"type": LocalServingFactory.kind}
@@ -596,8 +661,9 @@ fields of the dataclass that the factory's ``config_type`` returns, with a hyphe
 - No test of CI trains on a GPU or calls the Tinker service. The TTT-Discover recipe states that its Tinker backend
   has no measured results.
 - An algorithm with its own loss needs one class for each backend
-  (`Recipe classes <../reference/recipe-classes.rst#algorithm>`__). The built-in ``sft`` algorithm has a class for
-  Slime and a class for Tinker only.
+  (`Recipe classes <../user-guide/recipes/recipe-classes.rst#algorithm>`__). The built-in ``sft`` and ``tttd``
+  algorithms have a class for Slime and a class for Tinker. ``slime_dataset``, ``sao``, ``sdft``, ``opd``,
+  ``opsd``, ``sdpo`` and ``openclawrl`` have a class for Slime only, and ``group_mean_baseline`` for Tinker only.
 
 Activation rule
 ---------------
@@ -610,8 +676,10 @@ when a person activates it. Control calls it at two moments:
 #. An evaluation of a version finishes: control calls ``activates_evaluated(artifact_id, evaluation)``, and
    activates the version when the answer is true.
 
+Control does not call it for a version that a recipe round trained: the round decides whether that version serves.
+
 A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
-<../reference/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
+<../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
 
 **Base class.** ``ActivationRule`` (`reef/core/activation.py <../../reef/core/activation.py>`__; the built-in rules
 are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
@@ -640,12 +708,12 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
      - The rule
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
-(`The activation section <../reference/configuration-recipe.rst#the-activation-section>`__). For a weight recipe,
+(`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,
 the rule that decides is, in order (`Who decides <write-a-recipe.rst#who-decides>`__):
 
 #. the scenario's own ``activation`` setting, a built-in rule (below);
 #. else the recipe file's ``activation`` section;
-#. else the recipe class's ``evaluation`` (`Recipe classes <../reference/recipe-classes.rst#evaluation>`__). Its
+#. else the recipe class's ``evaluation`` (`Recipe classes <../user-guide/recipes/recipe-classes.rst#evaluation>`__). Its
    default is ``always``.
 
 An activation rule subclasses ``Evaluation`` and can take a config. For a weight recipe, control never calls its
@@ -661,9 +729,8 @@ instead (`Write a recipe <write-a-recipe.rst#the-evaluation>`__). This block is 
      config:
        review_kinds: [extension]
 
-The section needs a ``recipe.implementation`` that is a class reference. One scenario can replace the rule for itself
-with a built-in rule. A client cannot name a class, because a client must not choose the code that the service
-imports:
+One scenario can replace the rule for itself with a built-in rule. A client cannot name a class, because a client
+must not choose the code that the service imports:
 
 .. code:: bash
 
@@ -699,14 +766,15 @@ imports:
      - Control, after the evaluation service scored the version
      - None
      - Those of the `sandbox <#sandbox>`__ of the evaluation
-     - Needs ``config.min_mean_score``, and the scenario setting ``artifact_evaluation``. Without that
-       setting no new version serves, and Reef logs a warning.
+     - Needs ``config.min_mean_score``, and the scenario setting ``artifact_evaluation``. A scenario update that
+       selects the rule without that setting is refused. A scenario whose recipe file selects it without that
+       setting serves no new version, and Reef logs a warning when the scenario loads.
      - Fake: `test_artifact_evaluations.py <../../tests/api/test_artifact_evaluations.py>`__ runs the
        evaluations with a stand-in for the sandbox
 
 **Minimal example.** A rule with one setting, the test double of the repository
 (`activation_rule_plugin.py <../../tests/support/activation_rule_plugin.py>`__). It serves the new versions of one
-component, which matters for a `composite recipe <../reference/configuration-recipe.rst#composite-recipes>`__ with a
+component, which matters for a `composite recipe <../user-guide/recipes/recipe-file.rst#composite-recipes>`__ with a
 weight component and a harness component:
 
 .. code:: python
@@ -1106,8 +1174,8 @@ changes the harness code.
        defaults: {}
 
 A deployment names an adapter by its name only. A package registers the name with an entry point of the group
-``reef.harness_adapters``, which names a function that returns the descriptor. The Terminal-Bench example of the
-Meta-Harness recipe registers its adapter ``terminus`` this way
+``reef.harness_adapters``, which names a function that returns the descriptor. The package of the Terminal-Bench
+example of the ``meta_harness`` method registers its adapter ``terminus`` this way
 (`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
 
 .. code:: python
@@ -1152,17 +1220,9 @@ hosts must all reach the same ones.
      - ``from_config`` gets
      - Implementation to read
    * - ``storage.artifact-backend``
-     - ``ConfigurableRepositoryBackendFactory`` (`repository.py <../../reef/artifact/repository.py>`__)
+     - ``ArtifactBackend`` (`repository.py <../../reef/artifact/repository.py>`__)
      - ``config``, and ``context`` with ``work_dir`` and ``cache_dir``
      - ``InMemoryRepositoryBackend`` (`memory.py <../../reef/artifact/memory.py>`__)
-   * - ``storage.record-backend``
-     - ``ScenarioStorage`` (`store.py <../../reef/storage/scenario/store.py>`__)
-     - ``config``, ``directory``, ``task_files`` and ``data``
-     - ``SQLiteScenarioStorage`` (`sqlite.py <../../reef/storage/sql/scenario/sqlite.py>`__)
-   * - ``storage.data-store``
-     - ``DataStore`` (`store.py <../../reef/storage/data/store.py>`__)
-     - ``config``, ``directory``, ``task_files`` and ``segments``
-     - ``SQLiteDataStore`` (`data.py <../../reef/storage/sql/data/store.py>`__)
    * - ``storage.segment-backend``
      - ``SegmentStore`` (`segments.py <../../reef/storage/data/segments.py>`__)
      - ``config`` and ``directory``, a local directory for the segments or for a cache
@@ -1170,7 +1230,10 @@ hosts must all reach the same ones.
    * - ``storage.task-file-backend``
      - ``TaskFileStore`` (`tasks.py <../../reef/storage/data/tasks.py>`__)
      - ``config`` and ``directory``, the value of ``storage.task-file-dir``
-     - ``LocalTaskFileStore``, in the same file
+     - ``LocalTaskFileStore`` (`local_tasks.py <../../reef/storage/data/local_tasks.py>`__)
+
+Reef keeps the records, commits and settings of the scenarios (``storage.record-backend``) and the data items
+(``storage.data-store``) in its own SQLite or PostgreSQL storage; no class of a deployment takes their place.
 
 The artifact backend is the store that an object store such as S3 or GCS replaces. Its members:
 
@@ -1184,12 +1247,20 @@ The artifact backend is the store that an object store such as S3 or GCS replace
    * - ``from_config(config, *, context)``
      - Yes
      - Each Reef process starts
-     - The factory
-   * - ``__call__(scenario)``
+     - The ``ArtifactBackend``
+   * - ``build_backend(scenario)``
      - Yes
-     - A service needs the versions of a scenario. ``CachedRepositoryBackendFactory`` writes it: the subclass
-       writes ``_build_backend(scenario)``.
+     - A service needs the versions of a scenario for the first time in this process. ``ArtifactBackend`` keeps
+       the result for later calls.
      - The ``RepositoryBackend`` of that scenario
+   * - ``has_archived_registration(scenario)``
+     - Yes
+     - A scenario is created: a deleted scenario's ID is never used again
+     - Whether a delete archived the scenario's registration
+   * - ``has_persisted_registration``, ``persisted_registrations``, ``archive_persisted_registration``
+     - No: the default is a store that registers in memory only
+     - A service asks whether a scenario exists, control lists the scenarios when it starts, a scenario is deleted
+     - The registrations that the store keeps between runs
    * - ``RepositoryBackend.register``, ``current``, ``metadata``
      - Yes
      - A scenario is created or loaded
@@ -1198,21 +1269,24 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - Control commits a version; a service needs the files of a version
      - The reference of the stored version; the version with its files in a local directory
-   * - ``RepositoryBackend.store_content``, ``materialize_content``, ``publish_parts``, ``discard_content``,
-       ``discard_all_content``
+   * - ``RepositoryBackend.contents`` (a ``StoredContents``: ``store``, ``materialize``, ``discard``,
+       ``discard_all``), ``RepositoryBackend.publish_parts``
      - Yes
      - The training service stores a checkpoint's files, and control commits them as a version by name
-     - See the docstring of each in ``repository.py``
-   * - ``RepositoryBackend.artifact_snapshot``, ``bind_artifact_id``, ``artifact_content``
+     - See the docstring of each in ``contents.py`` and ``repository.py``
+   * - ``RepositoryBackend.artifact_snapshot``
      - Yes
-     - Reef reads or binds the ID of an artifact
-     - The stored version that the ID names
-   * - ``StagedSnapshotRepositoryBackend.commit_snapshot``
-     - Yes, for a scenario with a commit history
+     - Reef reads the ID of an artifact. ``register``, ``publish`` and ``publish_parts`` bind the IDs of the version
+       that they store
+     - The stored version that the ID names; a publication that binds an ID to other files or metadata raises
+       ``ArtifactConflictError``
+   * - ``RepositoryBackend.commit_snapshot``
+     - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
 
-The segment store is the smallest of the five contracts. Its abstract methods, as the base class declares them:
+The segment store is the smallest of the five contracts. Its abstract methods for segments, as the base class
+declares them:
 
 .. code:: python
 
@@ -1224,6 +1298,11 @@ The segment store is the smallest of the five contracts. Its abstract methods, a
 
    @abstractmethod
    def delete(self, partition: str, segment_id: str) -> None: ...
+
+A segment store also gives its ``DirectoryStore`` to ``SegmentStore.__init__``. The data store keeps the data
+directories of training jobs in it, as ``segments.directories``. Its abstract methods:
+
+.. code:: python
 
    @abstractmethod
    def read_directory_uri(self, key: str) -> str | None: ...
@@ -1237,6 +1316,19 @@ The segment store is the smallest of the five contracts. Its abstract methods, a
    @abstractmethod
    def delete_directory(self, key: str) -> None: ...
 
+The base class also has ``check_readable(partition, segment_ids)``, which is not abstract. The data store calls it
+before it publishes a reference to a segment. The default reads the first byte of each segment with ``read``. If
+your ``read`` can answer from a cache, override ``check_readable`` to read the place that keeps the segments, and
+raise ``SegmentNotFoundError`` for a segment that is not there.
+
+The task file store keeps each task directory under the digest of its files, in a partition: one for each scenario,
+and ``data/<owner>`` for the task items of each data owner. Its abstract methods are ``from_config``,
+``write(partition, source)``, ``path(partition, digest)``, ``contains(partition, digest, name)`` and
+``archive(partition)``; the scenario storage calls ``archive`` when it archives a scenario. Three methods have a
+default. ``stored_path(partition, digest)`` is ``path``: override it if your ``path`` gives a changed view of the
+files, because a template build reads the files as ``write`` saved them. ``hold(path)`` holds nothing: override it
+if your store removes the directories of a local cache, and keep each held directory. ``close()`` releases nothing.
+
 **Setting.** Each store has one key of the ``storage`` section of the deployment file, ``serve.yaml``. A class of your
 own takes the mapping form, with ``module`` and ``config``.
 
@@ -1249,19 +1341,19 @@ own takes the mapping form, with ``module`` and ``config``.
      - Default
    * - ``storage.record-backend``
      - Records, commits and the settings of each scenario
-     - ``sqlite``, ``postgres``, or a ``ScenarioStorage`` class
+     - ``sqlite``, ``postgres`` (``storage.record-database-url``)
      - ``sqlite``
    * - ``storage.coordination-backend``
      - The work queues, the served versions and the control lease
      - ``sqlite``, ``postgres``
-     - Follows ``record-backend``. A ``ScenarioStorage`` class of your own requires this key.
+     - Follows ``record-backend``
    * - ``storage.data-store``
      - The data items: records, trajectories, tasks, artifacts
-     - ``sqlite``, ``postgres``, or a ``DataStore`` class
+     - ``sqlite``, ``postgres`` (``storage.data-database-url``, else ``storage.record-database-url``)
      - Follows ``record-backend``
    * - ``storage.artifact-backend``
      - The versions: the files of each artifact
-     - ``git_lfs``, or a ``ConfigurableRepositoryBackendFactory`` class
+     - ``git_lfs``, or an ``ArtifactBackend`` class
      - ``git_lfs``, in the local repository ``storage.artifact-repository``
    * - ``storage.segment-backend``
      - The content of trajectories, and the data directories of training jobs
@@ -1332,7 +1424,7 @@ upgrade.
 
 .. code:: python
 
-   class MemoryArtifactBackend(CachedRepositoryBackendFactory, ConfigurableRepositoryBackendFactory):
+   class MemoryArtifactBackend(ArtifactBackend):
        """In-memory scenario backends whose snapshots live under the context's cache directory."""
 
        def __init__(self, context: RepositoryBackendContext, *, label: str) -> None:
@@ -1345,10 +1437,10 @@ upgrade.
        def from_config(cls, config: Mapping[str, Any], *, context: RepositoryBackendContext) -> Self:
            return cls(context, label=str(config["label"]))
 
-       def _build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
+       def build_backend(self, scenario: str) -> InMemoryRepositoryBackend:
            return InMemoryRepositoryBackend(scenario, directory=self.context.cache_dir / "snapshots")
 
-       def _archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+       def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
            self.archived.add(scenario)
            return ()
 
@@ -1364,7 +1456,7 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
      # Records and work queues on PostgreSQL.
      record-backend: postgres
      record-database-url: ${REEF_RECORD_DATABASE_URL}
-     # The artifact backend: a ConfigurableRepositoryBackendFactory class. Its from_config gets config.
+     # The artifact backend: an ArtifactBackend class. Its from_config gets config.
      artifact-backend:
        module: tests.support.artifact_backend_plugin:MemoryArtifactBackend
        config:
@@ -1373,8 +1465,9 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
 **Guarantees and limits.**
 
 - A change of backend does not move the data. Choose the stores before the first training job.
-- Reef has no backend for S3, GCS or Azure Blob Storage: not for the versions, the segments, the task files or the
-  data store. Each one is a class that you write.
+- Reef has no backend for S3, GCS or Azure Blob Storage for the versions, the segments or the task files. Each one is
+  a class that you write. The data items, and the records, commits and settings of the scenarios, are always in
+  Reef's own SQLite or PostgreSQL storage: no class takes its place.
 - Reef has no guide page for a storage class of your own. The base class and its docstrings are the contract.
 - Google Cloud has no built-in integration. AWS has the S3 reader and writer only.
 

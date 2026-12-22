@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
+from reef.artifact.backend import DefaultStart
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
-from reef.core.values import JsonValue
 from reef.core.weight_layout import ArtifactFormat
 from reef.integration.tinker.checkpoint import MANIFEST
+from reef.protocol.base import JsonValue
 from reef.train.component import ScenarioRoot
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.checkpoints import TinkerCheckpoint
@@ -34,11 +34,12 @@ class SpindleFullFacts(TinkerServiceFacts):
     are the deployment's default job parameters, with which ``job_defaults`` answers for every kind.
 
     The members are those of ``TinkerServiceFacts``. Every snapshot refers to full weights on the Hub, so
-    ``artifact_format`` is ``ArtifactFormat("full")``. Each job trains from its own start, so scenarios and the jobs
-    of one scenario share the component. ``validated(checkpoint)`` returns ``checkpoint`` when it holds all the
-    parameters of ``model`` on ``service``, else raises ``ValueError``; ``checkpoint_in(directory)`` is the
-    validated checkpoint of the manifest in ``directory``. ``check_base_files(directory)`` raises ``ValueError``
-    when ``directory`` refers to another revision than ``base``. ``default_start`` is the reference to ``base``
+    ``artifact_format`` is ``ArtifactFormat("full")``. The checks read only the checkpoint's manifest and the
+    reference to the weights' revision, never the weights (``start_files``). ``validated(checkpoint)`` returns
+    ``checkpoint`` when it holds all the parameters of ``model`` on ``service``, else raises ``ValueError``;
+    ``checkpoint_in(directory)`` is the validated checkpoint of the manifest in ``directory``.
+    ``check_base_files(directory)`` raises ``ValueError`` when ``directory`` refers to another revision than
+    ``base``. ``default_start`` is the reference to ``base``
     (``reef.artifact.sources.REFERENCE_FILE``), not a base root: the base's weights are a commit on the Hub.
     ``check_root_start`` and ``check_import_start`` accept files that hold a manifest that ``validated`` takes,
     and files without a manifest that refer to ``base`` or to nothing. ``check_artifact`` checks no weights
@@ -55,6 +56,10 @@ class SpindleFullFacts(TinkerServiceFacts):
     base: HuggingFaceRevision
     defaults: TinkerJobDefaults
 
+    name = "spindle_full"
+    artifact_format = ArtifactFormat("full")
+    start_files = (MANIFEST, REFERENCE_FILE)
+
     def __post_init__(self) -> None:
         if not isinstance(self.defaults, TinkerJobDefaults):
             raise TypeError("SpindleFullFacts.defaults must be a TinkerJobDefaults")
@@ -66,26 +71,11 @@ class SpindleFullFacts(TinkerServiceFacts):
             raise ValueError("SpindleFullFacts.service must be a non-empty string or None")
 
     @classmethod
-    def of(cls, model: str, settings: SpindleFullSettings) -> Self:
-        """The facts of the component that trains ``model`` with ``settings``."""
-        return cls(model, settings.base_url, settings.base_revision, TinkerJobDefaults.of(settings))
-
-    @property
-    def name(self) -> str:
-        return "spindle_full"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        """Full weights: each snapshot refers to a commit on the Hub that holds them."""
-        return ArtifactFormat("full")
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return True
+    def of(cls, model: str | None, settings: SpindleFullSettings) -> Self:
+        """The facts of the component that trains ``model`` with ``settings``; for None or an empty model, the
+        repository of ``settings.base``, which names the model of the deployment's engine."""
+        base = settings.base_revision
+        return cls(model or base.repo, settings.base_url, base, TinkerJobDefaults.of(settings))
 
     @property
     def default_start_inputs(self) -> Mapping[str, str]:
@@ -108,11 +98,6 @@ class SpindleFullFacts(TinkerServiceFacts):
         revision = read_reference(directory)
         if revision is not None and revision != self.base:
             raise ValueError(f"the {self.name} training component starts only from its base {self.base.uri}")
-
-    @property
-    def start_files(self) -> tuple[str, ...]:
-        """The checkpoint's manifest and the reference to the weights' revision: never the weights."""
-        return (MANIFEST, REFERENCE_FILE)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         self.check_import_start(root.local_directory())

@@ -68,7 +68,8 @@ hostname filtering; see [Docker or a remote environment](#docker-or-a-remote-env
 
 ## How it works
 
-`run.sh` starts `run.py`, which embeds the recipe of `recipe.yaml` (`MetaHarnessRecipe`), a Reef dispatcher, SQLite
+`run.sh` starts `run.py`, which embeds the recipe of `recipe.yaml` (the harness recipe with the built-in method
+`meta_harness`), a Reef dispatcher, SQLite
 storage and Git LFS artifacts, without an HTTP listener. Terminus calls the model endpoint directly. Each step:
 
 1. `run.py` queues one training request (`accept_request`, the call behind `POST /reef/train`).
@@ -262,8 +263,9 @@ From the repository root:
 
 ```bash
 pytest tests/recipes/meta_harness/test_meta_harness_terminal_bench.py \
-  tests/recipes/meta_harness/test_meta_harness.py \
-  tests/recipes/meta_harness/test_meta_harness_artifact_transactions.py
+  tests/recipes/meta_harness/test_meta_harness_package.py \
+  tests/train/harness_backend/methods/meta_harness/test_meta_harness.py \
+  tests/train/harness_backend/methods/meta_harness/test_meta_harness_artifact_transactions.py
 pre-commit run --all-files
 ```
 

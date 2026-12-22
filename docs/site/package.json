@@ -12,32 +12,33 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@fontsource-variable/dm-sans": "5.3.0",
-    "@fontsource-variable/source-serif-4": "5.3.1",
-    "@fontsource/dm-mono": "5.3.0",
-    "@shikijs/langs": "4.6.0",
+    "@fontsource-variable/dm-sans": "5.3.1",
+    "@fontsource-variable/source-serif-4": "5.3.2",
+    "@fontsource/dm-mono": "5.3.1",
+    "@shikijs/langs": "4.6.1",
     "github-slugger": "^2.0.0",
-    "html-react-parser": "^6.1.10",
-    "lucide-react": "^1.87.0",
-    "marked": "^18.4.0",
-    "mermaid": "^12.4.1",
-    "next": "^16.5.0",
+    "html-react-parser": "^6.1.13",
+    "lucide-react": "^1.94.0",
+    "marked": "^18.4.2",
+    "mermaid": "^13.0.0",
+    "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "rst-compiler": "^0.5.9",
-    "shiki": "4.6.0"
+    "shiki": "4.6.1"
   },
   "devDependencies": {
     "@eslint/compat": "^2.1.1",
-    "@types/node": "^26.6.11",
-    "@types/react": "^19.3.3",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "eslint": "^10.16.0",
-    "eslint-config-next": "^16.5.0",
+    "eslint": "^10.17.0",
+    "eslint-config-next": "^16.5.3",
     "typescript": "npm:@typescript/typescript6@^6.0.2"
   },
   "overrides": {
-    "postcss": "^8.5.26"
+    "postcss": "^8.5.26",
+    "@typescript/native": "$@typescript/native"
   }
 }

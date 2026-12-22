@@ -1,6 +1,10 @@
 import os
+from contextlib import closing
 
 import pytest
+
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 @pytest.fixture
@@ -11,7 +15,7 @@ def postgres_config():
     from sqlalchemy import create_engine
     from sqlalchemy.schema import DropSchema
 
-    from reef.storage.sql.scenario.postgres import postgres_url
+    from reef.storage.sql.setup import postgres_url
 
     url = os.environ.get("REEF_TEST_POSTGRES_URL")
     if not url:
@@ -30,13 +34,23 @@ def postgres_config():
             engine.dispose()
 
 
-@pytest.fixture
-def postgres_database(postgres_config):
-    from reef.storage.sql.scenario.postgres import PostgresRecordDatabase
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+def storage(request, tmp_path):
+    """The scenario storage of each backend: SQLite in memory, SQLite in a directory, and PostgreSQL."""
+    if request.param == "postgres":
+        url, schema = request.getfixturevalue("postgres_config")
+        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
+    else:
+        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
+    with closing(opened):
+        yield opened
 
-    url, schema = postgres_config
-    database = PostgresRecordDatabase(url, schema=schema)
-    try:
-        yield database
-    finally:
-        database.close()
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def open_durable_storage(request, tmp_path):
+    """Open independent connections to the same storage for one test."""
+    directory = tmp_path / "files"
+    if request.param == "postgres":
+        url, schema = request.getfixturevalue("postgres_config")
+        return lambda: PostgresScenarioStorage(url, directory, schema=schema)
+    return lambda: SQLiteScenarioStorage(directory)

@@ -3,24 +3,24 @@ algorithm is the job's loss."""
 
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import pytest
-from tests.support.objectives import TINKER_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
-from recipes.tttd.advantages import adaptive_entropic_advantages
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.core.plugins import PluginConfigError
+from reef.protocol.training.job_data import JobData
+from reef.train.entropic_advantages import adaptive_entropic_advantages
+from reef.train.objectives import TrainingSignal
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives import BUILTIN_ALGORITHMS, resolve_objective
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
+from reef.train.tinker_backend.objectives.group_mean_baseline import GroupMeanBaselineAlgorithm
 from reef.train.tinker_backend.objectives.losses import CrossEntropyLoss, ImportanceSamplingLoss
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 from reef.train.tinker_backend.preparation import prepare_tinker_job
-from reef.train.tinker_backend.signals import TrainingSignal
-from reef.train.types import JobData
 
 
 class ExampleObjective(ImportanceSamplingLoss):
@@ -45,8 +45,8 @@ def plain_preparation(batch, state):
     return TrainingSignal("skip", state)
 
 
-def test_tinker_owns_its_built_in_name_sft_and_importance_sampling_is_no_job_name():
-    assert set(BUILTIN_ALGORITHMS) == {"sft"}
+def test_tinker_owns_its_built_in_names_and_importance_sampling_is_no_job_name():
+    assert set(BUILTIN_ALGORITHMS) == {"sft", "group_mean_baseline", "tttd"}
     sft = resolve_objective("sft")
     assert type(sft) is CrossEntropyLoss and sft.loss_family == "sft"
     with pytest.raises(ValueError, match="unknown Tinker objective 'importance_sampling'"):
@@ -61,8 +61,10 @@ def test_a_class_reference_resolves_without_any_table():
     # The name that deployment files and stored jobs give for autoenvscaling.
     stored = resolve_objective("recipes.beta.autoenvscaling.tinker:AutoEnvScalingTinkerObjective")
     assert type(stored) is AutoEnvScalingAlgorithm and stored.loss_family == "importance_sampling"
-    # An algorithm with its own loss resolves by reference too: the algorithm is its loss.
-    assert type(resolve_objective("recipes.tttd.tinker:TttdTinkerAlgorithm")) is TttdTinkerAlgorithm
+    # A built-in algorithm with its own loss resolves by reference too: the algorithm is its loss.
+    assert (
+        type(resolve_objective("reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm")) is TttdTinkerAlgorithm
+    )
 
 
 @pytest.mark.parametrize(
@@ -83,29 +85,97 @@ def test_a_reference_to_no_valid_algorithm_is_refused(reference, message):
 
 def test_a_slime_algorithm_is_no_tinker_algorithm():
     with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
-        resolve_objective("recipes.tttd.slime.algorithm:TttdAlgorithm")
+        resolve_objective("reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm")
 
 
 def test_an_unknown_name_lists_the_built_in_names():
     with pytest.raises(
         ValueError,
         match=(
-            r"unknown Tinker objective 'missing': the built-in ones are sft; "
+            r"unknown Tinker objective 'missing': the built-in ones are group_mean_baseline, sft, tttd; "
             r"or name a 'package\.module:WeightAlgorithm' class"
         ),
     ):
         resolve_objective("missing")
     with pytest.raises(ValueError, match="unknown Tinker objective 'slime_dataset'"):
         resolve_objective("slime_dataset")
-    # A recipe's algorithm is no built-in name: a job names its class by reference.
-    with pytest.raises(ValueError, match="unknown Tinker objective 'tttd'"):
-        resolve_objective("tttd")
+    # A Slime built-in that Tinker does not hold is no Tinker name.
+    with pytest.raises(ValueError, match="unknown Tinker objective 'openclawrl'"):
+        resolve_objective("openclawrl")
     with pytest.raises(PluginConfigError, match=r"must be 'package\.module:ClassName'"):
         resolve_objective(":ExampleObjective")
 
 
-def test_a_recipes_algorithm_resolves_by_its_reference_and_is_its_loss():
-    assert isinstance(resolve_objective(TINKER_ALGORITHMS["tttd"]), TttdTinkerAlgorithm)
+def test_the_tttd_algorithm_is_a_built_in_and_is_its_loss():
+    assert BUILTIN_ALGORITHMS["tttd"] == "reef.train.tinker_backend.objectives.tttd:TttdTinkerAlgorithm"
+    assert type(resolve_objective("tttd")) is TttdTinkerAlgorithm
+
+
+def grouped_data(groups: Mapping[str, Sequence[float]]) -> JobData:
+    """A job's data with one trajectory for each reward of ``groups``, by group ID."""
+    return JobData(
+        "grouped",
+        tuple(
+            replace(policy_trajectory(f"{group}-{index}", (10, 11, 12), (1, 0), (-0.1, -0.2), reward), group_id=group)
+            for group, rewards in groups.items()
+            for index, reward in enumerate(rewards)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("groups", "advantages"),
+    [
+        # The mean of a group is its own, and nothing divides by the spread of its rewards.
+        ({"a": (1.0, 0.0), "b": (4.0, 0.0, 2.0)}, (0.5, -0.5, 2.0, -2.0, 0.0)),
+        ({"a": (1.0, 0.9)}, (0.05, -0.05)),
+        # A group of equal rewards, or of one trajectory, has exactly no advantage.
+        ({"a": (0.1, 0.1, 0.1), "b": (0.7,), "c": (1.0, 0.0, 0.0, 1.0)}, (0.0, 0.0, 0.0, 0.0, 0.5, -0.5, -0.5, 0.5)),
+    ],
+)
+def test_the_group_mean_baseline_is_the_reward_minus_the_group_mean(groups, advantages):
+    algorithm = resolve_objective("group_mean_baseline")
+    assert type(algorithm) is GroupMeanBaselineAlgorithm
+    assert (algorithm.loss_family, algorithm.loss_fn) == ("importance_sampling", "importance_sampling")
+    data = grouped_data(groups)
+    signal = algorithm.prepare_job(data, {"steps": 2})
+    assert (signal.action, signal.next_algorithm_state) == ("train", {"steps": 3})
+    assert signal.advantages == pytest.approx(advantages)
+    # AutoEnvScaling's algorithm is the same method under its own name.
+    assert AutoEnvScalingAlgorithm().prepare_job(data, {"steps": 2}) == signal
+
+
+def test_a_job_of_constant_groups_trains_nothing_with_the_group_mean_baseline():
+    data = grouped_data({"a": (1.0, 1.0), "b": (0.0, 0.0)})
+    signal = resolve_objective("group_mean_baseline").prepare_job(data, {"steps": 2})
+    assert (signal.action, signal.next_algorithm_state) == ("skip", {"steps": 2})
+    assert signal.metrics == {"constant_groups": 2, "skipped": "every group is constant"}
+
+
+def test_the_group_mean_baseline_trains_the_masked_tokens_of_a_job():
+    job = prepare_tinker_job(
+        grouped_data({"a": (1.0, 0.0)}),
+        "group_mean_baseline",
+        {},
+        StepScheduling(),
+        batch_size=2,
+        kl_coef=0.0,
+        score_centering=None,
+    )
+    assert job.loss is not None and job.metrics["constant_groups"] == 0
+    [step] = job.steps
+    # The row is a prompt token and two response tokens, and the mask selects the first response token.
+    assert [row["advantages"] for row in job.loss.inputs(step, (), kl_coef=0.0)] == [[0.5, 0.0], [-0.5, 0.0]]
+    with pytest.raises(ValueError, match="does not implement a KL penalty"):
+        prepare_tinker_job(
+            grouped_data({"a": (1.0, 0.0)}),
+            "group_mean_baseline",
+            {},
+            StepScheduling(),
+            batch_size=2,
+            kl_coef=0.1,
+            score_centering=None,
+        )
 
 
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
@@ -140,9 +210,7 @@ def test_group_advantages_are_computed_before_optimizer_partitioning():
     expected = tuple(
         advantage for group in (rewards[:3], rewards[3:]) for advantage in adaptive_entropic_advantages(list(group))[0]
     )
-    steps = prepare_tinker_job(
-        batch, TINKER_ALGORITHMS["tttd"], state, StepScheduling(), batch_size=1, kl_coef=0.0, score_centering=None
-    )
+    steps = prepare_tinker_job(batch, "tttd", state, StepScheduling(), batch_size=1, kl_coef=0.0, score_centering=None)
     assert type(steps.loss) is TttdTinkerAlgorithm
     assert [rows[0].advantage for rows in steps.steps] == pytest.approx(expected)
     assert len(steps.steps) == 6

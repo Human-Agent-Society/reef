@@ -1,4 +1,4 @@
-"""The task generator contract of the generated-task recipe: the generator, its state, its validation results, and task results.
+"""The task generator contract of generated tasks: the generator, its state, its validation results, and task results.
 
 A deployment selects one :class:`TaskGenerator` in its
 ``recipe.samples.generator`` setting. The recipe asks the
@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.plugins import Plugin
-from reef.core.tasks import HarborTask
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.core.tasks.harbor import HarborTask
+from reef.protocol.samples.generator import TaskGenerationRequest
 
 
 @dataclass(frozen=True)

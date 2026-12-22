@@ -19,8 +19,8 @@ Entry point: ``Jobs`` in ``base.py``. A recipe that arranges the samples of a jo
 and names the class in its attribute ``jobs``; every other recipe keeps the default of its base class.
 
 * ``NoJobData`` (``base.py``): the no-update default; it never makes job data.
-* ``DistillJobData`` (``distill.py``): samples as they come; the distilling
-  recipes use it.
+* ``DistillJobData`` (``distill.py``): samples as they come; the distillation
+  samples classes use it.
 * ``TraceJobData`` (``traces.py``): harness evolution's trace samples as they
   come, in every training mode, and ``TrainTaskJobData``: offline harness
   evolution, which also trains the scenario's imported train tasks.
@@ -34,13 +34,3 @@ lives in its backend training objective, not here. The package depends only
 on ``reef.core``, ``reef.observability`` and ``reef.samples``, the stage before it, whose samples class
 ``Jobs.from_config`` receives.
 """
-
-from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
-from reef.train.jobs.distill import DistillJobData
-
-__all__ = [
-    "DistillJobData",
-    "Jobs",
-    "JobsSettings",
-    "NoJobData",
-]

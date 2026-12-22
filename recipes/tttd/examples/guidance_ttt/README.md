@@ -45,6 +45,10 @@ guidance receipt reaches Reef, which trains with the [TTT-Discover recipe](../..
    ./run.sh
    ```
 
+   Choose a fixed, nonzero port. The launcher uses the same settings as `reef serve` to resolve the port and
+   the first nonempty entry in `reef.tokens`. If you run the Harbor agent separately, set `GUIDANCE_SERVICE_URL`
+   and `GUIDANCE_SERVICE_TOKEN` in its environment. Use an empty token for a service without authentication.
+
    For GLM-5.2, set `GUIDANCE_EXECUTOR=openrouter` and give `OPENROUTER_API_KEY` through your environment. The
    script reads the key only for executor requests. Do not put its value in configuration or source files.
 
@@ -85,7 +89,8 @@ no executor call. The executor returns a full `<solution>` and a canonical `<sum
 
 - Search uses rank-prior PUCT, `best_child` Q, ancestor visit updates, two children per expansion, and a top-1000
   archive.
-- Training uses Reef's TTTD recipe: adaptive entropic advantages, frozen-base KL, and rank-32 LoRA publication.
+- Training uses the TTT-Discover recipe and the built-in `tttd` algorithm: adaptive entropic advantages, frozen-base
+  KL, and rank-32 LoRA publication.
 - The final Harbor verifier's reward is evaluation-only, because every training rollout reports its own reward.
 
 ## Results

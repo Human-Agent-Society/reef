@@ -8,7 +8,7 @@ Its executor is the ``generator`` role of ``execution:``, so a deployment can pl
 with no Docker on the host) while the rest stays local. It runs under the same interpreter as the other processes
 (``REEF_PYTHON``, otherwise the launcher's).
 
-The generator is not a service (``reef.api.contracts``): it uses no shared store and no work queue, and the
+The generator is not a service (``reef.deploy.server.service_contracts``): it uses no shared store and no work queue, and the
 recipe's task generator calls its HTTP API directly (``reef.samples.generator``).
 """
 
@@ -21,8 +21,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.config.loading import DeployConfigError
 from reef.core.config import Settings, config_metadata, config_option
+from reef.core.errors import DeployConfigError
 from reef.execution.processes import http_readiness_command
 
 GENERATOR_PROCESS = "generator"
@@ -34,7 +34,7 @@ DEFAULT_READY_TIMEOUT = 60
 
 @dataclass(frozen=True)
 class GeneratorSettings(Settings):
-    """The generator's own settings; the Reef address, token and served model come from the ``reef`` section.
+    """The generator's own settings; the Reef address and token come from the ``reef`` section.
 
     Values: ``tasks_root`` is a directory path that is not blank. ``port`` is an int in 1..65535. ``concurrency``
     is an int of at least 1. ``designer_timeout_s`` and ``ready_timeout`` are positive. ``designer_api`` is None,
@@ -72,7 +72,8 @@ class GeneratorSettings(Settings):
     )
     designer_token: str | None = config_option(None, help="The token for designer-url.")
     designer_model: str | None = config_option(
-        None, help="The served model the designer asks for; the deployment's by default."
+        None,
+        help="The model the designer asks for; by default the model that the proposal names, else the scenario's.",
     )
     designer_timeout_s: float = config_option(
         DEFAULT_DESIGNER_TIMEOUT_S, help="Seconds one designer call may take; inference.timeout-s must allow it too."

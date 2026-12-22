@@ -10,9 +10,12 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from reef.artifact.repository import Repository, RepositoryBackend
-from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
-from reef.train.service.worker import checkpoint_content
+from reef.artifact.backend import RepositoryBackend
+from reef.artifact.repository import Repository
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import ScenarioRoot, TrainingComponent
+from reef.train.service.job_queue import checkpoint_content
 
 
 def store_checkpoints(component: TrainingComponent, scenario: str, root: ScenarioRoot | None) -> TrainingComponent:
@@ -50,7 +53,7 @@ def store_checkpoints(component: TrainingComponent, scenario: str, root: Scenari
                 content = checkpoint_content(job_id, checkpoint.step)
                 store = stores[job.scenario]
                 if store is not None:
-                    store.store_content(content, Path(checkpoint.artifact_path))
+                    store.contents.store(content, Path(checkpoint.artifact_path))
                 stored[key] = replace(
                     checkpoint,
                     artifact_path=None,

@@ -4,7 +4,7 @@ every service runs it after a reload. A scenario without a mount runs the record
 from __future__ import annotations
 
 import asyncio
-import logging
+import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,23 +15,24 @@ import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import evolution_config
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
+from tests.support.recipe_sources import tar_gz
 
-from reef.api.app import get_dispatcher
-from reef.api.assembly import server as assembly
-from reef.api.auth import evaluation_token_for
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
-from reef.control.recipe import WeightTrainingRecipe
+from reef.control.api.app import get_dispatcher
+from reef.control.recipe.base import WeightTrainingRecipe
+from reef.control.recipe.sources import source_digest
+from reef.core.http.auth import evaluation_token_for
 from reef.core.values import deep_merge
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server import startup as assembly
 from reef.train.jobs.sft import SFTJobData
 from reef.train.tinker_backend.objectives import TinkerAlgorithm
 
 MEMORY_BACKEND = "tests.support.artifact_backend_plugin:MemoryArtifactBackend"
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-SFT = WEIGHT_TRAINING_RECIPE
 HARNESS = "reef.control.recipe.harness:HarnessEvolutionRecipe"
 #: A recipe that a scenario mounts: SFT with other job parameters, another training mode and another activation rule.
 MOUNTED = deep_merge(
@@ -83,7 +84,7 @@ def deployment(
 ) -> ServiceSettings:
     """The settings of a deployment that trains weights on the CPU training ``backend``, whose stores are under
     ``tmp_path``."""
-    raw = {"inference": {"model-path": "/models/test"}, "training": {"backend": backend}}
+    raw = {"training": {"backend": backend}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return replace(
         service_config_from_mapping(config),
@@ -110,15 +111,15 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
             assert created.status == 201, await created.text()
             stored = (await created.json())["recipe"]
-            assert stored["implementation"] == SFT and stored["activation"] == {"module": "never"}
+            assert stored["implementation"] == WEIGHT_TRAINING_RECIPE and stored["activation"] == {"module": "never"}
             settings = await settings_of(client, "math")
             assert settings["recipe"] == stored
             assert settings["job_parameters"]["trajectory"]["marker"] == "mounted"
             assert settings["training_mode"] == "manual"
             assert settings["effective_activation"] == {"module": "never", "config": {}}
 
-            # An update replaces the recipe, and null unmounts it. The scenario keeps its training mode: the new
-            # recipe's mode (``auto``) applies only to a scenario that has none.
+            # An update replaces the recipe, and null unmounts it. The scenario runs the new recipe's mode, the
+            # default ``auto``.
             replaced = {
                 **MOUNTED,
                 "config": deep_merge(SFT_MOUNT["config"], {"job_parameters": {"marker": "replaced"}}),
@@ -128,7 +129,7 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert (await response.json())["recipe"]["config"] == replaced["config"]
             settings = await settings_of(client, "math")
             assert settings["job_parameters"]["trajectory"]["marker"] == "replaced"
-            assert settings["training_mode"] == "manual"
+            assert settings["training_mode"] == "auto"
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": None})
             assert response.status == 200 and (await response.json())["recipe"] is None
             settings = await settings_of(client, "math")
@@ -136,52 +137,63 @@ def test_a_scenario_mounts_replaces_and_unmounts_its_recipe(tmp_path: Path) -> N
             assert settings["recipe"] is None
             assert settings["job_parameters"] == {"trajectory": {}, "task": {}}
             assert settings["effective_activation"] == {"module": "always", "config": {}}
-            # The record-only recipe trains nothing; the stored mode stays for the next recipe that trains.
-            assert get_dispatcher(app).stored_settings("math").training_mode == "manual"
 
             # Only the service token mounts a recipe: an evaluation token does not open the route.
             evaluation = {"Authorization": f"Bearer {evaluation_token_for((TOKEN,))}"}
             response = await client.post("/reef/scenarios/math/update", headers=evaluation, json={"recipe": MOUNTED})
             assert response.status == 401
-            assert get_dispatcher(app).stored_settings("math").recipe is None
+            assert get_dispatcher(app).storage.read_settings("math").recipe is None
 
     asyncio.run(run())
 
 
 @pytest.mark.unit
-def test_a_recipe_that_does_not_implement_the_scenarios_training_mode_is_refused(tmp_path: Path) -> None:
+def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
-    sft = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
+    auto = {**SFT_MOUNT, "jobs": {"job_samples": 1}}
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
-            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": sft})
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": auto})
             assert created.status == 201, await created.text()
-            assert get_dispatcher(app).stored_settings("math").training_mode == "auto"
+            assert (await settings_of(client, "math"))["training_mode"] == "auto"
 
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
+            # A recipe in another mode changes the mode, in both directions. Settings and status give one mode.
+            for recipe, mode in ((MANUAL_ONLY, "manual"), (auto, "auto"), (MANUAL_ONLY, "manual")):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
+                assert response.status == 200, await response.text()
+                assert (await settings_of(client, "math"))["training_mode"] == mode
+                status = await (await client.get("/reef/status", headers=AUTH)).json()
+                assert status["scenarios"]["math"]["training_mode"] == mode
+
+            # The recipe is the one source of the mode: an update refuses it, and changes nothing.
+            for mode in ("auto", "manual", "hybrid"):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": mode})
+                assert response.status == 400
+                assert "mount a recipe with config.training_mode" in await response.text()
+            assert (await settings_of(client, "math"))["training_mode"] == "manual"
+
+            # A recipe that does not implement its own mode does not mount.
+            refused = deep_merge(MANUAL_ONLY, {"config": {"training_mode": "auto"}})
+            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": refused})
             assert response.status == 400
-            assert "select a training_mode that the recipe implements first" in await response.text()
-            settings = await settings_of(client, "math")
-            assert settings["recipe"]["implementation"] == SFT and settings["training_mode"] == "auto"
-
-            # After the scenario selects a mode that the recipe implements, the recipe mounts.
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"training_mode": "manual"})
-            assert response.status == 200, await response.text()
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": MANUAL_ONLY})
-            assert response.status == 200, await response.text()
-            settings = await settings_of(client, "math")
-            assert settings["recipe"]["pipeline"] == MANUAL_ONLY["pipeline"]
-            assert settings["training_mode"] == "manual"
+            assert "does not implement training_mode='auto'" in await response.text()
+            assert (await settings_of(client, "math"))["recipe"] == MANUAL_ONLY
 
     asyncio.run(run())
 
 
 #: The recipes that control's checks refuse before it stores anything.
 CHECKED_REFUSALS = [
-    pytest.param({"implementation": SFT, "colour": "red"}, "takes the keys", id="unknown-key"),
+    # Named recipes and their run policy were removed: a mount that still names them is refused.
+    pytest.param(
+        {"implementation": WEIGHT_TRAINING_RECIPE, "recipes": {}}, "takes the keys", id="removed-named-recipes"
+    ),
+    pytest.param({"implementation": WEIGHT_TRAINING_RECIPE, "colour": "red"}, "takes the keys", id="unknown-key"),
     pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
-    pytest.param({"implementation": SFT, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"),
+    pytest.param(
+        {"implementation": WEIGHT_TRAINING_RECIPE, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"
+    ),
     pytest.param(
         {"implementation": HARNESS, "config": evolution_config()},
         "trains the harness component, which the deployment does not declare",
@@ -213,12 +225,14 @@ def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any],
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
             assert created.status == 201, await created.text()
-            loaded = dispatcher.registry.require("math")
+            loaded = dispatcher.lifecycle.registry.require("math")
             response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
             assert response.status == 400 and message in await response.text()
-            assert dispatcher.stored_settings("math").recipe == loaded.recipe_setting
-            assert loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == SFT
-            assert dispatcher.registry.require("math") is loaded
+            assert dispatcher.storage.read_settings("math").recipe == loaded.recipe_setting
+            assert (
+                loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == WEIGHT_TRAINING_RECIPE
+            )
+            assert dispatcher.lifecycle.registry.require("math") is loaded
 
     asyncio.run(run())
 
@@ -234,7 +248,7 @@ def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
         async with TestClient(TestServer(app)) as client:
             refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
             assert refused.status == 400 and message in await refused.text()
-            assert not get_dispatcher(app).has_scenario("math")
+            assert not get_dispatcher(app).scenarios.has("math")
 
     asyncio.run(run())
 
@@ -310,7 +324,7 @@ def composite_section(**evolution: Any) -> dict[str, Any]:
     return {
         "components": {
             "weights": {
-                "implementation": SFT,
+                "implementation": WEIGHT_TRAINING_RECIPE,
                 "report": SFT_MOUNT["report"],
                 "config": deep_merge(
                     SFT_MOUNT["config"],
@@ -333,23 +347,23 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
         "config": composite_section(max_steps=5),
     }
     with closing(assembly.build_dispatcher(settings, environ={})) as dispatcher:
-        assert dispatcher.get_or_create_scenario("agents") is not None
-        dispatcher.set_recipe("agents", mounted)
-        harness = dispatcher.registry.require("agents").trainer_for("harness")
-        job_parameters = harness.pipeline.jobs.context.job_parameters
+        assert dispatcher.lifecycle.registry.get_or_create("agents") is not None
+        dispatcher.settings.set_recipe("agents", mounted)
+        harness = dispatcher.lifecycle.registry.require("agents").trainer_for("harness")
+        job_parameters = harness.pipeline.classic_recipe.jobs.context.job_parameters
         assert job_parameters["trajectory"]["harness"]["limits"]["max_steps"] == 5
         # A composite of a component that the deployment does not declare does not mount.
         other = {"implementation": "reef.control.recipe.composite:CompositeRecipe", "config": composite_section()}
         other["config"]["components"]["tools"] = {"implementation": "recipe"}
         with pytest.raises(ValueError, match="'tools', which the deployment does not declare"):
-            dispatcher.check_recipe("agents", other)
+            dispatcher.settings.check_recipe("agents", other)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "section",
     [
-        pytest.param({**MOUNTED, "report": "reef.core.reports:TeacherContextReport"}, id="sft"),
+        pytest.param({**MOUNTED, "report": "reef.plugins.samples:TeacherContextReport"}, id="sft"),
         # The cookbook's SAO recipe file, with a job size in place of its reference to the training config.
         pytest.param(
             {**yaml.safe_load(SAO_EXAMPLE.read_text())["recipe"], "jobs": {"job-samples": 1}},
@@ -361,9 +375,11 @@ def test_a_composite_deployment_mounts_a_composite_of_its_own(tmp_path: Path, mo
 def test_a_mounted_recipe_loads_the_same_in_each_deployment_of_its_backend(
     tmp_path: Path, section: dict[str, Any]
 ) -> None:
-    own = assembly.DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
+    from reef.deploy.server.startup_recipes import DeploymentRecipes
+
+    own = DeploymentRecipes(deployment(tmp_path / "own"), {}).load(section)
     # Another deployment's settings load the mounted recipe: only the stores differ.
-    mounted = assembly.DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
+    mounted = DeploymentRecipes(deployment(tmp_path / "other"), {}).load(section)
 
     assert type(mounted) is type(own) and mounted == own
     assert mounted.stages() == own.stages()
@@ -384,73 +400,155 @@ def test_another_process_runs_the_mounted_recipe_after_control_mounts_it(
     control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
     data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
     try:
-        control.create_scenario("math")
-        before = data.scenario_settings("math")
+        control.lifecycle.create_scenario("math")
+        before = data.settings.scenario_settings("math")
         assert before["recipe"] is None and before["job_parameters"] == {"trajectory": {}, "task": {}}
 
-        control.set_recipe("math", MOUNTED)
+        control.settings.set_recipe("math", MOUNTED)
         # The data service loads the scenario again when it reads it: control mounted the recipe without a commit.
-        after = data.scenario_settings("math")
-        assert after["recipe"] == control.stored_settings("math").recipe
+        after = data.settings.scenario_settings("math")
+        assert after["recipe"] == control.storage.read_settings("math").recipe
         assert after["job_parameters"]["trajectory"]["marker"] == "mounted"
         assert after["effective_activation"] == {"module": "never", "config": {}}
-        with data.locked_scenario("math") as current:
+        assert after["training_mode"] == "manual"
+        with data.lifecycle.access.locked("math") as current:
             assert current.recipe_setting == after["recipe"]
-            assert current.trainer.pipeline.training_mode == "manual"
+            assert current.trainer.pipeline.context.training_mode == "manual"
 
-        # A mode that control selects reaches the other process at its next load.
-        control.set_training_mode("math", "auto")
-        data.registry.reload("math")
-        with data.locked_scenario("math") as current:
-            assert current.trainer.pipeline.training_mode == "auto"
+        # A mount in another mode reaches the other process at its next read.
+        control.settings.set_recipe("math", deep_merge(MOUNTED, {"config": {"training_mode": "auto"}}))
+        assert data.settings.scenario_settings("math")["training_mode"] == "auto"
     finally:
         data.close()
         control.close()
 
 
 @pytest.mark.unit
-def test_control_stores_the_training_mode_of_a_scenario_that_stores_none(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_restart_runs_the_recipes_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
     repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
     monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
-    control = assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))
-    data = assembly.build_dispatcher(settings, environ={}, components=frozenset({"data"}))
+    dispatcher = assembly.build_dispatcher(settings, environ={})
     try:
-        # A scenario that loaded with no recipe trains nothing, so it stores no mode: the recipe that it mounts
-        # later gives the mode.
-        control.create_scenario("math")
-        assert control.stored_settings("math").training_mode is None
-        control.set_recipe("math", MOUNTED)
-        assert control.stored_settings("math").training_mode == "manual"
-
-        # A scenario stored before modes were stored has none. Another process runs the recipe's mode and writes
-        # nothing; control stores the mode when it loads the scenario.
-        control.storage.write_settings("math", replace(control.stored_settings("math"), training_mode=None))
-        data.registry.reload("math")
-        assert data.stored_settings("math").training_mode is None
-        control.registry.reload("math")
-        assert control.stored_settings("math").training_mode == "manual"
+        dispatcher.lifecycle.create_scenario("math", recipe=MANUAL_ONLY)
+        assert dispatcher.lifecycle.registry.reload("math").trainer.pipeline.context.training_mode == "manual"
+        assert dispatcher.settings.scenario_settings("math")["training_mode"] == "manual"
     finally:
-        data.close()
-        control.close()
+        dispatcher.close()
+    restarted = assembly.build_dispatcher(settings, environ={})
+    try:
+        assert restarted.settings.scenario_settings("math")["training_mode"] == "manual"
+        with restarted.lifecycle.access.locked("math") as current:
+            assert current.trainer.pipeline.context.training_mode == "manual"
+    finally:
+        restarted.close()
+
+
+#: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.
+UPLOADED = "uploaded_sft_recipe_pkg"
+UPLOADED_STAGES = b'''
+from reef.samples.sft import SFTSamples
+from reef.train.jobs.sft import SFTJobData
+
+
+class UploadedSamples(SFTSamples):
+    """SFT samples of an uploaded recipe."""
+
+
+class UploadedJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe."""
+
+
+class UploadedTaskJobs(SFTJobData):
+    """SFT jobs of an uploaded recipe that says each of its jobs is a task job."""
+
+    task_jobs_only = True
+'''
+
+
+def uploaded_recipe(digest: str, jobs: str = "UploadedJobs") -> dict[str, Any]:
+    """SFT with its samples and jobs classes from the recipe source ``digest``."""
+    return deep_merge(
+        SFT_MOUNT,
+        {
+            "jobs": {"job_samples": 1},
+            "pipeline": {
+                "source": {"sha256": digest},
+                "samples": {"module": f"{UPLOADED}.stages:UploadedSamples"},
+                "jobs": {"module": f"{UPLOADED}.stages:{jobs}"},
+            },
+        },
+    )
 
 
 @pytest.mark.unit
-def test_a_stored_mode_that_the_recipe_does_not_implement_is_replaced_by_the_recipes_mode_at_load(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    dispatcher = assembly.build_dispatcher(deployment(tmp_path), environ={})
-    try:
-        dispatcher.create_scenario("math", recipe=MANUAL_ONLY)
-        # A mode stored before the recipe changed, as a deployment's recipe can change under a scenario.
-        dispatcher.storage.write_settings("math", replace(dispatcher.stored_settings("math"), training_mode="auto"))
-        with caplog.at_level(logging.WARNING, logger="reef.control.scenario.registry"):
-            reloaded = dispatcher.registry.reload("math")
-        assert reloaded.trainer.pipeline.training_mode == "manual"
-        assert "the stored mode 'auto' is not supported" in caplog.text
-        # The stored mode is the mode that runs again.
-        assert dispatcher.stored_settings("math").training_mode == "manual"
-    finally:
-        dispatcher.close()
+def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imports(tmp_path: Path) -> None:
+    source = tar_gz({f"{UPLOADED}/__init__.py": b"", f"{UPLOADED}/stages.py": UPLOADED_STAGES})
+    digest = source_digest(source)
+    host = {"module": "subprocess", "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path)}}}}
+    app = assembly.build_app(replace(deployment(tmp_path), recipe_host=host), environ={})
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            refused = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "a", "recipe": uploaded_recipe(digest)}
+            )
+            assert refused.status == 400 and "keeps no recipe source" in await refused.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 404
+            wrong = await client.put(f"/reef/recipe-sources/{source_digest(b'x')}", headers=AUTH, data=source)
+            assert wrong.status == 422
+            assert (await client.put("/reef/recipe-sources/not-a-digest", headers=AUTH, data=source)).status == 400
+            put = await client.put(f"/reef/recipe-sources/{digest}", headers=AUTH, data=source)
+            assert put.status == 200, await put.text()
+            assert (await client.get(f"/reef/recipe-sources/{digest}", headers=AUTH)).status == 200
+
+            created = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": uploaded_recipe(digest)}
+            )
+            assert created.status == 201, await created.text()
+            settings = await settings_of(client, "math")
+            assert settings["recipe"]["pipeline"]["source"] == {"sha256": digest}
+            # Control reads the recipe's facts, not its classes, which run in the recipe's process.
+            contract = await client.get("/reef/scenarios/math/contract", headers=AUTH)
+            assert contract.status == 200, await contract.text()
+            assert (await contract.json())["jobs"] == "UploadedJobs"
+
+            # The recipe process reports that every job is a task job: the recipe must keep task parameters.
+            tasks = await client.post(
+                "/reef/scenarios",
+                headers=AUTH,
+                json={"name": "tasks", "recipe": uploaded_recipe(digest, "UploadedTaskJobs")},
+            )
+            assert tasks.status == 400 and "job_parameter_kinds must name task" in await tasks.text()
+            missing = await client.post(
+                "/reef/scenarios", headers=AUTH, json={"name": "b", "recipe": uploaded_recipe(digest, "Missing")}
+            )
+            assert missing.status == 400 and "does not start" in await missing.text()
+
+    asyncio.run(run())
+    assert UPLOADED not in sys.modules
+
+
+@pytest.mark.integration
+def test_read_job_end_and_commit_replay_samples_are_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.service.worker import SamplesWorker
+
+    monkeypatch.setattr(SamplesWorker, "start", lambda self: None)
+    recipe = dict(MOUNTED)
+    settings = deployment(tmp_path, backend="tests.support.training_deployment:FactsDeployment")
+    with closing(assembly.build_dispatcher(settings, environ={}, components=frozenset({"control"}))) as control:
+        current, _ = control.lifecycle.create_scenario("math", recipe=recipe)
+        pipeline = current.trainer.pipeline
+
+        # A step counts the samples stored during read_job_end and read_commits.
+        def store_in_replay(_new: Any, _jobs: Any) -> None:
+            pipeline.stored_sample_count += 1
+
+        def store_in_job_end(_state: Any) -> None:
+            pipeline.stored_sample_count += 1
+
+        monkeypatch.setattr(current.trainer.data, "read_commits", store_in_replay)
+        monkeypatch.setattr(current.trainer.data, "read_job_end", store_in_job_end)
+        produced = current.produce_samples()
+        assert produced.changed is True
+        assert produced.samples_created == 2

@@ -2,7 +2,7 @@
 """The Reef server for the no-GPU smoke run: real server, canned model.
 
 Everything above the inference backend is the production code path —
-``reef.api.app.create_app`` with the default dispatcher, token auth,
+``reef.control.api.app.create_app`` with the default dispatcher, token auth,
 receipts, reports, dedup. Only the model is fake: instead of SGLang serving
 a trained policy, the backend cycles through canned ``merge_sorted``
 implementations of different quality, so graded attempts show score
@@ -16,9 +16,9 @@ import itertools
 
 from aiohttp import web
 
-from reef.api.app import create_app
-from reef.control.dispatcher import build_default_dispatcher
-from reef.inference.interfaces import InferenceHandler
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
+from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument("--token", default="reef-local")
     args = parser.parse_args()
     app = create_app(
-        build_default_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()),
+        assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()).start(),
         tokens=args.token,
         inference_handler=CannedSolutionHandler(),
         close_dispatcher=True,

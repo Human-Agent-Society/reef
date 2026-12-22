@@ -21,12 +21,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread
-from typing import Literal
+from typing import Any, Literal
 
+from reef.control.recipe.channel import RecipeHostError
 from reef.control.scenario.registry import InstanceState, ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
 from reef.control.training_errors import TrainingErrors, error_text, local_error_source
-from reef.inference.interfaces import RuntimeContractError
+from reef.inference.contracts import RuntimeContractError
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,8 @@ POLL_SECONDS = 2.0
 FIRST_RETRY_SECONDS = 2.0
 #: The longest wait after failed cycles.
 MAX_RETRY_SECONDS = 60.0
+#: Maximum retries for checking whether an unloaded scenario with a pending job was deleted.
+DELETE_CANCEL_MAX_ATTEMPTS = 5
 
 
 def failed_cycle_delay_seconds(failures: int) -> float:
@@ -52,6 +55,14 @@ class LocalBackendWorker:
     thread: Thread
 
 
+@dataclass(frozen=True)
+class PendingDeleteCancel:
+    scenario: str
+    component: str | None
+    job_id: str
+    job_component: Any
+
+
 @dataclass
 class ScenarioCycles:
     lock: Lock = field(default_factory=Lock)
@@ -61,7 +72,8 @@ class ScenarioCycles:
 class LocalTrainingWorkers:
     """Own worker lifetime and cycles, and scenario replacement.
 
-    Service starts held or running. Opening releases held workers; stopping and closed never reopen.
+    Workers start held or running. During opening, threads can start but cannot train until all launches
+    succeed. A failed launch leaves cycles held for retry. Stopping and closed workers never reopen.
     Each scenario runs one cycle at a time under its cycle lock. Replaced
     instances close only after the cycle that uses them releases its lock.
 
@@ -80,35 +92,52 @@ class LocalTrainingWorkers:
         self.automatic_jobs = automatic_jobs
         #: The coordination lock.
         self.lock = Lock()
-        self.phase: Literal["held", "running", "stopping", "closed"] = "held" if held else "running"
+        self.phase: Literal["held", "opening", "running", "stopping", "closed"] = "held" if held else "running"
         self.closed = Event()
         self.workers: dict[tuple[str, str | None], LocalBackendWorker] = {}
+        #: Ready events that start() set on an already registered worker and wait() has not yet consumed.
+        self.pending_wakes: set[Event] = set()
         self.scenarios: dict[str, ScenarioCycles] = {}
         #: For each worker key whose cycles failed in a row: the count of failures, and the monotonic time before
         #: which its next cycle does not run. A cycle that ends without an error removes the key.
         self.failed_cycles: dict[tuple[str, str | None], tuple[int, float]] = {}
+        #: Jobs whose deletion check failed transiently after the instance left the table; kept across remove().
+        self.pending_delete_cancels: dict[tuple[str, str | None, str], tuple[PendingDeleteCancel, int]] = {}
 
     # -- Worker lifetime -------------------------------------------------
 
+    def _launch_worker_locked(self, scenario: str, component: str | None) -> LocalBackendWorker:
+        ready = Event()
+        thread = Thread(
+            target=self.run_worker,
+            args=(scenario, component, ready),
+            name=f"reef-local-backend-{scenario}" + ("" if component is None else f"/{component}"),
+            daemon=True,
+        )
+        key = (scenario, component)
+        worker = LocalBackendWorker(ready, thread)
+        self.workers[key] = worker
+        try:
+            thread.start()
+        except Exception:
+            if self.workers.get(key) is worker:
+                self.workers.pop(key, None)
+            raise
+        return worker
+
     def start(self, scenario: str, component: str | None = None) -> None:
-        """Start the worker of ``scenario``'s ``component``, or wake it if it runs already."""
+        """Start threads during opening or normal operation. Only running workers process cycles."""
         with self.lock:
-            if self.phase == "closed":
+            if self.phase not in ("opening", "running"):
                 return
             key = (scenario, component)
             worker = self.workers.get(key)
             if worker is None:
-                ready = Event()
-                thread = Thread(
-                    target=self.run_worker,
-                    args=(scenario, component, ready),
-                    name=f"reef-local-backend-{scenario}" + ("" if component is None else f"/{component}"),
-                    daemon=True,
-                )
-                worker = LocalBackendWorker(ready, thread)
-                self.workers[key] = worker
-                thread.start()
-        worker.ready.set()
+                worker = self._launch_worker_locked(scenario, component)
+            elif self.phase == "running":
+                self.pending_wakes.add(worker.ready)
+            if self.phase == "running":
+                worker.ready.set()
 
     def wake(self, current: Scenario) -> None:
         """Wake the worker of each trainer of ``current`` that trains."""
@@ -116,21 +145,12 @@ class LocalTrainingWorkers:
             if component_trainer.trainer.trains:
                 self.start(current.name, component_trainer.component)
 
-    def resume(self, current: Scenario) -> None:
-        """Start the worker of each weight trainer of ``current``.
-
-        The worker's first cycle resumes the job a restart left running, trains the records that arrived before
-        the load, and starts the pipeline's own work, such as a round of generated tasks. No record would wake
-        the worker for these.
-        """
-        for component_trainer in current.trainers:
-            if component_trainer.trainer.job_loop is not None:
-                self.start(current.name, component_trainer.component)
-
     def remove(self, scenario: str) -> None:
         """Unregister workers without joining them under the registry lock."""
         with self.lock:
             workers = [self.workers.pop(key) for key in tuple(self.workers) if key[0] == scenario]
+            for worker in workers:
+                self.pending_wakes.discard(worker.ready)
             for key in [key for key in self.failed_cycles if key[0] == scenario]:
                 self.failed_cycles.pop(key)
         for worker in workers:
@@ -145,7 +165,16 @@ class LocalTrainingWorkers:
     def wait(self, scenario: str, component: str | None, ready: Event) -> bool:
         current = self.registry.get_optional(scenario)
         trainer = None if current is None else current.trainer_for(component)
-        polling = trainer is not None and trainer.needs_polling()
+        try:
+            polling = trainer is not None and trainer.needs_polling()
+        except RecipeHostError as exc:
+            logger.warning(
+                "local backend worker could not read polling state for scenario %r component %r: %s",
+                scenario,
+                component,
+                exc,
+            )
+            polling = True
         timeout = POLL_SECONDS if polling else None
         retry = self.retry_wait_seconds(scenario, component)
         if retry > 0:
@@ -154,16 +183,32 @@ class LocalTrainingWorkers:
             self.closed.wait(timeout=retry)
             ready.set()
         ready.wait(timeout=timeout)
-        ready.clear()
         with self.lock:
+            ready.clear()
+            self.pending_wakes.discard(ready)
             # A worker for a reloaded instance with the same key replaces this worker. Then this worker stops.
             worker = self.workers.get((scenario, component))
             return self.phase != "closed" and worker is not None and worker.ready is ready
 
     def open(self) -> None:
+        """Launch the loaded trainers before releasing any cycle. The dispatcher serializes calls."""
         with self.lock:
-            if self.phase == "held":
+            if self.phase != "held":
+                return
+            self.phase = "opening"
+        try:
+            for current in self.registry.loaded_scenarios():
+                self.wake(current)
+        except BaseException:
+            with self.lock:
+                if self.phase == "opening":
+                    self.phase = "held"
+            raise
+        with self.lock:
+            if self.phase == "opening":
                 self.phase = "running"
+                for worker in self.workers.values():
+                    worker.ready.set()
 
     def stop(self) -> None:
         with self.lock:
@@ -187,12 +232,39 @@ class LocalTrainingWorkers:
     # -- Local cycles ----------------------------------------------------
 
     def run_worker(self, scenario: str, component: str | None, ready: Event) -> None:
+        key = (scenario, component)
         try:
             while self.wait(scenario, component, ready):
                 self.drain(scenario, component)
+            self._finish_pending_delete_cancels(scenario, component)
         except Exception as exc:
             logger.exception("local backend worker stopped unexpectedly for scenario %r", scenario)
             self.errors.record(scenario, error_text(exc), local_error_source(component))
+        finally:
+            # Remove a dead worker so a later start() launches a replacement instead of setting its Event.
+            # Transfer a wake set on this registered worker to a replacement while running, not during shutdown.
+            restart_error: Exception | None = None
+            with self.lock:
+                restart = ready in self.pending_wakes
+                self.pending_wakes.discard(ready)
+                current = self.workers.get(key)
+                if current is not None and current.ready is ready:
+                    self.workers.pop(key, None)
+                    if restart and self.phase == "running":
+                        try:
+                            replacement = self._launch_worker_locked(scenario, component)
+                        except Exception as exc:
+                            restart_error = exc
+                        else:
+                            replacement.ready.set()
+            if restart_error is not None:
+                logger.error(
+                    "local backend worker failed to restart for scenario %r component %r: %s",
+                    scenario,
+                    component,
+                    restart_error,
+                    exc_info=restart_error,
+                )
 
     def drain(self, scenario: str, component: str | None) -> None:
         key = (scenario, component)
@@ -207,7 +279,15 @@ class LocalTrainingWorkers:
                 self.failed_cycles[key] = (failures, time.monotonic() + failed_cycle_delay_seconds(failures))
             return
         with self.lock:
-            self.failed_cycles.pop(key, None)
+            has_pending = any(
+                item.scenario == scenario and item.component == component
+                for item, _ in self.pending_delete_cancels.values()
+            )
+            if has_pending:
+                failures = self.failed_cycles.get(key, (0, 0.0))[0] + 1
+                self.failed_cycles[key] = (failures, time.monotonic() + failed_cycle_delay_seconds(failures))
+            else:
+                self.failed_cycles.pop(key, None)
 
     def record_cycle_error(self, scenario: str, component: str | None, error: str) -> None:
         """Record a local cycle's failure, unless the scenario was deleted under it: nothing would ever clear that."""
@@ -215,8 +295,69 @@ class LocalTrainingWorkers:
             if (scenario, component) in self.workers:
                 self.errors.record(scenario, error, local_error_source(component))
 
+    def _cancel_job_if_deleted(self, pending: PendingDeleteCancel) -> bool:
+        try:
+            if self.registry.was_deleted(pending.scenario):
+                pending.job_component.cancel(pending.job_id)
+        except Exception:
+            logger.exception(
+                "scenario %r: could not confirm deletion or cancel job %s; will retry",
+                pending.scenario,
+                pending.job_id,
+            )
+            return False
+        return True
+
+    def _queue_pending_delete_cancel(self, pending: PendingDeleteCancel, attempts: int = 1) -> None:
+        if attempts >= DELETE_CANCEL_MAX_ATTEMPTS:
+            logger.error(
+                "scenario %r component %r: gave up retrying deletion check for job %s after %d attempts",
+                pending.scenario,
+                pending.component,
+                pending.job_id,
+                attempts,
+            )
+            return
+        with self.lock:
+            self.pending_delete_cancels.setdefault(
+                (pending.scenario, pending.component, pending.job_id), (pending, attempts)
+            )
+
+    def _retry_pending_delete_cancels(self, scenario: str, component: str | None) -> bool:
+        with self.lock:
+            keys = [
+                key
+                for key, (item, _) in self.pending_delete_cancels.items()
+                if item.scenario == scenario and item.component == component
+            ]
+            entries = [self.pending_delete_cancels.pop(key) for key in keys]
+        failed = [(item, attempts + 1) for item, attempts in entries if not self._cancel_job_if_deleted(item)]
+        for item, attempts in failed:
+            self._queue_pending_delete_cancel(item, attempts)
+        with self.lock:
+            return any(
+                item.scenario == scenario and item.component == component
+                for item, _ in self.pending_delete_cancels.values()
+            )
+
+    def _finish_pending_delete_cancels(self, scenario: str, component: str | None) -> None:
+        for attempt in range(1, DELETE_CANCEL_MAX_ATTEMPTS + 1):
+            with self.lock:
+                has_pending = any(
+                    item.scenario == scenario and item.component == component
+                    for item, _ in self.pending_delete_cancels.values()
+                )
+            if not has_pending or self.closed.is_set():
+                return
+            self.closed.wait(timeout=failed_cycle_delay_seconds(attempt))
+            if self.closed.is_set():
+                return
+            if not self._retry_pending_delete_cancels(scenario, component):
+                return
+
     def process_step(self, scenario: str, component: str | None = None) -> bool:
         """Run one local cycle of ``scenario``'s ``component``; return whether the worker should look again."""
+        self._retry_pending_delete_cancels(scenario, component)
         current = self.registry.get_optional(scenario)
         if current is None:
             # Deleted while a cycle was in flight: the cycle ends without
@@ -240,11 +381,15 @@ class LocalTrainingWorkers:
             try:
                 result = current.next_commit(component, automatic_jobs=self.automatic_jobs)
             except Exception as exc:
-                self.fail_request(current, exc, component)
+                # A recipe process that failed is no result of the request: the reload starts the recipe again, and
+                # the request trains on the rebuilt instance.
+                if not isinstance(exc, RecipeHostError):
+                    self.fail_request(current, exc, component)
                 self.reload_after_local_failure(current)
                 raise
             if result is None:
                 return False
+            pending_cancel: PendingDeleteCancel | None = None
             # Keep only the short commit and recovery window under the scenario
             # registry lock. Candidate generation above can take minutes and must
             # not block record acceptance for this scenario.
@@ -256,23 +401,33 @@ class LocalTrainingWorkers:
                     )
                     return False
                 if state is not InstanceState.CURRENT:
-                    # A reload replaced the scenario, or a delete removed it.
+                    # A reload replaced the scenario, an unload detached it, or a delete removed it.
                     # The result belongs to the old instance, so the step ends without a commit. A rebuilt
                     # instance has not read these rows: look again on it.
                     if state is InstanceState.REMOVED and result.training_job_id is not None:
-                        # The delete ended before this cycle added its job to the queue, so it cancelled none:
-                        # the job of the deleted scenario must not run.
-                        current.trainer_for(component).job_loop_required().component.cancel(result.training_job_id)
-                    return state is InstanceState.REPLACED
-                try:
-                    current.commit(result, component=component)
-                except Exception:
-                    # A record may already have crossed the fsync commit point.
-                    # Reload before an activation or acceptance can observe the stale
-                    # in-memory step and append the same step number again.
-                    self.reload_after_local_failure(current)
-                    raise
-                self.registry.lifecycle.scenario_committed(current)
+                        # Defer the deletion check outside the scenario lock; retain and retry on transient errors.
+                        pending_cancel = PendingDeleteCancel(
+                            scenario,
+                            component,
+                            result.training_job_id,
+                            current.trainer_for(component).job_loop_required().component,
+                        )
+                    else:
+                        return state is InstanceState.REPLACED
+                else:
+                    try:
+                        current.training_commits.commit(result, component=component)
+                    except Exception:
+                        # A record may already have crossed the fsync commit point.
+                        # Reload before an activation or acceptance can observe the stale
+                        # in-memory step and append the same step number again.
+                        self.reload_after_local_failure(current)
+                        raise
+                    self.registry.lifecycle.scenario_committed(current)
+            if pending_cancel is not None:
+                if not self._cancel_job_if_deleted(pending_cancel):
+                    self._queue_pending_delete_cancel(pending_cancel)
+                return False
         return True
 
     def fail_request(self, current: Scenario, cause: Exception, component: str | None = None) -> None:
@@ -310,20 +465,29 @@ class LocalTrainingWorkers:
 
     def close_replaced_instances(self, scenario: str) -> None:
         lock = self.cycle_lock(scenario)
+        first_error: BaseException | None = None
         while True:
             if not lock.acquire(blocking=False):
-                return  # The holder drains replacements when it releases the cycle lock.
+                break  # The holder drains replacements when it releases the cycle lock.
             try:
                 with self.lock:
                     state = self.scenarios[scenario]
                     replaced, state.replaced = state.replaced, []
                 for instance in replaced:
-                    instance.close()
+                    try:
+                        instance.close()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                        else:
+                            logger.exception("failed to close replaced scenario %r", scenario)
             finally:
                 lock.release()
             with self.lock:
                 if not state.replaced:
-                    return
+                    break
+        if first_error is not None:
+            raise first_error
 
     def instance_change_pending(self, scenario: str) -> bool:
         """Whether a replaced instance of ``scenario`` waits to close."""
@@ -340,7 +504,8 @@ class LocalTrainingWorkers:
             return replaced
 
     def reload_after_local_failure(self, current: Scenario) -> None:
-        """Reload durable state after a failed cycle; do not wake the failing worker."""
+        """Reload after a failed cycle without waking the failing worker."""
+        # A scenario without a durable store has nothing to reload from.
         if not current.store.durable:
             return
         with self.registry.lock_instance(current) as state:

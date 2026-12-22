@@ -47,19 +47,20 @@ from urllib.parse import urlencode
 
 from reef_client import ReefClient, ReefClientError
 
-from recipes.beta.reefine.agent import launch_pi, tool_calls
 from reef.control.operations.harness import result_of
 from reef.execution.sandbox.process import LocalExecutor, ProgramTimeoutError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.trajectory import final_assistant_text
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.train.harness_backend.methods.reefine.agent import launch_pi, tool_calls
 
 SERVICE_URL = "http://127.0.0.1:8901"  # serve-demo.yaml's port
 SCENARIO = "reefine-demo"  # this workload's isolated lane
 TOKEN = os.environ.get("REEF_TOKEN", "reef-local")  # matches serve-demo.yaml
-MODEL = os.environ.get("REEF_UPSTREAM_MODEL", "gemma4:26b")  # run.sh exports the same default
+MODEL = os.environ.get("REEFINE_MODEL", "gemma4:26b")  # run.sh exports the same default
 # A local model reads the API skill and writes the change, then six pi runs score it.
 STEP_TIMEOUT_S = 1800.0
 POLL_S = 5.0

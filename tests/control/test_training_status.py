@@ -9,7 +9,6 @@ created with no record starts its worker when its pipeline starts such a job.
 
 from __future__ import annotations
 
-import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -31,21 +30,23 @@ from tests.support.samples import made_task
 from tests.support.threshold_pipeline import ThresholdJobData
 
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.status import TrainingStatus
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.training_errors import TrainingErrors, local_error_source
 from reef.control.workers import training as training_workers
 from reef.control.workers.training import LocalBackendWorker, LocalTrainingWorkers
-from reef.core.job_data import JobOutcome
-from reef.samples import NoSamples, NoStage, SampleStage
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobOutcome
+from reef.samples.base import NoSamples, NoStage, SampleStage
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import stage_item_id
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.types import Sample
 
 pytestmark = pytest.mark.unit
 
@@ -64,8 +65,8 @@ def scenario_double(
     """A scenario with one trainer; it carries what the status, the local workers and ``Dispatcher.close`` read."""
     pipeline = SimpleNamespace(
         background_jobs_running=lambda: background_jobs_running,
-        training_mode="auto",
-        supported_training_modes=frozenset({"auto"}),
+        context=PipelineContext("s"),
+        facts=SimpleNamespace(training_modes=frozenset({"auto"})),
     )
     trainer = SimpleNamespace(
         pipeline=pipeline,
@@ -82,47 +83,32 @@ def scenario_double(
         trainers=(SimpleNamespace(component=None, trainer=trainer),),
         trainer_for=lambda component: trainer,
         runtime=runtime,
-        commit_status={"commit_number": 0, "last_training_commit": last_training_commit},
+        commits=SimpleNamespace(commit_status={"commit_number": 0, "last_training_commit": last_training_commit}),
         artifact_status=lambda: {"weights": {"active": "base", "training_start": "base"}},
         served_artifact_id=lambda: "base",
         close=lambda: None,
     )
 
 
-def registry_double(
-    scenario: SimpleNamespace, experiment_reports=None, others: Mapping[str, SimpleNamespace] | None = None
-) -> SimpleNamespace:
-    """A registry of ``scenario``, named ``s``, and of ``others`` after it, by name; ``experiment_reports`` is what
-    ``Dispatcher.close`` closes."""
+def registry_double(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> SimpleNamespace:
+    """A registry with one scenario named s followed by the other scenarios in insertion order."""
     scenarios = {"s": scenario, **(others or {})}
     return SimpleNamespace(
         training_status_scenario_names=tuple(scenarios),
-        experiment_reports=experiment_reports,
         get_optional=scenarios.get,
         loaded_scenarios=lambda: tuple(scenarios.values()),
         preload_errors={},
     )
 
 
-def bound_dispatcher(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> Dispatcher:
-    root = Path(tempfile.mkdtemp(prefix="reef-artifacts-"))
-    initial = root / "initial"
-    initial.mkdir()
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=root / "repository"),
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    dispatcher.registry = registry_double(scenario, dispatcher.registry.experiment_reports, others)
-    dispatcher.local_workers.registry = dispatcher.registry
-    dispatcher.training_status.registry = dispatcher.registry
-    return dispatcher
+def training_status(scenario: SimpleNamespace, others: Mapping[str, SimpleNamespace] | None = None) -> TrainingStatus:
+    return TrainingStatus(LiveObjects(), registry_double(scenario, others), TrainingErrors())
 
 
 def test_status_exposes_the_ready_state() -> None:
-    dispatcher = bound_dispatcher(scenario_double(job_data_ready=True))
+    reader = training_status(scenario_double(job_data_ready=True))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["job_data_ready"] is True
+    assert reader.build()["scenarios"]["s"]["job_data_ready"] is True
 
 
 def test_status_exposes_the_last_training_commit() -> None:
@@ -131,9 +117,9 @@ def test_status_exposes_the_last_training_commit() -> None:
         "recorded_at": 1_756_400_000.0,
         "metrics": {"skipped": "no proposal", "selection": {"reason": "candidate lost"}},
     }
-    dispatcher = bound_dispatcher(scenario_double(last_training_commit=committed))
+    reader = training_status(scenario_double(last_training_commit=committed))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["last_training_commit"] == committed
+    assert reader.build()["scenarios"]["s"]["last_training_commit"] == committed
 
 
 def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
@@ -147,24 +133,24 @@ def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
 
     runtime = Runtime()
     scenario = scenario_double(runtime=runtime)
-    dispatcher = bound_dispatcher(scenario)
+    reader = training_status(scenario)
 
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["served_artifact_id"] == "base"
     assert status["inference_admission"] == {"open": False, "active": 0}
 
     scenario.served_artifact_id = lambda: "trained"
     runtime.open = True
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["served_artifact_id"] == "trained"
     assert status["inference_admission"] == {"open": True, "active": 0}
 
 
 def test_status_exposes_terminal_processor_outcomes() -> None:
     outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
-    dispatcher = bound_dispatcher(scenario_double(pipeline_status=outcome))
+    reader = training_status(scenario_double(pipeline_status=outcome))
 
-    assert dispatcher.build_training_status()["scenarios"]["s"]["pipeline"] == outcome
+    assert reader.build()["scenarios"]["s"]["pipeline"] == outcome
 
 
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
@@ -175,9 +161,9 @@ def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer()
     )
     running = JobLoopState("stub:base", jobs, finished_jobs=2, last_job=finished)
     loop = JobLoop(StubTrainingComponent(), scenario="s")
-    dispatcher = bound_dispatcher(scenario_double(job_loop=loop, state=running.to_dict()))
+    reader = training_status(scenario_double(job_loop=loop, state=running.to_dict()))
 
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["training_jobs"] == [{**job.to_dict(), "backend": "stub"} for job in jobs]
     assert status["training_jobs"][1] == {
         "job_id": "job-4",
@@ -188,10 +174,10 @@ def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer()
     }
     assert status["finished_jobs"] == 2
 
-    dispatcher.registry.get_optional("s").trainer.state = JobLoopState(
+    reader.registry.get_optional("s").trainer.state = JobLoopState(
         "stub:base", finished_jobs=3, last_job=finished
     ).to_dict()
-    status = dispatcher.build_training_status()["scenarios"]["s"]
+    status = reader.build()["scenarios"]["s"]
     assert status["training_jobs"] == []
     assert status["finished_jobs"] == 3
 
@@ -210,58 +196,48 @@ class ResidencyRuntime(StubInferenceRuntime):
         return self.residency
 
 
-def serving_status(live: LiveObjects, tmp_path: Path) -> Mapping[str, object]:
-    """The ``serving`` block of the status that a dispatcher of ``live`` builds."""
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
-    try:
-        return dispatcher.build_training_status()["serving"]
-    finally:
-        dispatcher.close()
+def serving_status(live: LiveObjects) -> Mapping[str, object]:
+    return TrainingStatus(live, registry_double(scenario_double()), TrainingErrors()).serving_status()
 
 
-def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports(tmp_path: Path) -> None:
+def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_reports() -> None:
     residency = {"resident": 1, "capacity": 2}
     resident = live_objects(runtime=ResidencyRuntime(residency))
 
-    assert serving_status(resident, tmp_path) == {"adapters": residency}
+    assert serving_status(resident) == {"adapters": residency}
     # A deployment that also evolves a harness reports the residency of its weights the same way.
-    with_harness = replace(resident, harness_facts=DeclaredFacts(name="harness"))
-    assert serving_status(with_harness, tmp_path) == {"adapters": residency}
+    with_harness = replace(resident, harness=DeclaredFacts(name="harness"))
+    assert serving_status(with_harness) == {"adapters": residency}
     # A runtime that reports no residency, and a deployment that trains no weights, add nothing.
-    assert serving_status(live_objects(), tmp_path) == {}
-    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency)), tmp_path) == {}
+    assert serving_status(live_objects()) == {}
+    assert serving_status(LiveObjects(runtime=ResidencyRuntime(residency))) == {}
     # A runtime that cannot answer leaves the rest of the status readable.
     failing = live_objects(runtime=ResidencyRuntime(failure=RuntimeError("engines are down")))
-    assert serving_status(failing, tmp_path) == {"error": "RuntimeError: engines are down"}
+    assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
 
 
 def test_status_of_a_trainer_without_a_job_loop_has_no_job_fields() -> None:
-    status = bound_dispatcher(scenario_double()).build_training_status()["scenarios"]["s"]
+    status = training_status(scenario_double()).build()["scenarios"]["s"]
 
     assert "training_jobs" not in status
     assert "finished_jobs" not in status
 
 
 def test_status_reports_build_failure_instead_of_raising() -> None:
-    dispatcher = bound_dispatcher(scenario_double())
+    reader = training_status(scenario_double())
 
     def fail() -> bool:
         raise RuntimeError("processor status is unavailable")
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = fail
+    reader.registry.get_optional("s").trainer.job_data_ready = fail
 
-    status = dispatcher.build_training_status()
+    status = reader.build()
 
     assert status["scenarios"] == {}
     assert status["error"] == "s: RuntimeError: processor status is unavailable"
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = lambda: False
-    recovered = dispatcher.build_training_status()
+    reader.registry.get_optional("s").trainer.job_data_ready = lambda: False
+    recovered = reader.build()
     assert recovered["error"] is None
     assert "s" in recovered["scenarios"]
 
@@ -274,30 +250,30 @@ def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> No
         raise KeyError("held sample")
 
     failing.trainer.job_data_ready = fail
-    dispatcher = bound_dispatcher(first, {"u": failing, "v": last})
+    reader = training_status(first, {"u": failing, "v": last})
 
-    status = dispatcher.build_training_status()
+    status = reader.build()
 
     assert set(status["scenarios"]) == {"s", "v"}
     assert status["scenarios"]["v"]["job_data_ready"] is True
     assert status["error"] == "u: KeyError: 'held sample'"
     # A second failure is reported beside the first.
     first.trainer.job_data_ready = fail
-    status = dispatcher.build_training_status()
+    status = reader.build()
     assert set(status["scenarios"]) == {"v"}
     assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
 
 
 def test_status_reports_training_and_build_failures() -> None:
-    dispatcher = bound_dispatcher(scenario_double())
-    dispatcher.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
+    reader = training_status(scenario_double())
+    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
 
     def fail() -> bool:
         raise RuntimeError("processor status is unavailable")
 
-    dispatcher.registry.get_optional("s").trainer.job_data_ready = fail
+    reader.registry.get_optional("s").trainer.job_data_ready = fail
 
-    assert dispatcher.build_training_status()["error"] == (
+    assert reader.build()["error"] == (
         "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
     )
 
@@ -393,7 +369,7 @@ def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubT
     initial.mkdir()
     component = StubTrainingComponent(tmp_path / "checkpoints")
     BackgroundStep.finished = Event()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component),
         local_artifact_dir=tmp_path / "staged",
@@ -402,7 +378,7 @@ def background_step_dispatcher(tmp_path: Path) -> tuple[Dispatcher, Event, StubT
         recipes=FixedRecipe(
             BackgroundStepRecipe(pipeline_stages=job_sized_stages(BackgroundStepRecipe.pipeline_spec()))
         ),
-    )
+    ).start()
     return dispatcher, BackgroundStep.finished, component
 
 
@@ -413,7 +389,7 @@ def assert_trains_the_generated_task(component: StubTrainingComponent) -> None:
     while not component.submitted and time.monotonic() < deadline:
         time.sleep(0.01)
     [job] = component.submitted
-    assert [sample.task_path.name for sample in job.read_data().samples] == [
+    assert [sample.task_path.name for sample in job.data.read().samples] == [
         stage_item_id("generated", "generated-task")
     ]
 
@@ -426,7 +402,7 @@ def test_a_scenario_created_after_start_trains_the_job_data_its_pipeline_makes_w
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     dispatcher, step_finished, component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.get_or_create_scenario("generated", allow_implicit_creation=True)
+        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
         step_finished.set()
         assert_trains_the_generated_task(component)
     finally:
@@ -452,14 +428,288 @@ def test_a_status_read_leaves_a_finished_step_to_the_worker_which_trains_its_job
             # The worker ran its first step, which found the step running; no record wakes it again.
             ready.clear()
             step_finished.set()
-            read_ready.append(dispatcher.build_training_status()["scenarios"][scenario]["job_data_ready"])
+            read_ready.append(dispatcher.training_status.build()["scenarios"][scenario]["job_data_ready"])
         return wait(self, scenario, component, ready)
 
     monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_after_a_status_read)
     dispatcher, step_finished, training_component = background_step_dispatcher(tmp_path)
     try:
-        dispatcher.get_or_create_scenario("generated", allow_implicit_creation=True)
+        dispatcher.lifecycle.registry.get_or_create("generated", allow_implicit_creation=True)
         assert_trains_the_generated_task(training_component)
         assert read_ready == [False]
     finally:
         dispatcher.close()
+
+
+def test_worker_wait_handles_recipe_host_error_without_dying(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from reef.control.recipe.channel import RecipeHostError
+
+    monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
+    ran = Event()
+    fail_once = [True]
+
+    class _Trainer:
+        trains = True
+
+        def needs_polling(self) -> bool:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RecipeHostError("recipe process exited")
+            return False
+
+    scenario = SimpleNamespace(name="s", trainer_for=lambda component: _Trainer())
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+
+    def drain_and_signal(sc: str, component: str | None) -> None:
+        ran.set()
+
+    monkeypatch.setattr(workers, "drain", drain_and_signal)
+    try:
+        with caplog.at_level("WARNING", logger="reef.control.workers.training"):
+            workers.start("s", "c")
+            assert ran.wait(timeout=2.0), "worker died when needs_polling raised RecipeHostError"
+        assert "recipe process exited" in caplog.text
+        assert ("s", "c") in workers.workers
+    finally:
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_worker_unregisters_itself_on_unexpected_wait_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_failed = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            first_failed.set()
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert first_failed.wait(timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while ("s", "c") in workers.workers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ("s", "c") not in workers.workers, "dead worker remained registered"
+        workers.start("s", "c")
+        assert second_ran.wait(timeout=2.0), "start() did not launch a replacement worker"
+    finally:
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_exiting_worker_does_not_remove_replacement_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    old_exited = Event()
+    gate = Event()
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+
+    def wait_once(self: LocalTrainingWorkers, sc: str, component: str | None, ready: Event) -> bool:
+        gate.wait(timeout=2.0)
+        return False
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", wait_once)
+    old_ready = Event()
+    new_ready = Event()
+    replacement = LocalBackendWorker(new_ready, Thread(target=lambda: None))
+    workers.workers[("s", "c")] = replacement
+    gate.set()
+    try:
+        workers.run_worker("s", "c", old_ready)
+        old_exited.set()
+        assert workers.workers.get(("s", "c")) is replacement
+    finally:
+        workers.begin_close()
+
+
+def test_concurrent_start_during_worker_teardown_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    recording = Event()
+    release_record = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        # Concurrent start arrives while the exiting worker records its error.
+        workers.start("s", "c")
+        release_record.set()
+        assert second_ran.wait(timeout=2.0), "concurrent start() wake was lost during teardown"
+        assert workers.workers[("s", "c")] is not first_worker
+        assert workers.pending_wakes == set()
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_concurrent_start_during_worker_teardown_does_not_restart_when_stopping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording = Event()
+    release_record = Event()
+
+    def failing_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        raise RuntimeError("boom in wait")
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", failing_wait)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    try:
+        workers.start("s", "c")
+        assert recording.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        workers.start("s", "c")
+        workers.stop()
+        release_record.set()
+        first_worker.thread.join(timeout=2.0)
+        assert not first_worker.thread.is_alive()
+        assert ("s", "c") not in workers.workers
+        assert workers.pending_wakes == set()
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_concurrent_start_before_error_handler_transfers_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    in_wait = Event()
+    release_wait = Event()
+    second_ran = Event()
+    attempts = [0]
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            in_wait.set()
+            assert release_wait.wait(timeout=2.0)
+            raise RuntimeError("boom before except handler")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), TrainingErrors(), held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: second_ran.set())
+    try:
+        workers.start("s", "c")
+        assert in_wait.wait(timeout=2.0)
+        first_worker = workers.workers[("s", "c")]
+        # Wake arrives before wait() raises and before run_worker() enters except.
+        workers.start("s", "c")
+        release_wait.set()
+        assert second_ran.wait(timeout=2.0), "wake arriving before except handler was lost"
+        assert workers.workers[("s", "c")] is not first_worker
+        assert workers.pending_wakes == set()
+    finally:
+        release_wait.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)
+
+
+def test_failed_replacement_launch_rolls_back_registration(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recording = Event()
+    release_record = Event()
+    third_ran = Event()
+    wait_attempts = [0]
+    start_attempts = [0]
+    original_thread_start = Thread.start
+
+    def flaky_wait(self: LocalTrainingWorkers, scenario: str, component: str | None, ready: Event) -> bool:
+        wait_attempts[0] += 1
+        if wait_attempts[0] == 1:
+            raise RuntimeError("boom in wait")
+        ready.wait(timeout=2.0)
+        ready.clear()
+        with self.lock:
+            worker = self.workers.get((scenario, component))
+            return self.phase != "closed" and worker is not None and worker.ready is ready
+
+    def flaky_thread_start(self: Thread) -> None:
+        start_attempts[0] += 1
+        if start_attempts[0] == 2:
+            raise RuntimeError("cannot start replacement thread")
+        original_thread_start(self)
+
+    errors = TrainingErrors()
+    original_record = errors.record
+
+    def blocking_record(scenario: str, error: str, source: str) -> None:
+        recording.set()
+        assert release_record.wait(timeout=2.0)
+        original_record(scenario, error, source)
+
+    monkeypatch.setattr(LocalTrainingWorkers, "wait", flaky_wait)
+    monkeypatch.setattr(Thread, "start", flaky_thread_start)
+    monkeypatch.setattr(errors, "record", blocking_record)
+    scenario = SimpleNamespace(name="s")
+    workers = LocalTrainingWorkers(registry_double(scenario), errors, held=False)
+    monkeypatch.setattr(workers, "drain", lambda sc, component: third_ran.set())
+    try:
+        with caplog.at_level("ERROR", logger="reef.control.workers.training"):
+            workers.start("s", "c")
+            assert recording.wait(timeout=2.0)
+            first_worker = workers.workers[("s", "c")]
+            workers.start("s", "c")
+            release_record.set()
+            first_worker.thread.join(timeout=2.0)
+        assert ("s", "c") not in workers.workers, "failed replacement remained registered"
+        assert "cannot start replacement thread" in caplog.text
+        assert workers.pending_wakes == set()
+        workers.start("s", "c")
+        assert third_ran.wait(timeout=2.0), "subsequent start() did not retry after failed replacement"
+    finally:
+        release_record.set()
+        for worker in workers.begin_close():
+            worker.thread.join(timeout=2.0)

@@ -3,20 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 
-from reef.artifact import (
-    Artifact,
-    ArtifactConflictError,
-    ArtifactSnapshotChain,
-    CachedRepositoryBackendFactory,
-    HuggingFaceSource,
-    InMemoryRepositoryBackend,
-    Repository,
-    RepositoryBackend,
-    SnapshotRef,
-    download_huggingface_snapshot,
-    parse_huggingface_source,
-)
+from reef.artifact.artifact import Artifact, ArtifactConflictError
+from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.repository import Repository
+from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, parse_huggingface_source
+from reef.core.snapshot import SnapshotRef
 
 
 @pytest.mark.unit
@@ -49,7 +43,7 @@ def test_artifact_is_the_process_local_artifact_coordinator(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> None:
+def test_repository_owns_heads_staging_and_publication(tmp_path: Path) -> None:
     backend = InMemoryRepositoryBackend("math")
     root = backend.register(root_tree(tmp_path / "root"), metadata={})
     repository = Repository(
@@ -59,17 +53,16 @@ def test_snapshot_chain_owns_heads_staging_and_publication(tmp_path: Path) -> No
         checkpoint_artifact=root,
         local_dir=tmp_path / "local",
     )
-    chain = ArtifactSnapshotChain(repository)
-    assert chain.current == chain.checkpoint == chain.start == root
+    assert repository.current_artifact == repository.checkpoint_artifact == repository.start_artifact == root
 
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     (candidate / "model.txt").write_text("trained")
-    staged = chain.stage(2, Artifact.local(candidate))
-    published = chain.publish(staged)
+    staged = repository.stage(2, Artifact.local(candidate), parent=root)
+    published = repository.publish(staged, expected_parent=root)
 
-    assert chain.current == published
-    assert chain.checkpoint == published
+    assert repository.current_artifact == published
+    assert repository.checkpoint_artifact == published
     assert published.parent_revision == root.revision
 
 
@@ -117,20 +110,17 @@ def test_in_memory_repository_registers_materializes_and_publishes(tmp_path: Pat
 
 @pytest.mark.unit
 def test_repository_factory_caches_registration_misses() -> None:
-    class RegistrationProbeFactory(CachedRepositoryBackendFactory):
+    class RegistrationProbeFactory(TestArtifactBackend):
         def __init__(self) -> None:
             super().__init__()
             self.probes = 0
 
-        def _build_backend(self, scenario: str) -> RepositoryBackend:
+        def build_backend(self, scenario: str) -> RepositoryBackend:
             raise AssertionError(f"unexpected backend construction for {scenario}")
 
-        def _has_persisted_registration(self, scenario: str) -> bool:
+        def has_persisted_registration(self, scenario: str) -> bool:
             del scenario
             self.probes += 1
-            return False
-
-        def has_archived_registration(self, scenario: str) -> bool:
             return False
 
     factory = RegistrationProbeFactory()
@@ -204,9 +194,9 @@ def test_repository_keeps_older_local_versions_addressable(tmp_path: Path) -> No
     second = repository.stage(2, Artifact.local(candidate), parent=checkpoint)
     repository.activate(second.ref, expected=first.ref)
 
-    first_path = repository.resolve(first.ref).local_path
+    first_path = repository.materialize(first.ref).local_path
     assert first_path.joinpath("SKILL.md").read_text() == "v1"
-    assert repository.resolve(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
+    assert repository.materialize(second.ref).local_path.joinpath("SKILL.md").read_text() == "v2"
 
 
 @pytest.mark.unit
@@ -266,3 +256,11 @@ def test_download_huggingface_snapshot_omits_missing_version(tmp_path: Path) -> 
 
     assert result.version == "locked-sha"
     assert calls == [{"repo_id": "org/model"}]
+
+
+@pytest.mark.unit
+def test_no_deployment_can_name_the_in_memory_artifact_backend(tmp_path) -> None:
+    """A restart loses the registrations of the in-memory store, so ``storage.artifact_backend`` cannot name it."""
+    backend_class = type(InMemoryRepositoryBackend.factory())
+    with pytest.raises(ValueError, match="keeps nothing across a restart"):
+        backend_class.from_config({}, context=RepositoryBackendContext(work_dir=tmp_path, cache_dir=tmp_path))

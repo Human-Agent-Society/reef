@@ -16,9 +16,12 @@
 
 # Core product areas. Keep these entries separate so ownership can be
 # delegated one subsystem at a time as the maintainer group grows.
-/reef/api/ @BobbyZhouZijian @quao627
+/reef/data/ @BobbyZhouZijian @quao627
+/reef/inference/api/ @BobbyZhouZijian @quao627
+/reef/routing/lifecycle.py @BobbyZhouZijian @quao627
 /reef/deploy/ @BobbyZhouZijian @quao627
 /reef/control/ @BobbyZhouZijian @hanfeiyu
+/reef/control/api/ @BobbyZhouZijian @quao627
 /reef/control/scenario/ @BobbyZhouZijian @quao627
 /reef/control/operations/ @BobbyZhouZijian @quao627
 /reef/core/ @BobbyZhouZijian @quao627
@@ -42,7 +45,9 @@
 # Training execution, artifact handling, and pipeline reliability.
 /reef/train/ @hanfeiyu @MikeZheng777
 /reef/execution/executor/ @hanfeiyu @MikeZheng777
-/reef/inference/interfaces.py @hanfeiyu @MikeZheng777
+/reef/inference/contracts.py @hanfeiyu @MikeZheng777
+/reef/inference/connections.py @hanfeiyu @MikeZheng777
+/reef/inference/replicas.py @hanfeiyu @MikeZheng777
 /reef/inference/registry.py @hanfeiyu @MikeZheng777
 /reef/inference/serving.py @hanfeiyu @MikeZheng777
 /reef/inference/residency.py @hanfeiyu @MikeZheng777

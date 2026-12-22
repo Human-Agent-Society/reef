@@ -1,8 +1,8 @@
-"""ATIF trajectories as the token IDs that a training component trains: the conversation in the model's chat template.
+"""Convert ATIF trajectories to training tokens and loss masks.
 
-The serving inference service returns no tokens and no log-probabilities. A training component that trains tokens
-renders each ATIF trajectory sample itself with its model's chat template (``render_trajectory``), and computes the
-log-probabilities that its objective needs with its own engine. A trajectory whose calls do not extend each other's
+A training component normally renders ATIF samples with its model's chat template (``render_trajectory``). When a
+teacher scores the student's own sequence and the call requested token IDs, both models use the sampled IDs.
+The component computes log-probabilities with its own engine. A trajectory whose calls do not extend each other's
 tokens, as with a template that drops earlier turns' reasoning, trains as several segments, one sample each.
 
 ``ChatTemplate`` is the interface of a chat template, and ``TokenizerChatTemplate`` the one of a Hugging Face
@@ -17,8 +17,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.trajectory.atif import atif_messages
+from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
+from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 def flatten_content(content: Any) -> str:
@@ -144,7 +146,11 @@ def trajectory_tools(trajectory: Mapping[str, Any]) -> list[dict[str, Any]] | No
 
 def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[int]]:
     """The chat messages of an ATIF trajectory, normalized for a chat template, and the positions of its trained
-    turns: the agent steps that are not copied context (``render_trajectory``).
+    turns: the agent steps that are not copied context and whose call did not end abnormally (``render_trajectory``).
+
+    A call ended abnormally when its step's ``metrics.extra.finish_reason`` is in ``ABNORMAL_FINISH_REASONS``: a
+    truncated reply, for example, would train as a complete turn with the template's end of turn after it. A step
+    without a finish reason trains, as in an uploaded trajectory.
 
     ``ValueError``: ``is_copied_context`` is not a boolean; the trajectory has no agent step that trains, or its first
     trained step has no step before it. A trajectory that passes may still fail to render, with a chat template that
@@ -153,13 +159,22 @@ def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
     steps = trajectory.get("steps") or []
     conversation = normalize_messages_for_template(atif_messages(trajectory))
     # atif_messages turns each agent step into exactly one assistant message, in step order.
-    copied = [step.get("is_copied_context", False) for step in steps if step["source"] == "agent"]
+    agent_steps = [step for step in steps if step["source"] == "agent"]
+    copied = [step.get("is_copied_context", False) for step in agent_steps]
     if any(not isinstance(value, bool) for value in copied):
         raise ValueError("ATIF is_copied_context must be a boolean")
+    abnormal = [step_finish_reason(step) in ABNORMAL_FINISH_REASONS for step in agent_steps]
     agent_turns = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
-    trained = [index for index, is_copied in zip(agent_turns, copied, strict=True) if not is_copied]
+    trained = [
+        index
+        for index, is_copied, is_abnormal in zip(agent_turns, copied, abnormal, strict=True)
+        if not is_copied and not is_abnormal
+    ]
     if not trained:
-        raise ValueError("a trajectory needs one or more agent steps to train; copied context steps train nothing")
+        raise ValueError(
+            "a trajectory needs one or more agent steps to train; copied context steps and steps whose call ended "
+            "abnormally train nothing"
+        )
     if trained[0] == 0:
         raise ValueError("a trajectory needs a system or user step before its first trained agent step")
     return conversation, trained
@@ -168,8 +183,9 @@ def trained_turns(trajectory: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
 def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> tuple[RenderedTrajectory, ...]:
     """Render an ATIF trajectory with ``template`` as the serving engine rendered each call, in one or more segments.
 
-    Each agent step that is not copied context trains. An agent step with ``is_copied_context: true`` (ATIF's mark
-    for a step copied from earlier context) is context: it renders, and it trains nothing. The tools are the agent's
+    Each agent step that is not copied context trains, unless its call ended abnormally (``trained_turns``). An
+    agent step with ``is_copied_context: true`` (ATIF's mark for a step copied from earlier context), or whose call
+    ended abnormally, is context: it renders, and it trains nothing. The tools are the agent's
     ``tool_definitions``. The steps after the last trained turn train nothing and are left out.
 
     Each trained turn renders as its call did: the conversation before it with the generation prompt, then the turn.
@@ -314,8 +330,10 @@ def needs_rendering(data: JobData) -> bool:
 
 
 def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, tuple[int, ...]]:
-    """``data`` with each trajectory sample that has no ``tokens`` rendered with ``template`` (``render_trajectory``),
-    and the positions in ``data.samples`` of the trajectories that cannot render, which the result leaves out.
+    """Return the tokenized samples and the indices of trajectories left out of the job.
+
+    When the teacher reads the student's own sequence, a single call with ``return_token_ids`` uses the recorded
+    prompt and reply IDs. Missing or invalid IDs leave the sample out. Other calls use ``render_trajectory``.
 
     A rendered sample gets ``tokens`` and ``loss_mask`` in its ``extra.reef.training`` and no log-probabilities: the
     training component computes them with its own weights. A trajectory that renders as ``n > 1`` segments becomes
@@ -327,9 +345,8 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     candidate's hint and teacher sequence; a candidate whose request fails to render drops, and a sample whose
     candidates all drop is left out. A teacher reads one student reply, so a sample with a teacher request or teacher
     candidates that renders as several segments is left out. A trajectory with tokens, such as a task rollout of the
-    component, and a task sample stay as they are. A sample renders with ``template`` and the ``chat_template_kwargs``
-    of its last recorded request over the template's own arguments (``recorded_template_arguments``), as the serving
-    engine rendered it.
+    component, and a task sample stay as they are. For text samples, the last request's ``chat_template_kwargs``
+    override the template's own arguments (``recorded_template_arguments``).
     """
     samples: list[Sample] = []
     left_out: list[int] = []
@@ -345,20 +362,70 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     return JobData(data.data_id, tuple(samples), request=data.request), tuple(left_out)
 
 
+def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory | None:
+    """Return one recorded call's prompt and reply, or None for a failed, ambiguous or incomplete record.
+
+    A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
+    """
+    steps = trajectory.get("steps")
+    if (
+        not isinstance(steps, list)
+        or len(steps) < 2
+        or any(not isinstance(step, Mapping) or not isinstance(step.get("source"), str) for step in steps)
+        or steps[-1]["source"] != "agent"
+        or steps[-1].get("is_copied_context", False) is not False
+        or any(step["source"] == "agent" and step.get("is_copied_context") is not True for step in steps[:-1])
+    ):
+        return None
+    reply = steps[-1]
+    reason = step_finish_reason(reply)
+    if reason in ABNORMAL_FINISH_REASONS and reason not in TRUNCATED_FINISH_REASONS:
+        return None
+    metrics = reply.get("metrics")
+    if not isinstance(metrics, Mapping):
+        return None
+    prompt = metrics.get("prompt_token_ids")
+    completion = metrics.get("completion_token_ids")
+    if not isinstance(prompt, list) or not prompt or not isinstance(completion, list) or not completion:
+        return None
+    tokens = [*prompt, *completion]
+    if any(type(token) is not int or token < 0 for token in tokens):
+        return None
+    return RenderedTrajectory(tokens, [1] * len(completion))
+
+
 def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | None:
     """The samples of ``sample`` rendered with ``template``, one for each segment, or None when it is left out
     (``rendered_job_data``)."""
     arguments = recorded_template_arguments(sample)
     sample_template = template.with_arguments(arguments) if arguments else template
-    try:
-        segments = render_trajectory(sample_template, sample.trajectory)
-    except ValueError:
-        return None
+    teacher = TeacherRequest.of_sample(sample)
+    candidates = teacher_candidates(sample)
+    records = sample.metadata.get("records")
+    # The sampled IDs are the student's own tokens: they apply when every teacher of the sample reads the student's
+    # own sequence, the singular teacher or each candidate, so the teacher scores exactly what the student sampled.
+    requests = [teacher] if teacher is not None else [request for _, request in candidates]
+    own_sequence = bool(requests) and all(request.messages is None for request in requests)
+    use_sampled_ids = False
+    if own_sequence and isinstance(records, list) and len(records) == 1:
+        try:
+            payload = recorded_payloads(sample)[0]
+        except ValueError:
+            return None
+        use_sampled_ids = payload.get("return_token_ids") is True
+    if use_sampled_ids:
+        sequence = sampled_student_sequence(sample.trajectory)
+        if sequence is None:
+            return None
+        segments: tuple[RenderedTrajectory, ...] = (sequence,)
+    else:
+        try:
+            segments = render_trajectory(sample_template, sample.trajectory)
+        except ValueError:
+            return None
     max_tokens = sample.metadata.get("max_tokens")
     if isinstance(max_tokens, int) and max_tokens > 0 and any(len(part.tokens) > max_tokens for part in segments):
         return None
-    teacher = TeacherRequest.of_sample(sample)
-    candidates = teacher_candidates(sample)
     if len(segments) > 1:
         if teacher is not None or candidates:
             return None

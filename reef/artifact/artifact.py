@@ -9,15 +9,12 @@ from pathlib import Path
 from types import MappingProxyType
 
 from reef.core.components import COMPONENTS_METADATA_KEY, SnapshotComponents, snapshot_components
-from reef.core.errors import ReefError
-
-# Re-export the pure identity types while keeping ``reef.core`` independent of
-# storage implementations.
-from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef, decode_snapshot_ref, encode_snapshot_ref
+from reef.core.errors import MissingResourceError, ResourceConflictError, ServiceUnavailableError
+from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SCENARIO_METADATA_KEY, SnapshotRef
+from reef.protocol.base import ReefError
 
 __all__ = [
     "ARTIFACT_ID_METADATA_KEY",
-    "LOCAL_SNAPSHOT_PREFIX",
     "SNAPSHOT_METADATA_KEYS",
     "TRAINING_STARTS_METADATA_KEY",
     "Artifact",
@@ -29,26 +26,25 @@ __all__ = [
     "ArtifactRepository",
     "ArtifactSourceError",
     "ArtifactValidator",
-    "SnapshotRef",
+    "SnapshotNotRestorableError",
     "artifact_components",
     "content_metadata",
-    "decode_snapshot_ref",
-    "encode_snapshot_ref",
     "training_starts_of",
     "with_training_starts",
 ]
 
 #: Files a repository adds to a materialized snapshot; a snapshot with nothing else holds no weights.
-REPOSITORY_FILES = frozenset({".git", ".gitattributes", "reef-artifact.json"})
+MANIFEST_FILE = "reef-artifact.json"
+REPOSITORY_FILES = frozenset({".git", ".gitattributes", MANIFEST_FILE})
 #: The stored metadata key of a flat artifact's ID; ``Artifact`` reads it into ``artifact_id`` and writes it back.
 ARTIFACT_ID_METADATA_KEY = "artifact_id"
 #: Metadata keys that describe a snapshot, not the content of the artifact it holds.
-SNAPSHOT_METADATA_KEYS = frozenset({COMPONENTS_METADATA_KEY, "scenario_commit_record"})
+SNAPSHOT_METADATA_KEYS = frozenset({COMPONENTS_METADATA_KEY, SCENARIO_METADATA_KEY})
 #: The key of an artifact's own metadata that names its training starts (RFC #1263).
 TRAINING_STARTS_METADATA_KEY = "training_starts"
 
 
-class ArtifactError(ReefError):
+class ArtifactError(ServiceUnavailableError):
     """Base class for artifact storage and snapshot-chain errors."""
 
 
@@ -56,11 +52,11 @@ class ArtifactSourceError(ArtifactError):
     pass
 
 
-class ArtifactNotFoundError(ArtifactError):
+class ArtifactNotFoundError(ArtifactError, MissingResourceError):
     pass
 
 
-class ArtifactConflictError(ArtifactError):
+class ArtifactConflictError(ArtifactError, ResourceConflictError):
     pass
 
 
@@ -72,11 +68,21 @@ class ArtifactPublicationError(ArtifactError):
     pass
 
 
+class SnapshotNotRestorableError(ReefError):
+    """A snapshot has identity but no durable bytes to restore."""
+
+
 class ArtifactRepository(ABC):
-    """Minimal repository capability needed by an artifact."""
+    """Where an ``Artifact`` with no local files reads them: the whole snapshot, one component, or a few files.
+
+    ``Repository`` (one scenario's snapshots in this process) and ``RepositoryBackend`` (their durable storage)
+    implement it. Purpose: the type of ``Artifact.repository``. It is declared beside ``Artifact`` because
+    ``reef.artifact.repository`` imports ``Artifact``.
+    """
 
     @abstractmethod
-    def materialize(self, ref: SnapshotRef) -> Artifact: ...
+    def materialize(self, ref: SnapshotRef) -> Artifact:
+        """The snapshot ``ref`` with its files in a local directory."""
 
     def materialize_component(self, ref: SnapshotRef, name: str) -> Artifact:
         """The component ``name`` of the snapshot ``ref`` with its files in a local directory, as
@@ -291,7 +297,7 @@ class Artifact:
     @classmethod
     def stored(cls, content: str) -> Artifact:
         """An unpublished artifact with a fresh ID whose files are the stored content ``content`` of its scenario's
-        repository backend (``RepositoryBackend.store_content``). It has no local path: the process that makes it
+        repository backend (``StoredContents.store``). It has no local path: the process that makes it
         need not hold the files."""
         token = uuid.uuid4().hex
         return cls(

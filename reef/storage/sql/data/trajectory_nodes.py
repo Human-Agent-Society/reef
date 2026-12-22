@@ -15,17 +15,10 @@ from typing import Any, NamedTuple
 from sqlalchemy import BigInteger, Column, Index, MetaData, String, Table, Text, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.errors import ReefError
+from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent
-from reef.core.trajectory.payloads import (
-    AtifCall,
-    CallShape,
-    atif_agent,
-    atif_entries,
-    atif_reply,
-    call_shape,
-    canonical_json,
-)
+from reef.core.trajectory.payloads import atif_agent
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.data.segments import SegmentLine, SegmentPartition
 from reef.storage.sql.tables import ScopedTable, batches
 
@@ -153,7 +146,7 @@ class TrajectoryNodes:
     ``scenario``, ``agent_record_id``, ``entry_count``, ``list_sha256``, ``reply_count``, ``reply_sha256``,
     ``entries_json``, ``shape_json``, ``call_json``, ``body_bytes`` and ``record_count``. Each row of the scope is
     the node of one record whose payload has a message list, keyed by the record's sequence, which no later record
-    reuses. The node holds the record's ATIF call (``reef.core.trajectory.payloads.atif_call``):
+    reuses. The node holds the record's ATIF call (``reef.core.trajectory.atif_calls.atif_call``):
 
     * ``parent_sequence`` is ``NULL`` or a node of the scope with the same ``scenario`` and the same trajectory
       hash, a smaller sequence and an ``entry_count`` at most this node's. The entries of a node are the entries of

@@ -1,7 +1,7 @@
 # OpenClaw-RL on Reef
 
 This example runs the personal-agent experiment of [OpenClaw-RL](https://arxiv.org/abs/2603.10165) with the
-[`openclawrl` recipe](../../README.md). A simulated student brings GSM8K homework problems to a real Hermes agent,
+[OpenClaw-RL recipe](../../README.md). A simulated student brings GSM8K homework problems to a real Hermes agent,
 one session after another. The student wants solutions that do not look AI-written (natural prose, no bold, no
 lists) but show every step of a correct solution.
 
@@ -260,17 +260,4 @@ docker-compose.yaml              Reef, PRM and student-model containers with sep
 run.sh                           builds the student service image, starts the stack, runs the stream
 restamp.sh                       re-pins the 72 tasks to user_sim/'s content hash after a change there
 pyproject.toml                   makes harness/ importable
-```
-```text
-reef-eval starts the task container and the judge service for the next session
-  -> the harness reads the student's message from the student service
-  -> hermes runs one turn; its model calls go through the shim to Reef
-  -> Reef records the provider exchange and the artifact that answered, without tokens
-  -> the harness posts hermes's reply to the student service, and the student reacts
-  -> on the next model call, the samples class uses the session tag to bind the preceding call to its following tool result or user reaction
-  -> the PRM judges that next state and may propose a hindsight hint
-  -> global-batch-size judged turns form one batch; the training component renders each turn and its hint candidates
-  -> the actor computes the student's top-K at the step's start; the top-K select loss trains the policy
-  -> Megatron performs one optimizer step and synchronizes weights to SGLang
-  -> the next session runs on the updated weights
 ```

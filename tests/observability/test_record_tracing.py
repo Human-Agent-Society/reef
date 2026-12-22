@@ -7,20 +7,22 @@ import time
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
+from tests.support.conversations import conversation
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
 
-from reef.api.streaming import stream_record
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.control.dispatcher import Dispatcher
+from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord, RequestType
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
-from reef.observability import TracingSettings, build_record_observer
+from reef.inference.api.streaming import stream_record
+from reef.observability.factory import build_record_observer
+from reef.observability.tracing import TracingSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
@@ -404,7 +406,8 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     tmp_path, observer_type
 ) -> None:
     observer = observer_type()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer)
+    second = _CapturingObserver()
+    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer, second)
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -432,25 +435,40 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
     assert [commit.commit_number for commit in observer.committed] == [1]
     assert observer.committed[0].consumed_ids == frozenset({"i1", "r1"})
     assert observer.closed
+    assert second.accepted == observer.accepted
+    assert second.committed == [recorded]
+    assert second.closed
+
+
+@pytest.mark.unit
+def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_path) -> None:
+    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), _CapturingObserver())
+    store = storage.open("math")
+    try:
+        store.records.append_many([conversation("first", 1), conversation("last", 2)])
+        assert store.records.trajectory("math", "last") == ("first", "last")
+    finally:
+        store.close()
+        storage.close()
 
 
 @pytest.mark.unit
 def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -> None:
     observer = _CapturingObserver()
     component = ImportingComponent(tmp_path / "checkpoints")
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     try:
-        served = dispatcher.get_or_create_scenario("math").serving_artifact_id()
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(token_inference("i1", artifact_id=served))
-        dispatcher.accept_record(report("r1", "i1"))
+        served = dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id()
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
+        dispatcher.records.accept_record(report("r1", "i1"))
         for _ in range(5000):
             if finished_jobs(dispatcher):
                 break

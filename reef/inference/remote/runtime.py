@@ -11,13 +11,18 @@ that format; no training backend takes part.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.config import config_metadata, config_option
-from reef.core.errors import ReefError, RuntimeConfigError
+from reef.core.errors import RuntimeConfigError
+from reef.core.http import remote
+from reef.core.http.remote import DEFAULT_ENGINE_GROUP, ENGINE_GROUP_NAME, ENGINE_GROUPS_PATH, engine_group_url
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights, WeightLayout
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES, InferenceConnection
 from reef.inference.engine_groups import (
     AdapterGroupsRuntime,
@@ -26,16 +31,8 @@ from reef.inference.engine_groups import (
     engine_group_model,
 )
 from reef.inference.http import ProviderRequestHeaders
-from reef.inference.interfaces import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory
-from reef.inference.remote.config import (
-    DEFAULT_ENGINE_GROUP,
-    ENGINE_GROUP_NAME,
-    ENGINE_GROUPS_PATH,
-    RemoteInferenceSettings,
-    engine_group_url,
-    require_no_external_kv_cache,
-)
+from reef.inference.remote.config import RemoteInferenceSettings, require_no_external_kv_cache
 from reef.inference.remote.service import RemoteControl, RemoteInferenceService
 from reef.inference.serving import (
     AdapterServingRuntime,
@@ -44,6 +41,7 @@ from reef.inference.serving import (
     SavedWeightServingRuntime,
     ServingEngines,
 )
+from reef.protocol.base import ReefError
 
 
 def serving_engine_config(
@@ -262,16 +260,16 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
     the input that every group starts with, on ``num_gpus`` GPUs, with the group's model (``with_model``).
     ``layout`` is the weight layout of the snapshots: a group runs a ``FullWeightServingRuntime`` for ``full``,
     and an ``AdapterServingRuntime`` of ``adapter_capacity`` adapters for ``adapter``. ``model_path`` is the
-    deployment's model, which a scenario that names none uses: its engines load ``engine_model_path``, the path of
-    that model on the components' hosts. Any other model is loaded and tokenized as it is named, so it is a Hugging
-    Face repository or a path that both hosts see. ``control_token`` and ``inference_token`` are the components'
+    deployment's model, or empty (``ServiceSettings.model_path``). Each group loads and tokenizes its model as it is
+    named, so it is a Hugging Face repository or a path that both hosts see. ``control_token`` and ``inference_token`` are the components'
     tokens. ``handler_factory`` builds the request handler of a group's URL with the group's model,
     ``inference_timeout_s`` and ``handler_config``, and ``weights`` gives each group the snapshots' weight files.
     ``inference_handler`` is the handler of the deployment's model at the first component's default group, which
     the launcher builds at construction, so a handler that refuses its configuration fails before any engine starts.
     ``placements`` maps the name of each group that this launcher started and did not stop to the index of its
     component. ``owner_sequence`` is None before ``set_owner_sequence``, else the positive serving-owner sequence
-    that every control call carries.
+    that every control call carries. ``group_handlers`` maps a group's URL to the handler that ``handler_for`` built
+    for it, least recently used first, and holds at most twice ``capacity`` URLs; ``group_handlers_lock`` guards it.
 
     A group starts on the first component, in the order of ``remote``, that holds fewer of the launcher's groups
     than it has room for. Each group's engines keep each request on its weights (``request_pinning``).
@@ -293,7 +291,6 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         handler_factory: type[InferenceHandler],
         handler_config: Mapping[str, Any],
         model_path: str,
-        engine_model_path: str,
         inference_timeout_s: float,
         weights: ArtifactWeights | None,
     ) -> None:
@@ -313,11 +310,12 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         self.handler_factory = handler_factory
         self.handler_config = dict(handler_config)
         self._model_path = model_path
-        self.engine_model_path = engine_model_path
         self._inference_timeout_s = inference_timeout_s
         self.weights = weights
         self.placements: dict[str, int] = {}
         self.owner_sequence: int | None = None
+        self.group_handlers: OrderedDict[str, InferenceHandler] = OrderedDict()
+        self.group_handlers_lock = threading.Lock()
         self.default_handler = self.handler(engine_group_url(remote.url, DEFAULT_ENGINE_GROUP), model_path)
 
     @property
@@ -351,11 +349,27 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         )
 
     def handler_for(self, url: str) -> InferenceHandler | None:
+        """The handler of the group at ``url``, the same one for every call while ``group_handlers`` holds it.
+
+        An inference service asks for the handler of each request. A handler loads its tokenizer on first use, so a
+        new handler for each request would load the tokenizer again each time. A group's name is not used again
+        after the group stops, so the handlers of stopped groups leave ``group_handlers`` as newer URLs arrive.
+        """
         for component in self.remote.components:
             name = url.removeprefix(f"{component.url}{ENGINE_GROUPS_PATH}/")
             if name != url and ENGINE_GROUP_NAME.fullmatch(name):
-                model = engine_group_model(name)
-                return self.handler(url, self.model_path if model is None else model)
+                with self.group_handlers_lock:
+                    kept = self.group_handlers.get(url)
+                    if kept is None:
+                        model = engine_group_model(name)
+                        kept = self.handler(url, self.model_path if model is None else model)
+                        self.group_handlers[url] = kept
+                        # Twice the groups that run at once: the running groups and the ones that they replace.
+                        while len(self.group_handlers) > 2 * self.capacity:
+                            self.group_handlers.popitem(last=False)
+                    else:
+                        self.group_handlers.move_to_end(url)
+                    return kept
         return None
 
     def set_owner_sequence(self, sequence: int) -> None:
@@ -374,10 +388,10 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
         if self.owner_sequence is None:
             raise RuntimeError("the engine groups need a serving-owner sequence before they stop or start engines")
         for component in self.remote.components:
-            listing = self.control(component.url).call("GET", "groups", timeout_s=self.remote.startup_timeout_s)
+            listing = self.control(component.url).call(*remote.LIST_GROUPS, timeout_s=self.remote.startup_timeout_s)
             for group in listing["groups"]:
                 if group["engines"]:
-                    self.control(engine_group_url(component.url, group["name"])).call("DELETE", "engines")
+                    self.control(engine_group_url(component.url, group["name"])).call(*remote.STOP)
         self.placements.clear()
 
     def start_group(self, name: str, model: str) -> SavedWeightServingRuntime:
@@ -394,9 +408,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             # The settings of one group name only the group's component.
             replace(self.remote, components=(component,)),
             engine=self.engine,
-            engine_config=with_model(
-                self.engine_config, self.engine_model_path if model == self.model_path else model
-            ),
+            engine_config=with_model(self.engine_config, model),
             num_gpus=self.num_gpus,
             control_token=self.control_token,
             request_pinning=True,
@@ -442,7 +454,7 @@ class RemoteEngineGroupLauncher(EngineGroupLauncher):
             if not isinstance(engines, ComponentEngines):
                 raise TypeError(f"engine group {name} runs no component engines")
             # A group's engines hold its GPUs until they stop; the component then frees them for the next group.
-            self.control(engines.base_url).call("DELETE", "engines")
+            self.control(engines.base_url).call(*remote.STOP)
 
 
 class RemoteServingRuntimeFactory(RuntimeFactory):
@@ -509,7 +521,7 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
         try:
             engine_config = serving_engine_config(
                 engine,
-                model_path=remote.model_path or model_path,
+                model_path=model_path,
                 num_gpus=config["num_gpus"],
                 tensor_parallel_size=config["tensor_parallel_size"],
                 options=config["options"],
@@ -536,7 +548,6 @@ class RemoteServingRuntimeFactory(RuntimeFactory):
             handler_factory=handler_factory,
             handler_config=config["inference_handler_config"],
             model_path=model_path,
-            engine_model_path=remote.model_path or model_path,
             inference_timeout_s=config["inference_timeout_s"],
             weights=weights,
         )

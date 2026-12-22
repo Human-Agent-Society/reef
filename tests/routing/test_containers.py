@@ -33,11 +33,11 @@ from reef.routing.managed.containers import (
     ContainerEvent,
     ContainerInventory,
     ContainerState,
-    DockerComposeRuntime,
     DockerEventStream,
     GuardedCommand,
     image_build_arguments,
 )
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership, DeploymentRegistry, RoutingOwnershipError
 from reef.routing.managed.renderer import MANAGEMENT_TOKEN_ENV, SELECTION_TOKEN_ENV, ManagedRoutingRender, generate
 from reef.routing.managed.settings import RoutingDeploymentSettings
@@ -178,6 +178,46 @@ def test_paused_owned_containers_unpause_before_stop(ownership: DeploymentOwners
     runtime.remove(ownership, 1)
     mutation_commands = [command for command in runtime.commands if command[0] in ("unpause", "stop")]
     assert [command[0] for command in mutation_commands] == ["unpause", "stop"]
+
+
+def test_remove_unpauses_container_paused_after_initial_inspect(ownership: DeploymentOwnership) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", False),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [
+        ["unpause", "student-router"],
+        ["stop", "--time", "1", "student-router"],
+        ["container", "rm", "--force", "--volumes", "student-router"],
+    ]
+
+
+def test_remove_skips_unpause_and_stop_when_reinspected_container_already_stopped(
+    ownership: DeploymentOwnership,
+) -> None:
+    runtime = FakeDocker(ownership)
+    inspections = iter(
+        [
+            ContainerInventory((ContainerState("student-router", "semantic-router", True, "healthy", True),), ()),
+            ContainerInventory((ContainerState("student-router", "semantic-router", False, "none", False),), ()),
+            ContainerInventory((), ()),
+            ContainerInventory((), ()),
+        ]
+    )
+    runtime.inspect = lambda _ownership: next(inspections)  # type: ignore[method-assign]
+    mutations: list[list[str]] = []
+    runtime.mutate = lambda args, _ownership, _timeout=5: mutations.append(list(args))  # type: ignore[method-assign]
+    runtime.remove(ownership, 1)
+    assert mutations == [["container", "rm", "--force", "--volumes", "student-router"]]
 
 
 def test_start_refuses_unreconciled_existing_resources(ownership: DeploymentOwnership) -> None:
@@ -890,7 +930,7 @@ def test_sigkill_during_mutation_blocks_immediate_replacement(ownership: Deploym
     program = f"""
 import sys
 from pathlib import Path
-from reef.routing.managed.containers import DockerComposeRuntime
+from reef.routing.managed.docker_compose import DockerComposeRuntime
 from reef.routing.managed.registry import DeploymentOwnership
 ownership =DeploymentOwnership({ownership.deployment_id!r}, {ownership.owner_id!r}, {ownership.generation!r}, Path({str(ownership.configuration_directory)!r}))
 DockerComposeRuntime(sys.executable).mutate(["-c", "import os,time; open({str(command_pid)!r}, 'w').write(str(os.getpid())); time.sleep(30)"], ownership, 30)

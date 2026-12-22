@@ -10,11 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from reef.evaluation.harness import HarnessTaskEvaluator, History, RunRecord
+from reef.evaluation.harness.evaluator import HarnessTaskEvaluator
+from reef.evaluation.harness.history import History, RunRecord
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import ModelCalls
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.tree import HarnessTree, ValidationResult, validate_tree
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import ValidationResult, validate_tree
 from reef.train.harness_backend.agent.run import run_agent
 from reef.train.harness_backend.calls import JobCalls, budgeted_bindings
 from reef.train.harness_backend.contract import AgentExecution, AgentOutcome, Services

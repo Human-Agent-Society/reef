@@ -1,0 +1,258 @@
+"""The routes of recipe runs (RFC #2370): a person starts, reads and stops a scenario's recipe run with the
+service token, and the scripts of each round call the round routes with their round token.
+
+Every route needs a round token (``reef.core.http.auth.round_token_for``) whose round is open in the token's phase
+(``reef.control.operations.recipe_rounds.open_round``). ``src`` reads and writes its state (``state/src``) and proposes
+candidates; the tests read it, and read and write their own state (``state/tests``). Both read the round and the
+scenario's records, read where a training stands, and set when the next round opens or finish the run. ``src`` alone
+registers trajectory sets and trains (``reef.control.operations.recipe_actions``), and registers tasks, which both
+read (``reef.control.operations.recipe_tasks``). Both read the files of an artifact. ``src`` alone imports edited
+files as a new one and proposes candidates (``reef.control.operations.recipe_artifacts``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from functools import partial
+
+from aiohttp import web
+
+from reef.control.api.request_handling import RequestHandling
+from reef.control.api.routes.data import archive_response, query_int
+from reef.control.operations import recipe_actions, recipe_artifacts, recipe_tasks
+from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, start_recipe_run, stop_recipe_run
+from reef.control.recipe.round_store import StateNamespace, scenario_recipe_runs
+from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
+from reef.core.http.payload import read_object
+from reef.core.http.web import add_public_route
+from reef.core.work.data import MAX_QUERY_LIMIT
+from reef.protocol.base import JsonValue, require_text
+from reef.protocol.records import RequestType
+
+#: The most records of one page of ``GET .../records``.
+MAX_RECORD_PAGE = 100
+
+#: The state namespace of each script that owns one: ``src`` writes ``state``, the tests write ``tests_state``.
+NAMESPACES: dict[str, StateNamespace] = {"src": "state", "tests": "tests_state"}
+
+
+def register_recipe_round_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
+    """Install the recipe run routes and the round routes of control's app."""
+    dispatcher = request_handling.dispatcher
+
+    def credential_of(request: web.Request) -> RoundCredential:
+        credential = round_credential(request)
+        if credential is None:
+            raise RoundPermissionError("the round routes take a round token")
+        return credential
+
+    def owner_of(request: web.Request) -> str:
+        owner = request.match_info["owner"]
+        if owner not in NAMESPACES:
+            raise web.HTTPNotFound(text="a round's state belongs to src or tests")
+        return owner
+
+    def check_access(credential: RoundCredential, owner: str, *, writes: bool) -> StateNamespace:
+        # Called after open_round: a token of a round that moved on gets round_closed, not round_forbidden.
+        if owner == "tests" and credential.phase != "tests":
+            raise RoundPermissionError("only the tests read the tests' state")
+        if writes and credential.phase != owner:
+            raise RoundPermissionError(f"only {owner} writes its state")
+        return NAMESPACES[owner]
+
+    def read_round(credential: RoundCredential) -> dict[str, JsonValue]:
+        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+            _, record = open_round(current, credential)
+            return record.document()
+
+    def read_state(credential: RoundCredential, owner: str, key: str | None) -> dict[str, JsonValue]:
+        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+            rounds, _ = open_round(current, credential)
+            namespace = check_access(credential, owner, writes=False)
+            if key is None:
+                return {"keys": list(rounds.state_keys(namespace))}
+            return {"key": key, "value": rounds.read_state(namespace, key)}
+
+    def write_state(credential: RoundCredential, owner: str, key: str, value: JsonValue) -> None:
+        with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+            rounds, _ = open_round(current, credential)
+            rounds.write_state(check_access(credential, owner, writes=True), key, value)
+
+    async def get_round(request: web.Request) -> web.Response:
+        record = await asyncio.to_thread(read_round, credential_of(request))
+        return web.json_response(record, headers={"Cache-Control": "no-store"})
+
+    async def get_state(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await asyncio.to_thread(read_state, credential, owner_of(request), request.match_info.get("key"))
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def put_state(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        owner = owner_of(request)
+        body = await read_object(request, strict=True)
+        if set(body) != {"value"}:
+            raise ValueError("the body is an object with the one key value")
+        key = request.match_info["key"]
+        await asyncio.to_thread(write_state, credential, owner, key, body["value"])
+        return web.json_response({"key": key, "value": body["value"]})
+
+    async def delete_state(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        owner = owner_of(request)
+        key = request.match_info["key"]
+        await asyncio.to_thread(write_state, credential, owner, key, None)
+        return web.json_response({"key": key, "value": None})
+
+    async def post_propose(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        if set(body) != {"artifact_id"}:
+            raise ValueError("the body is an object with the one key artifact_id")
+        artifact_id = require_text(body["artifact_id"], "artifact_id")
+        record = await asyncio.to_thread(recipe_artifacts.propose, dispatcher, credential, artifact_id)
+        return web.json_response(record)
+
+    async def get_records(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        try:
+            after_sequence = int(request.query.get("after_sequence", "0"))
+            limit = int(request.query.get("limit", "50"))
+        except ValueError:
+            raise ValueError("after_sequence and limit are integers") from None
+        if after_sequence < 0 or not 1 <= limit <= MAX_RECORD_PAGE:
+            raise ValueError(f"after_sequence is an integer from 0, and limit one from 1 to {MAX_RECORD_PAGE}")
+        request_type = request.query.get("request_type")
+        page = await asyncio.to_thread(
+            recipe_actions.read_records,
+            dispatcher,
+            credential,
+            after_sequence=after_sequence,
+            limit=limit,
+            # An unknown type is a ValueError, which answers HTTP 400.
+            request_type=None if request_type is None else RequestType(request_type),
+        )
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
+
+    async def get_record(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        record_id = request.match_info["record_id"]
+        record = await asyncio.to_thread(recipe_actions.read_record, dispatcher, credential, record_id)
+        if record is None:
+            raise web.HTTPNotFound(text=f"scenario {credential.scenario!r} keeps no record {record_id!r}")
+        return web.json_response(record, headers={"Cache-Control": "no-store"})
+
+    async def post_set(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.register_set, dispatcher, credential, body))
+
+    async def post_tasks(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_tasks.register_tasks, dispatcher, credential, body))
+
+    async def get_tasks(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        after, limit = query_int(request, "after", 0), query_int(request, "limit", MAX_QUERY_LIMIT)
+        if after < 0 or not 1 <= limit <= MAX_QUERY_LIMIT:
+            raise ValueError(f"after is an integer from 0, and limit one from 1 to {MAX_QUERY_LIMIT}")
+        benchmark = require_text(request.query.get("benchmark"), "benchmark")
+        page = await asyncio.to_thread(
+            recipe_tasks.list_tasks, dispatcher, credential, benchmark, after=after, limit=limit
+        )
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
+
+    async def get_task_archive(request: web.Request) -> web.StreamResponse:
+        credential = credential_of(request)
+        item_id = request.match_info["item_id"]
+        return await archive_response(request, partial(recipe_tasks.task_archive, dispatcher, credential, item_id))
+
+    async def post_train(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.train, dispatcher, credential, body))
+
+    async def get_training(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        progress = await asyncio.to_thread(recipe_actions.training, dispatcher, credential, request.match_info["key"])
+        return web.json_response(progress, headers={"Cache-Control": "no-store"})
+
+    async def get_artifact_tree(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        artifact_id = request.match_info["artifact_id"]
+        tree = await asyncio.to_thread(recipe_artifacts.read_tree, dispatcher, credential, artifact_id)
+        return web.json_response(tree, headers={"Cache-Control": "no-store"})
+
+    async def post_artifact(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(
+            await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body)
+        )
+
+    async def post_resume(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.resume_when, dispatcher, credential, body))
+
+    async def post_finish(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.finish, dispatcher, credential, body))
+
+    def require_service_token(request: web.Request) -> None:
+        if not holds_service_token(request):
+            raise web.HTTPForbidden(text="only the service token starts, reads and stops recipe runs")
+
+    def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
+        with dispatcher.lifecycle.access.locked(scenario) as current:
+            runs = scenario_recipe_runs(current)
+            if run_id is None:
+                return {"runs": [run.document() for run in runs.runs()]}
+            run = runs.read(run_id)
+            if run is None:
+                raise web.HTTPNotFound(text=f"scenario {scenario!r} has no recipe run {run_id!r}")
+            return run.document()
+
+    async def post_start(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await read_object(request, strict=True)
+        run = await asyncio.to_thread(
+            start_recipe_run, dispatcher.lifecycle.access, dispatcher.live, request.match_info["scenario"], body
+        )
+        return web.json_response(run.document(), status=201)
+
+    async def get_runs(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def post_stop(request: web.Request) -> web.Response:
+        require_service_token(request)
+        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
+        run = await asyncio.to_thread(stop_recipe_run, dispatcher.lifecycle.access, scenario, run_id)
+        return web.json_response(run.document())
+
+    add_public_route(app, "recipe_runs.post_start", post_start)
+    add_public_route(app, "recipe_runs.get_runs", get_runs)
+    add_public_route(app, "recipe_runs.get_run", get_runs)
+    add_public_route(app, "recipe_runs.post_stop", post_stop)
+    add_public_route(app, "recipe_rounds.get_round", get_round)
+    add_public_route(app, "recipe_rounds.get_state_keys", get_state)
+    add_public_route(app, "recipe_rounds.get_state", get_state)
+    add_public_route(app, "recipe_rounds.put_state", put_state)
+    add_public_route(app, "recipe_rounds.delete_state", delete_state)
+    add_public_route(app, "recipe_rounds.post_propose", post_propose)
+    add_public_route(app, "recipe_rounds.get_records", get_records)
+    add_public_route(app, "recipe_rounds.get_record", get_record)
+    add_public_route(app, "recipe_rounds.post_set", post_set)
+    add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
+    add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
+    add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
+    add_public_route(app, "recipe_rounds.post_train", post_train)
+    add_public_route(app, "recipe_rounds.get_training", get_training)
+    add_public_route(app, "recipe_rounds.get_artifact_tree", get_artifact_tree)
+    add_public_route(app, "recipe_rounds.post_artifact", post_artifact)
+    add_public_route(app, "recipe_rounds.post_resume", post_resume)
+    add_public_route(app, "recipe_rounds.post_finish", post_finish)

@@ -71,12 +71,13 @@ from recipes.beta.autoenvscaling.generator import (
 from recipes.beta.autoenvscaling.sources import Repository
 from reef.config.parsing import recipe_settings_from_mapping
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, extend_split_by_source
 from reef.execution.sandbox.process import ProcessOutcome
+from reef.protocol.samples.generator import OracleResult
 from reef.samples.generated_tasks.generation import split_source_ids
 from reef.samples.generated_tasks.generator import HeldOutTask, RejectedTask, RolledOutTask
-from reef.samples.generator import OracleResult, WrittenTask
+from reef.samples.generator.client import WrittenTask
 
 # The session rules and prompts, rendered before seed tasks existed: a seeded run must not change them.
 SESSION_RULES_SHA256 = "98840322e47c9f267ef5fe41b23439225ed2565f58b58e46979881f20aed4047"
@@ -749,7 +750,7 @@ def test_the_seed_task_examples_build_claude_code_on_the_seeds_with_a_refusing_c
     example = Path(__file__).resolve().parents[3] / "recipes/beta/autoenvscaling/examples/tmax_seeds" / name
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(example))
-    assert recipe.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    assert recipe.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     generator = AutoEnvScalingGenerator.from_config(
         section["config"], scenario="autoenvscaling", environ=os.environ, state=state(tmp_path)

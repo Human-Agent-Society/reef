@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from reef.api.inference.service import provider_response
-from reef.core import AgentRecord, RequestType
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
-from reef.samples.samples import make_multi_turn_policy_trajectory, make_policy_trajectory
+from reef.inference.api.served_models import provider_response
+from reef.protocol.records import AgentRecord, RequestType
+from reef.samples.recorded import make_multi_turn_policy_trajectory, make_policy_trajectory
 
 
 def _inference(payload) -> AgentRecord:

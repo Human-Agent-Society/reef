@@ -44,11 +44,13 @@ from tests.support.native_serve import (
 from tests.support.polling import wait_until
 
 from reef.harness.capture import CaptureProxy
-from reef.harness.runners.native import serve
-from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, HeadWatch
-from reef.harness.runners.native.serve import HARNESS_SNAPSHOT_FILE, ServeError, Server
-from reef.harness.tree import HarnessTree, validate_tree
+from reef.harness.runners.native import serve, serve_types
+from reef.harness.runners.native.artifact_client import ArtifactClient, ArtifactClientError, EventWriter, HeadWatch
+from reef.harness.runners.native.serve import Server
+from reef.harness.runners.native.serve_types import HARNESS_SNAPSHOT_FILE, ServeError
 from reef.harness.tree.checks import NATIVE_RESERVED_TOOL_NAMES
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 RULES = {"rules.md": "Be brief."}
 
@@ -147,7 +149,7 @@ def test_a_poll_during_a_turn_moves_the_head_and_the_mount_lands_between_two_ste
     assert [request["headers"]["x-reef-tag-artifact_id"] for request in reef.requests] == ["r1", "r2", "r2"]
     # What a restart boots from: the stored source tree and the snapshot file name the mounted artifact.
     assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r2"
-    assert HarnessTree.read(dest / serve.SOURCE_DIR) == HarnessTree(r2)
+    assert HarnessTree.read(dest / serve_types.SOURCE_DIR) == HarnessTree(r2)
 
 
 def test_a_restart_boots_from_the_stored_source_tree_without_asking_reef(tmp_path: Path, reef: FakeReef) -> None:
@@ -159,7 +161,7 @@ def test_a_restart_boots_from_the_stored_source_tree_without_asking_reef(tmp_pat
     reef.snapshots.pop("r1")
     reef.order.remove("r1")
     with running(dest) as server:
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         assert server.status()["artifact_id"] == "r1" and list(server.host.tools) == ["shout"]
         assert [(m["artifact_id"], m["source"]) for m in typed(logged_events(log), "harness/mount")][-1] == (
             "r1",
@@ -177,7 +179,7 @@ def test_the_poll_mounts_a_new_head_at_the_turn_boundary_and_the_next_turn_runs_
         stages = {**SEED_STAGES, "hello": {"kind": "message", "text": "Hello from r2."}}
         edges = [*SEED_EDGES, {"from": "hello", "when": "done", "to": "think"}]
         reef.publish("r2", main_graph(stages, edges, start="hello"), parent="r1")
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(
             lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
             timeout_seconds=5,
@@ -200,7 +202,7 @@ def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: Fa
         broken = native_tool("broken", "def helper(args, workdir):\n    return 1\n")
         # r2 changes good, drops spare and adds a file that cannot load: none of it may reach the host.
         reef.publish("r2", {**tool_files("good", "    return 'changed'"), **broken}, parent="r1")
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
         failed = typed(logged_events(log), "harness/mount-failed")[0]
         assert failed["artifact_id"] == "r2" and failed["source"] == "release"
@@ -224,7 +226,7 @@ def test_follow_pinned_announces_the_head_and_the_mount_control_applies_it(tmp_p
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, follow="pinned", poll_interval_s=0.1) as server:
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(lambda: bool(typed(logged_events(log), "artifact/available")), timeout_seconds=5)
         assert typed(logged_events(log), "artifact/available") == [{"artifact_id": "r2"}]
         assert server.status()["artifact_id"] == "r1" and server.status()["follow"] == "pinned"
@@ -243,7 +245,7 @@ def test_a_poll_failure_is_logged_with_backoff_and_the_process_keeps_serving(tmp
     reef.replies = [model_reply("served")]
     reef.fail_artifacts = True
     with running(pulled_tree(tmp_path, reef, "r1"), poll_interval_s=0.1) as server:
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(lambda: len(typed(logged_events(log), "artifact/poll-failed")) >= 2, timeout_seconds=5)
         failures = typed(logged_events(log), "artifact/poll-failed")
         assert "500" in failures[0]["error"] and [f["retry_in_s"] for f in failures[:2]] == [0.1, 0.2]
@@ -277,7 +279,7 @@ def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_b
 
     events: list[dict[str, Any]] = []
 
-    class _Log(serve.EventWriter):
+    class _Log(EventWriter):
         def write(self, type_: str, data: Any) -> None:
             events.append({"type": type_, **data})
 
@@ -299,7 +301,7 @@ def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: P
     fails on the timeout, and the next poll that names the head announces it again instead of leaving it."""
     reef.publish("r1", tool_files("one"))
     with running(pulled_tree(tmp_path, reef, "r1"), poll_interval_s=0.1, artifact_timeout_s=0.2) as server:
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         reef.hang_manifest_s = 0.6
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
         # The artifact ID changes before installation and the mount log write finish.
@@ -365,16 +367,19 @@ def test_a_malformed_request_answers_an_error_and_the_socket_path_falls_back_to_
     deep = tmp_path / ("d" * 60) / ("e" * 60)
     (deep / "native").mkdir(parents=True)
     (deep / "native" / "models.json").write_text("{}")
-    assert str(serve.socket_path(deep)).startswith("/tmp/reef-native-") and serve.socket_path(deep).suffix == ".sock"
-    assert serve.socket_path(deep) == serve.socket_path(deep / "native") != serve.socket_path(dest)
-    assert serve.socket_path(dest, Path("/x/own.sock")) == Path("/x/own.sock")
-    assert len(str(serve.socket_path(dest)).encode()) <= serve.MAX_SOCKET_PATH_BYTES
-    assert serve.tree_layout(dest / "native") == (dest, dest / "native")
+    assert (
+        str(serve_types.socket_path(deep)).startswith("/tmp/reef-native-")
+        and serve_types.socket_path(deep).suffix == ".sock"
+    )
+    assert serve_types.socket_path(deep) == serve_types.socket_path(deep / "native") != serve_types.socket_path(dest)
+    assert serve_types.socket_path(dest, Path("/x/own.sock")) == Path("/x/own.sock")
+    assert len(str(serve_types.socket_path(dest)).encode()) <= serve_types.MAX_SOCKET_PATH_BYTES
+    assert serve_types.tree_layout(dest / "native") == (dest, dest / "native")
     with pytest.raises(ServeError, match="scenario is required"):
         Server(dest, scenario="")
     # No stored source tree, and a snapshot Reef does not know: nothing to boot.
     (dest / HARNESS_SNAPSHOT_FILE).write_text(json.dumps({"artifact_id": "r9"}) + "\n", encoding="utf-8")
-    shutil.rmtree(dest / serve.SOURCE_DIR)
+    shutil.rmtree(dest / serve_types.SOURCE_DIR)
     with pytest.raises(ServeError, match=r"no source tree under .* and Reef answered none"):
         Server(dest, scenario=SCENARIO).start()
 
@@ -412,7 +417,7 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
         text=True,
     )
     try:
-        socket_path = serve.socket_path(dest)  # under /tmp when the tree's own path is too long for a socket
+        socket_path = serve_types.socket_path(dest)  # under /tmp when the tree's own path is too long for a socket
         wait_until(lambda: socket_path.exists() or process.poll() is not None, timeout_seconds=30.0)
         assert process.poll() is None, process.stderr.read()  # type: ignore[union-attr]
 
@@ -502,7 +507,7 @@ def test_a_trial_mount_tags_its_calls_and_is_unmounted_at_turn_end(tmp_path: Pat
     assert {r["headers"]["x-reef-tag-artifact_id"] for r in reef.requests} == {"r1"}
     # A trial is not served: the snapshot file and the stored source tree still name r1.
     assert json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())["artifact_id"] == "r1"
-    assert HarnessTree.read(dest / serve.SOURCE_DIR) == HarnessTree(served)
+    assert HarnessTree.read(dest / serve_types.SOURCE_DIR) == HarnessTree(served)
 
 
 def test_a_turns_receipts_leave_out_the_calls_a_trial_made(tmp_path: Path, reef: FakeReef) -> None:
@@ -597,13 +602,13 @@ def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef:
     dest = pulled_tree(tmp_path, reef, "r1")
     with running(dest, self_tools=True, poll_interval_s=0.1) as server:
         reef.publish("r2", {**tool_files("shout"), **tool_files(NATIVE_RESERVED_TOOL_NAMES[0])}, parent="r1")
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
         failed = typed(logged_events(log), "harness/mount-failed")[0]
         assert failed["artifact_id"] == "r2" and "'harness_inspect' is already installed" in failed["error"]
         assert server.status()["artifact_id"] == "r1" and "shout" in server.host.tools
     # A stored source tree that holds one does not boot either.
-    (dest / serve.SOURCE_DIR / "native" / "tools" / "harness_try.py").write_text(
+    (dest / serve_types.SOURCE_DIR / "native" / "tools" / "harness_try.py").write_text(
         tool_files(NATIVE_RESERVED_TOOL_NAMES[1])["native/tools/harness_try.py"], encoding="utf-8"
     )
     with pytest.raises(ServeError, match="'harness_try' is already installed"):
@@ -712,7 +717,7 @@ def test_a_failed_mount_keeps_the_current_host_without_importing_it_again(
     with running(dest, poll_interval_s=0.1) as server:
         assert [hook.name for hook in server.host.hooks["pre_step"]] == ["once"] and marker.exists()
         reef.publish("r2", native_tool("broken", "def helper(args, workdir):\n    return 1\n"), parent="r1")
-        log = server.sessions_dir / serve.SERVE_LOG
+        log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
         # The new tree was built beside the current one, so the current host stands as it was.
         assert server.status()["artifact_id"] == "r1" and sorted(server.host.tools) == ["other"]

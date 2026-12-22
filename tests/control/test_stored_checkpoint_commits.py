@@ -20,21 +20,17 @@ from tests.support.component_trainers import (
     two_trainer_recipe,
 )
 
-from reef.artifact import (
-    Artifact,
-    ArtifactNotFoundError,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    RepositoryBackendFactory,
-)
-from reef.artifact.artifact import ArtifactValidator
+from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactValidator
+from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
-from reef.control.recipe import Recipe
-from reef.control.scenario import Scenario
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.train.types import TrainingCommit
+from reef.control.scenario.scenario import Scenario
+from reef.train.types.results import TrainingCommit
 
 MODEL = "model.safetensors"
 
@@ -65,7 +61,7 @@ CHECKED_HARNESS = ComponentSpec(files=TextFileTree(), validator=RefuseUnvetted()
 def control(
     tmp_path: Path,
     recipe: Recipe | None = None,
-    backends: RepositoryBackendFactory | None = None,
+    backends: ArtifactBackend | None = None,
     harness_spec: ComponentSpec | None = None,
     live: LiveObjects | None = None,
 ) -> Iterator[Scenario]:
@@ -83,7 +79,7 @@ def control(
         components=frozenset({"control"}),
     )
     try:
-        scenario = dispatcher.get_or_create_scenario("agent")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agent")
         assert scenario is not None
         yield scenario
     finally:
@@ -103,7 +99,7 @@ def checkpoint(directory: Path, files: dict[str, bytes]) -> Path:
     return directory
 
 
-def git_backends(tmp_path: Path, name: str) -> RepositoryBackendFactory:
+def git_backends(tmp_path: Path, name: str) -> ArtifactBackend:
     """The artifact store of one service: its own work and cache directories over the shared repository."""
     return GitLFSRepositoryBackend.factory(
         tmp_path / "artifacts.git", work_dir=tmp_path / name / "work", cache_dir=tmp_path / name / "cache"
@@ -118,20 +114,20 @@ def test_control_commits_a_checkpoint_that_the_training_service_stored_and_holds
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     training = git_backends(tmp_path, "training")("agent")
     with control(tmp_path, backends=git_backends(tmp_path, "control")) as scenario:
-        seed = scenario.current_snapshot()
+        seed = scenario.repository.require_current_artifact()
         weights = os.urandom(4096)
         trained = checkpoint(tmp_path / "trained", {MODEL: weights, "adapter_config.json": b'{"r": 8}'})
-        training.store_content("job-1:1", trained)
+        training.contents.store("job-1:1", trained)
         evolved = checkpoint(tmp_path / "evolved", {"AGENTS.md": b"evolved"})
-        training.store_content("job-2:0", evolved)
+        training.contents.store("job-2:0", evolved)
         # Control has no volume of the training service: the directories are gone before it commits.
         shutil.rmtree(trained)
         shutil.rmtree(evolved)
 
         result = stored_commit(scenario, "job-1:1", WEIGHTS)
-        scenario.commit(result, component=WEIGHTS)
+        scenario.training_commits.commit(result, component=WEIGHTS)
         # The harness step carries the weights by their artifact ID: control composes the snapshot by name.
-        scenario.commit(stored_commit(scenario, "job-2:0", HARNESS), component=HARNESS)
+        scenario.training_commits.commit(stored_commit(scenario, "job-2:0", HARNESS), component=HARNESS)
         first, second = scenario.store.history()[-2:]
         assert (first.snapshot.parent_revision, second.snapshot.parent_revision) == (
             seed.revision,
@@ -146,7 +142,7 @@ def test_control_commits_a_checkpoint_that_the_training_service_stored_and_holds
         # A commit discards the content that it took.
         for name in ("job-1:1", "job-2:0"):
             with pytest.raises(ArtifactNotFoundError):
-                training.materialize_content(name)
+                training.contents.materialize(name)
 
         # Another service reads both components of the committed snapshot from the store.
         served = git_backends(tmp_path, "inference")("agent").materialize(second.snapshot)
@@ -162,8 +158,8 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
 ) -> None:
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     backend = backends("agent")
-    backend.store_content("job-1:1", checkpoint(tmp_path / "one", {"weights.txt": b"w1"}))
-    backend.store_content("job-2:1", checkpoint(tmp_path / "two", {"weights.txt": b"w2"}))
+    backend.contents.store("job-1:1", checkpoint(tmp_path / "one", {"weights.txt": b"w1"}))
+    backend.contents.store("job-2:1", checkpoint(tmp_path / "two", {"weights.txt": b"w2"}))
 
     def crash(**arguments):
         raise OSError("control stopped before the record")
@@ -177,30 +173,30 @@ def test_a_commit_that_fails_after_the_snapshot_is_stored_commits_once_also_afte
         result = stored_commit(scenario, "job-1:1", WEIGHTS)
         monkeypatch.setattr(scenario.store, "append_commit", crash)
         with pytest.raises(OSError, match="before the record"):
-            scenario.commit(result)
+            scenario.training_commits.commit(result)
         assert scenario.commit_number == commits
         stored = backend.artifact_snapshot(result.artifact.artifact_id)
         # The content stays until a record names its snapshot, so the same result commits that snapshot.
-        assert backend.materialize_content("job-1:1").is_dir()
+        assert backend.contents.materialize("job-1:1").is_dir()
         monkeypatch.setattr(scenario.store, "append_commit", append_commit)
-        scenario.commit(result)
+        scenario.training_commits.commit(result)
         assert scenario.store.history()[-1].snapshot == stored
         with pytest.raises(ArtifactNotFoundError):
-            backend.materialize_content("job-1:1")
+            backend.contents.materialize("job-1:1")
 
         # A restart loses the pending result: the trainer polls the job again and commits the content anew.
         monkeypatch.setattr(scenario.store, "append_commit", crash)
         with pytest.raises(OSError, match="before the record"):
-            scenario.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
+            scenario.training_commits.commit(stored_commit(scenario, "job-2:1", WEIGHTS))
         monkeypatch.undo()
     with control(tmp_path, WeightsRecipe(), backends, live=weights_only) as restarted:
         assert restarted.commit_number == commits + 1
-        restarted.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
+        restarted.training_commits.commit(stored_commit(restarted, "job-2:1", WEIGHTS))
         assert restarted.commit_number == commits + 2
         committed = restarted.repository.materialize(restarted.store.history()[-1].snapshot)
         assert (committed.local_path / "weights.txt").read_text() == "w2"
         with pytest.raises(ArtifactNotFoundError):
-            backend.materialize_content("job-2:1")
+            backend.contents.materialize("job-2:1")
 
 
 @pytest.mark.unit
@@ -209,10 +205,10 @@ def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it
     on stored content and makes none of it local: content that the component's check would refuse commits here."""
     backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
     backend = backends("agent")
-    backend.store_content("job-1:0", checkpoint(tmp_path / "trained", {"AGENTS.md": b"unvetted"}))
+    backend.contents.store("job-1:0", checkpoint(tmp_path / "trained", {"AGENTS.md": b"unvetted"}))
     with control(tmp_path, two_trainer_recipe(), backends, CHECKED_HARNESS) as scenario:
         commits = scenario.commit_number
-        scenario.commit(stored_commit(scenario, "job-1:0", HARNESS), component=HARNESS)
+        scenario.training_commits.commit(stored_commit(scenario, "job-1:0", HARNESS), component=HARNESS)
         assert scenario.commit_number == commits + 1
         assert not scenario.repository.materialized_stored
         committed = scenario.repository.materialize(scenario.store.history()[-1].snapshot)
@@ -220,7 +216,7 @@ def test_control_commits_stored_content_by_name_and_reads_none_of_it_to_check_it
         assert (committed.local_path / WEIGHTS / "weights.txt").read_text() == "weights seed"
         # A commit of content that the store does not hold fails, and the scenario stays.
         with pytest.raises(ArtifactNotFoundError):
-            scenario.commit(stored_commit(scenario, "missing:0", HARNESS), component=HARNESS)
+            scenario.training_commits.commit(stored_commit(scenario, "missing:0", HARNESS), component=HARNESS)
         assert scenario.commit_number == commits + 1
 
 
@@ -238,14 +234,14 @@ def test_a_sync_and_an_import_of_the_harness_of_a_composite_bring_no_weight_to_c
     training = git_backends(tmp_path, "training")("agent")
     weights = os.urandom(1024 * 1024)
     with control(tmp_path, two_trainer_recipe(), git_backends(tmp_path, "control"), CHECKED_HARNESS) as scenario:
-        training.store_content("job-1:1", checkpoint(tmp_path / "trained", {MODEL: weights}))
-        scenario.commit(stored_commit(scenario, "job-1:1", WEIGHTS), component=WEIGHTS)
+        training.contents.store("job-1:1", checkpoint(tmp_path / "trained", {MODEL: weights}))
+        scenario.training_commits.commit(stored_commit(scenario, "job-1:1", WEIGHTS), component=WEIGHTS)
         selection = scenario.artifact_selection()
 
         # A sync reads the active harness tree, as the service does to merge a person's files onto it.
         _, active = scenario.resolve_artifact(selection.components[HARNESS], HARNESS)
         assert scenario.components.read_files(active) == {"harness.txt": "harness seed"}
-        synced = scenario.sync_artifact(
+        synced = scenario.artifact_changes.sync_artifact(
             Artifact.local(checkpoint(tmp_path / "synced", {"AGENTS.md": b"synced"})),
             component=HARNESS,
             expected_selection=selection,
@@ -256,7 +252,7 @@ def test_a_sync_and_an_import_of_the_harness_of_a_composite_bring_no_weight_to_c
         assert scenario.artifact_selection().components == {**selection.components, HARNESS: synced.artifact_id}
 
         given = checkpoint(tmp_path / "given", {"AGENTS.md": b"imported"})
-        imported = scenario.import_artifact(
+        imported = scenario.artifact_changes.import_artifact(
             DirectorySource(given, source_version="v1", link=False),
             HARNESS,
             source={"uri": "file:///given/", "version": "v1"},
@@ -290,21 +286,21 @@ def test_selecting_artifacts_of_a_composite_brings_no_weight_to_control(
         root = scenario.artifact_selection().components
         trained = []
         for number, weights in enumerate((first, second), start=1):
-            training.store_content(f"job-{number}:1", checkpoint(tmp_path / f"trained-{number}", {MODEL: weights}))
+            training.contents.store(f"job-{number}:1", checkpoint(tmp_path / f"trained-{number}", {MODEL: weights}))
             result = stored_commit(scenario, f"job-{number}:1", WEIGHTS)
-            scenario.commit(result, component=WEIGHTS)
+            scenario.training_commits.commit(result, component=WEIGHTS)
             trained.append(result.artifact.artifact_id)
-        training.store_content("job-3:0", checkpoint(tmp_path / "evolved", {"harness.txt": b"evolved"}))
-        scenario.commit(stored_commit(scenario, "job-3:0", HARNESS), component=HARNESS)
+        training.contents.store("job-3:0", checkpoint(tmp_path / "evolved", {"harness.txt": b"evolved"}))
+        scenario.training_commits.commit(stored_commit(scenario, "job-3:0", HARNESS), component=HARNESS)
         evolved = scenario.artifact_selection().components[HARNESS]
         after_training = scenario.commit_number
 
         # Each of these selects other artifacts than the newest snapshot binds together.
-        scenario.activate(trained[0], WEIGHTS)
+        scenario.artifact_changes.activate(trained[0], WEIGHTS)
         assert scenario.artifact_selection().components == {WEIGHTS: trained[0], HARNESS: evolved}
-        scenario.activate(root[HARNESS], HARNESS)
-        assert scenario.restore(after_training) == {WEIGHTS: trained[1], HARNESS: evolved}
-        scenario.train_from(root[HARNESS], HARNESS)
+        scenario.artifact_changes.activate(root[HARNESS], HARNESS)
+        assert scenario.artifact_changes.restore(after_training) == {WEIGHTS: trained[1], HARNESS: evolved}
+        scenario.artifact_changes.train_from(root[HARNESS], HARNESS)
         # A reader of the harness of the selected view gets its files, and no file of the weights.
         _, selected = scenario.resolve_artifact(evolved, HARNESS)
         assert scenario.components.read_files(selected) == {"harness.txt": "evolved"}

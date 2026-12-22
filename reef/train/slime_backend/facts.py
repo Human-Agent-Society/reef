@@ -9,16 +9,17 @@ no Slime, Megatron, Ray or torch module, so control and inference read it in an 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import BASE_FILE, MODEL_INPUT, BaseRoot
-from reef.artifact.repository import DefaultStart
 from reef.core.weight_layout import ArtifactFormat
-from reef.storage.data.job_data import JobDataKind
+from reef.protocol.samples import SampleKind
 from reef.train.component import ScenarioRoot, TrainingBackendFacts
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, published_start
+from reef.train.slime_backend.objectives import BUILTIN_ALGORITHMS
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.parameters import slime_parameters_schema
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -71,41 +72,56 @@ def option_values(arguments: Sequence[str], flag: str) -> list[str] | None:
 class SlimeFacts(TrainingBackendFacts):
     """The facts of one Slime deployment: the model that it starts from and the LoRA that it trains, if any.
 
-    Values: ``hf_checkpoint`` is the non-empty ``--hf-checkpoint``. ``lora_rank`` is ``--megatron-lora-rank``, an
+    Values: ``hf_checkpoint`` is the non-empty ``--hf-checkpoint``, or None for a deployment that names no model,
+    where each scenario names its own (``model_start``). ``lora_rank`` is ``--megatron-lora-rank``, an
     int that is at least 0; 0 trains all the weights. With a rank of 0, ``lora_alpha`` and ``lora_target_modules``
     are None. With a positive rank, ``lora_alpha`` is a positive int (``--megatron-lora-alpha``, the rank when the
     option is absent) and ``lora_target_modules`` are the Megatron Bridge targets of
     ``--megatron-lora-target-modules``, or None for the default targets.
 
-    The members are those of ``TrainingBackendFacts``. The snapshots hold full weights, or with LoRA the PEFT
-    adapter of the rank, whose target modules carry the engines' names (``hf_lora_target_modules``). Slime's workers
-    load ``hf_checkpoint`` when they start and cannot load a snapshot, so ``check_root_start`` accepts only a root
-    that came from the default start of the same ``default_start_inputs``, and ``check_import_start`` refuses every
-    snapshot. ``default_start`` is a base root of those
+    The members are those of ``TrainingBackendFacts``. The snapshots hold full weights (the rollout's Hugging Face
+    export), or with LoRA the PEFT adapter of the rank, whose target modules carry the engines' names
+    (``hf_lora_target_modules``). The constructor sets ``artifact_format`` to that format. Slime's workers load
+    ``hf_checkpoint`` when they start and cannot load a snapshot, so ``check_root_start`` accepts only a root that
+    came from the default start of the same ``default_start_inputs``, and ``check_import_start`` refuses every
+    snapshot. The checks read only the published snapshot's ``PUBLISHED_START`` (``start_files``): a root is
+    checked by its source. A scenario's jobs start Slime's workers with the scenario's model
+    (``trains_scenario_models``). ``default_start`` is a base root of those
     inputs (``reef.artifact.base_root``): the workers make the startup weights themselves, the model and with LoRA
     the adapter that Megatron initializes, so the root holds no weight file. Each scenario trains in a save root of
     its own, so a job's weights depend only on its start, data and parameters, and scenarios share the component
     (``shares_scenarios``). The component runs one job at a time (``concurrent_jobs`` is False), so the scenarios
     take turns on the training GPUs. The backend runs the ``SlimeAlgorithm`` classes (``algorithm_backend`` is
-    ``slime``).
+    ``slime``), and its built-in algorithms are the names of Slime's ``BUILTIN_ALGORITHMS``.
 
     Purpose: ``SlimeComponentFactory.facts`` makes one from the deployment's options (``from_arguments``);
     ``SlimeJobs`` makes one from its parsed arguments (``from_parsed``) and answers from it.
     """
 
-    hf_checkpoint: str
+    hf_checkpoint: str | None
     lora_rank: int = 0
     lora_alpha: int | None = None
     lora_target_modules: tuple[str, ...] | None = None
+    # Set from the four fields above when the value is made.
+    artifact_format: ArtifactFormat = field(init=False, repr=False, compare=False)
+
+    name = SLIME_COMPONENT
+    shares_scenarios = True
+    concurrent_jobs = False
+    builtin_algorithms = frozenset(BUILTIN_ALGORITHMS)
+    start_files = (PUBLISHED_START,)
+    algorithm_backend = SlimeAlgorithm.backend
+    trains_scenario_models = True
 
     def __post_init__(self) -> None:
-        if not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint:
-            raise ValueError("SlimeFacts.hf_checkpoint must be a non-empty string")
+        if self.hf_checkpoint is not None and (not isinstance(self.hf_checkpoint, str) or not self.hf_checkpoint):
+            raise ValueError("SlimeFacts.hf_checkpoint must be a non-empty string or None")
         if isinstance(self.lora_rank, bool) or not isinstance(self.lora_rank, int) or self.lora_rank < 0:
             raise ValueError("SlimeFacts.lora_rank must be an int that is at least 0")
         if self.lora_rank == 0:
             if self.lora_alpha is not None or self.lora_target_modules is not None:
                 raise ValueError("SlimeFacts.lora_alpha and lora_target_modules need a positive lora_rank")
+            object.__setattr__(self, "artifact_format", ArtifactFormat("full"))
             return
         alpha = self.lora_alpha
         if isinstance(alpha, bool) or not isinstance(alpha, int) or alpha <= 0:
@@ -115,17 +131,20 @@ class SlimeFacts(TrainingBackendFacts):
             not isinstance(targets, tuple) or not all(isinstance(target, str) and target for target in targets)
         ):
             raise ValueError("SlimeFacts.lora_target_modules must be a tuple of non-empty strings or None")
+        object.__setattr__(
+            self, "artifact_format", ArtifactFormat("adapter", self.lora_rank, tuple(hf_lora_target_modules(targets)))
+        )
 
     @classmethod
     def from_arguments(cls, arguments: Sequence[str]) -> Self:
         """The facts of the Slime argument list ``arguments``, read as written, without Slime's parser.
 
-        Each option is read by its full name (``option_values``). ``ValueError``: ``--hf-checkpoint`` is absent, or
-        a LoRA option is no value of ``SlimeFacts``.
+        Each option is read by its full name (``option_values``). Without ``--hf-checkpoint`` the deployment names no
+        model. ``ValueError``: ``--hf-checkpoint`` has no value, or a LoRA option is no value of ``SlimeFacts``.
         """
         checkpoint = option_values(arguments, "--hf-checkpoint")
-        if not checkpoint:
-            raise ValueError("Slime's options name no --hf-checkpoint, the model that the workers start from")
+        if checkpoint == []:
+            raise ValueError("Slime's --hf-checkpoint names no model")
         rank_values = option_values(arguments, "--megatron-lora-rank")
         alpha_values = option_values(arguments, "--megatron-lora-alpha")
         targets = option_values(arguments, "--megatron-lora-target-modules")
@@ -136,7 +155,9 @@ class SlimeFacts(TrainingBackendFacts):
             raise ValueError(f"--megatron-lora-rank and --megatron-lora-alpha are integers: {exc}") from exc
         if rank > 0 and alpha is None:
             alpha = rank
-        return cls(checkpoint[0], rank, alpha, None if targets is None else tuple(targets))
+        return cls(
+            None if checkpoint is None else checkpoint[0], rank, alpha, None if targets is None else tuple(targets)
+        )
 
     @classmethod
     def from_parsed(cls, args: SlimeArguments, *, lora: bool) -> Self:
@@ -152,50 +173,28 @@ class SlimeFacts(TrainingBackendFacts):
         )
 
     @property
-    def name(self) -> str:
-        return SLIME_COMPONENT
-
-    @property
-    def algorithm_backend(self) -> str:
-        return SlimeAlgorithm.backend
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        """Full weights (the rollout's Hugging Face export), or with LoRA the PEFT adapter of the workers' rank."""
-        if self.lora_rank == 0:
-            return ArtifactFormat("full")
-        return ArtifactFormat("adapter", self.lora_rank, tuple(hf_lora_target_modules(self.lora_target_modules)))
-
-    @property
-    def shares_scenarios(self) -> bool:
-        return True
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return False
-
-    @property
     def default_start_inputs(self) -> Mapping[str, str]:
-        """The configuration that decides the startup weights: the model, and with LoRA the adapter's settings."""
-        model = str(Path(self.hf_checkpoint).expanduser().resolve())
+        """The configuration that decides the startup weights: the model, when the deployment names one, and with LoRA
+        the adapter's settings."""
+        named = (
+            {} if self.hf_checkpoint is None else {MODEL_INPUT: str(Path(self.hf_checkpoint).expanduser().resolve())}
+        )
         if self.lora_rank == 0:
-            return {"model": model}
+            return named
         return {
-            "model": model,
+            **named,
             "lora_rank": str(self.lora_rank),
             "lora_alpha": str(self.lora_alpha),
             "lora_target_modules": ",".join(sorted(hf_lora_target_modules(self.lora_target_modules))),
         }
 
     def default_start(self) -> DefaultStart:
-        """A base root of ``default_start_inputs``: the startup weights are the model's, with no adapter."""
+        """A base root of ``default_start_inputs``: the startup weights are the model's, with no adapter.
+        ``ValueError`` when the deployment names no model: each scenario starts from its own (``model_start``)."""
+        if self.hf_checkpoint is None:
+            raise ValueError("this Slime deployment names no model, so each scenario names the model that it trains")
         inputs = self.default_start_inputs
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
-
-    @property
-    def trains_scenario_models(self) -> bool:
-        """True: a scenario's jobs start Slime's workers with the scenario's model (``--hf-checkpoint``)."""
-        return True
 
     def model_start(self, model: str) -> DefaultStart:
         """A base root of ``default_start_inputs`` with ``model`` as the model: a directory of this host by its
@@ -205,13 +204,8 @@ class SlimeFacts(TrainingBackendFacts):
         inputs = {**self.default_start_inputs, MODEL_INPUT: named}
         return DefaultStart(files={BASE_FILE: BaseRoot(inputs).to_text()}, inputs=inputs)
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any]:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any]:
         return slime_parameters_schema(kind)
-
-    @property
-    def start_files(self) -> tuple[str, ...]:
-        """The published snapshot's ``PUBLISHED_START`` alone: a root is checked by its source."""
-        return (PUBLISHED_START,)
 
     def check_root_start(self, root: ScenarioRoot) -> None:
         """Refuse a root that came from no default start, or from one of other inputs than ``default_start_inputs``

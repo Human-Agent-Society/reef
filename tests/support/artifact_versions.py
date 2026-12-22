@@ -7,11 +7,12 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.core import AgentRecord
-from reef.observability import ExperimentTracker, NullExperimentLogger
+from reef.observability.base import ExperimentTracker, NullExperimentLogger
+from reef.protocol.records import AgentRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -98,7 +99,7 @@ def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
     (initial / "model.txt").write_text("w0")
     runtime = ImportingComponent(tmp_path / "exported", job_defaults=job_defaults)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    value = Dispatcher(
+    value = assemble_dispatcher(
         backend_factory,
         live=live_objects(runtime, runtime.inference),
         local_artifact_dir=tmp_path / "staged",
@@ -106,14 +107,14 @@ def dispatcher(tmp_path, *, experiment_tracker=None, job_defaults=None):
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     return value, runtime, backend_factory
 
 
 def finished_jobs(dispatcher: Dispatcher) -> int:
     """The number of training jobs that scenario ``math`` finished, as ``GET /reef/status`` reports it."""
-    dispatcher.get_or_create_scenario("math")
-    return dispatcher.build_training_status()["scenarios"]["math"]["finished_jobs"]
+    dispatcher.lifecycle.registry.get_or_create("math")
+    return dispatcher.training_status.build()["scenarios"]["math"]["finished_jobs"]
 
 
 def train(dispatcher: Dispatcher, index: int) -> None:
@@ -123,8 +124,10 @@ def train(dispatcher: Dispatcher, index: int) -> None:
     A job commits three times: its submission, the decision on its checkpoint, and its end.
     """
     finished = finished_jobs(dispatcher)
-    dispatcher.accept_record(inference(index, dispatcher.get_or_create_scenario("math").serving_artifact_id()))
-    dispatcher.accept_record(report(index))
+    dispatcher.records.accept_record(
+        inference(index, dispatcher.lifecycle.registry.get_or_create("math").serving_artifact_id())
+    )
+    dispatcher.records.accept_record(report(index))
     # Each check builds the whole status, so a shorter interval mostly takes processor time from the job.
     if not became_true(lambda: finished_jobs(dispatcher) > finished, timeout_seconds=10.0, interval_seconds=0.02):
         raise AssertionError("async training did not finish its job")

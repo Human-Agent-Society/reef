@@ -1,23 +1,27 @@
 """The generator: the slow, container bound steps of task generation behind a small HTTP API.
 
-A samples class that generates tasks runs inside the samples service and must not block the trainer; it also
+A samples class that generates tasks runs on the trainer's record selection and must not block the trainer; it also
 must not need Docker, the ``harbor`` command line or reef-eval in that process. So the steps that need
 them run here, in a process ``reef serve`` starts beside the Reef server (see ``reef.deploy``):
 
 - ``POST /proposals``: ask the designer's model for one task (a job): the generator's designer model when it
-  has one, else the model the request names; the reply parsed and held to the task contract, the
+  has one, else the request's model; the reply parsed and held to the task contract, the
   designer's record id beside the task or the refusal.
 - ``POST /proposals/{record_id}/report``: report a score against the designer's receipt.
 - ``POST /tasks``: write a task under the tasks root, refusing a duplicate (by content hash) or a
   different task under a taken name. Writing the same task again under its name answers 200 with the
   path, so a caller can stage a task again after a stop. ``DELETE /tasks/{name}`` removes one.
 - ``POST /checks``: Harbor's oracle and nop agents on a written task (a job).
-- ``POST /rollouts``: an agent runs rollouts of a written task (a job). Reef keeps no record of
-  their model calls; each rollout comes back with its reward and its answered calls (``turns``).
+- ``POST /rollouts``: an agent runs rollouts of the request's model on a written task (a job). Reef keeps no
+  record of their model calls; each rollout comes back with its reward and its answered calls (``turns``).
 - ``GET /jobs/{id}``: a job's state and result.
 - ``GET /healthz``: ok once reef-eval imports, the harbor command line resolves and the host has what the Harbor
   environment needs (``reef.execution.sandbox.task_environment``); until then 503 naming what is missing, so ``reef serve``
   waits on a generator that cannot check tasks or run rollouts.
+
+The request's model is the ``model`` of a proposal or rollout request, a name that Reef serves for the request's
+``scenario``. A request without ``model`` asks for ``active``, the artifact that the scenario serves: each scenario
+names its own model, so the generator, which serves every scenario of the deployment, has no model of its own.
 
 Jobs run at the same time on one job worker; a rollout job waits only for the generator's rollout slots, so a
 proposal or a check never waits behind rollouts. Closing the server stops the harbor runs a job has in flight, so
@@ -43,9 +47,26 @@ from pathlib import Path
 from aiohttp import web
 from reef_client.client import ReefClientError
 
-from reef.core.evaluation import RolloutRequest
-from reef.core.tasks import HarborTask, HarborTaskConflictError, HarborTaskError, read_harbor_task, write_harbor_task
-from reef.core.tasks.harbor import TASK_NAME_PATTERN
+from reef.core.evaluation.policy import RolloutRequest
+from reef.core.http import generator
+from reef.core.http.generator import (
+    WireError,
+    checked_count,
+    checked_object,
+    checked_string,
+    checked_tags,
+    oracle_document,
+    rollout_document,
+)
+from reef.core.tasks.harbor import (
+    TASK_NAME_PATTERN,
+    HarborTask,
+    HarborTaskConflictError,
+    HarborTaskError,
+    read_harbor_task,
+    write_harbor_task,
+)
+from reef.core.work.inference import ACTIVE
 from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.execution.sandbox.task_environment import (
@@ -54,28 +75,17 @@ from reef.execution.sandbox.task_environment import (
     checked_task_environment,
     task_environment_probes,
 )
-from reef.harness.harbor.rollouts import TaskRollout, TaskRolloutError, TaskRolloutRunner, checked_labels
+from reef.harness.harbor.rollouts import TaskRolloutError, TaskRolloutRunner, checked_labels
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskRollout
 from reef.samples.generator.designer import (
     Designer,
     DesignerError,
     DesignerReplyError,
-    DesignerRequest,
     designer_messages,
     parse_harbor_reply,
 )
-from reef.samples.generator.harbor import GeneratedHarborTask, OracleResult, content_hash, harbor_task, oracle_check
-from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.samples.generator.wire import (
-    WireError,
-    checked_object,
-    checked_string,
-    checked_text_files,
-    oracle_document,
-    rollout_document,
-    source_records_from_document,
-    task_document,
-    task_from_document,
-)
+from reef.samples.generator.harbor import GeneratedHarborTask, content_hash, harbor_task, oracle_check
+from reef.samples.generator.wire import task_document, task_from_document
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +256,7 @@ class Job(ABC):
     async def run(self) -> dict[str, object]: ...
 
     def document(self) -> dict[str, object]:
-        return {"id": self.id, "kind": self.kind, "state": self.state, "result": self.result, "error": self.error}
+        return generator.job_document(self.id, self.kind, self.state, self.result, self.error)
 
 
 class ProposalJob(Job):
@@ -451,15 +461,6 @@ def error_response(status: int, message: str, **fields: object) -> web.Response:
     return web.json_response({"error": message, **fields}, status=status)
 
 
-def checked_tags(value: object) -> dict[str, str]:
-    if value is None:
-        return {}
-    tags = checked_object(value, "tags")
-    if any(not isinstance(item, str) for item in tags.values()):
-        raise WireError("tags must map names to strings")
-    return {name: str(item) for name, item in tags.items()}
-
-
 def checked_rollout_labels(value: object) -> dict[str, str]:
     """A rollout request's tags as the rollout runner's labels; ``arm`` comes from the request, so a tag may not name it."""
     tags = checked_tags(value)
@@ -471,14 +472,16 @@ def checked_rollout_labels(value: object) -> dict[str, str]:
         raise WireError(str(exc)) from exc
 
 
-def checked_count(value: object, label: str, *, minimum: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise WireError(f"{label} must be an integer of at least {minimum}")
-    return value
-
-
 class GeneratorServer:
-    """Writes and checks Harbor tasks under one tasks root and runs their rollouts, for whoever asks over HTTP."""
+    """Writes and checks Harbor tasks under one tasks root and runs their rollouts, for whoever asks over HTTP.
+
+    Values: ``tasks_root`` is the directory of the written tasks. ``designer``, ``checks`` and ``rollouts`` do the
+    designer calls, the oracle checks and the rollouts. ``designer_model`` is the model of every designer call, a
+    non-empty string, or None: then each proposal asks for the request's model (``model_for``). ``jobs`` runs the
+    jobs, and ``probes`` decide readiness.
+    Purpose: ``reef.deploy.generator_process`` makes it from the deployment and serves ``app``; the HTTP routes of
+    the module docstring are its handlers.
+    """
 
     def __init__(
         self,
@@ -487,7 +490,6 @@ class GeneratorServer:
         designer: Designer,
         checks: TaskChecks,
         rollouts: GeneratorRollouts,
-        default_model: str | None = None,
         designer_model: str | None = None,
         jobs: JobRunner | None = None,
         probes: Sequence[ReadinessProbe] | None = None,
@@ -496,7 +498,6 @@ class GeneratorServer:
         self.designer = designer
         self.checks = checks
         self.rollouts = rollouts
-        self.default_model = default_model
         # The deployment's generator section owns the Designer's model; a proposal's own model is the fallback.
         self.designer_model = designer_model
         self.jobs = jobs if jobs is not None else JobRunner()
@@ -507,14 +508,14 @@ class GeneratorServer:
         app = web.Application()
         app.add_routes(
             [
-                web.get("/healthz", self.healthz),
-                web.post("/proposals", self.propose),
-                web.post("/proposals/{record_id}/report", self.report_proposal),
-                web.post("/tasks", self.write_task),
-                web.delete("/tasks/{name}", self.delete_task),
-                web.post("/checks", self.check),
-                web.post("/rollouts", self.run_rollouts),
-                web.get("/jobs/{job_id}", self.job),
+                web.route(generator.HEALTH.method, generator.HEALTH.path, self.healthz),
+                web.route(generator.PROPOSE.method, generator.PROPOSE.path, self.propose),
+                web.route(generator.REPORT.method, generator.REPORT.path, self.report_proposal),
+                web.route(generator.WRITE.method, generator.WRITE.path, self.write_task),
+                web.route(generator.DELETE.method, generator.DELETE.path, self.delete_task),
+                web.route(generator.CHECK.method, generator.CHECK.path, self.check),
+                web.route(generator.ROLLOUTS.method, generator.ROLLOUTS.path, self.run_rollouts),
+                web.route(generator.JOB.method, generator.JOB.path, self.job),
             ]
         )
         app.on_cleanup.append(self.close)
@@ -559,9 +560,13 @@ class GeneratorServer:
         return path
 
     def model_for(self, body: Mapping[str, object]) -> str:
-        model = body.get("model", self.default_model)
+        """The model that ``body`` names, else ``active``, the artifact that the body's scenario serves.
+
+        Raises ``WireError`` when ``body`` has a ``model`` that is not a non-empty string.
+        """
+        model = body.get("model", ACTIVE)
         if not isinstance(model, str) or not model:
-            raise WireError("model must name the served model; the generator has no default")
+            raise WireError("model must name a model that the scenario serves, or be left out for its active model")
         return model
 
     async def body_of(self, request: web.Request) -> dict[str, object]:
@@ -602,24 +607,7 @@ class GeneratorServer:
     async def propose(self, request: web.Request) -> web.Response:
         try:
             body = await self.body_of(request)
-            fields = checked_object(body.get("request"), "request")
-            scenario = checked_string(body, "scenario", label="a proposal")
-            skill = fields.get("skill")
-            grounding = fields.get("grounding")
-            designer_request = DesignerRequest(
-                inputs=TaskGenerationRequest(
-                    source_records=source_records_from_document(fields, scenario=scenario),
-                    description=checked_string(fields, "target", label="request"),
-                    asset_files=checked_text_files(fields, "asset_files", label="request"),
-                ),
-                skill=skill if isinstance(skill, str) else None,
-                difficulty=str(fields.get("difficulty", "medium")),
-                turn_limit=checked_count(
-                    fields.get("turn_limit", DesignerRequest.turn_limit), "turn_limit", minimum=2
-                ),
-                grounding=grounding if isinstance(grounding, str) else None,
-                experience_text=str(fields.get("experience_text", "")),
-            )
+            scenario, designer_request = generator.designer_request(body)
             job = ProposalJob(
                 self.designer,
                 designer_request,
@@ -637,11 +625,7 @@ class GeneratorServer:
         record_id = request.match_info["record_id"]
         try:
             body = await self.body_of(request)
-            scenario = checked_string(body, "scenario", label="a report")
-            score = body.get("score")
-            if isinstance(score, bool) or not isinstance(score, (int, float)):
-                raise WireError("score must be a number")
-            metadata = checked_object(body.get("metadata", {}), "metadata")
+            scenario, score, metadata = generator.report_fields(body)
         except WireError as exc:
             return error_response(400, str(exc))
         try:
@@ -694,7 +678,13 @@ class GeneratorServer:
             extra = body.get("extra_instruction_files", [])
             if not isinstance(extra, list) or any(not isinstance(item, str) or not item for item in extra):
                 raise WireError("extra_instruction_files must be a list of paths relative to the task")
-            extra_paths = tuple(task_path / item for item in extra)
+            extra_paths = tuple((task_path / item).resolve() for item in extra)
+            # The rollout returns the text of each file, so a file outside the task is not the caller's to read.
+            outside = [
+                item for item, path in zip(extra, extra_paths, strict=True) if not path.is_relative_to(task_path)
+            ]
+            if outside:
+                raise WireError(f"extra instruction files must be inside the task: {', '.join(outside)}")
             missing = [str(path) for path in extra_paths if not path.is_file()]
             if missing:
                 raise WireError(f"extra instruction files do not exist: {', '.join(missing)}")

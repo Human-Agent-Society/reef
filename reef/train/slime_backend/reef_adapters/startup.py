@@ -21,9 +21,9 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
+from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, TASK_IMAGES_VARIABLE
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference
@@ -105,6 +105,21 @@ def loss_family_arguments(
     return family_args, family_config
 
 
+class ParserOutput(io.StringIO):
+    """The text that Slime's parse writes to stderr, which holds argparse's reason when it refuses the arguments.
+
+    ``stderr`` is the process's stderr. ``fileno`` is its file descriptor: a module that the parse imports may
+    enable faulthandler, which writes to a file descriptor, not to this buffer.
+    """
+
+    def __init__(self, stderr: TextIO) -> None:
+        super().__init__()
+        self.stderr = stderr
+
+    def fileno(self) -> int:
+        return self.stderr.fileno()
+
+
 def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
     """Parse prepared arguments through Slime, with Reef's options and hooks.
 
@@ -123,16 +138,18 @@ def parse_slime_args(arguments: Sequence[str]) -> SlimeArguments:
     with PARSE_LOCK:
         original_argv = sys.argv
         sys.argv = [original_argv[0], *prepared_arguments]
-        # argparse writes why it refuses the arguments to stderr, then exits.
-        parser_output = io.StringIO()
+        parser_output = ParserOutput(sys.stderr)
         try:
-            from slime.utils.arguments import parse_args
+            from slime.utils.arguments import configure_logger, parse_args
 
             from reef.train.slime_backend.reef_adapters.slime_arguments import (
                 add_reef_slime_arguments,
                 finalize_reef_slime_args,
             )
 
+            # Slime's parse configures the root logger once, on the stderr of that moment: configure it on the
+            # process's stderr, not on the parser's output.
+            configure_logger()
             with contextlib.redirect_stderr(parser_output):
                 namespace = parse_args(add_custom_arguments=add_reef_slime_arguments)
         except SystemExit as exc:
@@ -188,7 +205,9 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
 
     ``--load`` always names the persistent save directory. On a first start it
     has no checkpoint tracker, and Slime's parse normalizes such a ``--load`` to
-    ``ref_load``, ``None`` here; the HF checkpoint is then the source.
+    ``ref_load``, ``None`` here; the HF checkpoint is then the source. Without
+    ``--ref-load`` and ``--hf-checkpoint`` the arguments are a deployment's that
+    names no model, and ``--load`` stays.
     """
     if args.megatron_to_hf_mode != "bridge":
         return
@@ -197,9 +216,8 @@ def use_megatron_bridge_first_start_load(args: SlimeArguments) -> None:
         return
     first_start_load = args.ref_load or args.hf_checkpoint
     if not isinstance(first_start_load, str) or not first_start_load.strip():
-        raise RuntimeError(
-            "Megatron Bridge first start requires --ref-load or --hf-checkpoint when --load has no checkpoint"
-        )
+        # A deployment that names no model: the driver of each job adds the --hf-checkpoint of its scenario's model.
+        return
     args.load = first_start_load
     args.start_rollout_id = 0
 
@@ -213,7 +231,11 @@ def check_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_op
     job asks for an optimizer state that the checkpoint does not hold, or the save root holds a checkpoint, after
     which only Slime's first start loads the startup weights.
     """
-    save = Path(args.save)
+    return check_start_in_save_root(Path(args.save), rollout_id, load_optimizer_state)
+
+
+def check_start_in_save_root(save: Path, rollout_id: int | None, load_optimizer_state: bool | None) -> bool:
+    """``check_start_checkpoint`` for the directory of the Megatron checkpoints, ``save``, with no Slime arguments."""
     if rollout_id is None:
         if load_optimizer_state:
             raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
@@ -234,9 +256,12 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
     """Make the workers load the checkpoint of rollout ``rollout_id``, as ``check_start_checkpoint`` decides.
 
     A saved rollout loads its Megatron iteration from ``args.save`` (``--ckpt-step``), with or without its
-    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The startup
-    weights, on a first start, keep what Slime's parse chose. Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the
-    storage's Megatron root. ``ValueError``: ``check_start_checkpoint`` refuses.
+    optimizer state, so a job can continue any rollout that retention kept, not only the latest. The workers
+    resume that rollout, whatever Slime's parse chose: they load its RNG state and, as the job decides, its
+    optimizer state, and the next rollout is ``rollout_id + 1`` (``--start-rollout-id``), from which the runner
+    reads the rollout that its workers hold. The startup weights, on a first start, keep what Slime's parse chose.
+    Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the storage's Megatron root.
+    ``ValueError``: ``check_start_checkpoint`` refuses.
     """
     is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
     # The critic decides from its own checkpoint with the same choice (apply_critic_checkpoint_roots).
@@ -245,6 +270,12 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
         return
     args.load = args.save
     args.ckpt_step = rollout_id
+    # Slime's parse sees a first start when the --load that it gets holds no checkpoint, as in the driver of a job
+    # in a scenario's save root: it sets --start-rollout-id 0, --no-load-rng and --finetune, which loads the
+    # weights as iteration 0 without the optimizer state. A saved rollout resumes, as in Slime's own resume.
+    args.start_rollout_id = rollout_id + 1
+    args.finetune = False
+    args.no_load_rng = False
     args.no_load_optim = not is_loaded
     if not is_loaded:
         logger.warning(
@@ -265,8 +296,15 @@ def stamp_loss_family_reference(args: SlimeArguments, reference: str) -> None:
 #: The credentials of Harbor's cloud task environments, which Ray's actors do not inherit from this process.
 TASK_ENVIRONMENT_CREDENTIALS = ("E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
 #: The endpoints of a self-hosted service for the ``e2b`` task environment, which Ray's actors do not inherit either,
-#: and the manifest of the prepared images of the job's tasks (``TASK_IMAGES_VARIABLE``).
-TASK_ENVIRONMENT_ENDPOINTS = ("E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DOMAIN", TASK_IMAGES_VARIABLE)
+#: the class of its trial environment (``E2B_TRIAL_ENVIRONMENT_VARIABLE``), and the manifest of the prepared images of
+#: the job's tasks (``TASK_IMAGES_VARIABLE``).
+TASK_ENVIRONMENT_ENDPOINTS = (
+    "E2B_API_URL",
+    "E2B_SANDBOX_URL",
+    "E2B_DOMAIN",
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
+    TASK_IMAGES_VARIABLE,
+)
 
 
 def job_runtime_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:

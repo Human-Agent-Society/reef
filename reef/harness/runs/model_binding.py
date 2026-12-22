@@ -33,10 +33,11 @@ from typing import Any
 
 from reef_client.provider_protocol import fold_stream, provider_headers, stream_events, usage_of
 
-from reef.core.errors import ReefError
 from reef.core.model_metadata import ModelMetadata
+from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
 #: ``responses`` is OpenAI Responses, and ``anthropic`` is Messages.
@@ -57,10 +58,14 @@ ANTHROPIC_DEFAULT_MAX_TOKENS = 4096
 #: one with no window never compacts and fails at the endpoint's limit.
 DEFAULT_CONTEXT_WINDOW = 128_000
 
-#: The variables of a run's environment that set the binding's token limits for the harness: ``REEF_CONTEXT_WINDOW``
-#: the context window and ``REEF_MAX_OUTPUT_TOKENS`` the reply budget, each a positive number of tokens.
-CONTEXT_WINDOW_ENV = "REEF_CONTEXT_WINDOW"
-MAX_OUTPUT_TOKENS_ENV = "REEF_MAX_OUTPUT_TOKENS"
+#: The most that a binding with no reply budget of its own lets one reply take, in tokens (``reply_tokens``). A
+#: reasoning model spends the budget on its reasoning first and answers with no text when it runs out, so a long
+#: reasoning trace needs a large one.
+DEFAULT_MAX_OUTPUT_TOKENS = 128_000
+#: That fallback is at most this share of the context window: an engine refuses a request whose prompt and reply
+#: budget together pass its window, and opencode compacts once the history passes the window less the budget. A
+#: window of 128k tokens keeps a budget of 32k.
+DEFAULT_OUTPUT_SHARE = 4
 
 
 class ModelBindingError(ReefError):
@@ -112,10 +117,11 @@ class ModelBinding:
     api_key: str | None = None
     api: str = "openai"
     timeout_s: float = 600.0
-    #: The reply budget a harness bound to this endpoint asks for, in tokens. A reasoning model spends it on its
-    #: reasoning first and answers with no text when it runs out, which reads to the harness as a turn that ended:
-    #: the default leaves room for both. A harness that sets none of its own picks a smaller one (pi takes 16384).
-    max_output_tokens: int = 32000
+    #: The reply budget a harness bound to this endpoint asks for, in tokens: a positive int, or None for the default
+    #: that ``reply_tokens`` gives. A reasoning model spends it on its reasoning first and answers with no text when it
+    #: runs out, which reads to the harness as a turn that ended. A harness that sets none of its own picks a smaller
+    #: one (pi takes 16384, opencode 32000).
+    max_output_tokens: int | None = None
     metadata: ModelMetadata | None = None
     #: The context window a harness bound to this endpoint assumes, in tokens: a positive int, or None for the
     #: metadata's window, else ``DEFAULT_CONTEXT_WINDOW`` (``context_window_tokens``).
@@ -130,7 +136,11 @@ class ModelBinding:
             raise ValueError(f"model binding api must be one of {MODEL_APIS}, got {self.api!r}")
         if self.timeout_s <= 0:
             raise ValueError("model binding timeout_s must be positive")
-        if isinstance(self.max_output_tokens, bool) or self.max_output_tokens <= 0:
+        if self.max_output_tokens is not None and (
+            isinstance(self.max_output_tokens, bool)
+            or not isinstance(self.max_output_tokens, int)
+            or self.max_output_tokens <= 0
+        ):
             raise ValueError("model binding max_output_tokens must be a positive number of tokens")
         if self.context_window is not None and (
             isinstance(self.context_window, bool)
@@ -218,6 +228,14 @@ class ModelBinding:
         if self.context_window is not None:
             return self.context_window
         return self.metadata.context_window if self.metadata is not None else DEFAULT_CONTEXT_WINDOW
+
+    @property
+    def reply_tokens(self) -> int:
+        """The reply budget a harness asks for: ``max_output_tokens``, else ``DEFAULT_MAX_OUTPUT_TOKENS`` up to a
+        ``DEFAULT_OUTPUT_SHARE``th of ``context_window_tokens``."""
+        if self.max_output_tokens is not None:
+            return self.max_output_tokens
+        return max(1, min(DEFAULT_MAX_OUTPUT_TOKENS, self.context_window_tokens // DEFAULT_OUTPUT_SHARE))
 
     def with_env_limits(self, env: Mapping[str, str]) -> ModelBinding:
         """This binding with the token limits that ``env``, a run's environment, sets (``token_limits``)."""
@@ -391,7 +409,7 @@ class ModelBinding:
             "base_url": self.base_url,
             "api_key": self.api_key or NO_KEY_PLACEHOLDER,
             "model": self.model,
-            "max_output_tokens": self.max_output_tokens,
+            "max_output_tokens": self.reply_tokens,
             "context_window": self.context_window_tokens,
             "model_metadata": metadata,
         }
@@ -426,22 +444,6 @@ def writes_model_metadata(descriptor: AdapterDescriptor) -> bool:
         for templates in descriptor.model_binding.values()
         for template in templates
     )
-
-
-def token_limits(env: Mapping[str, str]) -> tuple[int | None, int | None]:
-    """The ``(context window, reply budget)`` in tokens that ``env`` sets with ``CONTEXT_WINDOW_ENV`` and
-    ``MAX_OUTPUT_TOKENS_ENV``, None for a variable it does not set. ``ValueError`` for a value that is not a positive
-    integer."""
-    limits: list[int | None] = []
-    for name in (CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV):
-        value = env.get(name)
-        if value is None:
-            limits.append(None)
-            continue
-        if not value.strip().isdecimal() or int(value) <= 0:
-            raise ValueError(f"{name} must be a positive number of tokens, not {value!r}")
-        limits.append(int(value))
-    return limits[0], limits[1]
 
 
 @dataclass(frozen=True)
@@ -523,13 +525,10 @@ def _substitute(value: Any, values: Mapping[str, Any], models: Sequence[str] = (
 
 
 __all__ = [
-    "CONTEXT_WINDOW_ENV",
     "DEFAULT_CONTEXT_WINDOW",
-    "MAX_OUTPUT_TOKENS_ENV",
     "MODEL_APIS",
     "ModelBinding",
     "ModelBindingError",
     "ModelBindings",
-    "token_limits",
     "writes_model_metadata",
 ]

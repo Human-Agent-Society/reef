@@ -19,7 +19,8 @@ from reef_terminus.tree import ENVIRONMENT_ENV
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 #: The model comes from Reef's binding: a tree cannot set model_name.
 BINDING = ModelBinding(base_url="http://127.0.0.1:9", model="openai/gpt-4o", api_key="k")

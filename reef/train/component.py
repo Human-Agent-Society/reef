@@ -21,30 +21,29 @@ service makes the component's start of it when it takes the job.
 
 from __future__ import annotations
 
-import hashlib
-import importlib
 import json
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import DefaultStart
 from reef.artifact.base_root import base_root_of
 from reef.artifact.components import ArtifactLayout, ComponentSpec
 from reef.artifact.files import ArtifactFiles
-from reef.artifact.repository import DefaultStart
 from reef.core.config import ConfiguredFactory
-from reef.core.errors import InternalError, ReefError, RuntimeConfigError
-from reef.core.job_data import JobData
+from reef.core.errors import InternalError, RuntimeConfigError
 from reef.core.snapshot import RootSource
-from reef.core.values import JsonValue
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
-from reef.storage.data.job_data import JobDataKind, JobDataRef
+from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.samples import SampleKind
+from reef.storage.data.training_job import TrainingJob
 
-JobState = Literal["running", "finished", "failed"]
+
 #: The first characters of a start that names a snapshot (``SnapshotStart.to_text``). No component's own start
 #: begins with them.
 SNAPSHOT_START_PREFIX = "snapshot:"
@@ -95,195 +94,22 @@ class SnapshotStart:
         return cls(value["revision"], None if value["root"] is None else RootSource.from_dict(value["root"]))
 
 
-@dataclass(frozen=True)
-class TrainingJob:
-    """One bounded training job: its data directory, the weights it starts from, and the backend's parameters.
+class JobFailedWithMetricsError(InternalError):
+    """A job fails, and reports metrics with its error.
 
-    A value has a non-empty ``job_id``, a non-empty ``backend`` name, ``start``
-    (the non-empty start: one that the component made, such as ``SavedCheckpoint.path``, or in a job that control
-    queued the name of a snapshot, ``SnapshotStart.to_text``, which the training service replaces by the component's
-    start of that snapshot before the component reads the job),
-    ``data`` (the reference to the job data directory that the job trains, ``reef.storage.data.job_data``; a component
-    that trains on Reef's host reads it with ``job.read_data()`` and cuts it into optimizer batches by its own batch
-    size, and a component that runs the job elsewhere gives that place ``data_uri``),
-    ``parameters``, a mapping that encodes as JSON, and ``scenario``, the non-empty name of the scenario whose
-    trainer submits the job. The jobs of one scenario can run at the same time when the component has
-    ``concurrent_jobs``; each starts from its own ``start``.
-    ``request_id`` is the ID of the training request that the job trains, or None. Reef's job listing reads it; a
-    component does not need it. ``component`` is the scenario component that the job trains, or None when the
-    trainer names none. ``previous_job_id`` is the last job whose end the trainer committed, or None before the
-    first: a component whose state advances also in a job that saves no checkpoint, such as a harness, continues the
-    state after it. ``train_from_artifact_id`` is the artifact that ``start`` came from, or None when the trainer did
-    not give it. Reef's job listing reads it; a component does not need it. ``model`` is the model that the
-    scenario names, or None for a scenario that names none; a harness binds its runs to it.
-
-    Reef makes the value and names the job with ``job_id_for``, so a retry of
-    the same request has the same ID. A component reads it in ``submit``.
+    Values: the message is the reason the job fails; ``metrics`` is the job's metrics (``JobStatus.metrics``), a
+    mapping that encodes as JSON with sorted keys and no NaN or infinity, as ``LocalJobComponent`` writes the job's
+    result. The constructor refuses other metrics, such as a mapping whose keys mix integers and strings.
+    Purpose: a component's job raises it when the job ran far enough to measure something, such as the rewards of
+    its rollouts; ``LocalJobComponent`` reports the metrics in the failed job's status.
     """
 
-    job_id: str
-    backend: str
-    start: str
-    data: JobDataRef
-    parameters: Mapping[str, Any] = field(default_factory=dict)
-    scenario: str = field(kw_only=True)
-    request_id: str | None = field(default=None, kw_only=True)
-    component: str | None = field(default=None, kw_only=True)
-    previous_job_id: str | None = field(default=None, kw_only=True)
-    train_from_artifact_id: str | None = field(default=None, kw_only=True)
-    model: str | None = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.job_id, str) or not self.job_id:
-            raise ValueError("TrainingJob.job_id must be a non-empty string")
-        if not isinstance(self.scenario, str) or not self.scenario:
-            raise ValueError("TrainingJob.scenario must be a non-empty string")
-        if not isinstance(self.backend, str) or not self.backend:
-            raise ValueError("TrainingJob.backend must be a non-empty string")
-        if not isinstance(self.start, str) or not self.start:
-            raise ValueError("TrainingJob.start must be a non-empty string")
-        if not isinstance(self.data, JobDataRef):
-            raise TypeError("TrainingJob.data must be a JobDataRef")
-        if not isinstance(self.parameters, Mapping):
-            raise TypeError("TrainingJob.parameters must be a mapping")
-        for name in ("request_id", "component", "previous_job_id", "train_from_artifact_id", "model"):
-            value = getattr(self, name)
-            if value is not None and (not isinstance(value, str) or not value):
-                raise ValueError(f"TrainingJob.{name} must be a non-empty string or None")
-        json.dumps(dict(self.parameters), allow_nan=False)
-
-    @property
-    def data_dir(self) -> Path:
-        """The local job data directory: read it with ``read_data``. The first read copies it from a remote store."""
-        return self.data.path
-
-    def read_data(self) -> JobData:
-        """The job's data, without a request: its samples in job order, each task with its local directory. The
-        read copies the directory and the tasks' directories from a remote store when the host does not hold them."""
-        return self.data.read()
-
-    @property
-    def data_uri(self) -> str:
-        """The URI of the job data directory, which a component that runs a container mounts."""
-        return self.data.uri
-
-    @property
-    def data_id(self) -> str:
-        """The ``JobData.data_id`` of the job's data. Reading it copies nothing."""
-        return self.data.data_id
-
-    @property
-    def sample_count(self) -> int:
-        """The number of the job's samples. Reading it copies nothing."""
-        return self.data.sample_count
-
-    @property
-    def kind(self) -> JobDataKind | None:
-        """The kind of the job's samples, or None for a job without samples."""
-        return self.data.kind
-
-
-def job_id_for(backend: str, start: str, data_identity: object, parameters: Mapping[str, Any]) -> str:
-    """The ID of a job: a hash of its backend, start, data and parameters, so a retry gets the same ID.
-
-    ``data_identity`` is a JSON value that names the data, not the job data's
-    process-local number: a reload numbers the same rows again.
-    """
-    encoded = json.dumps(
-        {"backend": backend, "start": start, "data": data_identity, "parameters": dict(parameters)},
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-@dataclass(frozen=True)
-class SavedCheckpoint:
-    """A checkpoint a job saved: the step that saved it, where it is, what Reef publishes of it, and its metrics.
-
-    ``step`` is a non-negative int, counted within the job. ``path`` is a
-    non-empty directory path as the component wrote it, which a later job
-    can start from. ``metrics`` is the backend's telemetry for the training that led to this
-    checkpoint, a mapping that encodes as JSON, which Reef records without
-    reading.
-
-    Exactly one of ``artifact_path`` and ``content`` is a non-empty string, and the other is None:
-
-    - In the value that a component makes, ``artifact_path`` is the local directory that Reef publishes as a
-      snapshot: the weights that serving loads, without the training state that only the component reads (for
-      example ``path`` itself, or its Hugging Face export). The component does not change the directory after it
-      reports the checkpoint. ``changed_parts`` is empty.
-    - In the value that the training service writes into the jobs queue, ``content`` is the name under which
-      the training service stored the files of that directory in the artifact store of the job's scenario
-      (``RepositoryBackend.store_content``), and ``changed_parts`` is ``TrainingComponent.changed_parts`` of the
-      checkpoint, a frozenset of non-empty strings.
-
-    A component makes the first value; ``TrainingJobWorker`` makes the second of it, and ``JobLoop`` reads the
-    second: control commits the checkpoint by ``content`` and reads no path of the training service.
-    """
-
-    step: int
-    path: str
-    artifact_path: str | None
-    metrics: Mapping[str, Any] = field(default_factory=dict)
-    changed_parts: frozenset[str] = frozenset()
-    content: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.step, int) or isinstance(self.step, bool) or self.step < 0:
-            raise ValueError("SavedCheckpoint.step must be a non-negative int")
-        if not isinstance(self.path, str) or not self.path:
-            raise ValueError("SavedCheckpoint.path must be a non-empty string")
-        named = [value for value in (self.artifact_path, self.content) if value is not None]
-        if len(named) != 1 or not isinstance(named[0], str) or not named[0]:
-            raise ValueError("SavedCheckpoint names exactly one of artifact_path and content, a non-empty string")
-        if not isinstance(self.metrics, Mapping):
-            raise TypeError("SavedCheckpoint.metrics must be a mapping")
-        if not isinstance(self.changed_parts, frozenset) or not all(
-            isinstance(part, str) and part for part in self.changed_parts
-        ):
-            raise TypeError("SavedCheckpoint.changed_parts must be a frozenset of non-empty strings")
-        json.dumps(dict(self.metrics), allow_nan=False)
-
-
-@dataclass(frozen=True)
-class JobStatus:
-    """What a component reports about one job.
-
-    ``job_id`` is the job's non-empty ID. ``state`` is ``running``,
-    ``finished`` or ``failed``. ``checkpoints`` are the checkpoints saved so
-    far, in increasing step order; once ``state`` is not ``running``, the list
-    is complete. ``metrics`` is the backend's telemetry, a mapping that encodes
-    as JSON, which Reef records without reading. ``error`` is a non-empty
-    string exactly when the job failed. A finished job without checkpoints
-    trained nothing, for example because its objective skipped the job's data.
-    ``TrainingComponent.status`` makes the value; ``JobLoop.poll`` reads it.
-    """
-
-    job_id: str
-    state: JobState
-    checkpoints: tuple[SavedCheckpoint, ...] = ()
-    metrics: Mapping[str, Any] = field(default_factory=dict)
-    error: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.job_id, str) or not self.job_id:
-            raise ValueError("JobStatus.job_id must be a non-empty string")
-        if self.state not in ("running", "finished", "failed"):
-            raise ValueError(f"JobStatus.state must be running, finished or failed, got {self.state!r}")
-        if (self.error is not None) != (self.state == "failed"):
-            raise ValueError("JobStatus.error must be set exactly when the job failed")
-        if self.error is not None and (not isinstance(self.error, str) or not self.error):
-            raise ValueError("JobStatus.error must be a non-empty string")
-        if not isinstance(self.metrics, Mapping):
-            raise TypeError("JobStatus.metrics must be a mapping")
-        json.dumps(dict(self.metrics), allow_nan=False)
-        if not all(isinstance(checkpoint, SavedCheckpoint) for checkpoint in self.checkpoints):
-            raise TypeError("JobStatus.checkpoints must hold SavedCheckpoint values")
-        steps = [checkpoint.step for checkpoint in self.checkpoints]
-        if steps != sorted(set(steps)):
-            raise ValueError("JobStatus.checkpoints must be in increasing step order")
+    def __init__(self, message: str, metrics: Mapping[str, Any]) -> None:
+        if not isinstance(metrics, Mapping):
+            raise TypeError("JobFailedWithMetricsError.metrics must be a mapping")
+        json.dumps(dict(metrics), allow_nan=False, sort_keys=True)
+        super().__init__(message)
+        self.metrics = dict(metrics)
 
 
 @dataclass(frozen=True)
@@ -349,49 +175,123 @@ class TrainingBackendFacts(ABC):
     (``TrainingComponentFactory.facts``). Making a value starts no process, opens no connection and imports no
     training framework or service SDK. Each concrete type checks its fields when a value is made.
 
-    Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. Then
-    ``name``, ``artifact_format``, ``shares_scenarios`` and ``concurrent_jobs`` equal the component's,
-    ``parameters_schema(kind)`` equals ``component.parameters_schema(kind)``, ``check_root_start(root)`` raises
-    exactly when ``component.root_start(root)`` raises, and ``check_import_start(artifact_dir)`` exactly when
-    ``component.import_start(artifact_dir)`` raises, each with the same message. The component holds a value and
-    answers these members from it, so the two cannot differ. Only the facts state the default start: the
-    component has no ``default_start`` and no ``default_start_inputs``. ``default_start().inputs`` equals
-    ``default_start_inputs``, and ``component.root_start`` accepts a root that holds ``default_start()``: the
-    component starts training from the files that the facts write.
+    Data: a concrete type sets each of the members below to a value of its annotated type and of the domain that
+    the list states. It sets a member as a class attribute when all its values have the same one. When its
+    settings decide a member, it sets the member when a value is made. ``check_data`` checks these members where a
+    value enters Reef.
+
+    - ``name``: the non-empty backend name that jobs for the component carry.
+    - ``artifact_format``: the weight files that each saved checkpoint's snapshot holds, or None when an engine
+      loads none: only the backend's own serving runtime reads the snapshots (for example a Tinker manifest that
+      Tinker's sampler serves).
+    - ``shares_scenarios``: whether jobs of several scenarios can run on the component. True exactly when a job's
+      weights depend only on the job: its ``start``, data and parameters, and never on state that an earlier job
+      left in the component, such as weights held in memory. Then the scenario registry lets several training
+      scenarios share the component.
+    - ``concurrent_jobs``: whether several jobs of one scenario can run at the same time. True exactly when a job
+      depends only on its own ``start``, data and parameters, and never on a job that runs beside it or on
+      ``previous_job_id``. With False the trainer submits a job only when no other job of its scenario runs.
+    - ``builtin_algorithms``: the names of the backend's built-in algorithms, or None. Each name is non-empty and
+      has no ``:``. A job's ``objective`` can give each name. A job names any other algorithm by the
+      ``package.module:Name`` reference of its class, which the backend imports when it checks the job. A backend
+      that runs no weight algorithm states an empty set. None is for a backend whose names depend on each job and
+      that checks a job's ``objective`` only when it admits the job, such as a backend whose jobs each name their
+      own training image. There is no default: a default would refuse every name, such as ``sft``, of a backend
+      that forgot to state them.
+    - ``start_files``: the non-empty paths, relative to the trainer's component of a snapshot, of the only files
+      that ``check_root_start`` and ``check_import_start`` read; None when they read the whole component. An empty
+      tuple means that the checks read no file. A named file that the component does not have is missing from the
+      directory, as it would be from a whole copy.
+    - ``algorithm_backend``: the non-empty ``WeightAlgorithm.backend`` key of the algorithm classes that the
+      backend runs, or None, the default, for a backend that runs only its built-in algorithms.
+    - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
+      (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
+
+    Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
+    holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
+    format, ``shares_scenarios``, ``concurrent_jobs``, ``start_files``, the parameters schema and the job defaults
+    through it alone. ``root_start`` and ``snapshot_start`` read no file of a start but those of ``start_files``.
+    ``check_root_start(root)`` raises exactly when ``component.root_start(root)`` raises, and
+    ``check_import_start(artifact_dir)`` exactly when ``component.import_start(artifact_dir)`` raises, each with the
+    same message. ``builtin_algorithms``, when it is not None, holds exactly the names that the component resolves
+    as a job's ``objective`` (``reef.train.objectives.resolve_algorithm``): the facts read the built-in names from
+    the table that the component resolves them with, so the two cannot differ. Only the facts state the default
+    start: the component has no ``default_start`` and no ``default_start_inputs``. ``default_start().inputs``
+    equals ``default_start_inputs``, and ``component.root_start`` accepts a root that holds ``default_start()``:
+    the component starts training from the files that the facts write.
 
     A member reads at most the settings, the files that a caller hands it (``check_root_start`` reads the root
     snapshot's files), and local paths that the settings name. ``check_root_start`` and ``check_import_start``
-    read no file of a start but those that ``start_files`` names, so control fetches only those. No member writes a file, calls the backend's service
-    or needs a running component. What needs one stays on ``TrainingComponent`` and runs in the training service:
-    the start of a job (``root_start``, ``import_start``), ``check_remote_artifact``, ``check_task_jobs``,
-    ``check_job``, ``changed_parts`` and the jobs themselves.
+    read no file of a start but those that ``start_files`` names, so control fetches only those. No member writes
+    a file, calls the backend's service or needs a running component. What needs one stays on
+    ``TrainingComponent`` and runs in the training service: the start of a job (``root_start``, ``import_start``),
+    ``check_remote_artifact``, ``check_task_jobs``, ``check_job``, ``changed_parts`` and the jobs themselves.
 
     Purpose: control builds no training component. The scenario factory writes the root snapshot of a new scenario
     from ``default_start`` and checks an item root with ``check_root_start`` (``reef.control.scenario.live_objects``).
     Control's view of the jobs queue (``reef.train.service.worker.JobQueueComponent``) answers a trainer from the facts
-    and asks the training service for the rest. The inference service reads ``artifact_format``.
+    and asks the training service for the rest. The inference service reads ``artifact_format``. Control refuses a
+    recipe whose jobs name an algorithm by a name that is not in ``builtin_algorithms`` when it mounts the recipe
+    (``reef.control.scenario.live_objects.check_recipe_objects``); with None it checks no name at mount. Control
+    gives each job of a weight recipe the reference of the recipe's class of the ``algorithm_backend`` key as its
+    ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and refuses a recipe that has no such class. Control
+    makes local only the ``start_files`` of a start before it calls the two checks (``ScenarioRoot.files``,
+    ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no weight file.
     """
 
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """The backend name that jobs for the component carry (``TrainingComponent.name``)."""
+    name: str
+    artifact_format: ArtifactFormat | None
+    shares_scenarios: bool
+    concurrent_jobs: bool
+    builtin_algorithms: frozenset[str] | None
+    start_files: tuple[str, ...] | None
+    algorithm_backend: str | None = None
+    trains_scenario_models: bool = False
 
-    @property
-    @abstractmethod
-    def artifact_format(self) -> ArtifactFormat | None:
-        """The weight files that each saved checkpoint's snapshot holds, or None when an engine loads none
-        (``TrainingComponent.artifact_format``)."""
+    def check_data(self) -> None:
+        """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
 
-    @property
-    @abstractmethod
-    def shares_scenarios(self) -> bool:
-        """Whether jobs of several scenarios can run on the component (``TrainingComponent.shares_scenarios``)."""
-
-    @property
-    @abstractmethod
-    def concurrent_jobs(self) -> bool:
-        """Whether several jobs of one scenario can run at the same time (``TrainingComponent.concurrent_jobs``)."""
+        Every place where a value enters Reef calls it: ``training_backend_facts``, ``LiveObjects``,
+        ``TrainingArtifactLayout`` and ``JobQueueComponent``. A missing member then fails there, not when a
+        caller first reads it.
+        """
+        owner = type(self).__name__
+        try:
+            name, artifact_format, builtin_algorithms, start_files, algorithm_backend = (
+                self.name,
+                self.artifact_format,
+                self.builtin_algorithms,
+                self.start_files,
+                self.algorithm_backend,
+            )
+            flags = {
+                "shares_scenarios": self.shares_scenarios,
+                "concurrent_jobs": self.concurrent_jobs,
+                "trains_scenario_models": self.trains_scenario_models,
+            }
+        except AttributeError as exc:
+            raise TypeError(f"{owner} sets no data member {exc.name}") from exc
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"{owner}.name must be a non-empty string, got {name!r}")
+        if artifact_format is not None and not isinstance(artifact_format, ArtifactFormat):
+            raise TypeError(f"{owner}.artifact_format must be an ArtifactFormat or None, got {artifact_format!r}")
+        for flag, value in flags.items():
+            if not isinstance(value, bool):
+                raise TypeError(f"{owner}.{flag} must be a bool, got {value!r}")
+        if builtin_algorithms is not None and (
+            not isinstance(builtin_algorithms, frozenset)
+            or not all(isinstance(each, str) and each and ":" not in each for each in builtin_algorithms)
+        ):
+            raise TypeError(
+                f"{owner}.builtin_algorithms must be None or a frozenset of non-empty names without ':', "
+                f"got {builtin_algorithms!r}"
+            )
+        if start_files is not None and (
+            not isinstance(start_files, tuple) or not all(isinstance(path, str) and path for path in start_files)
+        ):
+            raise TypeError(f"{owner}.start_files must be None or a tuple of non-empty paths, got {start_files!r}")
+        if algorithm_backend is not None and (not isinstance(algorithm_backend, str) or not algorithm_backend):
+            raise TypeError(f"{owner}.algorithm_backend must be None or a non-empty string, got {algorithm_backend!r}")
 
     @property
     @abstractmethod
@@ -412,14 +312,6 @@ class TrainingBackendFacts(ABC):
         scenario's first job from a root that holds these files (``TrainingComponent.root_start``).
         """
 
-    @property
-    def trains_scenario_models(self) -> bool:
-        """Whether the backend trains each scenario from the model that the scenario names (``model_start``).
-
-        False, the default: every scenario starts from the model of the backend's configuration.
-        """
-        return False
-
     def model_start(self, model: str) -> DefaultStart:
         """The default start of a scenario that names ``model``: as ``default_start``, with ``model`` in place of
         the configured model in its files and its ``inputs``. ``check_root_start`` accepts a root of it.
@@ -436,11 +328,16 @@ class TrainingBackendFacts(ABC):
         return ComponentSpec()
 
     @abstractmethod
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
+    def parameters_schema(self, kind: SampleKind) -> dict[str, Any] | None:
         """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when the backend
-        declares none (``TrainingComponent.parameters_schema``)."""
+        declares none.
 
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
+        A job's parameters are the recipe's parameters of that kind with the request's merged in. The scenario
+        contract serves the schema, so a client can validate parameters against it. ``TrainingComponent.check_job``
+        still checks each job.
+        """
+
+    def job_defaults(self, kind: SampleKind) -> Mapping[str, Any]:
         """The backend's own default parameters of a job of ``kind`` samples; an empty mapping for none.
 
         Each key is a parameter of this backend. Its value is the one that a job of ``kind`` trains with when
@@ -449,37 +346,13 @@ class TrainingBackendFacts(ABC):
         identity. The default declares none: a backend that reads its own defaults when it runs a job needs no
         value here.
 
-        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it and
-        the component answers the same.
+        The value is a function of the backend's settings, as ``parameters_schema`` is, so the facts state it.
 
         Purpose: the job loop merges the result under the parameters of each job that it submits
         (``reef.control.trainers.job_loop.JobLoop.submit``), so a job's parameters name every value that trains it. They stay out
         of the job's ID (``JobLoop.job_id``).
         """
         return {}
-
-    @property
-    def algorithm_backend(self) -> str | None:
-        """The ``WeightAlgorithm.backend`` key of the algorithm classes that the backend runs, or None for a backend
-        that runs only its built-in algorithms. The default is None.
-
-        Purpose: a weight recipe names the class of its algorithm for each backend. Control gives each job the
-        reference of the class of this key as its ``objective`` (``WeightTrainingRecipe.parameters_by_kind``), and
-        refuses a recipe that has no such class (``reef.control.scenario.live_objects.check_recipe_objects``).
-        """
-        return None
-
-    @property
-    @abstractmethod
-    def start_files(self) -> tuple[str, ...] | None:
-        """The paths, relative to the trainer's component of a snapshot, of the only files that
-        ``check_root_start`` and ``check_import_start`` read; None when they read the whole component.
-
-        Control makes local only these files of a start before it calls the two checks
-        (``ScenarioRoot.files``, ``reef.train.service.worker.JobQueueComponent``), so a check of weights fetches no
-        weight file. A named file that the component does not have is missing from the directory, as it would be
-        from a whole copy. An empty tuple means that the checks read no file.
-        """
 
     @abstractmethod
     def check_root_start(self, root: ScenarioRoot) -> None:
@@ -560,6 +433,12 @@ class TrainingBackendFacts(ABC):
 class TrainingComponent(ABC):
     """A training backend that runs whole jobs with its framework's own training loop.
 
+    Values: ``facts`` are the ``TrainingBackendFacts`` of the component's settings, set when the component is made.
+    The constructor refuses a value that is no ``TrainingBackendFacts`` or that fails ``check_data``. The backend's
+    name, the format of its snapshots, whether it shares scenarios or runs jobs of one scenario at the same time, the
+    files of a start that ``root_start`` and ``snapshot_start`` read (``start_files``), a job's parameters schema
+    and its default parameters are members of the facts alone: a caller reads ``component.facts``.
+
     A component never learns which scenario a job is for: a job carries
     everything it trains (its start, data directory and parameters). ``submit`` records
     a job durably and returns; the job then runs in the background.
@@ -567,20 +446,13 @@ class TrainingComponent(ABC):
     restarted component resumes each unfinished job or reports it failed.
     """
 
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """The backend name that jobs for this component carry."""
+    facts: TrainingBackendFacts
 
-    @property
-    @abstractmethod
-    def artifact_format(self) -> ArtifactFormat | None:
-        """The weight files that each saved checkpoint's snapshot holds.
-
-        ``None`` means the snapshots hold no weight files that an engine
-        loads: only the backend's own serving runtime reads them (for
-        example a Tinker manifest that Tinker's sampler serves).
-        """
+    def __init__(self, facts: TrainingBackendFacts) -> None:
+        if not isinstance(facts, TrainingBackendFacts):
+            raise TypeError(f"facts must be TrainingBackendFacts, got {type(facts).__name__}")
+        facts.check_data()
+        self.facts = facts
 
     @property
     def run_scope(self) -> str | None:
@@ -601,43 +473,14 @@ class TrainingComponent(ABC):
         """
         return self.import_start(root.local_directory())
 
-    @property
-    def start_files(self) -> tuple[str, ...] | None:
-        """The paths, relative to the trainer's component of a snapshot, of the only files that ``root_start`` and
-        ``snapshot_start`` read, or None for the whole component, the default. A caller makes local at least these
-        files (``Artifact.component_files``)."""
-        return None
-
     def snapshot_start(self, artifact: Artifact) -> str:
         """The start of a job that trains from ``artifact``, the trainer's component of a published snapshot,
-        materialized: with every file, or with at least those of ``start_files``. The default is ``import_start`` of its directory. Raise ``ValueError`` when the component
-        cannot start from it, or when the artifact has no local files."""
+        materialized: with every file, or with at least those of ``facts.start_files``. The default is
+        ``import_start`` of its directory. Raise ``ValueError`` when the component cannot start from it, or when the
+        artifact has no local files."""
         if artifact.local_path is None:
             raise ValueError(f"artifact {artifact.ref.revision!r} has no local files to train from")
         return self.import_start(artifact.local_path)
-
-    @property
-    def shares_scenarios(self) -> bool:
-        """Whether jobs of several scenarios can run on this component.
-
-        True exactly when a job's weights depend only on the job: its
-        ``start``, data and parameters, and never on state that an earlier job
-        left in the component, such as weights held in memory. Then one
-        scenario's job never trains another scenario's weights, and the
-        scenario registry lets several training scenarios share the
-        component. The default is False.
-        """
-        return False
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        """Whether several jobs of one scenario can run on this component at the same time.
-
-        True exactly when a job depends only on its own ``start``, data and parameters, and never on a job that
-        runs beside it or on ``previous_job_id``. The default is False: the trainer then submits a job only when
-        no other job of its scenario runs.
-        """
-        return False
 
     def check_job(self, job: TrainingJob) -> None:
         """Raise ``ValueError`` for a job this component cannot train. The default accepts every job.
@@ -649,23 +492,6 @@ class TrainingComponent(ABC):
         """
         return
 
-    def parameters_schema(self, kind: JobDataKind) -> dict[str, Any] | None:
-        """The JSON Schema of the complete parameters of a job of ``kind`` samples, or None when it declares none.
-
-        A job's parameters are the recipe's parameters of that kind with the request's merged in. The default
-        declares none. The scenario contract serves the schema, so a client can validate parameters against it.
-        ``check_job`` still checks each job.
-        """
-        return None
-
-    def job_defaults(self, kind: JobDataKind) -> Mapping[str, Any]:
-        """The component's own default parameters of a job of ``kind`` samples; an empty mapping for none.
-
-        It equals the ``job_defaults`` of the facts of the same settings, which defines the value
-        (``TrainingBackendFacts.job_defaults``). The default declares none.
-        """
-        return {}
-
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.
 
@@ -674,7 +500,7 @@ class TrainingComponent(ABC):
         any job. ``parameters`` are the recipe's parameters of a task job. The default refuses: the
         component trains trajectories only. ``check_job`` still checks each job.
         """
-        raise ValueError(f"the {self.name} training component trains no task jobs")
+        raise ValueError(f"the {self.facts.name} training component trains no task jobs")
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         """Raise ``ValueError`` unless everything that ``names`` names resolves on the component's service.
@@ -683,7 +509,7 @@ class TrainingComponent(ABC):
         import. The training service calls it; the import is refused with the error's message. A backend whose
         facts return None for every artifact is never asked, so the default raises ``InternalError``.
         """
-        raise InternalError(f"the {self.name} training component checks no artifact on a service")
+        raise InternalError(f"the {self.facts.name} training component checks no artifact on a service")
 
     def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
         """The parts of the scenario component that ``checkpoint`` changed from ``start``, which the scenario's
@@ -763,42 +589,48 @@ class TrainingComponent(ABC):
 
 @dataclass(frozen=True)
 class TrainingArtifactLayout(ArtifactLayout):
-    """The layout of the snapshots of the training backend of ``facts``: an import of the component it trains must
-    meet it.
+    """The layout of the snapshots of a training backend: an import of the component it trains must meet it.
 
-    Values: ``facts`` is the ``TrainingBackendFacts`` of the deployment's training backend. ``remote`` is the
-    component that answers what the facts leave to the backend's service, or None in a process that has none.
+    Values: ``backend`` is the deployment's training backend: the component that answers what its facts leave to
+    the backend's service, or the backend's ``TrainingBackendFacts`` alone in a process that has no such component.
+    ``facts`` are the component's ``facts``, or the facts that ``backend`` is.
 
-    ``check(files)`` runs ``facts.check_artifact(files)``. When that returns names, it gives them to
-    ``remote.check_remote_artifact``; without ``remote`` it raises ``InternalError``, which is no ``ValueError``, so
-    no caller reads it as a refusal of the files. ``resolves_references`` is true exactly when
+    ``check(files)`` runs ``facts.check_artifact(files)``. When that returns names, it gives them to the
+    component's ``check_remote_artifact``; without a component it raises ``InternalError``, which is no
+    ``ValueError``, so no caller reads it as a refusal of the files. ``resolves_references`` is true exactly when
     ``facts.artifact_format`` is not None: the snapshots then hold weight files, which the serving runtimes read
     through ``ArtifactWeightFiles``.
 
     Purpose: ``reef.control.scenario.live_objects.scenario_components`` binds it on the weight component of a weight
-    recipe. In control ``remote`` is the jobs queue's view, which asks the training service. The inference service
-    binds it without ``remote``: it loads artifacts that control admitted and stores no import.
+    recipe. In control the component is the jobs queue's view, which asks the training service. The inference
+    service binds the facts alone: it loads artifacts that control admitted and stores no import.
     """
 
-    facts: TrainingBackendFacts
-    remote: TrainingComponent | None = None
+    backend: TrainingComponent | TrainingBackendFacts
 
     def __post_init__(self) -> None:
-        if not isinstance(self.facts, TrainingBackendFacts):
-            raise TypeError(f"facts must be TrainingBackendFacts, got {type(self.facts).__name__}")
-        if self.remote is not None and not isinstance(self.remote, TrainingComponent):
-            raise TypeError(f"remote must be a TrainingComponent or None, got {type(self.remote).__name__}")
+        if isinstance(self.backend, TrainingBackendFacts):
+            self.backend.check_data()
+        elif not isinstance(self.backend, TrainingComponent):
+            raise TypeError(
+                f"backend must be a TrainingComponent or TrainingBackendFacts, got {type(self.backend).__name__}"
+            )
+
+    @property
+    def facts(self) -> TrainingBackendFacts:
+        """The facts of the training backend."""
+        return self.backend.facts if isinstance(self.backend, TrainingComponent) else self.backend
 
     def check(self, files: ArtifactFiles) -> None:
         names = self.facts.check_artifact(files)
         if names is None:
             return
-        if self.remote is None:
+        if not isinstance(self.backend, TrainingComponent):
             raise InternalError(
                 f"this process has no way to the {self.facts.name} training service, so it checks no imported "
                 "artifact; the control service checks an import"
             )
-        self.remote.check_remote_artifact(names)
+        self.backend.check_remote_artifact(names)
 
     @property
     def resolves_references(self) -> bool:
@@ -809,7 +641,8 @@ class TrainingComponentFactory(ConfiguredFactory):
     """Build the training component that a training deployment's component config describes.
 
     ``kind`` is the dotted reference ``package.module:factory`` that the
-    config's ``type`` holds (``TrainingDeployment.component_type``).
+    config's ``type`` holds (``TrainingDeployment.component_type``). ``named`` selects the factory: the reference
+    names a subclass, made with no arguments, or an instance.
     ``__call__`` receives ``(config, model_path, environ)`` and returns a
     :class:`TrainingComponent`; ``build_training_component`` calls it. ``facts`` receives the same arguments and
     returns the backend's :class:`TrainingBackendFacts` without building a component; ``training_backend_facts``
@@ -833,25 +666,7 @@ class TrainingComponentFactory(ConfiguredFactory):
         in place of a component, and control writes a new scenario's root from them.
         """
 
-
-def training_component_factory_for(reference: str) -> TrainingComponentFactory:
-    """The ``TrainingComponentFactory`` that the dotted ``reference`` (``package.module:factory``) names.
-
-    The reference names a factory instance or a subclass, which is made with no
-    arguments. ``RuntimeConfigError`` for another reference.
-    """
-    module_name, separator, attribute = reference.partition(":")
-    if not separator or not module_name or not attribute:
-        raise RuntimeConfigError(f"training component type {reference!r} must be 'package.module:factory'")
-    try:
-        candidate = getattr(importlib.import_module(module_name), attribute)
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeConfigError(f"cannot import training component type {reference!r}: {exc}") from exc
-    if isinstance(candidate, type) and issubclass(candidate, TrainingComponentFactory):
-        candidate = candidate()
-    if not isinstance(candidate, TrainingComponentFactory):
-        raise RuntimeConfigError(f"training component type {reference!r} is not a TrainingComponentFactory")
-    return candidate
+    SETTING = "training component type"
 
 
 def training_backend_facts(
@@ -865,25 +680,26 @@ def training_backend_facts(
     reference = config.get("type")
     if not isinstance(reference, str) or not reference:
         raise RuntimeConfigError("a training component config needs its factory's dotted reference as type")
-    factory = training_component_factory_for(reference)
+    factory = TrainingComponentFactory.named(reference)
     values = os.environ if environ is None else environ
     facts = factory.facts(factory.parse_config(config, values), model_path, values)
     if not isinstance(facts, TrainingBackendFacts):
         raise TypeError(f"training component type {reference!r} must state TrainingBackendFacts")
+    facts.check_data()
     return facts
 
 
 def build_training_component(
     config: Mapping[str, Any], *, model_path: str, environ: Mapping[str, str] | None = None
 ) -> TrainingComponent:
-    """The training component of ``config``, whose ``type`` names its factory (``training_component_factory_for``).
+    """The training component of ``config``, whose ``type`` names its factory (``TrainingComponentFactory.named``).
 
     ``TypeError`` when the factory builds anything but a ``TrainingComponent``.
     """
     reference = config.get("type")
     if not isinstance(reference, str) or not reference:
         raise RuntimeConfigError("a training component config needs its factory's dotted reference as type")
-    factory = training_component_factory_for(reference)
+    factory = TrainingComponentFactory.named(reference)
     values = os.environ if environ is None else environ
     component = factory(factory.parse_config(config, values), model_path, values)
     if not isinstance(component, TrainingComponent):

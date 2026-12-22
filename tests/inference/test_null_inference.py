@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.core.errors import InferenceUnavailableError
 from reef.inference.null import NULL_INFERENCE_URL, NullInferenceHandler, NullInferenceRuntime
 from reef.inference.registry import RuntimeRegistry

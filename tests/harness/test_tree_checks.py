@@ -8,8 +8,9 @@ import pytest
 import yaml
 
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, validate_tree
 from reef.harness.tree.checks import directive_shaped
+from reef.harness.tree.tree import HarnessTree
+from reef.harness.tree.validate import validate_tree
 
 PI = get_adapter("pi")
 REPO_ROOT = Path(__file__).resolve().parents[2]

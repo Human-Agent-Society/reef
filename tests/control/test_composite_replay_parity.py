@@ -24,7 +24,6 @@ from tests.support.component_trainers import (
     MAX_ARTIFACT_LAG,
     WEIGHTS,
     JudgedAtOnce,
-    Judgment,
     TextHarnessRecipe,
     WeightsRecipe,
     _dispatcher,
@@ -47,21 +46,22 @@ from tests.support.trajectories import policy_trajectory
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
-from reef.control.scenario import Scenario
-from reef.core import AgentRecord, RequestType
-from reef.core.reports import Report
-from reef.evaluation.harness import EvaluationSettings
+from reef.control.scenario.scenario import Scenario
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.jobs import SupportsReceipt
-from reef.samples import GroupDecision, ReportContext, ReportGrouping
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.reports import Report
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping
 from reef.train.harness_backend.settings import EvolutionSettings
-from reef.train.types import JobData, Sample
 
 
 class _SessionSamples(JudgedTurns):
     """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
-    and the worker judges it at the next poll; a turn equal to its session's last request is a client retry and ends
-    untrained, as do reports. A turn marked declined is unusable."""
+    and the judge judges it as its sample is made; a turn equal to its session's last request is a client retry and
+    ends untrained, as do reports. A turn marked declined is unusable."""
 
     def __init__(self) -> None:
         super().__init__(JudgedAtOnce())
@@ -86,9 +86,6 @@ class _SessionSamples(JudgedTurns):
 
     def tracks(self, record: AgentRecord) -> bool:
         return record.agent_record_id not in self.retries
-
-    def job(self, receipt: str) -> SupportsReceipt:
-        return Judgment(receipt)
 
     def make_sample(self, record: AgentRecord, judgment: SupportsReceipt) -> Any:
         if record.payload.get("declined"):
@@ -208,7 +205,7 @@ def step(scenario, component: str) -> list[tuple[str, ...]] | None:
         return None
     batch = scenario.trainer_for(component).pending_job_data
     sources = [tuple(item.source_agent_record_ids) for item in batch.samples]
-    scenario.commit(result, component=component)
+    scenario.training_commits.commit(result, component=component)
     finish_job(scenario, component)
     return sources
 
@@ -249,7 +246,7 @@ def retry_after_a_sibling_commit(tmp_path: Path, reload: bool) -> tuple[Any, ...
         assert step(scenario, HARNESS) is None  # A-retry retired as a retry, A judged unusable
         assert step(scenario, WEIGHTS) == [("A", "rA")]
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         return step(scenario, HARNESS), stored_ids(scenario)
     finally:
         dispatcher.close()
@@ -285,7 +282,7 @@ def discarded_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         for _ in range(3):
             step(scenario, WEIGHTS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         assert step(scenario, HARNESS) is None
         trained = step(scenario, WEIGHTS)
         metrics = scenario.trainer_for(HARNESS).pipeline.operational_metrics()
@@ -316,11 +313,11 @@ def another_roles_report(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         assert step(scenario, HARNESS) is None  # r3 is another role's: released with i3
         assert step(scenario, WEIGHTS) == [("X",)]
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         assert step(scenario, HARNESS) is None
         append_records(scenario, (turn("i3b", "s", 2),))
         trained = step(scenario, WEIGHTS)
-        released = scenario.trainer_for(HARNESS).pipeline.stage.releasable_record_ids()
+        released = scenario.trainer_for(HARNESS).pipeline.classic_recipe.stage.releasable_record_ids()
         return trained, "i3" in released, stored_ids(scenario)
     finally:
         dispatcher.close()
@@ -353,7 +350,7 @@ def retry_at_a_discarded_step(tmp_path: Path, point: str, reload: bool) -> tuple
             for _ in range(3):
                 step(scenario, WEIGHTS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         # The client retries step 0 at both slots, clean this time.
         append_records(
             scenario,
@@ -436,7 +433,7 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         )
         first = step(scenario, HARNESS)
         if reload:
-            scenario = dispatcher.registry.reload("agent")
+            scenario = dispatcher.lifecycle.registry.reload("agent")
         # The controller samples step 0 again, on the snapshot that serves alone.
         append_records(
             scenario,

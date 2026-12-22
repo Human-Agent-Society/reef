@@ -17,24 +17,24 @@ from tests.support.staged_recipe import StagedRecipe
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import recipe_trainer
 
-from recipes.tttd.slime.algorithm import TttdAlgorithm
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.config.layout import translate_override_key
 from reef.config.training import training_recipe_config
-from reef.control.recipe import RecipeConfigError, config_field
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
-from reef.control.recipe.config_fields import resolve_config_field_values
+from reef.control.recipe.config_fields import config_field, resolve_config_field_values
+from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
-from reef.samples import NoSamples
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import NoJobData
+from reef.train.jobs.base import NoJobData
 from reef.train.jobs.traces import TraceJobData, TraceJobDataSettings
+from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
+from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
 
 
 @dataclass(frozen=True)
@@ -206,13 +206,12 @@ def test_the_recipe_config_refuses_max_staleness() -> None:
 
 @pytest.mark.unit
 def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key() -> None:
-    from recipes.sao import SAORecipe
     from reef.samples.context import PipelineContext
 
     with pytest.raises(RecipeConfigError, match="does not consume"):
-        load_recipe(SAORecipe, {"data": {"batch_size": 4}}, {})
+        load_recipe(WeightTrainingRecipe, {"data": {"batch_size": 4}}, {})
     # The stage's own range check fails when the pipeline builds.
-    recipe = load_recipe(SAORecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
+    recipe = load_recipe(WeightTrainingRecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
     with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
         TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
@@ -236,14 +235,15 @@ def test_default_build_uses_declared_stages_and_their_pipeline_config() -> None:
     recipe = StagedRecipe(pipeline_stages=stages)
     trainer = recipe_trainer(recipe, live_objects(), "scenario", memory_records("scenario"), root=STUB_ROOT)
 
-    assert isinstance(trainer.pipeline.samples, ThresholdSamples)
-    assert isinstance(trainer.pipeline.jobs, ThresholdJobData)
+    classic = trainer.pipeline.classic_recipe
+    assert isinstance(classic.samples, ThresholdSamples)
+    assert isinstance(classic.jobs, ThresholdJobData)
     assert trainer.job_loop is not None
     # With no activation section, every artifact that training makes serves.
     assert isinstance(recipe.activation_rule(), AlwaysActivate)
     assert trainer.pipeline.context.job_parameters["trajectory"]["objective"] == "sft"
     # The job size and the buffer size come from the stage config.
-    assert (trainer.job_samples, trainer.pipeline.buffer_size) == (2, 8)
+    assert (trainer.job_samples, trainer.pipeline.facts.buffer_size) == (2, 8)
 
 
 @pytest.mark.unit
@@ -270,7 +270,7 @@ def test_a_harness_jobs_class_holds_the_settings_that_it_parsed() -> None:
         environ={},
     )
     assert stage.settings == TraceJobDataSettings(job_samples=3, evaluation_split=True)
-    assert (stage.job_samples, stage.evaluation_split) == (3, True)
+    assert (stage.job_samples, stage.reads_evaluation_tasks) == (3, True)
 
 
 @pytest.mark.unit
@@ -337,7 +337,7 @@ def test_a_recipe_without_algorithm_options_keeps_its_job_parameters_and_job_ids
     from tests.support.runtime_stubs import StubTrainingComponent
 
     from reef.control.trainers.job_loop import JobLoop, JobLoopState
-    from reef.core.job_data import JobData
+    from reef.protocol.training.job_data import JobData
 
     recipe = load_recipe(SftRecipe, {"data": {}}, {})
     assert recipe.algorithm_options == {}
@@ -402,9 +402,7 @@ def test_default_build_requires_a_jobs_stage() -> None:
 
 
 @pytest.mark.unit
-def test_opd_config_keeps_objective_options_out_of_recipe_fields() -> None:
-    from recipes.opd import OPDRecipe
-
+def test_weight_recipe_config_keeps_objective_options_out_of_recipe_fields() -> None:
     # The stage settings belong to the pipeline section, and the objective options to the backend.
     for name in ("batch_size", "max_teacher_tokens", "teacher_checkpoint", "tokenizer_path"):
-        assert name not in {argument.name for argument in config_arguments(OPDRecipe)}
+        assert name not in {argument.name for argument in config_arguments(WeightTrainingRecipe)}

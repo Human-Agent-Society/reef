@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 import math
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -13,10 +14,11 @@ from dataclasses import replace
 from typing import Any
 
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate
+from reef.integration.tinker.sampling import TinkerSampler, TinkerSDKSampler
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.objectives.base import MatrixInput, TinkerAlgorithm, TinkerCustomLoss, TokenRow
-from reef.train.tinker_backend.settings import TinkerServiceSettings
+from reef.train.tinker_backend.settings import TinkerServiceSettings, TinkerSettings
 
 logger = logging.getLogger(__name__)
 
@@ -386,3 +388,132 @@ class TinkerSDKClient(TinkerClient):
 
     def close(self) -> None:
         close_service(self._sdk, self._service, "success", timeout_s=self._config.train_timeout_s)
+
+
+class TinkerModelClients(ABC):
+    """The training client and the sampler of each base model that one Tinker component trains.
+
+    ``client(model)`` is the ``TinkerClient`` of the base model ``model``, and ``sampler(model)`` its sampler, or
+    None when the component has no sampler; each is the same object at each call for one model until ``close``. Both
+    raise ``ValueError`` for a model that the clients do not train. ``samples`` is whether ``sampler`` gives
+    samplers. ``close`` closes each client and sampler that the calls made.
+
+    Purpose: a Tinker job component (``reef.train.tinker_backend.component``) trains and samples each job's model
+    through it.
+    """
+
+    @abstractmethod
+    def client(self, model: str) -> TinkerClient:
+        """The training client of ``model``; ``ValueError`` for a model that these clients do not train."""
+
+    @abstractmethod
+    def sampler(self, model: str) -> TinkerSampler | None:
+        """The sampler of ``model``, or None without samplers; ``ValueError`` for a model that these clients do not
+        train."""
+
+    @property
+    @abstractmethod
+    def samples(self) -> bool:
+        """Whether ``sampler`` gives samplers."""
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class SingleModelClients(TinkerModelClients):
+    """The clients of one base model: ``training`` and ``sampling`` serve ``model`` alone.
+
+    Values: ``model`` is non-empty. ``training`` is its ``TinkerClient``. ``sampling`` is its sampler, or None.
+    ``client`` and ``sampler`` raise ``ValueError`` for another model.
+
+    Purpose: Spindle's component, whose deployment trains the one model of its engine, and tests hold one.
+    """
+
+    def __init__(self, model: str, training: TinkerClient, sampling: TinkerSampler | None = None) -> None:
+        if not isinstance(model, str) or not model:
+            raise ValueError("the clients of one model name the model")
+        self.model = model
+        self.training = training
+        self.sampling = sampling
+
+    def check(self, model: str) -> None:
+        """Raise ``ValueError`` unless ``model`` is the clients' model."""
+        if model != self.model:
+            raise ValueError(f"this component trains the model {self.model!r} only, not {model!r}")
+
+    def client(self, model: str) -> TinkerClient:
+        self.check(model)
+        return self.training
+
+    def sampler(self, model: str) -> TinkerSampler | None:
+        self.check(model)
+        return self.sampling
+
+    @property
+    def samples(self) -> bool:
+        return self.sampling is not None
+
+    def close(self) -> None:
+        try:
+            self.training.close()
+        finally:
+            if self.sampling is not None:
+                self.sampling.close()
+
+
+class TinkerSDKModelClients(TinkerModelClients):
+    """A ``TinkerSDKClient`` and a ``TinkerSDKSampler`` of each base model, made at its first use, with the
+    deployment's settings and key.
+
+    Values: ``settings`` are the Tinker settings, ``api_key`` their key. Each training client trains a LoRA of
+    ``settings.lora_rank`` with ``settings.seed``. ``clients`` maps each model that a call named to its pair, under
+    ``lock``.
+    """
+
+    def __init__(self, settings: TinkerSettings, api_key: str) -> None:
+        self.settings = settings
+        self.api_key = api_key
+        self.clients: dict[str, tuple[TinkerClient, TinkerSampler]] = {}
+        self.lock = threading.Lock()
+
+    def pair(self, model: str) -> tuple[TinkerClient, TinkerSampler]:
+        """The training client and the sampler of ``model``, made at the first call for it."""
+        with self.lock:
+            if model not in self.clients:
+                settings = self.settings
+                training = TinkerSDKClient(
+                    model, settings, self.api_key, lora_rank=settings.lora_rank, seed=settings.seed
+                )
+                try:
+                    # The sampler of the component's own rollouts, for task jobs.
+                    sampling = TinkerSDKSampler(
+                        model,
+                        api_key=self.api_key,
+                        project_id=settings.project_id,
+                        base_url=settings.base_url,
+                        timeout_s=settings.inference_timeout_s,
+                    )
+                except BaseException:
+                    training.close()
+                    raise
+                self.clients[model] = (training, sampling)
+            return self.clients[model]
+
+    def client(self, model: str) -> TinkerClient:
+        return self.pair(model)[0]
+
+    def sampler(self, model: str) -> TinkerSampler | None:
+        return self.pair(model)[1]
+
+    @property
+    def samples(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        with self.lock:
+            pairs, self.clients = list(self.clients.values()), {}
+        for training, sampling in pairs:
+            try:
+                training.close()
+            finally:
+                sampling.close()

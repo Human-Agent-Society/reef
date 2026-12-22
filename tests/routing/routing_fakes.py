@@ -22,7 +22,9 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from reef.config.settings import ServiceSettings
-from reef.control.dispatcher import Dispatcher, build_default_dispatcher
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.containers import (
     ContainerCommandError,
     ContainerEvent,
@@ -36,7 +38,7 @@ from reef.routing.managed.policy import RouterManagementClient, RouterPolicyErro
 from reef.routing.managed.reef_lifecycle_client import LifecycleStatus, ReefLifecycleClient, RoutingControlError
 from reef.routing.managed.registry import DeploymentOwnership
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingAdapter, RoutingRule, RoutingSnapshot
+from reef.routing.manifest import DEFAULT_RULE, ENTRYPOINT_PREFIX, RoutingRule, RoutingSnapshot
 from reef.routing.preview import EXPECTED_HASH_HEADER, RETURNED_HASH_HEADER, PreviewSettings
 from reef.routing.selection import READINESS_TEXT
 from reef.storage.sql.coordination.store import memory_coordination
@@ -160,11 +162,11 @@ async def provider_models(request: web.Request) -> web.Response:
 
 
 def routing_dispatcher(tmp_path: Path) -> Dispatcher:
-    return build_default_dispatcher(
+    return assemble_dispatcher(
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-    )
+    ).start()
 
 
 def preview_reply(

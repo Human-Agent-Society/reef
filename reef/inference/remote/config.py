@@ -3,27 +3,14 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 from urllib.parse import urlsplit
 
 from reef.core.config import config_option
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 
-#: A component's own control routes, and each engine group's, are under this path. Any other path under an engine
-#: group's URL (``engine_group_url``) is an inference request for that group's engines.
-CONTROL_PATH = "/reef/control/v1"
-#: Each engine group of a component has its routes under ``<component URL>/groups/<group>``.
-ENGINE_GROUPS_PATH = "/groups"
-#: The engine group that serves a deployment's one model.
-DEFAULT_ENGINE_GROUP = "default"
-#: An engine group's name: 1 to 255 ASCII letters, digits, ``-`` and ``_``, starting with a letter or a digit. A
-#: serving runtime's group names carry their model (``reef.inference.engine_groups.engine_group_name``).
-ENGINE_GROUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,254}")
-#: The control request header with the sender's serving-owner sequence, a positive decimal integer.
-OWNER_SEQUENCE_HEADER = "x-reef-owner-sequence"
 DEFAULT_CONTROL_TOKEN_ENV = "REEF_REMOTE_CONTROL_TOKEN"
 DEFAULT_INFERENCE_TOKEN_ENV = "REEF_REMOTE_INFERENCE_TOKEN"
 
@@ -81,17 +68,6 @@ def component_url(value: object, setting: str) -> str:
     return value.rstrip("/")
 
 
-def engine_group_url(component: str, group: str) -> str:
-    """The base URL of the engine group ``group`` on the component at the base URL ``component``.
-
-    The group's control routes are under ``CONTROL_PATH`` of this URL, and every other path of it reaches the group's
-    engines. Raise ``ValueError`` unless ``group`` matches ``ENGINE_GROUP_NAME``.
-    """
-    if not ENGINE_GROUP_NAME.fullmatch(group):
-        raise ValueError(f"engine group name {group!r} must match {ENGINE_GROUP_NAME.pattern}")
-    return f"{component.rstrip('/')}{ENGINE_GROUPS_PATH}/{group}"
-
-
 @dataclass(frozen=True)
 class RemoteComponent:
     """One inference component of a deployment, and the GPUs that the deployment's engine groups may hold on it.
@@ -136,11 +112,6 @@ class RemoteInferenceSettings:
       and for inference requests, which every component accepts.
     - ``startup_timeout_s`` is positive and bounds one engine start, including
       the model download on the component.
-    - ``model_path`` is the model that each component loads: a Hugging Face
-      repository ID or a path on the component's host, or None before
-      deployment resolution. Resolution fills it with ``inference.model-path``
-      as the file names it, before this host downloads anything, because a
-      local snapshot path means nothing on the component's host.
     - ``shared_filesystem`` is True when every component sees the control plane's files at the same paths, as a
       component on the control plane's host does. A full-weight load then sends the snapshot's path, and the
       component, started with ``--shared-filesystem``, reads the files in place. False uploads the files.
@@ -174,13 +145,6 @@ class RemoteInferenceSettings:
     startup_timeout_s: float = config_option(
         3600.0,
         help="Deadline of one engine start on the component, in seconds, including the model download.",
-    )
-    model_path: str | None = config_option(
-        None,
-        help=(
-            "Model that the component loads: a Hugging Face repository ID or a path on the component's host. "
-            "Unset takes inference.model-path as written."
-        ),
     )
     shared_filesystem: bool = config_option(
         False,
@@ -222,8 +186,6 @@ class RemoteInferenceSettings:
             or self.startup_timeout_s <= 0
         ):
             raise ValueError("inference.remote.startup-timeout-s must be a positive number")
-        if self.model_path is not None and (not isinstance(self.model_path, str) or not self.model_path.strip()):
-            raise ValueError("inference.remote.model-path must be a non-empty string")
         if not isinstance(self.shared_filesystem, bool):
             raise ValueError("inference.remote.shared-filesystem must be true or false")
 
@@ -276,7 +238,6 @@ class RemoteInferenceSettings:
             "control_token_env": self.control_token_env,
             "inference_token_env": self.inference_token_env,
             "startup_timeout_s": self.startup_timeout_s,
-            "model_path": self.model_path,
             "shared_filesystem": self.shared_filesystem,
         }
 
@@ -298,3 +259,15 @@ def remote_component(value: object) -> RemoteComponent:
     if "url" not in values:
         raise ValueError("a component needs a url")
     return RemoteComponent(**values)
+
+
+__all__ = [
+    "DEFAULT_CONTROL_TOKEN_ENV",
+    "DEFAULT_INFERENCE_TOKEN_ENV",
+    "EXTERNAL_KV_CACHE_OPTIONS",
+    "RemoteComponent",
+    "RemoteInferenceSettings",
+    "component_url",
+    "remote_component",
+    "require_no_external_kv_cache",
+]

@@ -15,10 +15,12 @@ from reef_client.serve import CapturedTurn
 from tests.support.provider_streams import STREAMS, events, folded
 from tests.support.stand_in_reef import StandInReef
 
-from reef.core.evaluation import PolicyHarness, PolicyModel, RolloutRequest, RolloutScore
-from reef.core.records_types import ROLLOUT_HEADER
-from reef.core.tasks import HarborTask, TaskSplit, read_split_manifest, write_harbor_task, write_split_manifest
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
+from reef.core.evaluation.policy import PolicyHarness, PolicyModel, RolloutRequest
+from reef.core.http.wire import ROLLOUT_HEADER
+from reef.core.tasks.harbor import HarborTask, write_harbor_task
+from reef.core.tasks.split import TaskSplit, read_split_manifest, write_split_manifest
+from reef.core.work.images import PreparedImage
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import (
     HARBOR_E2B_ENVIRONMENT,
     HARBOR_MODAL_ENVIRONMENT,
@@ -30,16 +32,18 @@ from reef.harness.harbor.rollouts import (
     ReefEvalLab,
     RolloutRow,
     TaskLab,
-    TaskRollout,
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
     call_aborted,
     main,
     rewards_of,
+    rollout_line,
     rollout_reward,
     task_identity,
 )
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.samples.generator import TaskRollout
 
 #: The Harbor environment config of an ``e2b`` trial of a task with no agent time limit: no lifetime, so the sandbox
 #: keeps Harbor's default.
@@ -247,7 +251,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     call = lab.calls[0]
     assert call["task_path"] == task_path and call["key"] == ran.rollout_id
     assert call["tags"] == {"task": "t1", "rollout": ran.rollout_id, "arm": "hint"}
-    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instruction_paths": [str(hint)]}
+    assert call["overrides"] == {"environment": {"type": "docker"}, "extra_instructions": ["Count with ls | wc -l.\n"]}
     agent = call["agent"]
     assert agent["name"] == "terminus-2" and agent["model_name"] == "openai/qwen3.8:27b"
     assert agent["kwargs"]["api_base"].startswith("http://127.0.0.1:") and agent["kwargs"]["api_base"].endswith("/v1")
@@ -258,6 +262,7 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
     assert headers["x-reef-scenario"] == "guess" and headers["authorization"] == "Bearer tok"
     assert headers["x-reef-tag-task"] == "t1" and headers["x-reef-tag-arm"] == "hint"
     assert headers["x-reef-tag-rollout"] == ran.rollout_id
+    assert ran.extra_instructions == ("Count with ls | wc -l.\n",)
 
     report = reef.reports[0]
     assert report["headers"]["x-reef-scenario"] == "guess" and report["headers"]["authorization"] == "Bearer tok"
@@ -272,7 +277,37 @@ def test_a_scored_rollout_is_reported_against_its_receipts(reef: StandInReef, tm
         "labels": {"arm": "hint"},
         "rewards": {"reward": 1.0},
         "trial_uri": "trials/t1",
+        "extra_instructions": ["Count with ls | wc -l.\n"],
     }
+
+
+def test_a_task_gives_its_own_extra_instructions_after_those_of_the_runner(reef: StandInReef, tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "t1"
+    task_path.mkdir(parents=True)
+    (task_path / "task.toml").write_text('version = "1.0"\n')
+    (task_path / "extra_instructions.md").write_text("Read the lock file first.")
+    for_all_tasks = tmp_path / "all.md"
+    for_all_tasks.write_text("Answer in English.")
+    lab = StandInLab({"reward": 1.0})
+    ran = runner(reef, tmp_path, lab, extra_instruction_paths=[for_all_tasks]).run(task_path)
+
+    # Harbor gets the texts that the runner read, so the rollout records what its agent received.
+    assert lab.calls[0]["overrides"]["extra_instructions"] == ["Answer in English.", "Read the lock file first."]
+    assert "extra_instruction_paths" not in lab.calls[0]["overrides"]
+    assert ran.extra_instructions == ("Answer in English.", "Read the lock file first.")
+
+    plain = tmp_path / "tasks" / "t2"
+    plain.mkdir()
+    (plain / "task.toml").write_text('version = "1.0"\n')
+    without = runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
+    assert (
+        without.extra_instructions == ()
+        and "extra_instructions" not in reef.reports[-1]["body"]["metadata"]["rollout"]
+    )
+
+    (plain / "extra_instructions.md").write_text("")
+    with pytest.raises(TaskRolloutError, match="is empty"):
+        runner(reef, tmp_path, StandInLab({"reward": 1.0})).run(plain)
 
 
 def test_an_unrecorded_rollout_keeps_its_calls_and_reports_nothing(reef: StandInReef, tmp_path: Path) -> None:
@@ -472,7 +507,7 @@ def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_runners_agent(
     """The build and the rollouts of a task get one lifetime, from the limits of the agent config that Harbor gets.
 
     Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or 0,
-    and sets it up for its ``override_setup_timeout_sec`` (harbor 0.25.0, ``Trial._compute_agent_timeout_sec`` and
+    and sets it up for its ``override_setup_timeout_sec`` (Harbor 0.30.0, ``Trial._compute_agent_timeout_sec`` and
     ``Trial._compute_agent_setup_timeout_sec``). Harbor's ``AgentConfig`` reads a numeric string as a number, so the
     lifetime counts it, and the trial still gets the caller's own value. When neither the task nor the agent config
     gives the agent a time limit (None), each provider has its own default, and a setup time limit does not count.
@@ -696,7 +731,7 @@ def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_i
     assert ran.reward == 1.0 and ran.receipts == () and ran.report_agent_record_ids == ()
     assert ran.failed_calls == 2
     assert ran.error == "2 model calls failed; the first answered 401: invalid service token"
-    assert ran.as_line()["failed_calls"] == 2
+    assert rollout_line(ran)["failed_calls"] == 2
     assert unrecorded_ran.turns == () and unrecorded_ran.failed_calls == 2
     assert unrecorded_ran.error.startswith("2 model calls failed; the first answered 401")
 
@@ -793,6 +828,23 @@ def test_an_agent_that_ends_before_its_first_call_is_named_with_its_exit_code_an
         )
     assert ended.error == "the agent made no model call: its command exited 137: Killed"
     assert silent.error == ""
+
+
+def test_a_runner_without_a_model_gives_the_agent_as_it_is_and_needs_no_model_call(tmp_path: Path) -> None:
+    task_path = written_task(tmp_path / "tasks", "t1")
+    fields = {"reef_url": None, "model": None, "scenario": "guess", "work_dir": tmp_path / "work"}
+    oracle = {"name": "oracle", "kwargs": {}}
+    for error in ("", "the sandbox did not start"):
+        lab = StandInLab({} if error else {"reward": 1.0}, error=error, turns=0)
+        tasks = TaskRolloutRunner(**fields, agent=oracle, is_reporting=False, is_unrecorded=True, lab=lab)
+        [rollout] = tasks.run_rollouts([RolloutRequest(PolicyHarness("oracle"), None, str(task_path))])
+        assert lab.calls[0]["agent"] == oracle
+        assert (rollout.reward, rollout.error, rollout.failed_calls) == (None if error else 1.0, error, 0)
+        assert rollout.is_infrastructure_failure is bool(error)
+    with pytest.raises(TaskRolloutError, match="without a model is unrecorded"):
+        TaskRolloutRunner(**fields, agent=oracle)
+    with pytest.raises(TaskRolloutError, match="model must be a non-empty string"):
+        TaskRolloutRunner(**{**fields, "reef_url": "http://127.0.0.1:9"}, agent=oracle)
 
 
 class ObservedCalls(CaptureObserver):
@@ -1012,3 +1064,70 @@ def test_run_rollouts_refuses_a_harness_a_model_or_a_record_dir_it_cannot_use(
         with pytest.raises(ValueError, match=message):
             running.run_rollouts([RolloutRequest(running.harness, running.policy_model, task), request])
     assert lab.calls == [], "a refused request runs no rollout"
+
+
+def test_run_rollouts_async_records_stats_on_shared_async_rollout_scheduler(reef: StandInReef, tmp_path: Path) -> None:
+    import asyncio
+
+    from reef.execution.scheduler import AsyncRolloutScheduler
+
+    task = str(written_task(tmp_path / "tasks", "t1"))
+    lab = StandInLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, concurrency=2)
+    req = RolloutRequest(running.harness, running.policy_model, task)
+
+    async def run() -> None:
+        scheduler = AsyncRolloutScheduler(max_sandboxes=1, max_model_calls=2)
+        results = await running.run_rollouts_async([req, req], scheduler)
+        assert len(results) == 2
+        assert all(result.reward == 1.0 for result in results)
+        stats = scheduler.stats()
+        assert stats.completed == 2
+        assert stats.failed == 0
+        assert await scheduler.drain(1.0) is True
+
+    asyncio.run(run())
+
+
+def test_run_rollouts_async_respects_larger_external_semaphore(
+    reef: StandInReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    task = str(written_task(tmp_path / "tasks", "t1"))
+    lab = StandInLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, concurrency=1)
+    req = RolloutRequest(running.harness, running.policy_model, task)
+    active = 0
+    peak = 0
+    both_started = asyncio.Event()
+
+    async def fake_run_async(task_path: Path, *, inference_url: str | None = None) -> TaskRollout:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2.0)
+        active -= 1
+        return TaskRollout(
+            task_path=task_path,
+            name=task_path.name,
+            rollout_id="r",
+            reward=1.0,
+            rewards={"reward": 1.0},
+            error=None,
+            receipts=(),
+            failed_calls=0,
+            report_agent_record_ids=(),
+            trial_uri=None,
+        )
+
+    monkeypatch.setattr(running, "run_async", fake_run_async)
+
+    async def run() -> None:
+        results = await running.run_rollouts_async([req, req], asyncio.Semaphore(2))
+        assert len(results) == 2
+        assert peak == 2
+
+    asyncio.run(run())

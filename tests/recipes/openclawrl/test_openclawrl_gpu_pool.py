@@ -10,7 +10,7 @@ import yaml
 from tests.support.config_helpers import deployment_layout
 
 from reef.deploy.execution import validate_processes
-from reef.deploy.orchestrator import _Stack
+from reef.deploy.stack import _Stack
 from reef.execution.executor.ray import RayExecutor
 
 pytestmark = pytest.mark.skipif(os.environ.get("REEF_TEST_RAY") != "1", reason="opt-in real Ray integration")

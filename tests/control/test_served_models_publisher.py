@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import time
+from threading import Thread
 from types import SimpleNamespace
 
 import pytest
+from tests.support.polling import became_true
 
 from reef.control.workers.served_models import (
     ControlInstance,
@@ -13,15 +16,20 @@ from reef.control.workers.served_models import (
     wait_for_control_lease,
 )
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import CACHE_SECONDS, ScheduledStop, ServedArtifact, ServedBesideArtifact
-from reef.storage.coordination.served_models import AUTOMATIC_RETRIES, SERVING_KIND, SERVING_QUEUE
-from reef.storage.coordination.store import Coordination
-from reef.storage.sql.coordination.store import (
-    SQLControlLease,
-    SQLiteCoordinationDatabase,
-    SQLServedModels,
-    SQLWorkQueue,
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import (
+    AUTOMATIC_RETRIES,
+    CACHE_SECONDS,
+    SERVING_KIND,
+    SERVING_QUEUE,
+    ScheduledStop,
+    ServedBesideArtifact,
 )
+from reef.storage.coordination.store import Coordination
+from reef.storage.sql.coordination.control_lease import SQLControlLease
+from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.served_models import SQLServedModels
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
 class Runtime:
@@ -50,11 +58,10 @@ class Registry:
             artifact_status=lambda: {"weights": {"active": runtime.artifact_id, "training_start": None}},
             served_component=lambda: "weights",
             serving_artifact_id=lambda: runtime.artifact_id,
-            current_snapshot=lambda: SimpleNamespace(revision=runtime.artifact_id),
             artifact_selection=lambda ref=None: ArtifactSelection(
                 {"weights": runtime.artifact_id if ref is None else "older-weights"}
             ),
-            served_beside=dict,
+            artifact_catalog=SimpleNamespace(served_beside=dict),
             served_serving_config=lambda: {"temperature": 0.6},
             # A scenario of weights, whose root names the training backend's model.
             components=SimpleNamespace(loaded_component="weights"),
@@ -66,7 +73,7 @@ class Registry:
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
 
-    def get_loaded(self, scenario: str) -> SimpleNamespace | None:
+    def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
 
 
@@ -85,10 +92,12 @@ class Instance(ControlInstance):
         self.lost += 1
 
 
-def coordination() -> Coordination:
+def coordination(*, lease_seconds: float = 30.0) -> Coordination:
     database = SQLiteCoordinationDatabase(None)
-    lease = SQLControlLease(database)
-    return Coordination(database, SQLWorkQueue(database), SQLServedModels(database, lease), lease)
+    lease = SQLControlLease(database, lease_seconds=lease_seconds)
+    queue = SQLWorkQueue(database)
+    serving = SQLServedModels(queue, lease)
+    return Coordination(database, queue, serving, lease, serving_requests=serving)
 
 
 def fail_current_request(store: Coordination, *, now: float) -> str:
@@ -102,17 +111,16 @@ def fail_current_request(store: Coordination, *, now: float) -> str:
 def test_control_queues_the_selected_artifact_without_publishing_a_ready_route() -> None:
     runtime = Runtime()
     store = coordination()
-    lease = store.control_lease.acquire("control-1", now=99.0)
     publisher = ServedModelsPublisher(
         Registry(runtime),
         store,
         Instance(),
-        lease,
         instance_id="control-1",
         stop_delay_seconds=CACHE_SECONDS + 10,
     )
+    publisher.acquire(now=99.0)
     assert publisher.run_once(now=100.0)
-    first = store.served_models.current_request("math")
+    first = store.serving_requests.current_request("math")
     assert first.state == "queued" and first.started_at is None
     assert first.payload == {
         "artifact_id": "artifact-1",
@@ -123,11 +131,11 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
     }
     assert store.served_models.read_scenario("math") == {}
     assert publisher.run_once(now=100.5)
-    assert store.served_models.current_request("math").id == first.id
+    assert store.serving_requests.current_request("math").id == first.id
 
     runtime.artifact_id = "artifact-2"
     assert publisher.run_once(now=101.0)
-    second = store.served_models.current_request("math")
+    second = store.serving_requests.current_request("math")
     assert second.id != first.id and second.payload["artifact_id"] == "artifact-2"
     assert store.work_queue.read(first.queue, first.id).state == "failed"
     assert store.served_models.read_scenario("math") == {}
@@ -138,16 +146,16 @@ def test_control_queues_the_selected_artifact_without_publishing_a_ready_route()
 def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current_request() -> None:
     runtime = Runtime()
     registry = Registry(runtime)
-    registry.scenario.served_beside = lambda: {
+    registry.scenario.artifact_catalog.served_beside = lambda: {
         "older-weights": ServedBesideArtifact(
             "weights", "older-weights", ArtifactSelection({"weights": "older-weights"})
         )
     }
     store = coordination()
-    lease = store.control_lease.acquire("control", now=0)
-    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0)
     publisher.run_once(now=1)
-    request = store.served_models.current_request("math")
+    request = store.serving_requests.current_request("math")
     assert request.payload["beside"] == {
         "older-weights": {
             "selection": registry.scenario.artifact_selection(SimpleNamespace(revision="artifact-0")).to_dict(),
@@ -155,7 +163,7 @@ def test_control_queues_beside_artifacts_as_references_and_withdraws_the_current
         }
     }
     publisher.withdraw("math", now=2)
-    assert store.served_models.current_request("math").payload == {}
+    assert store.serving_requests.current_request("math").payload == {}
     assert store.work_queue.read(request.queue, request.id).state == "failed"
 
 
@@ -168,14 +176,14 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
         registry,
         store,
         first,
-        store.control_lease.acquire("control-1", now=100.0),
         instance_id="control-1",
         stop_delay_seconds=60,
     )
+    active.acquire(now=100.0)
     assert active.run_once(now=100.0)
     assert store.control_lease.acquire("control-2", now=110.0) is None
-    taken = store.control_lease.acquire("control-2", now=131.0)
-    standby = ServedModelsPublisher(registry, store, second, taken, instance_id="control-2", stop_delay_seconds=60)
+    standby = ServedModelsPublisher(registry, store, second, instance_id="control-2", stop_delay_seconds=60)
+    standby.acquire(now=131.0)
     assert standby.run_once(now=131.0)
     assert store.control_lease.current().instance_id == "control-2"
     assert not active.run_once(now=132.0)
@@ -185,10 +193,10 @@ def test_a_standby_takes_over_when_the_lease_expires_and_the_old_instance_stops_
 @pytest.mark.unit
 def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() -> None:
     store = coordination()
-    lease = wait_for_control_lease(store.control_lease, "control-1", poll_seconds=0.01)
     active = ServedModelsPublisher(
-        Registry(Runtime()), store, Instance(), lease, instance_id="control-1", stop_delay_seconds=60
+        Registry(Runtime()), store, Instance(), instance_id="control-1", stop_delay_seconds=60
     )
+    active.acquire()
     assert active.run_once()
     active.stop()
     state = wait_for_control_lease(store.control_lease, "control-2", poll_seconds=0.01)
@@ -199,14 +207,27 @@ def test_a_stopped_instance_releases_the_lease_so_the_next_one_starts_at_once() 
 def test_an_instance_whose_lease_expired_while_it_started_stops_at_its_first_round() -> None:
     store = coordination()
     instance = Instance()
-    lease = store.control_lease.acquire("control-1", now=100.0)
-    # A slow start-up: a standby takes the expired lease before the first round.
-    assert store.control_lease.acquire("control-2", now=131.0) is not None
     publisher = ServedModelsPublisher(
-        Registry(Runtime()), store, instance, lease, instance_id="control-1", stop_delay_seconds=60
+        Registry(Runtime()), store, instance, instance_id="control-1", stop_delay_seconds=60
     )
+    publisher.acquire(now=100.0)
+    assert store.control_lease.acquire("control-2", now=131.0) is not None
     assert not publisher.run_once(now=132.0)
     assert instance.lost == 1
+
+
+@pytest.mark.unit
+def test_an_expired_owner_cannot_renew_a_loaded_trainer_into_a_new_epoch() -> None:
+    store = coordination()
+    instance = Instance()
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()), store, instance, instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=100.0)
+    first_number = publisher.lease_number
+    assert not publisher.run_once(now=131.0)
+    assert instance.lost == 1
+    assert store.control_lease.acquire("next", now=131.0).number == first_number + 1
 
 
 @pytest.mark.unit
@@ -216,15 +237,14 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
     old = ServedArtifact("artifact-0", runtime.base_url, "math-artifact-0")
     former = store.control_lease.acquire("control-1", now=100.0)
     store.served_models.schedule_stop(ScheduledStop(old, 110.0), control_lease_number=former.number)
-    lease = store.control_lease.acquire("control-2", now=131.0)
     publisher = ServedModelsPublisher(
         EmptyRegistry(runtime),
         store,
         Instance(),
-        lease,
         instance_id="control-2",
         stop_delay_seconds=60,
     )
+    publisher.acquire(now=131.0)
     assert publisher.run_once(now=131.0)
     assert runtime.stopped == []
     assert store.served_models.due_stops(131.0) == (ScheduledStop(old, 110.0),)
@@ -233,11 +253,11 @@ def test_control_leaves_scheduled_engine_stops_to_inference() -> None:
 @pytest.mark.unit
 def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_hour() -> None:
     runtime = Runtime()
-    store = coordination()
-    lease = store.control_lease.acquire("control", now=0.0)
+    store = coordination(lease_seconds=4000)
     publisher = ServedModelsPublisher(
-        Registry(runtime), store, Instance(), lease, instance_id="control", stop_delay_seconds=60
+        Registry(runtime), store, Instance(), instance_id="control", stop_delay_seconds=60
     )
+    publisher.acquire(now=0.0)
     publisher.run_once(now=0.0)
     delays = [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0]
     assert [retry_delay_seconds(retries) for retries in range(len(delays))] == delays
@@ -246,10 +266,10 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     for retries, delay in enumerate(delays):
         failed = fail_current_request(store, now=moment)
         assert publisher.run_once(now=moment + delay - 1)
-        assert store.served_models.current_request("math").id == failed
+        assert store.serving_requests.current_request("math").id == failed
         moment += delay
         assert publisher.run_once(now=moment)
-        retried = store.served_models.current_request("math")
+        retried = store.serving_requests.current_request("math")
         assert retried.id != failed and retried.state == "queued"
         assert retried.metadata == {AUTOMATIC_RETRIES: retries + 1}
 
@@ -257,28 +277,104 @@ def test_control_retries_a_failed_request_after_a_delay_that_doubles_up_to_an_ho
     fail_current_request(store, now=moment)
     runtime.artifact_id = "artifact-2"
     assert publisher.run_once(now=moment + 1)
-    replaced = store.served_models.current_request("math")
+    replaced = store.serving_requests.current_request("math")
     assert replaced.payload["artifact_id"] == "artifact-2" and replaced.metadata == {}
 
 
 @pytest.mark.unit
 def test_a_manual_retry_starts_at_once_and_resets_the_delay() -> None:
-    store = coordination()
+    store = coordination(lease_seconds=4000)
     registry = Registry(Runtime())
-    lease = store.control_lease.acquire("control", now=0.0)
-    publisher = ServedModelsPublisher(registry, store, Instance(), lease, instance_id="control", stop_delay_seconds=60)
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
     publisher.run_once(now=0.0)
     fail_current_request(store, now=0.0)
     publisher.run_once(now=60.0)
     fail_current_request(store, now=60.0)
-    assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
 
     # Activate and restore publish with retry_failed: the retry starts before the 120 s delay ends.
     publisher.publish(registry.scenario, retry_failed=True, now=61.0)
-    manual = store.served_models.current_request("math")
+    manual = store.serving_requests.current_request("math")
     assert manual.state == "queued" and manual.metadata == {}
     fail_current_request(store, now=61.0)
     publisher.run_once(now=120.0)
-    assert store.served_models.current_request("math").id == manual.id
+    assert store.serving_requests.current_request("math").id == manual.id
     publisher.run_once(now=121.0)
-    assert store.served_models.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+    assert store.serving_requests.current_request("math").metadata == {AUTOMATIC_RETRIES: 1}
+
+
+@pytest.mark.unit
+def test_unloading_a_scenario_before_desired_keeps_its_published_request() -> None:
+    class UnloadingRegistry(Registry):
+        def __init__(self, runtime: Runtime) -> None:
+            super().__init__(runtime)
+            self.loaded = True
+
+        def get_optional(self, scenario: str) -> SimpleNamespace | None:
+            return super().get_optional(scenario) if self.loaded else None
+
+    store = coordination()
+    registry = UnloadingRegistry(Runtime())
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
+    assert publisher.run_once(now=0.0)
+    published = store.serving_requests.current_request("math")
+    assert published is not None and published.payload["artifact_id"] == "artifact-1"
+
+    # The scenario unloads after loaded_scenarios() snapshots it and before desired() reads it.
+    registry.loaded = False
+    assert publisher.desired("math") is None
+    assert publisher.run_once(now=1.0)
+    assert store.serving_requests.current_request("math").id == published.id
+
+
+def renewed_after(store: Coordination, expires_at: float):
+    """The check that the stored control lease expires after ``expires_at``: a renewal after that expiry was read."""
+    return lambda: store.control_lease.current().expires_at > expires_at
+
+
+@pytest.mark.unit
+def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
+    store = coordination()
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()),
+        store,
+        Instance(),
+        instance_id="control-1",
+        stop_delay_seconds=CACHE_SECONDS + 10,
+        interval_seconds=0.05,
+    )
+    publisher.start()
+    # The other workers of the process drain after begin_stop: the publisher still renews the lease.
+    publisher.begin_stop()
+    assert not publisher.stopped.is_set()
+    # Two renewals in a row: a round that ran before begin_stop can give only the first.
+    for _ in range(2):
+        assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=5.0)
+    publisher.stop()
+    assert not publisher.held and publisher.thread is None
+    assert store.control_lease.current().expires_at <= time.time()
+    with pytest.raises(RuntimeError, match="released the control lease"):
+        publisher.start()
+
+
+@pytest.mark.unit
+def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
+    store = coordination()
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()), store, Instance(), instance_id="first", stop_delay_seconds=60
+    )
+
+    def unavailable(thread):
+        raise RuntimeError("cannot start renewal thread")
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(Thread, "start", unavailable)
+            with pytest.raises(RuntimeError, match="cannot start renewal thread"):
+                publisher.start()
+        assert store.control_lease.acquire("replacement") is not None
+        publisher.stop()
+    finally:
+        store.close()

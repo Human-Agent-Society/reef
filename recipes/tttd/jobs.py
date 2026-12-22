@@ -23,10 +23,11 @@ from typing import Any, Self
 from recipes.tttd.samples import TTTDSamples
 from reef.core.plugins import PluginConfigError
 from reef.core.trajectory.atif import trajectory_reward
-from reef.samples import Samples
+from reef.protocol.samples import Sample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.samples.base import Samples
 from reef.samples.context import PipelineContext
-from reef.train.jobs import Jobs
-from reef.train.types import JobData, Sample, trajectories
+from reef.train.jobs.base import Jobs
 
 
 class TTTDJobData(Jobs):
@@ -107,7 +108,7 @@ class TTTDJobData(Jobs):
         normalized_mean = math.fsum(normalized_rewards) / len(normalized_rewards)
         reward_mean = normalized_mean * reward_scale
         constant_groups = len(all_groups) - len(non_constant)
-        self.experiment_logger.log(
+        self.log_metrics(
             {
                 "step": step,
                 "grid_groups": len(all_groups),

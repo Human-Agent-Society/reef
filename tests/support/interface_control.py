@@ -5,26 +5,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reef.control.recipe.interface import (
+from reef.control.recipe.interface.algorithm import ControlQueries, RecipeAlgorithm, SampleSummary
+from reef.control.recipe.interface.decisions import (
     Activate,
-    ControlQueries,
-    JobSlotFree,
     KeepInactive,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
     PutState,
-    RecipeAlgorithm,
-    RecipeEvent,
-    RecordArrived,
-    SampleSummary,
     SkipRecords,
     StartJob,
 )
-from reef.core.job_data import JobData, Sample, TrajectorySample
-from reef.core.records_types import AgentRecord
-from reef.core.values import JsonValue
-from reef.samples.staleness import ServedArtifacts
+from reef.control.recipe.interface.events import JobSlotFree, RecipeEvent, RecordArrived
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples import Sample, TrajectorySample
+from reef.protocol.training.job_data import JobData
 
 
 @dataclass
@@ -52,7 +48,6 @@ class MemoryControl(ControlQueries):
     jobs: list[tuple[JobData, dict]] = field(default_factory=list)
     activations: dict[str, bool] = field(default_factory=dict)
     states: dict[str, JsonValue] = field(default_factory=dict)
-    served_artifacts: ServedArtifacts = field(default_factory=ServedArtifacts)
     data_number: int = 0
 
     def give(self, event: RecipeEvent) -> None:
@@ -116,6 +111,13 @@ class MemoryControl(ControlQueries):
         named = set(sample_ids)
         return tuple(self.summary(sample_id) for sample_id in self.entries if sample_id in named)
 
+    def imported_tasks(self, split: str) -> tuple[SampleSummary, ...]:
+        return tuple(
+            self.summary(sample_id)
+            for sample_id, entry in self.entries.items()
+            if entry.origin == "imported" and split == "train"
+        )
+
     def untrained_samples(self, limit: int, after: str | None = None) -> tuple[SampleSummary, ...]:
         untrained = [sample_id for sample_id, entry in self.entries.items() if not entry.trained and not entry.stale]
         start = 0 if after is None else untrained.index(after) + 1
@@ -123,9 +125,6 @@ class MemoryControl(ControlQueries):
 
     def running_job_ids(self) -> tuple[str, ...]:
         return ()
-
-    def served(self) -> ServedArtifacts:
-        return self.served_artifacts
 
     def state(self, key: str) -> JsonValue:
         return self.states.get(key)

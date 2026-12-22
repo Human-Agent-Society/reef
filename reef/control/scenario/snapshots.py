@@ -10,11 +10,11 @@ from collections.abc import Mapping
 from threading import RLock
 from typing import Any
 
-from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError, SnapshotRef
-from reef.artifact.snapshot_chain import ArtifactSnapshotChain
+from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError
+from reef.artifact.repository import Repository
 from reef.core.artifact_selection import ArtifactSelection
-from reef.core.served_models import ServedBesideArtifact
-from reef.core.snapshot import RootSource
+from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.work.inference import ServedBesideArtifact
 from reef.storage.scenario.commits import CommitRecord, active_record
 from reef.storage.scenario.store import ScenarioStore
 
@@ -26,13 +26,13 @@ class ScenarioSnapshots:
         self,
         *,
         name: str,
-        artifacts: ArtifactSnapshotChain,
+        repository: Repository,
         store: ScenarioStore,
         publication_lock: RLock,
         root_source: RootSource,
     ) -> None:
         self._name = name
-        self._artifacts = artifacts
+        self._repository = repository
         self._store = store
         self.publication_lock = publication_lock
         #: Where the creation artifact, the scenario's root snapshot, came from; its row lists it as ``source``.
@@ -48,7 +48,7 @@ class ScenarioSnapshots:
     @property
     def creation_artifact(self) -> SnapshotRef:
         """The scenario's root snapshot, which the scenario was created with."""
-        return self._artifacts.start
+        return self._repository.start_artifact
 
     def creation_components(self, commit_number: int, *, retry: bool = False) -> Mapping[str, str] | None:
         """The ``artifact_id`` of each component the creation artifact binds; ``None`` without a manifest or when it cannot be read.
@@ -63,7 +63,7 @@ class ScenarioSnapshots:
             if self.creation_read_failed_at == commit_number and not retry:
                 return None
             try:
-                manifest = self._artifacts.repository.snapshot(self.creation_artifact).components
+                manifest = self._repository.snapshot(self.creation_artifact).components
             except ArtifactError:
                 self.creation_read_failed_at = commit_number
                 return None
@@ -92,7 +92,11 @@ class ScenarioSnapshots:
             # Without a durable log nothing names the active selection but the chain: a recovery row stands for it.
             recovered = not records and commit_number > 0
             activating = [record for record in records if record.activates]
-            active_id = activating[-1].snapshot.revision if activating else self._artifacts.current.revision
+            active_id = (
+                activating[-1].snapshot.revision
+                if activating
+                else self._repository.require_current_artifact().revision
+            )
             activated = {self.creation_artifact.revision, active_id} | {
                 record.snapshot.revision for record in activating
             }
@@ -118,6 +122,7 @@ class ScenarioSnapshots:
                     high_water_sequence=record.high_water_sequence,
                     high_water_offset=record.high_water_offset,
                     metrics=record.metrics,
+                    isolated=record.isolated,
                     component=record.component,
                     components=record.components,
                 )
@@ -128,7 +133,7 @@ class ScenarioSnapshots:
                 rows.append(
                     self.snapshot_row(
                         commit_number=commit_number,
-                        snapshot=self._artifacts.current,
+                        snapshot=self._repository.require_current_artifact(),
                         checkpoint=True,
                         recorded_at=None,
                         operation="recovery",
@@ -146,7 +151,7 @@ class ScenarioSnapshots:
         snapshot. Without a durable journal, the current snapshot supplies its own manifest.
         Each ``commit_number`` and current revision is read once.
         """
-        current_revision = self._artifacts.current.revision
+        current_revision = self._repository.require_current_artifact().revision
         if self.manifests_read is not None and self.manifests_read[:2] == (commit_number, current_revision):
             return self.manifests_read[2]
         known: dict[str, Mapping[str, str]] = {}
@@ -156,8 +161,8 @@ class ScenarioSnapshots:
         for record in self.records():
             if record.artifact_ids is not None:
                 known[record.snapshot.revision] = record.artifact_ids
-        if not self._store.durable and self._artifacts.current.revision not in known:
-            current = self._artifacts.repository.snapshot(self._artifacts.current)
+        if not self._store.durable and self._repository.require_current_artifact().revision not in known:
+            current = self._repository.snapshot(self._repository.require_current_artifact())
             if current.components is not None:
                 known[current.ref.revision] = current.components.artifact_ids(current.ref.revision)
         self.manifests_read = (commit_number, current_revision, known)
@@ -167,8 +172,8 @@ class ScenarioSnapshots:
         """The ``artifact_id`` of each component the active selection binds; ``None`` for a flat snapshot or when unknown."""
         record = active_record(self.records())
         if record is None:
-            if self._artifacts.current != self.creation_artifact:
-                artifact = self._artifacts.repository.snapshot(self._artifacts.current)
+            if self._repository.require_current_artifact() != self.creation_artifact:
+                artifact = self._repository.snapshot(self._repository.require_current_artifact())
                 manifest = artifact.components
                 return None if manifest is None else manifest.artifact_ids(artifact.ref.revision)
             return self.creation_components(commit_number)
@@ -177,7 +182,8 @@ class ScenarioSnapshots:
     def artifact_parents(self, commit_number: int, components: tuple[str, ...]) -> dict[str, str | None]:
         """The parent artifact of each output, derived from that component's training start or synced active tree.
 
-        Creation and external imports have no local parent. Training follows the start that its job named
+        Creation and external imports have no local parent. An import of an edited artifact follows the artifact that
+        its record names (``metrics.parent_artifact_id``). Training follows the start that its job named
         (``CommitRecord.train_from``), or else its component's training start, including explicit ``train_from``
         operations. A sync follows its previously active artifact. Storage
         commit ancestry never substitutes for these component relationships.
@@ -198,7 +204,7 @@ class ScenarioSnapshots:
                     elif record.operation == "sync":
                         parent = active.get(name)
                     else:
-                        parent = None
+                        parent = (record.metrics or {}).get("parent_artifact_id")
                     parents[artifact_id] = parent
             if record.sets_training_start:
                 starts.update({name: bound[name] for name in changed if name in bound})
@@ -221,7 +227,7 @@ class ScenarioSnapshots:
             made = [row for row in self.snapshot_rows(commit_number) if row["checkpoint"]]
             beside = self.served_beside(commit_number, components)
             active = self.active_components(commit_number) or self.bound_artifact_ids(
-                self._artifacts.current.revision, components, commit_number
+                self._repository.require_current_artifact().revision, components, commit_number
             )
             activated = self.activated_artifacts(commit_number, components)
             seen: set[tuple[str, str]] = set()
@@ -339,8 +345,10 @@ class ScenarioSnapshots:
         }
         if row["operation"] == "training":
             listed["record_progress"] = dict(row["record_progress"])
+            if row.get("isolated") and row.get("component") in (None, component):
+                listed["isolated"] = True
         if row["operation"] == "import":
-            # An import's metrics hold only where its content was read from.
+            # An import's metrics hold where its content was read from, and the parent that ``artifact_parents`` gives.
             listed["source"] = row["metrics"]["source"]
         elif row["operation"] == "creation":
             listed["source"] = row["source"]
@@ -369,7 +377,7 @@ class ScenarioSnapshots:
             return self.creation_artifact, True
         if found is not None:
             return found
-        current = self._artifacts.current
+        current = self._repository.require_current_artifact()
         if current.revision == revision:
             # A logless scenario still publishes durable snapshots; local selection views have no stored bytes.
             return current, current.durable
@@ -394,7 +402,7 @@ class ScenarioSnapshots:
             raise ArtifactNotFoundError(f"scenario {self._name!r} has no snapshot {revision!r}")
         ref, _ = found
         try:
-            return self._artifacts.resolve(ref)
+            return self._repository.materialize(ref)
         except ArtifactError as exc:
             raise ArtifactNotFoundError(
                 f"scenario {self._name!r} cannot restore snapshot {revision!r}: {exc}"
@@ -413,6 +421,7 @@ class ScenarioSnapshots:
         high_water_sequence: int = 0,
         high_water_offset: int = 0,
         metrics: Mapping[str, Any] | None = None,
+        isolated: bool = False,
         component: str | None = None,
         components: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -432,6 +441,8 @@ class ScenarioSnapshots:
         }
         if metrics is not None:
             row["metrics"] = dict(metrics)
+        if isolated:
+            row["isolated"] = True
         if component is not None:
             row["component"] = component
         if components is not None:

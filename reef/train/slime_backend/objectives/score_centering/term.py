@@ -27,7 +27,7 @@ from reef.train.slime_backend.objectives.loss_families import resolve_args_loss_
 from reef.train.slime_backend.objectives.score_centering import (
     TOPK_INDICES_KEY,
     TOPK_LOG_PROBS_KEY,
-    ScoreCenteringSettings,
+    ScoreCentering,
     settings_from_args,
 )
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids
@@ -115,7 +115,7 @@ def score_centering_term(
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
     weight: PolicyGradientWeight,
-    settings: ScoreCenteringSettings,
+    settings: ScoreCentering,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The reduced term of one micro-batch and its metrics, as sums of per-sample means."""
     from megatron.core import mpu

@@ -29,6 +29,32 @@ from reef.core.config import Settings
 from reef.core.errors import ConfigError
 
 
+# Resolve stored class paths only at import. Changing the stored parameters can change a retry's job ID.
+OLDER_PLUGIN_CLASSES = {
+    "reef.core.reports:AnyComponentReport": "reef.core.reports.any_component:AnyComponentReport",
+    "reef.core.reports:ScoredRolloutReport": "reef.core.reports.scored_rollout:ScoredRolloutReport",
+    "reef.core.reports:TeacherContextReport": "reef.core.reports.teacher_context:TeacherContextReport",
+    "reef.evaluation.harness:ComparePolicy": "reef.evaluation.harness.policy:ComparePolicy",
+    "reef.evaluation.harness:EvaluationPolicy": "reef.evaluation.harness.policy:EvaluationPolicy",
+    "reef.evaluation.harness:FloorPolicy": "reef.evaluation.harness.policy:FloorPolicy",
+    "reef.evaluation.harness:NoEvaluationPolicy": "reef.evaluation.harness.policy:NoEvaluationPolicy",
+    "reef.evaluation.harness:VerifierRewardScorer": "reef.evaluation.harness.scoring:VerifierRewardScorer",
+    "reef.samples.generated_tasks:GeneratedTaskSamples": "reef.samples.generated_tasks.samples:GeneratedTaskSamples",
+    "reef.samples:NoSamples": "reef.samples.base:NoSamples",
+    "reef.samples:ReportSamples": "reef.samples.reports:ReportSamples",
+    "reef.samples:TrajectorySamples": "reef.samples.trajectories:TrajectorySamples",
+    "reef.train.harness_backend.methods.ace:ACE": "reef.train.harness_backend.methods.ace.algorithm:ACE",
+    "reef.train.harness_backend.methods.gepa:GEPA": "reef.train.harness_backend.methods.gepa.algorithm:GEPA",
+    "reef.train.harness_backend.methods.gepa:ScoreFeedback": "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback",
+    "reef.train.harness_backend.methods.meta_harness:MetaHarness": "reef.train.harness_backend.methods.meta_harness.algorithm:MetaHarness",
+    "reef.train.harness_backend.methods.reasoning_bank:ReasoningBank": "reef.train.harness_backend.methods.reasoning_bank.algorithm:ReasoningBank",
+    "reef.train.harness_backend.methods.reefine:ReefineMethod": "reef.train.harness_backend.methods.reefine.algorithm:ReefineMethod",
+    "reef.train.harness_backend:AgentMethod": "reef.train.harness_backend.agent.method:AgentMethod",
+    "reef.train.jobs:DistillJobData": "reef.train.jobs.distill:DistillJobData",
+    "reef.train.jobs:NoJobData": "reef.train.jobs.base:NoJobData",
+}
+
+
 BaseT = TypeVar("BaseT")
 
 
@@ -48,11 +74,16 @@ class PluginReference:
 
 
 def plugin_reference(
-    value: object, base: type[Plugin], *, setting: str, builtins: Mapping[str, type[Plugin]] | None = None
+    value: object,
+    base: type[Plugin],
+    *,
+    setting: str,
+    builtins: Mapping[str, type[Plugin] | str] | None = None,
 ) -> PluginReference:
     """Read one plugin setting: import the class it names and check that it inherits ``base``.
 
-    With ``builtins``, the setting may also name one of their keys instead of a reference.
+    With ``builtins``, the setting may also name one of their keys instead of a reference; a built-in may be written
+    as a reference (``plugin_class_reference``).
     """
     if isinstance(value, str):
         reference: object = value
@@ -76,6 +107,11 @@ def plugin_reference(
     return PluginReference(plugin_class, dict(config))
 
 
+def class_reference(declared: type) -> str:
+    """Return the module and qualified class name in Reef's ``module:ClassName`` format."""
+    return f"{declared.__module__}:{declared.__qualname__}"
+
+
 def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], ...], *, setting: str) -> type[BaseT]:
     """Import the class that the reference ``package.module:ClassName`` names.
 
@@ -83,7 +119,7 @@ def import_plugin_class(reference: str, base: type[BaseT] | tuple[type[BaseT], .
     Raise ``PluginConfigError``, which names ``setting``, for another syntax, a failed import, and a value that is
     not such a class.
     """
-    module_name, separator, attribute = reference.partition(":")
+    module_name, separator, attribute = OLDER_PLUGIN_CLASSES.get(reference, reference).partition(":")
     if not separator or not module_name or not attribute:
         raise PluginConfigError(f"{setting} {reference!r} must be 'package.module:ClassName'")
     try:
@@ -166,7 +202,7 @@ class Plugin:
 
     @classmethod
     def reference(
-        cls, value: object, *, setting: str, builtins: Mapping[str, type[Self]] | None = None
+        cls, value: object, *, setting: str, builtins: Mapping[str, type[Self] | str] | None = None
     ) -> PluginReference:
         """Read one setting that names a subclass of this plugin base, by reference or by a key of ``builtins``."""
         return plugin_reference(value, cls, setting=setting, builtins=builtins)
@@ -251,6 +287,7 @@ __all__ = [
     "PluginConfigError",
     "PluginReference",
     "PluginSettings",
+    "class_reference",
     "import_plugin_class",
     "plugin_class_reference",
     "plugin_reference",

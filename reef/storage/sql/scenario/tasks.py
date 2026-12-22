@@ -17,7 +17,7 @@ from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, MetaData, String
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.job_data import TaskFiles
+from reef.protocol.samples import TaskFiles
 from reef.storage.data.tasks import (
     SPLIT_NAMES,
     GenerationState,
@@ -29,6 +29,7 @@ from reef.storage.data.tasks import (
     TaskStorage,
     TaskStore,
     TaskStoreError,
+    check_task_store_name,
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 
@@ -112,6 +113,7 @@ class SQLTaskStorage(TaskStorage):
         self.scenario = scenario
 
     def open(self, name: str) -> SQLTaskStore:
+        check_task_store_name(name)
         return SQLTaskStore(self, name)
 
 

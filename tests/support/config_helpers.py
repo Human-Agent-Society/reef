@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
-from reef.api.assembly.server import DeploymentRecipes, connect_weight_objects
+
 from reef.config.layout import (
     component_config_arguments,
     name_recipe_classes,
@@ -18,7 +18,9 @@ from reef.config.loading import load_config
 from reef.config.parsing import normalize_service_config, service_config_from_mapping
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.deploy.scenario_cli import RECIPE_FILE_SECTIONS, recipe_object
+from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.startup_recipes import DeploymentRecipes, connect_weight_objects
+from reef.storage.scenario.store import RECIPE_FILE_SECTIONS
 from reef.testing import OfflinePipeline
 from reef.train.component import training_backend_facts
 
@@ -107,7 +109,8 @@ def deployment_layout(config):
         os.environ,
         {
             "REEF_UPSTREAM_URL": os.environ.get("REEF_UPSTREAM_URL") or "http://127.0.0.1:8000",
-            "REEF_UPSTREAM_MODEL": os.environ.get("REEF_UPSTREAM_MODEL") or "test-model",
+            "ACE_MODEL": os.environ.get("ACE_MODEL") or "test-model",
+            "REEFINE_MODEL": os.environ.get("REEFINE_MODEL") or "test-model",
             # Examples that bind every address need a token to start.
             "REEF_TOKEN": os.environ.get("REEF_TOKEN") or "test-token",
             **example_paths(),

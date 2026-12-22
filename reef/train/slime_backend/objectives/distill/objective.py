@@ -61,7 +61,7 @@ from reef.train.slime_backend.objectives.distill.algorithm import (
     settings_from_args,
 )
 from reef.train.slime_backend.objectives.distill.teacher_engine import ENGINE_TEACHER_BATCH_KEYS
-from reef.train.slime_backend.objectives.score_centering import ScoreCenteringSettings
+from reef.train.slime_backend.objectives.score_centering import ScoreCentering
 from reef.train.slime_backend.objectives.score_centering import settings_from_args as centering_settings_from_args
 from reef.train.slime_backend.objectives.score_centering.term import score_centering_term
 from reef.train.slime_backend.vocab_parallel import (
@@ -578,7 +578,7 @@ def score_centering_correction(
     divergences: list[torch.Tensor],
     sample_weights: Sequence[float],
     settings: DistillAlgorithmSettings,
-    centering_settings: ScoreCenteringSettings,
+    centering_settings: ScoreCentering,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The score-centering term of the sampled reverse KL, and its metrics.
 

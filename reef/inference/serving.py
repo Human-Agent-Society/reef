@@ -29,11 +29,10 @@ from typing import Any
 from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.base_root import read_base_root
 from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapshot, model_directory, read_reference
-from reef.core.errors import ReefError
-from reef.core.evaluation import ArtifactKind
-from reef.core.served_models import ServedArtifact
+from reef.core.evaluation.policy import ArtifactKind
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.interfaces import (
+from reef.inference.contracts import (
     AdapterEngine,
     InferenceBackend,
     InferenceHandler,
@@ -52,6 +51,7 @@ from reef.inference.residency import (
     adapter_name,
     parse_adapter_name,
 )
+from reef.protocol.base import ReefError
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
     them. Before that, the runtime only sends requests, and an operation that changes the engines raises
     ``ReefError``. ``weights`` gives each snapshot's weight files; the default is ``ArtifactWeightFiles``.
 
+    The boolean engines_open starts false. It is true from the return of engines.open until
+    engines.close succeeds, even if version initialization or generation preparation fails.
+    The backend in ``_opened`` is available only after both steps succeed.
+
     Runtime load IDs belong to one fresh incarnation, so a restart never reuses an ID for other weights. The base
     model serves under the first one, ``base_version``, and each load under the next unused one;
     ``activate_checkpoint`` returns it. ``loaded_version`` is the load ID of the last successful activation, which
@@ -219,6 +223,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self._weights = ArtifactWeightFiles() if weights is None else weights
         self.engines = engines
         self._opened: InferenceBackend | None = None
+        self.engines_open = False
         self._handler = handler
         self._model_path = model_path
         self.lock = threading.RLock()
@@ -242,6 +247,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
             if self._opened is not None:
                 return
             opened = self.engines.open()
+            self.engines_open = True
             backend = opened.backend
             if not opened.attached:
                 backend.initialize_version(self.loaded_version)
@@ -326,8 +332,10 @@ class SavedWeightServingRuntime(InferenceRuntime):
         self.stopping.set()
         if self._watcher is not None:
             self._watcher.join()
-        if self._opened is not None:
-            self.engines.close()
+        with self.lock:
+            if self.engines_open:
+                self.engines.close()
+                self.engines_open = False
 
 
 class BackendAdapterEngine(AdapterEngine):

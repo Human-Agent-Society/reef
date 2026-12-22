@@ -11,8 +11,6 @@ from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.samples import made_task
 from tests.support.trajectories import policy_trajectory, recorded_trajectory
 
-from reef.api.streaming import stream_record
-from reef.core import AgentRecord, RequestType
 from reef.core.training_request import TrainingRequest
 from reef.core.trajectory.atif import (
     make_trajectory,
@@ -21,10 +19,13 @@ from reef.core.trajectory.atif import (
     source_record_id,
     trajectory_reward,
 )
-from reef.inference.interfaces import InferenceStream
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.inference.api.streaming import stream_record
+from reef.inference.contracts import InferenceStream
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData, trajectories, trajectory_groups
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TaskSample, TrajectorySample, trajectories, trajectory_groups
 
 
 def captured_trajectory(record_id="inference-1", reward=1.0):
@@ -78,8 +79,12 @@ def test_algorithms_consume_json_roundtripped_atif_with_identical_payloads(algor
     loaded = JobData(
         "batch", tuple(replace(item, trajectory=json.loads(json.dumps(item.trajectory))) for item in items)
     )
-    prepared = prepare_slime_job(loaded, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
-    assert prepared == prepare_slime_job(original, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
+    prepared = prepare_slime_job(
+        loaded, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
+    )
+    assert prepared == prepare_slime_job(
+        original, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE
+    )
     assert loaded.samples[0].training["artifact_id"] == "weights-1"
 
 
@@ -183,7 +188,7 @@ def test_existing_algorithms_reject_tasks_without_consuming_or_changing_state(al
     batch = JobData("mixed", (replace(captured_trajectory(), group_id="a"), TaskSample(Path("tasks/example"))))
     state = {"steps": 3}
     with pytest.raises(TypeError, match="unsupported sample 1"):
-        prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], state, SCHEDULING, step_size=STEP_SIZE)
+        prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), state, SCHEDULING, step_size=STEP_SIZE)
     assert state == {"steps": 3}
     assert isinstance(batch.samples[1], TaskSample)
 
@@ -193,8 +198,8 @@ def test_policy_backend_reports_missing_training_data_without_inventing_tokens()
     prepared = prepare_slime_job(
         JobData("plain", (item,)), SLIME_ALGORITHMS["sao"], {}, SCHEDULING, step_size=STEP_SIZE
     )
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
     from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     with pytest.raises(ValueError, match="training tensors"):
         to_slime_rollout_data(prepared.payload, resolve_loss_family(SLIME_ALGORITHMS["sao"]))
@@ -209,8 +214,8 @@ def test_groups_preserve_row_and_advantage_order():
     batch = JobData("groups", items)
     assert trajectories(batch) == items
     assert trajectory_groups(batch) == (items[:3], items[3:])
-    from recipes.tttd.advantages import adaptive_entropic_advantages
-    from recipes.tttd.slime.algorithm import TttdAlgorithm
+    from reef.train.entropic_advantages import adaptive_entropic_advantages
+    from reef.train.slime_backend.objectives.tttd.algorithm import TttdAlgorithm
 
     algorithm = TttdAlgorithm()
     expected = tuple(
@@ -246,9 +251,9 @@ def test_request_only_batch_preserves_manual_training_contract():
 
 def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job():
     from reef.control.trainers.pipeline import TrainingPipeline
-    from reef.samples import ReportSamples
     from reef.samples.context import PipelineContext
-    from reef.train.jobs import Jobs
+    from reef.samples.reports import ReportSamples
+    from reef.train.jobs.base import Jobs
 
     class MixedTasks(ReportSamples):
         exclusive_sources = True
@@ -291,23 +296,23 @@ def test_report_processor_reserves_and_acknowledges_mixed_data_one_kind_per_job(
             )
         )
     ids = frozenset({"inference-0", "report-0", "inference-1", "report-1"})
-    assert ids <= processor.stage.releasable_record_ids()
+    assert ids <= processor.classic_recipe.stage.releasable_record_ids()
     # One job's data holds samples of one kind, in store order: the trajectory first, then the task.
     assert not processor.ready(2)
     batch = processor.build_job_data(1)
     assert processor.build_job_data(1) is batch
     assert [type(sample) for sample in batch.samples] == [TrajectorySample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-0:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:mixed.report-0:0"}
     batch = processor.build_job_data(1)
     assert [type(sample) for sample in batch.samples] == [TaskSample]
-    assert processor.acknowledge(batch.data_id) == {"sample:mixed.report-1:0"}
+    assert processor.job_data.acknowledge(batch.data_id) == {"sample:mixed.report-1:0"}
     assert not processor.ready(1)
 
 
 @pytest.mark.parametrize("algorithm", ["sao", "openclawrl"])
 def test_independent_algorithms_ignore_group_metadata(algorithm):
     batch = JobData("grouped", tuple(replace(captured_trajectory(str(index)), group_id="a") for index in range(2)))
-    result = prepare_slime_job(batch, SLIME_ALGORITHMS[algorithm], {}, SCHEDULING, step_size=STEP_SIZE)
+    result = prepare_slime_job(batch, SLIME_ALGORITHMS.get(algorithm, algorithm), {}, SCHEDULING, step_size=STEP_SIZE)
     assert result.payload["rollout_ids"] == [0, 1]
     assert result.payload["producing_artifact_ids"] == ["weights-1", "weights-1"]
 

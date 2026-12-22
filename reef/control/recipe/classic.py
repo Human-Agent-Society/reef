@@ -17,41 +17,64 @@ from dataclasses import replace
 from itertools import batched
 from typing import Any
 
+from reef.control.recipe.activation import ScenarioActivation
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.interface import (
-    Activate,
-    ArtifactEvaluated,
-    ArtifactMade,
+from reef.control.recipe.interface.algorithm import (
     ControlQueries,
-    JobEnded,
-    JobPlan,
-    JobPlanEntry,
-    JobSlotFree,
-    KeepInactive,
+    RecipeAlgorithm,
+    RecipeFacts,
+    RecipeProgress,
+    SampleSummary,
+)
+from reef.control.recipe.interface.decisions import (
+    GenerateTasks,
+    LogMetrics,
     MakeNamedSample,
     MakeSamples,
     MarkStale,
-    RecipeAlgorithm,
     RecipeDecision,
+    RequestSamples,
+    SampleSet,
+    SaveTaskResults,
+    SkipRecords,
+    StartJob,
+    StorePublishedTasks,
+    WithdrawSamples,
+    WriteTaskDocuments,
+)
+from reef.control.recipe.interface.events import (
+    ArtifactEvaluated,
+    ArtifactMade,
+    CallFinished,
+    JobEnded,
+    JobSlotFree,
     RecipeEvent,
     RecordArrived,
     RecordsConsumed,
-    SamplePatch,
-    SampleSet,
-    SampleSummary,
+    SampleServiceStarted,
+    SamplesMade,
     ServedChanged,
-    SkipRecords,
-    StartJob,
     TimePassed,
+    TrainingModeChanged,
     TrainingRequested,
 )
+from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
+from reef.control.recipe.stages import NamedStage, PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.job_data import SAMPLE_KINDS, JobData, Sample, TaskSample, TrajectorySample, WrittenSamples
+from reef.core.plugins import PluginConfigError, class_reference
 from reef.core.training_request import TrainingRequest
-from reef.samples import Samples
+from reef.execution.jobs import Failed
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import SAMPLE_KINDS, Sample, SampleResult, TaskSample, TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import LaterSampleRequests, Samples, SetResult
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import job_to_json, outcome_from_json
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.service.making import set_to_make
 from reef.samples.staleness import ServedArtifacts, lags_behind
-from reef.train.jobs import Jobs
+from reef.storage.data.job_data import StoredJobData, WrittenSamples
+from reef.train.jobs.base import Jobs
 
 logger = logging.getLogger(__name__)
 
@@ -76,21 +99,33 @@ class ClassicRecipe(RecipeAlgorithm):
 
     Values: ``samples`` and ``jobs`` are the recipe's stage classes, built for ``context``, and ``rule`` its
     activation rule, or None for a recipe that control asks about no artifact. ``max_artifact_lag`` is how many
-    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``). The
-    recipe holds the samples class's stage and the served artifacts that it last read; both are rebuilt from the
-    events that control gives again after a restart.
+    artifacts a sample may lag behind the served one, or None to judge no sample stale (``PipelineSettings``).
+    ``facts`` are the facts of the jobs class and the samples class. The recipe holds the samples class's stage and
+    the served artifacts that it last read; both are rebuilt from the events that control gives again after a
+    restart.
 
     Operations (``handle``):
 
-    - a record goes to the stage (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
+    - a record goes to the stage with its link (``SampleStage.push``), and time to its ``advance``, on the monotonic clock that the
       stages keep (``SampleStage.next_due``); a job's end to its ``job_ended``; the stage releases a record that it
       ended once a commit consumed it (``RecordsConsumed``);
+    - the samples that the samples service made (``SamplesMade``) go to the stage's requests
+      (``SampleRequests.deliver``), and the stage takes them in (``advance``);
     - after each event, each unit that the stage made ready becomes ``MakeSamples``, each sample that it made from no
-      set ``MakeNamedSample``, and the records that it ended ``SkipRecords``;
+      set ``MakeNamedSample``, and the records that it ended ``SkipRecords``. The sets whose samples the stage asks
+      the samples service for (``SampleRequests.take_sent``) become ``RequestSamples``, and the generation and
+      delivery jobs of a generated-task stage (``GeneratedTaskStage.take_generation_jobs``) ``GenerateTasks``, whose
+      end (``CallFinished``) goes back to the stage (``generations_ended``). Before them, its training pool's documents
+      become ``WriteTaskDocuments``, the waiting samples of retired tasks ``WithdrawSamples``, its results
+      ``SaveTaskResults`` and the samples that it names ``StorePublishedTasks``;
     - new served artifacts make the recipe judge its untrained samples against ``max_artifact_lag``
       (``lags_behind``): ``MarkStale``;
     - a free job slot, in ``auto`` mode, gives ``StartJob`` of the next automatic job (``automatic_entries``) when it
-      holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names;
+      holds at least ``sample_count`` samples; a training request gives ``StartJob`` of the samples that it names.
+      A jobs class that ``reads_evaluation_tasks`` gets the scenario's imported ``eval`` tasks, which the recipe reads
+      through ``ControlQueries.imported_tasks``;
+    - the metrics that the jobs class logged while the recipe handled the event (``Jobs.log_metrics``) become
+      ``LogMetrics``, after the other decisions;
     - a made or evaluated artifact asks the rule: ``Activate`` or ``KeepInactive``.
 
     Purpose: control runs every recipe written before the interface through it (``reef.control.trainers``).
@@ -110,6 +145,22 @@ class ClassicRecipe(RecipeAlgorithm):
         self.jobs = jobs
         self.rule = rule
         self.context = context
+        self.facts = RecipeFacts(
+            training_modes=frozenset(jobs.supported_training_modes),
+            request_types=frozenset(jobs.required_request_types),
+            accepts_trajectories=jobs.accepts_trajectories,
+            accepts_imported_tasks=jobs.accepts_imported_tasks,
+            reads_requests=jobs.reads_requests,
+            buffer_size=jobs.buffer_size,
+            job_samples=jobs.job_samples,
+            max_job_samples=jobs.max_job_samples,
+            builds_job_data_in_batches=jobs.builds_job_data_in_batches,
+            model_call_concurrency=samples.model_call_concurrency,
+            samples_class=class_reference(type(samples)),
+            generation=samples.generation_settings() if isinstance(samples, GeneratedTaskSamples) else None,
+            jobs_class=class_reference(type(jobs)),
+            task_jobs_only=jobs.task_jobs_only,
+        )
         self.stage = samples.make_stage(context)
         self.served = ServedArtifacts()
         #: The records that the stage ended and the recipe skipped (``SkipRecords``), until a commit consumes them.
@@ -118,25 +169,59 @@ class ClassicRecipe(RecipeAlgorithm):
     @classmethod
     def of(cls, recipe: Recipe, context: PipelineContext) -> ClassicRecipe:
         """The classic recipe of the recipe value ``recipe``, with its stage classes built for ``context``."""
-        stages = recipe.stages()
+        return cls.from_stages(recipe.stages(), context, recipe.activation_rule())
+
+    @classmethod
+    def from_stages(
+        cls, stages: PipelineSettings, context: PipelineContext, rule: ActivationRule | None = None
+    ) -> ClassicRecipe:
+        """The classic recipe of ``stages``: each class from its config, built for ``context``, the jobs class with
+        the samples class, and the stages' staleness bound. A jobs class whose every job is a task job
+        (``Jobs.task_jobs_only``) judges no sample stale: a task rolls out with the weights that train it. Control
+        applies that rule when it loads a recipe (``WeightTrainingRecipe.max_artifact_lag``), except to a jobs class
+        of a recipe source, which it does not import; so the recipe applies it here too."""
+        if isinstance(stages.samples, NamedStage) or isinstance(stages.jobs, NamedStage):
+            raise PluginConfigError("a stage of a recipe source builds only in a recipe process, from the source")
         samples = Samples.referenced_class(stages.samples).from_config(
             stages.samples.config, context=context, environ=stages.environ
         )
         jobs = Jobs.referenced_class(stages.jobs).from_config(
             stages.jobs.config, context=context, samples=samples, environ=stages.environ
         )
-        return cls(samples, jobs, context, recipe.activation_rule(), max_artifact_lag=stages.max_artifact_lag)
+        lag = None if jobs.task_jobs_only else stages.max_artifact_lag
+        return cls(samples, jobs, context, rule, max_artifact_lag=lag)
 
     def handle(self, event: RecipeEvent, control: ControlQueries) -> tuple[RecipeDecision, ...]:
         if isinstance(event, (ArtifactMade, ArtifactEvaluated)):
             return (self.activation(event),)
         decisions: list[RecipeDecision] = []
         if isinstance(event, RecordArrived):
-            self.stage.push(event.record)
+            self.stage.push(event.record, event.link)
         elif isinstance(event, TimePassed):
+            self.stage.advance(time.monotonic())
+        elif isinstance(event, SamplesMade):
+            self.stage.requests.deliver(
+                tuple(
+                    SetResult(
+                        sent.set_id,
+                        sent.record_ids,
+                        SampleResult.ready(made.samples) if made.status == "ready" else SampleResult.skipped(),
+                    )
+                    for sent, made in zip(event.sets, event.made, strict=True)
+                )
+            )
+            self.stage.advance(time.monotonic())
+        elif isinstance(event, CallFinished) and isinstance(self.stage, GeneratedTaskStage):
+            outcome = Failed(event.call_id) if event.result is None else outcome_from_json(event.call_id, event.result)
+            self.stage.generations_ended((outcome,))
             self.stage.advance(time.monotonic())
         elif isinstance(event, JobEnded):
             self.stage.job_ended(event.outcome)
+        elif isinstance(event, SampleServiceStarted):
+            self.stage.use_requests(LaterSampleRequests())
+        elif isinstance(event, TrainingModeChanged):
+            self.context = replace(self.context, training_mode=event.training_mode)
+            self.stage.context_changed(self.context)
         elif isinstance(event, ServedChanged):
             self.served = event.served
             decisions.extend(self.judge(control))
@@ -146,29 +231,40 @@ class ClassicRecipe(RecipeAlgorithm):
             if consumed:
                 self.stage.release_records(frozenset(consumed))
                 self.skipped -= consumed
-        decisions.extend(self.made_samples())
+        job_decisions: list[RecipeDecision] = []
         if isinstance(event, TrainingRequested):
-            decisions.append(self.request_job(event.request, control))
+            job_decisions.append(self.request_job(event.request, control))
         elif isinstance(event, JobSlotFree):
-            decisions.extend(self.automatic_job(event, control))
+            job_decisions.extend(self.automatic_job(event, control))
+        decisions.extend(self.made_samples())
+        sent = self.stage.requests.take_sent()
+        if sent:
+            decisions.append(RequestSamples(tuple(set_to_make(record_set) for record_set in sent)))
+        if isinstance(self.stage, GeneratedTaskStage):
+            # The pool's documents and the results go first: a delivery job after them reads the results.
+            documents = self.stage.take_task_documents()
+            if documents:
+                decisions.append(WriteTaskDocuments(documents))
+            removed = self.stage.take_removed_samples()
+            if removed:
+                decisions.append(WithdrawSamples(removed))
+            results = self.stage.take_task_results()
+            if results:
+                decisions.append(SaveTaskResults(results))
+            published = self.stage.take_published_tasks()
+            if published:
+                decisions.append(StorePublishedTasks(published))
+            decisions.extend(GenerateTasks(job.receipt, job_to_json(job)) for job in self.stage.take_generation_jobs())
+        decisions.extend(job_decisions)
+        decisions.extend(LogMetrics(namespace, values) for namespace, values in self.jobs.take_metrics())
         return tuple(decisions)
 
     def activation(self, event: ArtifactMade | ArtifactEvaluated) -> RecipeDecision:
-        """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides. ``ValueError``: the recipe
-        has no rule."""
+        """``Activate`` or ``KeepInactive`` of the event's artifact, as the rule decides (``ScenarioActivation``).
+        ``ValueError``: the recipe has no rule."""
         if self.rule is None:
             raise ValueError("this classic recipe has no activation rule")
-        activates = (
-            self.rule.activates(event.made)
-            if isinstance(event, ArtifactMade)
-            else self.rule.activates_evaluated(event.artifact_id, event.evaluation)
-        )
-        return Activate(event.artifact_id) if activates else KeepInactive(event.artifact_id)
-
-    def context_changed(self, context: PipelineContext) -> None:
-        """Take ``context``, such as a new training mode, and give it to the stage (``SampleStage.context_changed``)."""
-        self.context = context
-        self.stage.context_changed(context)
+        return ScenarioActivation(self.rule).handle(event)
 
     def stale(self, samples: tuple[Sample, ...]) -> bool:
         """Whether ``samples`` lag more than ``max_artifact_lag`` behind the served artifacts that the recipe last
@@ -255,6 +351,25 @@ class ClassicRecipe(RecipeAlgorithm):
         prefix_ids = {summary.sample_id for summary in prefix}
         return [summary for summary in candidates if summary.sample_id in prefix_ids or summary.group in groups]
 
+    def automatic_job_samples(self, control: ControlQueries) -> tuple[str, ...]:
+        """The IDs of ``automatic_entries``."""
+        return tuple(summary.sample_id for summary in self.automatic_entries(control))
+
+    def trains_upload(self, sample_id: str, sample: TrajectorySample) -> bool:
+        """Whether the samples class renders the upload ``sample`` (``Samples.uploaded_sample``). One that it cannot
+        render now, for example after ``max_tokens`` was lowered, does not train, with a warning."""
+        try:
+            self.samples.uploaded_sample(sample)
+        except ValueError:
+            logger.warning(
+                "uploaded trajectory %s of scenario %s cannot train and is skipped",
+                sample_id,
+                self.context.scenario,
+                exc_info=True,
+            )
+            return False
+        return True
+
     def automatic_job(self, slot: JobSlotFree, control: ControlQueries) -> list[RecipeDecision]:
         """``StartJob`` of the next automatic job (``automatic_entries``), in ``auto`` mode, when the slot asks for one
         and it holds at least ``slot.sample_count`` samples."""
@@ -281,9 +396,9 @@ class ClassicRecipe(RecipeAlgorithm):
             left_out.extend(batch_job.plan.left_out)
         kinds = {entry.kind for entry in entries}
         written = WrittenSamples(None, 0) if not plan_entries else WrittenSamples(kinds.pop(), len(plan_entries))
-        data = JobData(data_id, (), request=request, written_samples=written)
+        data = StoredJobData(data_id, (), request=request, written_samples=written)
         plan = JobPlan(tuple(plan_entries), tuple(left_out))
-        return StartJob(plan, self.job_parameters(data), request.id)
+        return StartJob(plan, self.job_parameters(data, control), request.id)
 
     def job(
         self,
@@ -319,12 +434,37 @@ class ClassicRecipe(RecipeAlgorithm):
         plan_entries = tuple(plan_entry(sample, stored, groups) for sample in data.samples)
         kept = {entry.sample_id for entry in plan_entries}
         plan = JobPlan(plan_entries, tuple(sample_id for sample_id in sample_ids if sample_id not in kept))
-        return StartJob(plan, self.job_parameters(data), None if request is None else request.id)
+        return StartJob(plan, self.job_parameters(data, control), None if request is None else request.id)
 
-    def job_parameters(self, data: JobData) -> dict[str, Any]:
+    def job_parameters(self, data: JobData, control: ControlQueries) -> dict[str, Any]:
         """The parameters of the job of ``data`` (``Jobs.job_parameters``); none for a recipe whose context gives no
         job parameters at all, such as the pipeline of a trainer that submits no job."""
-        return dict(self.jobs.job_parameters(data)) if self.context.job_parameters else {}
+        if not self.context.job_parameters:
+            return {}
+        return dict(self.jobs.job_parameters(data, self.evaluation_tasks(control)))
+
+    def evaluation_tasks(self, control: ControlQueries) -> tuple[str, ...]:
+        """The task path of each imported ``eval`` task of the scenario, each once, in store order, for a jobs class
+        that ``reads_evaluation_tasks``; none for another class."""
+        if not self.jobs.reads_evaluation_tasks:
+            return ()
+        summaries = control.imported_tasks("eval")
+        tasks = control.samples(tuple(summary.sample_id for summary in summaries))
+        return tuple(dict.fromkeys(str(task.task_path) for task in tasks if isinstance(task, TaskSample)))
+
+    def progress(self) -> RecipeProgress:
+        """The stage's progress: when it is due on its monotonic clock, as seconds from now, whether its background
+        work runs, and its queue metrics."""
+        due = self.stage.next_due()
+        return RecipeProgress(
+            None if due is None else max(0.0, due - time.monotonic()),
+            self.stage.background_jobs_running(),
+            self.stage.operational_metrics(),
+        )
+
+    def status(self) -> Mapping[str, JsonValue]:
+        """The stage's status (``SampleStage.status``)."""
+        return dict(self.stage.status())
 
     def close(self) -> None:
         """Close the jobs class and the stage; safe to call more than once. After it returns, no background worker of

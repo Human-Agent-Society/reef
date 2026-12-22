@@ -5,7 +5,7 @@ This example reproduces the sequential experiment in Figure 3 of
 and Science Q&A second, and both skills are scored during both stages. A drop in the skill that is not in training
 is forgetting.
 
-- **You will:** train Qwen2.5-7B-Instruct with the [`sdft` recipe](../../README.md) on the two stages. The recorded
+- **You will:** train Qwen2.5-7B-Instruct with the [`sdft` algorithm](../../README.md) on the two stages. The recorded
   run compares it with an SFT control on the same demonstrations.
 - **You need:** eight GPUs with the GPU environment of
   [Evolve your model](../../../../docs/user-guide/evolve-your-model.rst) as the `reef` image, and `uv` on the host.
@@ -61,7 +61,7 @@ The training settings are the ones that the authors gave for this experiment in 
 - Each step takes 32 prompts, with one on-policy sample per prompt. A stage runs for two epochs.
 - The loss is the forward KL, with truncated importance sampling capped at 2. It skips the first three response
   tokens.
-- The teacher is a frozen copy (EMA=0) of the stage's initial weights (`recipe.algorithm.teacher-update-rate: 0`).
+- The teacher is a frozen copy (EMA=0) of the stage's initial weights (the algorithm option `teacher-update-rate: 0`).
   With a non-zero EMA, we saw SDFT training collapse as the model drifted.
 
 How a run goes:
@@ -102,7 +102,7 @@ harbor/science/       the Science Q&A stage
     judge_server.py   the reef-eval template judge
   tests/grade.py      the verifier that returns the judge's final score
 serve.yaml            the training stack config
-recipe.yaml           the sdft recipe, which run.py mounts on each stage's scenario
+recipe.yaml           the recipe file of the sdft algorithm, which run.py mounts on each stage's scenario
 docker-compose.yaml   the stack in the reef image on eight GPUs
 run.sh                checks the setup and runs run.py
 results/              the learning curve of the recorded run

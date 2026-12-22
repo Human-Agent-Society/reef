@@ -13,21 +13,24 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import Table, insert, select
+from sqlalchemy import Table, Text, any_, bindparam, insert, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
-from reef.core.errors import ReefError
-from reef.core.trajectory.payloads import provider_payload
+from reef.core.trajectory.atif_calls import provider_payload
+from reef.protocol.base import ReefError
+from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND
+from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
-    LocalSegmentStore,
+    DirectoryStore,
+    LocalDirectoryStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
     SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import JOB_DIRECTORY_TTL_SECONDS, StoredItem
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.sql.data.trajectory_nodes import TrajectoryNodes, row_line
 from reef.storage.sql.tables import ScopedTable, batches
@@ -39,10 +42,9 @@ class SQLDataDatabase(ABC):
 
     Values: the tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
-    ``job_directories`` keeps the job data directories: ``job_directories`` when given, else ``segments``, else a
-    local segment store in a new temporary directory, ``private_job_directory``, that the store removes when it
-    closes. ``job_directory_ttl_seconds`` is how long the store keeps a job data directory that no job used. A
-    subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
+    ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
+    ``directories`` of ``segments``, else a local directory store in a new temporary directory,
+    ``private_job_directory``, that the store removes when it closes. A subclass gives ``transaction``, ``write_new_items``, the column expressions of its dialect and, where
     transactions run at once, ``lock_scenarios`` and ``pack_lock``.
 
     Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
@@ -51,11 +53,12 @@ class SQLDataDatabase(ABC):
 
     def __init__(
         self,
-        tables: tuple[Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table],
+        tables: tuple[
+            Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table, Table
+        ],
         task_files: TaskFileStore,
         segments: SegmentStore | None,
-        job_directories: SegmentStore | None = None,
-        job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
+        job_directories: DirectoryStore | None = None,
     ) -> None:
         (
             self.items_table,
@@ -71,18 +74,18 @@ class SQLDataDatabase(ABC):
             self.deleted_table,
             self.call_totals_table,
             self.call_total_fill_table,
+            self.stored_sets_table,
         ) = tables
         self.task_files = task_files
         self.segments = segments
         self.private_job_directory: Path | None = None
         if job_directories is not None:
-            self.job_directories = job_directories
+            self.job_directory_store = job_directories
         elif segments is not None:
-            self.job_directories = segments
+            self.job_directory_store = segments.directories
         else:
             self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-            self.job_directories = LocalSegmentStore(self.private_job_directory)
-        self.job_directory_ttl_seconds = job_directory_ttl_seconds
+            self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
 
     @abstractmethod
     @contextmanager
@@ -97,8 +100,9 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values`` in one statement, each unless the owner has its ID already; return
-        the sequence of each row that it inserted, by item ID.
+        """Insert the ``data_item`` rows ``values`` in order, each unless the owner has its ID already; return the
+        sequence of each row that it inserted, by item ID. The rows go to the database in statements of at most
+        ``IN_LIST_SIZE`` rows, so the number of rows has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
@@ -139,7 +143,7 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def is_inference(self) -> ColumnElement[bool]:
-        """The condition that an item row is a record item of the source ``inference``, which ``prune_records``
+        """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
 
     @contextmanager
@@ -158,16 +162,46 @@ class SQLDataDatabase(ABC):
         return TrajectoryNodes(ScopedTable(self.nodes_table, {"owner": owner}), self.partition(owner))
 
     def rows(
-        self, connection: Connection, owner: str, item_ids: Sequence[str], *, lock: bool = False
+        self,
+        connection: Connection,
+        owner: str,
+        item_ids: Sequence[str],
+        *,
+        lock: bool = False,
+        content: bool = True,
     ) -> dict[str, RowMapping]:
         """The rows of ``item_ids`` by item ID. With ``lock``, the transaction holds them until it ends, in item ID
-        order, so that two transactions that lock the same rows do not deadlock."""
-        statement = select(self.items_table).where(
-            self.items_table.c.owner == owner, self.items_table.c.item_id.in_(list(item_ids))
+        order, so that two transactions that lock the same rows do not deadlock. With ``content=False``, select only
+        the metadata columns used by ``stored_items(..., content=False)`` and existence checks.
+
+        The IDs go to the database in lists of at most ``IN_LIST_SIZE``, so the number of IDs has no limit of one
+        statement's variables. On a database with row locks, the IDs go as one array in one statement instead:
+        the statement takes one variable for the whole list, and only one statement locks every row in the
+        database's own order of the IDs."""
+        items = self.items_table
+        columns = (
+            (items,)
+            if content
+            else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
         )
-        if lock:
-            statement = statement.order_by(self.items_table.c.item_id).with_for_update()
-        return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+        if lock and connection.dialect.name != "sqlite":
+            statement = (
+                select(*columns)
+                .where(
+                    items.c.owner == owner,
+                    items.c.item_id == any_(bindparam("lock_item_ids", type_=ARRAY(Text), value=list(item_ids))),
+                )
+                .order_by(items.c.item_id)
+                .with_for_update()
+            )
+            return {row["item_id"]: row for row in connection.execute(statement).mappings()}
+        found: dict[str, RowMapping] = {}
+        for ids in batches(item_ids):
+            statement = select(*columns).where(items.c.owner == owner, items.c.item_id.in_(ids))
+            if lock:
+                statement = statement.order_by(items.c.item_id).with_for_update()
+            found.update((row["item_id"], row) for row in connection.execute(statement).mappings())
+        return found
 
     def stored_items(
         self, connection: Connection, owner: str, rows: Sequence[RowMapping], *, content: bool = True
@@ -198,6 +232,12 @@ class SQLDataDatabase(ABC):
         for row in rows:
             text = texts.get(int(row["sequence"]), row["content_json"])
             item_content = None if text is None else json.loads(text)
+            if (
+                row["kind"] == "artifact"
+                and item_content is not None
+                and item_content.get("kind") == LEGACY_HARNESS_KIND
+            ):
+                item_content["kind"] = "harness"
             if item_content is not None and row["message_field"] is not None:
                 item_content["payload"] = provider_payload(contents[int(row["sequence"])].atif_call())
             items.append(
@@ -228,7 +268,8 @@ class SQLDataDatabase(ABC):
         """Keep each staged file available until its publication commits.
 
         Cleanup can unlink a file and then lose its database transaction. Its catalog entry survives that rollback.
-        Check one byte of each file while holding the row locks that exclude cleanup.
+        Check one byte of each file while holding the row locks that exclude cleanup. The segment store checks the
+        place that keeps the files (``SegmentStore.check_readable``), so a cached byte does not pass.
         """
         segment = self.segment_table
         for batch in batches(sorted(set(segment_ids))):
@@ -243,7 +284,7 @@ class SQLDataDatabase(ABC):
                 raise SegmentNotFoundError(f"segment {min(missing)!r} of {owner!r} was reclaimed before publication")
             if self.segments is None:
                 raise ReefError("a segment pointer needs a segment store")
-            self.segments.read(owner, [SegmentLine(segment_id, 0, 1) for segment_id in batch])
+            self.segments.check_readable(owner, batch)
 
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.

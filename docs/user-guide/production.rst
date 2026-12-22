@@ -83,7 +83,9 @@ each service in its own process, with the same deployment file:
    reef serve -c serve.yaml --service training   --reef.port 8904
    reef serve -c serve.yaml --service evaluation --reef.port 8905
 
-The services never call each other. Control holds the control lease and puts work in the queues of the shared state.
+Control holds the control lease and puts work in shared queues. By default each service opens those queues
+directly. For an isolated trial, split services can use the
+`Data Service domain APIs <../reference/data-service-rest/overview.rst#running-the-domain-apis>`__.
 The other services take work from their queues, so you can run several copies of them:
 
 .. list-table::
@@ -99,8 +101,8 @@ The other services take work from their queues, so you can run several copies of
      - Any number. One of them starts the engines
      - The GPUs, or the address of the engines
    * - samples
-     - Any number. Each trainer has one selection at a time
-     - The state, and the recipe's package
+     - Any number. They share the record sets that control sends, and keep nothing between them
+     - The state, and the recipe's package: it imports the samples class
    * - training
      - ``training.max-jobs`` jobs for each process
      - The training backend's credentials, write access to the checkpoints, and the recipe's package
@@ -115,6 +117,28 @@ Every process must use the same Reef version, the same deployment file, the same
 Each process needs its own port, ``storage.artifact-work-dir`` and ``storage.artifact-cache-dir``. To check a
 process, call ``curl -f http://<host>:<port>/healthz``. ``GET /reef/status`` on control shows the state of each
 scenario.
+
+Embed Reef in a Python service
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If you run your own aiohttp server, use the same settings for both layouts.
+Call ``reef.assembly.build_app(settings)`` for one process. For a split deployment,
+pass the name you would give to ``reef serve --service``.
+
+.. code-block:: python
+
+   from aiohttp import web
+   from reef.assembly import ServiceSettings, build_app
+
+
+   def data_service(settings: ServiceSettings) -> web.Application:
+       return build_app(settings, service="data")
+
+Add routes and middleware before you start the app. Use ``app.cleanup_ctx`` for
+background tasks that need Reef. They stop before Reef closes its stores.
+If you manage an ``AppRunner``, call ``await runner.cleanup()`` in a ``finally`` block
+even if ``await runner.setup()`` fails. You own any inference handler you pass
+to the combined app.
 
 Route the requests
 ~~~~~~~~~~~~~~~~~~
@@ -146,8 +170,8 @@ A service that stops loses no work: its work waits in the queues until a process
        `the startup status <../reference/http-api-inference.rst#get-reef-scenarios-scenario-inference-status>`__
        before you send traffic. Restart inference after a reset of the coordination store
    * - samples
-     - Record selections wait in the samples queue, so no new sample and no new job
-     - The process loads each scenario on demand and takes the waiting selections
+     - The records that control sent wait in the samples queue, so no new sample and no new job
+     - The process takes the waiting items. It keeps nothing between items, so more replicas share the queue
    * - training
      - Jobs wait and use no samples. Tinker and Spindle imports return 503 after 60 seconds
      - The next worker continues each job from its checkpoints
@@ -188,7 +212,7 @@ mount of an object store does not. A repository on Hugging Face:
 
    storage:
      artifact-backend:
-       module: reef.artifact.git_lfs:GitLFSRepositoryBackendFactory
+       module: reef.plugins.artifact_backend:GitLFSArtifactBackend
        config:
          repository: https://huggingface.co/org/my-versions
          refs: branches-and-tags
@@ -208,11 +232,9 @@ database share the schema ``reef_data``. To give a deployment its own schema:
 .. code:: yaml
 
    storage:
-     data-store:
-       module: reef.storage.sql.data.store:PostgresDataStore
-       config:
-         database_url: ${REEF_DATA_DATABASE_URL}
-         schema: reef_data_acme
+     data-store: postgres
+     data-database-url: ${REEF_DATA_DATABASE_URL}
+     data-database-schema: reef_data_acme
 
 Once content is in segments, keep ``storage.segment-backend`` set, or Reef cannot read it.
 
@@ -231,7 +253,7 @@ Stop all writers, then copy:
 - the scenario, data and coordination databases, with any custom schemas;
 - the artifact repository with its Git LFS objects, or the storage of your plugin;
 - the task files, the segment files and the job directories;
-- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state_dir``.
+- the training checkpoints, the backend's ``state-dir`` and the harness ``harness.state-dir``.
 
 Working copies and caches can be built again. A Tinker artifact also needs its remote checkpoint and service.
 
@@ -242,6 +264,17 @@ Back up first: the data store upgrades in one transaction, and older Reef versio
 record schema that is newer than this version fails, and Reef changes nothing. This version reads only
 ``reef-commit/9`` commits and ``reef-scenario/8`` scenario metadata, with no migration. For older formats, use a new
 deployment directory or schema, and create the scenarios again. Reef leaves the old data.
+
+A deployment file that named the data store by its class (``module: ...PostgresDataStore`` with ``config``) fails at
+startup. Replace that mapping with ``data-store: postgres``, ``data-database-url`` (the old ``database_url``) and
+``data-database-schema`` (the old ``schema``). Keep ``data-database-url``: without it, the store uses
+``record-database-url``, which is not the database that holds the old items.
+
+A file that named the SQLite store by its class (``module: ...SQLiteDataStore``) kept the items in
+``<agent-record-dir>/data-store.sqlite3``; ``data-store: sqlite`` keeps them in
+``<agent-record-dir>/data/data-store.sqlite3``. Stop every Reef process of the deployment, create the directory
+``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
+start Reef with ``data-store: sqlite``.
 
 Train
 -----
@@ -288,9 +321,12 @@ Slime trains on your own GPUs. Give it the GPUs that inference does not use:
 The deployment file sets only where Slime trains. Each scenario's recipe file sets how its jobs train: the batch
 size, the optimizer and the loss (`Set Slime's options <../reference/configuration-training.rst#set-slime-s-options>`__).
 
-Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. It trains
-one scenario for each deployment, and every weight recipe that ships trains on it. Tinker trains only ``sft`` and
-`TTT-Discover <../../recipes/tttd/README.md>`__; SAO, SDFT, SDPO, OPD and OpenClaw-RL need Slime.
+Slime trains on a Ray cluster: the one that Reef starts on this host, or yours at ``training.ray-address``. The
+scenarios of a deployment take turns on its training GPUs, each in a save root of its own. Of the built-in
+algorithms, Tinker has only ``sft``, ``group_mean_baseline`` and ``tttd`` (`TTT-Discover
+<../../recipes/tttd/README.md>`__). ``sao``, ``sdft``, ``sdpo``, ``opd``, ``opsd``, ``openclawrl`` and
+``slime_dataset`` need Slime, and ``group_mean_baseline`` needs Tinker or Spindle. Reef refuses to mount a recipe
+file that names an algorithm that the backend does not have.
 `Evolve a model <evolve-your-model.rst>`__ has the GPU image and the checkpoint settings,
 `Training backends <../developer-guide/production-interfaces.rst#training-backend>`__ the base class of your own
 backend, and `Training settings <../reference/configuration-settings.rst#training>`__ every key.
@@ -299,7 +335,8 @@ Train with Tinker
 ~~~~~~~~~~~~~~~~~
 
 Tinker trains LoRA adapters on its service, so the Reef host needs no GPU. Set the backend and a state directory
-that this deployment alone uses:
+that this deployment alone uses. Each scenario names its model in its recipe file
+(`The model <recipes/recipe-file.rst#the-model>`__), and Tinker trains a LoRA of that model:
 
 .. code:: yaml
 
@@ -319,29 +356,28 @@ Run the paid smoke test once for each new state directory. It trains one step on
    reef serve -c tutorials/tinker/serve.yaml
    python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
 
-A new scenario serves the base model. Each job restores the weights and the optimizer state, and saves at its end.
-``recipe.config.job_parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
+A new scenario serves its base model. Each job restores the weights and the optimizer state, and saves at its end.
+``recipe.config.job-parameters.save_interval`` of the recipe file also saves at that interval of optimizer steps. The
 next job, and a restart, continue from the last save, served or not
 (`train-from <operate.rst#train-from-an-artifact>`__ changes this). An artifact references a remote checkpoint, so
 keep the account, the project, the service and the checkpoints. Reef never deletes them, and refuses the checkpoints
 of another service. An API call with an unknown result can cost credits, or leave a checkpoint that no artifact names.
 
-Tinker's sampler serves the model by default, with limits. It serves one training scenario. It takes text messages on
+Tinker's sampler serves each scenario's model by default, with limits. It takes text messages on
 ``/v1/chat/completions`` only; tools, multimodal content, other routes, several outputs and unknown options get 400.
-A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the context
-window (1024 tokens when the service states none), and a prompt that fills the window gets 400
+A stream arrives as one SSE reply when the answer is complete. Without a token limit, the answer can fill the rest
+of the context window, or 1024 tokens when the service states no window. A prompt that fills the window gets 400
 ``context_length_exceeded``. Use one chat template for training and serving: a sample that does not render or fit does
 not train.
 
 Serve Tinker adapters on SGLang
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To serve more than one scenario, or without the sampler's limits, serve the adapters on your own SGLang engine:
+To serve without the sampler's limits, serve the adapters on your own SGLang engine:
 
 .. code:: yaml
 
    inference:
-     model-path: Qwen/Qwen3-8B
      backend: sglang
      num-gpus: 2
      max-loaded-adapters: 2        # one for each scenario, plus one for an update
@@ -351,7 +387,8 @@ To serve more than one scenario, or without the sampler's limits, serve the adap
        state-dir: /var/lib/reef/tinker
        lora-rank: 32
 
-Reef converts each checkpoint to a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
+Each scenario names its base model, such as ``Qwen/Qwen3-8B``, in its recipe file. Reef converts each checkpoint to
+a PEFT adapter. Use the same base model, tokenizer and chat template on both sides,
 and an SGLang that supports ``lm_head`` adapters. Spindle checkpoints cannot serve this way. Only tests with a stub
 engine cover this setup.
 
@@ -359,12 +396,11 @@ Train all parameters on Spindle
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To train all parameters without your own GPUs, deploy a `Spindle <https://github.com/modal-projects/spindle>`__
-full-parameter engine on Modal for the exact base revision:
+full-parameter engine on Modal for the exact base revision. The deployment's model is the repository of ``base``:
+a scenario that names no model trains it.
 
 .. code:: yaml
 
-   inference:
-     model-path: org/model
    training:
      backend: spindle_full
      options:
@@ -377,8 +413,8 @@ full-parameter engine on Modal for the exact base revision:
 
 Each checkpoint exports the weights, the tokenizer and the templates to a new release commit. Spindle serves it by
 default, and Reef's engines can load it. An import must match the base, or hold a full-parameter manifest of the same
-service; other weights get 400. Use one engine and one scenario for each base. Each job pays for the GPU start and the
-export.
+service; other weights get 400. A scenario that names another model gets 400 too. Use one Spindle engine for each
+base. Each job pays for the GPU start and the export.
 
 Serve
 -----
@@ -395,7 +431,7 @@ Inference serves the current version of each scenario. Choose where the model ru
      - ``inference.backend: sglang`` or ``vllm``, ``inference.num-gpus``
      - The default is SGLang. vLLM serves full weights only
    * - A GPU host that you run
-     - ``inference.remote.url``
+     - ``inference.remote.components``
      - See below
    * - Tinker's sampler
      - ``training.backend: tinker``
@@ -420,7 +456,8 @@ To serve on a GPU host apart from Reef, install Reef and SGLang on that host and
 fails at once. Without it, a start waits until Ray can place its GPUs.
 
 Set ``REEF_REMOTE_CONTROL_TOKEN`` and ``REEF_REMOTE_INFERENCE_TOKEN`` to two different values on both hosts: the
-control token can start model code and replace weights. Prefer HTTPS for ``inference.remote.url``. One runtime
+control token can start model code and replace weights. Prefer HTTPS for the ``url`` of each entry of
+``inference.remote.components``. One runtime
 controls the host, and stopping the runtime stops the engines. When the GPU host sees Reef's files at the same paths,
 add ``--shared-filesystem`` and set ``inference.remote.shared-filesystem: true``; a new full-weight version then loads
 in place, without an upload.
@@ -450,7 +487,8 @@ each. Choose a provider:
    * - E2B
      - ``reef-infra[e2b]``
      - ``E2B_API_KEY``
-     - Starts the task's own image. A task with several Compose services needs an AgentENV deployment
+     - Starts the task's own image. A deployment on another E2B-compatible service names its subclass of
+       ``E2BTrialEnvironment`` in ``REEF_E2B_TRIAL_ENVIRONMENT`` (``module:Class``).
    * - Modal
      - ``reef-infra[modal]``
      - ``MODAL_TOKEN_ID``, ``MODAL_TOKEN_SECRET``
@@ -476,8 +514,8 @@ A harness recipe uses ``sandbox.harness-runs.provider`` of the deployment file: 
 ``modal``.
 
 One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
-quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` of the
-harness section. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
+quota divided by the number of evaluation processes. E2B and Modal refuse ``egress_hosts`` and ``limits`` in
+``sandbox.harness-runs``. `Evaluation <../reference/http-api-evaluation.rst>`__ gives the request in full,
 `Harness settings <../reference/configuration-harness.rst>`__ the harness sandbox keys, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 

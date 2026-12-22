@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib
+import re
 from pathlib import Path
 
 import pytest
@@ -19,12 +20,13 @@ from reef.config.layout import (
     translate_layout,
     translate_references,
 )
-from reef.config.loading import DeployConfigError, load_config
+from reef.config.loading import load_config
 from reef.config.parsing import mounted_recipe_settings, normalize_service_config, service_config_from_mapping
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.activation import ActivationRule
-from reef.core.reports import report_class_for
+from reef.core.errors import DeployConfigError
+from reef.core.plugins import import_plugin_class
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
 from reef.evaluation.activation import (
@@ -33,6 +35,7 @@ from reef.evaluation.activation import (
     activation_reference,
     build_activation_rule,
 )
+from reef.protocol.reports import Report
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 from reef.execution.executor.arguments import native_arguments
@@ -41,9 +44,8 @@ from reef.execution.executor.arguments import native_arguments
 def test_public_layout_and_cli_preserve_values_and_opaque_options():
     config = translate_layout(
         {
-            "reef": {"port": 8000, "token": "001"},
+            "reef": {"port": 8000, "tokens": ["001"]},
             "inference": {
-                "model-path": "org/model",
                 "options": {"mem_fraction_static": 0.8, "trust-remote-code": True},
             },
             "training": {"options": {"lr": 1e-6, "optimizer": "adam"}},
@@ -65,7 +67,7 @@ def test_public_layout_and_cli_preserve_values_and_opaque_options():
     config = normalize_service_config(_apply_overrides(config, overrides))
     settings = service_config_from_mapping(config)
     assert settings.port == 9000 and settings.tokens == ("001",)
-    assert settings.model_path == "org/model" and settings.agent_record_dir == ".reef/data"
+    assert settings.agent_record_dir == ".reef/data"
     assert native_arguments(settings.inference_options) == ["--mem-fraction-static=0.6"]
     assert native_arguments(settings.training_backend_options) == ["--lr=2e-6", "--optimizer=adam"]
 
@@ -110,7 +112,7 @@ def test_request_handler_configuration_is_independent_of_native_backend_selectio
         ({"inference": {"backend-factory": "example.Factory"}}, "unknown config fields"),
         ({"inference": {"backend-config": {}}}, "unknown config fields"),
         ({"reef": "oops"}, "must be an object"),
-        ({"inference": {"model-path": "a", "model_path": "b"}}, "duplicate"),
+        ({"inference": {"upstream-url": "a", "upstream_url": "b"}}, "duplicate"),
     ],
 )
 def test_invalid_layout_fails(value, message):
@@ -167,7 +169,7 @@ def test_native_option_aliases_and_object_replacement():
 
 
 def test_files_always_pass_resolved_config_to_children(tmp_path, monkeypatch):
-    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-model": "001"}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": "001"}}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw))
     captured = {}
@@ -192,7 +194,7 @@ def test_files_always_pass_resolved_config_to_children(tmp_path, monkeypatch):
     monkeypatch.setattr(orchestrator, "_Stack", Stack)
     assert orchestrator._run_orchestrator(str(path)) == 0
     assert captured["path"] != path and not captured["path"].exists()
-    assert captured["config"]["reef"]["upstream_model"] == "001"
+    assert captured["config"]["reef"]["upstream_api_key"] == "001"
     assert yaml.safe_load(path.read_text()) == raw
 
 
@@ -216,9 +218,49 @@ def test_null_is_rejected_where_the_field_is_not_optional(tmp_path, section, fie
 
 
 def test_null_is_kept_for_optional_fields(tmp_path):
-    raw = {"inference": {"model-path": "/models/demo", "upstream-api-key": None}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": None}}
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
     assert config["reef"]["upstream_api_key"] is None
+
+
+def test_a_local_engine_without_a_model_starts_with_the_first_scenarios_model(tmp_path):
+    raw = {"inference": {"backend": "vllm", "tensor-parallel-size": 2, "options": {"max-model-len": 4096}}}
+    config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
+    runtime = config["reef"]["runtime"]
+    # The deployment starts only the Reef server; the inference worker starts the engine with a scenario's model.
+    assert [process["name"] for process in config["processes"]] == ["reef"]
+    assert runtime["type"] == "local_engine" and runtime["health_path"] == "/health"
+    command = runtime["command"]
+    assert command[command.index("--model") + 1] == "{model_path}"
+    assert command[command.index("--served-model-name") + 1] == "{served_model_name}"
+    assert command[command.index("--tensor-parallel-size") + 1] == "2" and "--max-model-len=4096" in command
+    assert runtime["base_url"] == f"http://127.0.0.1:{command[command.index('--port') + 1]}"
+    assert not {"upstream_url", "model_path"} & config["reef"].keys()
+
+
+@pytest.mark.parametrize(
+    "inference, name",
+    [
+        ({"model-path": "org/model"}, "inference.model-path"),
+        ({"model_path": "org/model"}, "inference.model-path"),
+        ({"upstream-model": "demo"}, "inference.upstream-model"),
+        ({"upstream_model": "demo"}, "inference.upstream-model"),
+        ({"remote": {"url": "https://host", "model-path": "org/model"}}, "inference.remote.model-path"),
+        ({"remote": {"url": "https://host", "model_path": "org/model"}}, "inference.remote.model-path"),
+    ],
+)
+def test_a_deployment_file_that_names_a_model_is_refused_because_each_scenario_names_its_own(inference, name):
+    with pytest.raises(DeployConfigError, match=rf"^{re.escape(name)} was removed: each scenario names its model"):
+        translate_layout({"inference": inference})
+
+
+@pytest.mark.parametrize(
+    "flag", ["inference.model-path", "inference.model_path", "inference.upstream-model", "inference.remote.model-path"]
+)
+def test_a_flag_that_names_the_deployments_model_is_refused(tmp_path, flag):
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
+    with pytest.raises(DeployConfigError, match=rf"^--{re.escape(flag)} was removed: each scenario names its model"):
+        orchestrator.resolve_deployment_config(raw, {flag: "org/model"}, tmp_path / "config.yaml")
 
 
 def mounted(recipe):
@@ -227,14 +269,14 @@ def mounted(recipe):
 
 
 def test_a_mounted_recipe_refuses_null_for_a_field_that_takes_no_null():
-    recipe = {"implementation": "reef.control.recipe:WeightTrainingRecipe", "config": {"training-mode": None}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "config": {"training-mode": None}}
     with pytest.raises(DeployConfigError, match="does not accept null"):
         mounted(recipe)
 
 
 def test_a_deployment_file_holds_no_recipe_section(tmp_path):
     for section in RECIPE_SECTIONS:
-        raw = {"inference": {"model-path": "/models/demo"}, section: {}}
+        raw = {"inference": {"upstream-url": "http://localhost:8000"}, section: {}}
         with pytest.raises(
             DeployConfigError, match=rf"the deployment file holds no recipe: move its {section} section"
         ):
@@ -251,14 +293,14 @@ def test_a_deployment_file_holds_no_recipe_section(tmp_path):
     ],
 )
 def test_a_setting_that_moved_to_the_sandbox_section_is_refused(tmp_path, section, replacement):
-    raw = {"inference": {"model-path": "/models/demo"}, **section}
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}, **section}
     with pytest.raises(DeployConfigError, match=replacement):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
 def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     raw = {
-        "inference": {"model-path": "/models/demo"},
+        "inference": {"upstream-url": "http://localhost:8000"},
         "sandbox": {
             "tasks": {"provider": "e2b"},
             "harness-runs": {"provider": "host", "egress_hosts": ["api.e2b.dev"]},
@@ -270,8 +312,9 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     assert settings.task_sandbox_provider == "e2b"
     assert settings.harness_run_sandbox == {"provider": "host", "egress_hosts": ["api.e2b.dev"]}
     assert settings.harness_agent_sandbox == {"provider": "none"}
+    provider = {"inference": {"upstream-url": "http://localhost:8000"}}
     defaults = service_config_from_mapping(
-        orchestrator.resolve_deployment_config({"inference": {"model-path": "/m"}}, None, tmp_path / "c.yaml")[0]
+        orchestrator.resolve_deployment_config(provider, None, tmp_path / "c.yaml")[0]
     )
     assert (defaults.task_sandbox_provider, defaults.harness_run_sandbox, defaults.harness_agent_sandbox) == (
         "docker",
@@ -285,14 +328,13 @@ def test_the_sandbox_section_reaches_the_service_settings(tmp_path):
     ["recipe.implementation", "recipe.jobs.job-samples", "activation.module", "pipeline.jobs.config.job_samples"],
 )
 def test_reef_serve_refuses_an_override_of_a_recipe_section(tmp_path, key):
-    raw = {"inference": {"model-path": "/models/demo"}}
+    raw = {"inference": {"upstream-url": "http://localhost:8000"}}
     with pytest.raises(DeployConfigError, match="the deployment file holds none"):
         orchestrator.resolve_deployment_config(raw, {key: "x"}, tmp_path / "config.yaml")
 
 
 def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
     raw = {
-        "inference": {"model-path": "/models/demo"},
         "training": {"backend": "slime", "options": {"n-samples-per-prompt": "${recipe.samples.rollouts-per-group}"}},
     }
     with pytest.raises(DeployConfigError, match="refers to a recipe"):
@@ -301,31 +343,34 @@ def test_a_deployment_file_refuses_a_reference_to_a_recipe_value(tmp_path):
 
 def test_recipe_config_refuses_the_removed_artifact_cadence():
     # The training backend's saves decide which versions become artifacts; no recipe setting does.
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"checkpoint-every-n-versions": 1}}
+    recipe = {
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+        "config": {"checkpoint-every-n-versions": 1},
+    }
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: checkpoint_every_n_versions"):
         mounted(recipe)
 
 
 def test_recipe_config_refuses_a_stage_setting():
     # The training backend owns batch_size; the recipe config has no such field.
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "config": {"batch-size": 4}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "config": {"batch-size": 4}}
     with pytest.raises(DeployConfigError, match=r"unknown recipe\.config field: batch_size"):
         mounted(recipe)
 
 
 def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorithm():
     recipe = {
-        "implementation": "recipes.sao.recipe:SAORecipe",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
         "samples": {"max-artifact-lag": 2},
         "jobs": {"job-samples": 4},
         "algorithm": {"lambda-alpha": 0.5},
-        "pipeline": {"samples": {"module": "recipes.sao.samples:SAOSamples"}},
+        "pipeline": {"samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples"}},
     }
     settings = mounted(recipe)
     # The pipeline section names the samples class; the jobs stage names the recipe's own class (RFC #1861).
     assert settings.pipeline_settings == {
-        "samples": {"module": "recipes.sao.samples:SAOSamples", "config": {"max-artifact-lag": 2}},
-        "jobs": {"module": "recipes.sao.jobs:SAOJobData", "config": {"job-samples": 4}},
+        "samples": {"module": "reef.samples.scored_rollout:ScoredRolloutSamples", "config": {"max-artifact-lag": 2}},
+        "jobs": {"module": "reef.train.jobs.distill:DistillJobData", "config": {"job-samples": 4}},
     }
     assert settings.algorithm_options == {"lambda-alpha": 0.5}
 
@@ -336,7 +381,7 @@ def test_the_recipe_object_holds_the_settings_of_the_recipe_s_stages_and_algorit
 
 def test_a_mounted_recipe_refuses_the_older_key_recipe_objective():
     # recipe.objective was the older key of recipe.algorithm (removed by RFC #1918).
-    recipe = {"implementation": "recipes.sao.recipe:SAORecipe", "objective": {"lambda-alpha": 0.5}}
+    recipe = {"implementation": "reef.plugins.samples:WeightTrainingRecipe", "objective": {"lambda-alpha": 0.5}}
     with pytest.raises(DeployConfigError, match=r"recipe\.objective"):
         mounted(recipe)
 
@@ -392,9 +437,6 @@ def test_public_references_keep_opaque_key_spelling():
 
 
 def test_shipped_reef_yamls_use_the_public_layout():
-    import re
-    from pathlib import Path
-
     root = Path(__file__).resolve().parents[2]
     configs = []
     for directory in ("recipes", "tutorials", "tests/packaging"):
@@ -437,7 +479,7 @@ def test_declared_recipe_sections_support_leaf_overrides():
 def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, valid):
     raw = {
         "inference": {
-            "model-path": "/models/demo",
+            "backend": "sglang",
             "num-gpus": num_gpus,
             "tensor-parallel-size": tp,
         },
@@ -447,32 +489,30 @@ def test_standalone_inference_capacity_is_one_engine(tmp_path, num_gpus, tp, val
             orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
         return
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
-    command = config["processes"][0]["command"]
+    command = config["reef"]["runtime"]["command"]
     assert command[command.index("--tp") + 1] == str(tp)
-    assert config["reef"]["inference_num_gpus"] == num_gpus
 
 
 def test_provider_without_local_model_rejects_gpu_request(tmp_path):
     raw = {
         "inference": {
             "upstream-url": "http://localhost:8000",
-            "upstream-model": "demo",
             "num-gpus": 1,
         },
     }
-    with pytest.raises(DeployConfigError, match=r"require --inference\.model-path"):
+    with pytest.raises(DeployConfigError, match=r"engine settings require --inference\.backend"):
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "c")
 
 
 def test_the_evaluation_section_sets_the_agent_host_of_a_task_container() -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"agent_host": "10.0.0.5"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"agent_host": "10.0.0.5"}})
 
     assert service_config_from_mapping(resolved).evaluation_agent_host == "10.0.0.5"
 
 
 @pytest.mark.parametrize(("sandboxes", "valid"), [(32, True), (0, False), (True, False)])
 def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_once(sandboxes, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"max_sandboxes": sandboxes}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"max_sandboxes": sandboxes}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"evaluation\.max_sandboxes"):
@@ -483,7 +523,7 @@ def test_the_evaluation_section_sets_the_sandboxes_that_one_process_holds_at_onc
 
 @pytest.mark.parametrize(("limit", "valid"), [(None, True), (64, True), (0, False), (True, False)])
 def test_the_inference_section_sets_the_most_provider_connections_of_a_service(limit, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "inference": {"connection_limit": limit}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "inference": {"connection_limit": limit}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"inference\.connection_limit"):
@@ -495,7 +535,7 @@ def test_the_inference_section_sets_the_most_provider_connections_of_a_service(l
 @pytest.mark.parametrize(("on_stop", "valid"), [(None, True), ("requeue", True), ("finish", True), ("drain", False)])
 def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollouts(on_stop, valid) -> None:
     evaluation = {} if on_stop is None else {"on_stop": on_stop}
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": evaluation})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
 
     if not valid:
         with pytest.raises(ValueError, match=r"evaluation\.on_stop must be one of requeue, finish"):
@@ -513,7 +553,7 @@ def test_the_evaluation_section_sets_what_a_stopping_process_does_with_its_rollo
     ],
 )
 def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_rollouts(evaluation, error) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": evaluation})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": evaluation})
 
     if error is not None:
         with pytest.raises(ValueError, match=error):
@@ -521,52 +561,52 @@ def test_the_evaluation_section_limits_how_long_a_stopping_process_finishes_roll
         return
     assert service_config_from_mapping(resolved).evaluation_finish_timeout_s == 600.0
     overrides = _parse_overrides(["--evaluation.on-stop", "finish", "--evaluation.finish-timeout-s", "600"])
-    from_cli = normalize_service_config(_apply_overrides(translate_layout({"reef": {"token": "t"}}), overrides))
+    from_cli = normalize_service_config(_apply_overrides(translate_layout({"reef": {"tokens": ["t"]}}), overrides))
     assert service_config_from_mapping(from_cli).evaluation_finish_timeout_s == 600.0
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_finish_timeout_s is None
 
 
 @pytest.mark.parametrize(("archive_bytes", "valid"), [(2 * 1024**3, True), (0, False), (True, False)])
 def test_the_data_section_sets_the_largest_task_archive_body(archive_bytes, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "data": {"max-task-archive-bytes": archive_bytes}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "data": {"max-task-archive-bytes": archive_bytes}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"data\.max_task_archive_bytes"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).max_task_archive_bytes == archive_bytes
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.max_task_archive_bytes == 512 * 1024**2
 
 
 @pytest.mark.parametrize(("jobs", "valid"), [(4, True), (0, False), (True, False)])
 def test_the_training_section_sets_the_jobs_that_one_process_runs_at_once(jobs, valid) -> None:
-    resolved = translate_layout({"reef": {"token": "t"}, "training": {"max_jobs": jobs}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"max_jobs": jobs}})
 
     if not valid:
         with pytest.raises(ValueError, match=r"training\.max_jobs"):
             service_config_from_mapping(resolved)
         return
     assert service_config_from_mapping(resolved).training_max_jobs == jobs
-    assert service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).training_max_jobs == 1
+    assert service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).training_max_jobs == 1
 
 
 def test_the_training_section_names_a_training_manager_plugin() -> None:
     reference = "tests.train.test_manager:TrainThenFail"
-    resolved = translate_layout({"reef": {"token": "t"}, "training": {"manager": reference}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "training": {"manager": reference}})
     assert service_config_from_mapping(resolved).training_manager == reference
-    assert service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).training_manager is None
+    assert service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).training_manager is None
     with pytest.raises(ValueError, match=r"training\.manager"):
-        service_config_from_mapping(translate_layout({"reef": {"token": "t"}, "training": {"manager": 3}}))
+        service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}, "training": {"manager": 3}}))
 
 
 def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
-    observer = "tests.evaluation.test_rollout_worker:ReadingObserver"
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"trial_observer": observer}})
+    observer = "tests.support.rollout_worker:ReadingObserver"
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"trial_observer": observer}})
     assert service_config_from_mapping(resolved).evaluation_trial_observer == observer
 
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"trial_observer": "json:loads"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"trial_observer": "json:loads"}})
     with pytest.raises(
         ValueError, match=r"evaluation\.trial_observer .* must name a class that inherits TrialObserver"
     ):
@@ -575,14 +615,14 @@ def test_the_evaluation_section_names_a_trial_observer_plugin() -> None:
 
 def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
     assert (
-        service_config_from_mapping(translate_layout({"reef": {"token": "t"}})).evaluation_task_template_builder
+        service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}})).evaluation_task_template_builder
         is None
     )
     builder = "reef.evaluation.service.task_templates:DockerfileTemplateBuilder"
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": builder}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"task_template_builder": builder}})
     assert service_config_from_mapping(resolved).evaluation_task_template_builder == builder
 
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"task_template_builder": "json:loads"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"task_template_builder": "json:loads"}})
     with pytest.raises(
         ValueError,
         match=r"evaluation\.task_template_builder .* must name a class that inherits TaskTemplateBuilder",
@@ -591,7 +631,7 @@ def test_the_evaluation_section_names_a_task_template_builder_plugin() -> None:
 
 
 def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_pin_task_files is False
     assert dataclasses.replace(default, evaluation_pin_task_files=True).evaluation_pin_task_files is True
     with pytest.raises(ValueError, match=r"evaluation\.pin_task_files must be true or false"):
@@ -599,11 +639,11 @@ def test_task_file_pinning_requires_a_boolean_in_service_settings() -> None:
 
 
 def test_the_evaluation_section_requires_prepared_templates_only_when_it_says_so() -> None:
-    default = service_config_from_mapping(translate_layout({"reef": {"token": "t"}}))
+    default = service_config_from_mapping(translate_layout({"reef": {"tokens": ["t"]}}))
     assert default.evaluation_require_prepared_templates is False
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"require_prepared_templates": True}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": True}})
     assert service_config_from_mapping(resolved).evaluation_require_prepared_templates is True
-    resolved = translate_layout({"reef": {"token": "t"}, "evaluation": {"require_prepared_templates": "sometimes"}})
+    resolved = translate_layout({"reef": {"tokens": ["t"]}, "evaluation": {"require_prepared_templates": "sometimes"}})
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates"):
         service_config_from_mapping(resolved)
     with pytest.raises(ValueError, match=r"evaluation\.require_prepared_templates must be true or false"):
@@ -636,7 +676,7 @@ def test_the_named_classes_and_rule_are_the_ones_the_recipe_builds(recipe_type):
     stages = PipelineSettings.from_setting(named["pipeline"], spec=recipe_type.pipeline_spec(), environ={})
     assert stages == PipelineSettings.from_setting(None, spec=recipe_type.pipeline_spec(), environ={})
     report = named.get("report")
-    assert (None if report is None else report_class_for(report)) is recipe_type.report
+    assert (None if report is None else import_plugin_class(report, Report, setting="report")) is recipe_type.report
     rule = build_activation_rule(activation_reference(named["activation"]))
     evaluation = recipe_type.evaluation if issubclass(recipe_type, WeightTrainingRecipe) else AlwaysActivate
     if issubclass(evaluation, ActivationRule):
@@ -653,8 +693,8 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         "config": {
             "components": {
                 "weights": {
-                    "implementation": "reef.control.recipe:WeightTrainingRecipe",
-                    "report": "reef.core.reports:TeacherContextReport",
+                    "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+                    "report": "reef.plugins.samples:TeacherContextReport",
                     "config": {"pipeline": {"jobs": {"config": {"job_samples": 8}}}},
                 },
                 "records": {"implementation": "recipe"},
@@ -662,7 +702,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         },
     }
     components = mounted(recipe).recipe_config["components"]
-    assert components["weights"]["report"] == "reef.core.reports:TeacherContextReport"
+    assert components["weights"]["report"] == "reef.plugins.samples:TeacherContextReport"
     assert "report" not in components["records"]
     # A stage that the component leaves out is its class's own: a weight recipe's are NoSamples and DistillJobData.
     assert components["weights"]["config"]["pipeline"] == {
@@ -674,7 +714,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
         "jobs": {"module": "reef.train.jobs.base:NoJobData"},
     }
     # A deployment holds no recipe, so it names no stage.
-    inference = {"upstream-url": "http://127.0.0.1:9", "upstream-model": "demo"}
+    inference = {"upstream-url": "http://127.0.0.1:9"}
     assert (
         "pipeline" not in orchestrator.resolve_config({"inference": inference}, None, tmp_path / "config.yaml").config
     )
@@ -682,7 +722,7 @@ def test_each_component_of_a_composite_names_its_stage_classes_and_a_deployment_
 
 def test_recipe_report_names_the_report_type_that_replaces_the_recipe_s():
     recipe = {
-        "implementation": "reef.control.recipe:WeightTrainingRecipe",
-        "report": "reef.core.reports:ScoredRolloutReport",
+        "implementation": "reef.plugins.samples:WeightTrainingRecipe",
+        "report": "reef.plugins.samples:ScoredRolloutReport",
     }
-    assert mounted(recipe).report_setting == "reef.core.reports:ScoredRolloutReport"
+    assert mounted(recipe).report_setting == "reef.plugins.samples:ScoredRolloutReport"

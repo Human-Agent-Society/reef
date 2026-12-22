@@ -13,8 +13,8 @@ import pytest
 
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
-from reef.core.evaluation import Evaluation
-from reef.train.jobs import DistillJobData
+from reef.protocol.evaluation.selection import Evaluation
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,7 +49,7 @@ def reference(recipe: type[Recipe]) -> str:
 @pytest.mark.unit
 def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
     names = {recipe.__name__ for recipe in RECIPES}
-    assert {"MinimalRecipe", "SDFTRecipe", "SAORecipe", "TTTDRecipe", "GEPARecipe", "ReasoningBankRecipe"} <= names
+    assert {"OpenClawRLRecipe", "TTTDRecipe", "ReefineRecipe"} <= names
 
 
 @pytest.mark.unit

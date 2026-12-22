@@ -7,17 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from reef.artifact import (
-    BASE_FILE,
-    Artifact,
-    BaseRoot,
-    DirectoryFiles,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    base_root_of,
-    read_base_root,
-)
-from reef.artifact.base_root import BASE_FORMAT
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BASE_FORMAT, BaseRoot, base_root_of, read_base_root
+from reef.artifact.files import DirectoryFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 
 LORA_INPUTS = {"model": "/models/qwen", "lora_rank": "8", "lora_alpha": "16", "lora_target_modules": "q_proj,v_proj"}
 
@@ -112,3 +106,13 @@ def test_a_repository_registers_a_base_root_and_reads_it_back(tmp_path, fake_git
     # The files that the repository adds beside the base file leave it a base root.
     assert base_root_of(DirectoryFiles(directory)) == BaseRoot(LORA_INPUTS)
     assert (directory / BASE_FILE).read_text(encoding="utf-8") == BaseRoot(LORA_INPUTS).to_text()
+
+
+def test_weight_formats_keep_their_imports_and_json() -> None:
+    from reef.artifact.sources import HuggingFaceRevision
+    from reef.core.weight_layout import ArtifactFormat
+    from reef.train import component
+
+    assert component.ArtifactFormat is ArtifactFormat
+    assert BaseRoot({"model": "m"}).to_text() == '{"format": "reef-base-root-1", "inputs": {"model": "m"}}\n'
+    assert HuggingFaceRevision("org/m", "a" * 40).to_dict() == {"uri": "hf://org/m", "version": "a" * 40}

@@ -10,11 +10,12 @@ import pytest
 from tests.support.samples import made_task
 from tests.support.task_service_stubs import task_for
 
-from reef.artifact import SnapshotRef
-from reef.core.job_data import TaskSample, TrajectorySample
-from reef.core.tasks import write_harbor_task
-from reef.storage.data.store import DataStore, MemoryDataStore, NewItem
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import write_harbor_task
+from reef.protocol.samples import TaskSample, TrajectorySample
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore, consumed_sample_id, stage_item_id
 from reef.storage.scenario.store import ScenarioStore
@@ -65,17 +66,9 @@ def scenario(request, tmp_path):
         data = SQLiteDataStore(tmp_path / "data", task_files)
     else:
         storage = SQLiteScenarioStorage(task_files=task_files)
-        data = MemoryDataStore(task_files)
+        data = SQLiteDataStore(None, task_files)
     with closing(storage), closing(data), closing(storage.open("math")) as session:
         yield Scenario(session, data, SampleStore(data, "acme", "math", session.training_state), tmp_path)
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path / "files", schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path / "files")
 
 
 def test_a_scenario_reads_the_items_that_it_uses_in_use_order(scenario):
@@ -101,13 +94,13 @@ def test_a_listing_shows_the_samples_without_reading_their_content(scenario, mon
     scenario.data.create("acme", [upload("t1", math="train")])
     scenario.task("task-a", "eval")
     stored = scenario.samples.page()
-    read = scenario.data.scenario_items
+    read = scenario.data.uses.page
 
     def without_content(*args, **options):
         assert options["content"] is False
         return read(*args, **options)
 
-    monkeypatch.setattr(scenario.data, "scenario_items", without_content)
+    monkeypatch.setattr(scenario.data.uses, "page", without_content)
     listed = scenario.samples.listing()
     assert [(row.sequence, row.sample_id, row.kind, row.split, row.component, row.group) for row in listed] == [
         (row.sequence, row.sample_id, row.kind, row.split, row.component, row.group) for row in stored
@@ -115,9 +108,88 @@ def test_a_listing_shows_the_samples_without_reading_their_content(scenario, mon
     assert scenario.samples.listing(after_sequence=listed[-1].sequence) == ()
 
 
+def test_a_stage_saves_its_trajectory_samples_in_one_create_and_keeps_the_others_when_one_conflicts(
+    scenario, monkeypatch
+):
+    samples, data = scenario.samples.for_trainer("a"), scenario.data
+    create, read_many, create_sizes = data.create, data.read_many, []
+
+    def counted(owner, items):
+        create_sizes.append(len(items))
+        return create(owner, items)
+
+    monkeypatch.setattr(data, "create", counted)
+    grid = tuple((f"a:r{index}:0", trajectory(f"t{index}")) for index in range(5))
+    assert samples.write_record_samples(None, (), grid) == 5
+    assert create_sizes == [5]
+    assert scenario.ids(trainer="a") == [stage_item_id("math", name) for name, _ in grid]
+
+    # Another process saves one of the samples, with other content, after the read: its item wins.
+    raced_id = stage_item_id("math", "a:r6:0")
+    others = [upload(raced_id, "first", math="train")]
+
+    def raced(owner, item_ids, **options):
+        found = read_many(owner, item_ids, **options)
+        if others:
+            create("acme", [others.pop()])
+        return found
+
+    monkeypatch.setattr(data, "read_many", raced)
+    late = (("a:r5:0", trajectory("t5")), ("a:r6:0", trajectory("other")), ("a:r7:0", trajectory("t7")))
+    assert samples.write_record_samples(None, (), late) == 2
+    assert create_sizes == [5, 3, 1, 1, 1]
+    assert scenario.samples.read((raced_id,))[0].sample == trajectory("first")
+    assert set(scenario.ids(trainer="a")) >= {stage_item_id("math", "a:r5:0"), stage_item_id("math", "a:r7:0")}
+
+
+def test_a_stage_saves_trajectory_samples_in_bounded_lists_around_a_task_sample(scenario, monkeypatch):
+    samples, data = scenario.samples.for_trainer("a"), scenario.data
+    create, create_sizes = data.create, []
+    monkeypatch.setattr("reef.storage.scenario.samples.MAX_QUERY_LIMIT", 2)
+
+    def counted(owner, items):
+        create_sizes.append(len(items))
+        return create(owner, items)
+
+    monkeypatch.setattr(data, "create", counted)
+    grid = (
+        ("a:r0:0", trajectory("t0")),
+        ("a:r1:0", trajectory("t1")),
+        ("a:r2:0", trajectory("t2")),
+        ("a:task", made_task("x", metadata={"task": {"name": "x"}})),
+        ("a:r3:0", trajectory("t3")),
+        ("a:r4:0", trajectory("t4")),
+        ("a:r5:0", trajectory("t5")),
+    )
+    assert samples.write_record_samples(None, (), grid) == 7
+    # Each run of trajectories goes in lists of at most two, and the task sample goes in its own create.
+    assert create_sizes == [2, 1, 1, 2, 1]
+    item_ids = [stage_item_id("math", name) for name, _ in grid]
+    stored = scenario.data.read_many("acme", item_ids)
+    assert [item.item_id for item in sorted(stored, key=lambda item: item.sequence)] == item_ids
+
+
 def test_get_reads_the_samples_of_the_ids_that_the_scenario_uses_in_item_order(scenario):
     scenario.data.create("acme", [upload("t1", math="train"), upload("t2"), upload("t3", math="train")])
     assert [stored.sample_id for stored in scenario.samples.read(("t3", "t1", "t2", "missing"))] == ["t1", "t3"]
+
+
+def test_a_scenario_with_samples_in_the_set_of_the_earlier_name_keeps_that_set(scenario):
+    # Before RFC #2047 the set had the name that is now its source key, and no stored set.
+    earlier = trajectory("old", source_agent_record_ids=("r0",))
+    scenario.data.create(
+        "acme",
+        [NewItem("math.old", dict(earlier.trajectory), {"kind": "trajectory", "trajectory_sets": ["samples:math"]})],
+    )
+    scenario.samples.for_trainer("a").write_record_samples(None, ("r1",), (("a:r1:0", trajectory("a1")),))
+    (samples_set,) = scenario.data.stored_sets.read("acme", "trajectory_set", source_key="samples:math")
+    assert samples_set.name == "samples:math"
+    assert [(found.value, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
+        ("samples:math", 2)
+    ]
+    # A later write finds the set by its key and makes no other one.
+    scenario.samples.for_trainer("a").write_record_samples(None, ("r2",), (("a:r2:0", trajectory("a2")),))
+    assert scenario.data.stored_sets.read("acme", "trajectory_set") == (samples_set,)
 
 
 def test_stage_samples_become_items_of_their_trainer_and_consume_their_records(scenario):
@@ -133,17 +205,21 @@ def test_stage_samples_become_items_of_their_trainer_and_consume_their_records(s
     item_id = stage_item_id("math", "a:r1:0")
     assert (item_id, stage_item_id("math", "generated-tasks/x")) == ("math.a:r1:0", "math.generated-tasks.x")
     metadata = scenario.data.read("acme", item_id).metadata
+    # The scenario's set is a stored set that its source key finds: its name says nothing about the scenario.
+    (samples_set,) = scenario.data.stored_sets.read("acme", "trajectory_set", source_key="samples:math")
+    assert len(samples_set.name) == 36
+    assert samples_set.attributes == {"source": {"kind": "record_samples", "scenario": "math"}}
     assert {key: metadata[key] for key in ("kind", "scenarios", "origin", "group", "group_id", "trajectory_sets")} == {
         "kind": "trajectory",
         "scenarios": {"math": "train"},
         "origin": {"scenario": "math", "component": "a", "records": ["r1"]},
         "group": "a:r1",
         "group_id": "g",
-        "trajectory_sets": ["samples:math"],
+        "trajectory_sets": [samples_set.name],
     }
     # The trajectory samples of the scenario are one trajectory set; a task sample is in no set.
     assert [(found.value, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
-        ("samples:math", 2)
+        (samples_set.name, 2)
     ]
     assert scenario.ids(trainer="a") == ["upload", item_id, "math.generated-tasks.x"]
     assert scenario.ids(trainer="b") == ["upload", "math.b:r3:0"]
@@ -324,8 +400,8 @@ def test_a_task_that_the_scenario_uses_through_benchmarks_is_listed_for_each_use
     samples = scenario.samples
     scenario.task("task-a", "eval")
     scenario.data.update("acme", ["task-a"], {"benchmarks": ["suite", "more"]})
-    scenario.data.hold("acme", "math", "benchmark", "suite", "train")
-    scenario.data.hold("acme", "math", "benchmark", "more", "train")
+    scenario.data.holds.hold("acme", "math", "benchmark", "suite", "train")
+    scenario.data.holds.hold("acme", "math", "benchmark", "more", "train")
     uses = [("task-a", "eval", None), ("task-a", "train", "suite"), ("task-a", "train", "more")]
     assert [(stored.sample_id, stored.split, stored.held_set) for stored in samples.page(kind="task")] == uses
     assert [(task.sample_id, task.split, task.held_set) for task in samples.listed_imported_tasks()] == uses
@@ -335,7 +411,7 @@ def test_a_task_that_the_scenario_uses_through_benchmarks_is_listed_for_each_use
     assert (read.sample_id, read.split, read.held_set) == ("task-a", "train", None)
 
     for benchmark in ("suite", "more"):
-        assert scenario.data.release("acme", "math", "benchmark", benchmark, "train")
+        assert scenario.data.holds.release("acme", "math", "benchmark", benchmark, "train")
     assert [stored.split for stored in samples.read(["task-a"])] == ["eval"]
     scenario.data.update("acme", ["task-a"], {"scenarios": {"math": None}})
     assert samples.read(["task-a"]) == ()

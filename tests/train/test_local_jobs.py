@@ -12,31 +12,42 @@ from typing import Any
 import pytest
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_until
+from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.core.job_data import JobData
-from reef.core.weight_layout import ArtifactFormat
+from reef.core.training_jobs import SavedCheckpoint
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import write_json
 from reef.train import local_jobs
-from reef.train.component import SavedCheckpoint, ScenarioRoot, TrainingJob
+from reef.train.component import JobFailedWithMetricsError, ScenarioRoot
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, LocalJobComponent
 
 WAIT_SECONDS = 5.0
+
+
+class GatedFacts(LocalFacts):
+    """The facts of ``GatedComponent``: ``concurrent_jobs`` is ``concurrent``."""
+
+    name = "gated"
+
+    def __init__(self, concurrent: bool) -> None:
+        self.concurrent_jobs = concurrent
 
 
 class GatedComponent(LocalJobComponent):
     """Saves ``checkpoint_count`` checkpoints per job; while ``gate`` is clear, each save waits for it.
 
     ``started`` is set once a run begins. A job with ``{"fail": true}`` raises in
-    ``run``; a job with ``{"invalid": true}`` fails ``check_job``. ``runs`` lists
+    ``run``, and one with ``{"fail_with_metrics": true}`` raises with its metrics; a job with
+    ``{"invalid": true}`` fails ``check_job``. ``runs`` lists
     the run job IDs in order, and ``resumed_from`` the checkpoints each run found.
     """
 
     def __init__(
         self, jobs_root: Path, *, checkpoint_count: int = 1, gated: bool = False, concurrent: bool = False
     ) -> None:
-        super().__init__(jobs_root)
-        self.concurrent = concurrent
+        super().__init__(GatedFacts(concurrent), jobs_root)
         self.checkpoint_count = checkpoint_count
         self.gate = threading.Event()
         if not gated:
@@ -44,18 +55,6 @@ class GatedComponent(LocalJobComponent):
         self.started = threading.Event()
         self.runs: list[str] = []
         self.resumed_from: dict[str, int] = {}
-
-    @property
-    def name(self) -> str:
-        return "gated"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.concurrent
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "gated:base"
@@ -74,6 +73,8 @@ class GatedComponent(LocalJobComponent):
         self.resumed_from[job.job_id] = len(earlier)
         if job.parameters.get("fail"):
             raise RuntimeError("boom")
+        if job.parameters.get("fail_with_metrics"):
+            raise JobFailedWithMetricsError("refused", {"rollout_rewards": {"add": [1.0]}})
         for step in range(len(earlier) + 1, self.checkpoint_count + 1):
             if not self.gate.wait(WAIT_SECONDS):
                 raise TimeoutError("the test never opened the gate")
@@ -140,6 +141,18 @@ def test_failing_run_ends_failed_with_the_error_text(tmp_path, make_component):
     assert status.state == "failed"
     assert status.error == "RuntimeError: boom"
     assert status.metrics == {}
+
+
+@pytest.mark.unit
+def test_a_run_that_fails_with_metrics_reports_them(tmp_path, make_component):
+    component = make_component(tmp_path)
+    component.start_jobs()
+    component.submit(training_job("a", fail_with_metrics=True))
+    wait_ended(component, "a")
+
+    status = component.status("a")
+    assert (status.state, status.error) == ("failed", "JobFailedWithMetricsError: refused")
+    assert status.metrics == {"rollout_rewards": {"add": [1.0]}}
 
 
 @pytest.mark.unit

@@ -11,8 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import changed_rules, harness_recipe
 from tests.support.harness_service import catalog, harness_dispatcher, wait_for_rows
 
-from reef.api.app import create_app
-from reef.harness.tree import TreePatch
+from reef.control.api.app import create_app
+from reef.harness.tree.tree import TreePatch
 from reef.train.harness_backend.records import MAX_RECORD_BYTES, read_job_records
 
 SCENARIO = "agents"
@@ -59,7 +59,7 @@ def test_step_record_http_contract(tmp_path: Path) -> None:
         workspace.write_output("added a rule", {"rules": 1})
 
     dispatcher = manual_dispatcher(tmp_path, method)
-    scenario = dispatcher.get_or_create_scenario(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     assert scenario is not None
 
     async def run() -> None:
@@ -122,7 +122,7 @@ def test_failed_method_records_remain_linked_after_reload_and_retry(tmp_path: Pa
         services.models.served.chat([{"role": "user", "content": workspace.request().text}])
 
     dispatcher = manual_dispatcher(tmp_path, method)
-    dispatcher.get_or_create_scenario(SCENARIO)
+    dispatcher.lifecycle.registry.get_or_create(SCENARIO)
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher, tokens="test-token")))
@@ -132,13 +132,17 @@ def test_failed_method_records_remain_linked_after_reload_and_retry(tmp_path: Pa
             for step, text in enumerate(("fail", "retry"), 1):
                 response = await client.post("/reef/train", json=train_request(text), headers=headers)
                 assert response.status == 200
-                for _ in range(200):
-                    scenario = dispatcher.get_or_create_scenario(SCENARIO)
-                    if len(catalog(scenario)) > step:
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    raise AssertionError("the training request did not commit")
+                from tests.support.polling import async_wait_until
+
+                expected = step + 1
+                await async_wait_until(
+                    lambda expected=expected: len(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO)))
+                    >= expected,
+                    timeout_seconds=10.0,
+                    interval_seconds=0.05,
+                    message="the training request did not commit",
+                )
+                scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
                 row = catalog(scenario)[0]
                 metrics = row["metrics"]
                 assert metrics["training_request"]["text"] == text

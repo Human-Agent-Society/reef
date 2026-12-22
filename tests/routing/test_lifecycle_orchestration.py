@@ -13,9 +13,10 @@ from typing import NoReturn
 import pytest
 import yaml
 
-from reef.api.assembly.services import SERVICE_APPS, build_service_app
 from reef.config.settings import ServiceSettings
 from reef.deploy import orchestrator
+from reef.deploy.server.services import SERVICE_APPS, build_service_app
+from reef.deploy.stack import _Stack
 from reef.routing.managed.containers import ContainerRuntime
 from reef.routing.managed.settings import RoutedServiceSettings, RoutingDeploymentSettings
 
@@ -32,6 +33,7 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
     from pathlib import Path
 
     from reef.deploy import orchestrator
+    from reef.deploy.stack import _Stack
 
     phase, config, previous_handler = sys.argv[1], sys.argv[2], sys.argv[3]
     root = Path(config).parent
@@ -77,7 +79,7 @@ MANAGED_OWNER_PROGRAM = textwrap.dedent(
         def release_control_directory(self):
             reach("release")
 
-    class Stack(orchestrator._Stack):
+    class Stack(_Stack):
         def start(self):
             reach("start")
 
@@ -118,7 +120,7 @@ def write_managed_config(tmp_path: Path) -> Path:
                     "routing_manifest": str(tmp_path / "manifest.yaml"),
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -127,7 +129,7 @@ def write_managed_config(tmp_path: Path) -> Path:
 
 def run_managed_owner(tmp_path: Path, phase: str, previous_handler: str) -> dict[str, object]:
     # The child imports the same Reef as this test: this checkout or the installed wheel.
-    environment = {**os.environ, "PYTHONPATH": str(Path(orchestrator.__file__).resolve().parents[3])}
+    environment = {**os.environ, "PYTHONPATH": str(Path(orchestrator.__file__).resolve().parents[2])}
     result = subprocess.run(
         [sys.executable, "-c", MANAGED_OWNER_PROGRAM, phase, str(write_managed_config(tmp_path)), previous_handler],
         cwd=tmp_path,
@@ -173,7 +175,7 @@ def test_an_ordinary_deployment_never_installs_a_sighup_handler(
     installed = []
     monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: installed.append(signum))
 
-    class Stack(orchestrator._Stack):
+    class Stack(_Stack):
         """The real stack with no services: it starts and runs nothing, so only its signal setup is observed."""
 
         def start(self) -> None:
@@ -188,7 +190,7 @@ def test_an_ordinary_deployment_never_installs_a_sighup_handler(
         yaml.safe_dump(
             {
                 "reef": {"host": "127.0.0.1", "tokens": ["test-service"], "run_dir": str(tmp_path / "stack")},
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -283,7 +285,7 @@ def test_managed_object_config_prepares_controller_and_private_child(
                     # A routing manifest is enough: routing is always managed by reef serve.
                     "routing_deployment": {"deployment_id": "test-managed"},
                 },
-                "inference": {"upstream_url": "http://127.0.0.1:8101", "upstream_model": "student"},
+                "inference": {"upstream_url": "http://127.0.0.1:8101"},
             }
         )
     )
@@ -381,7 +383,7 @@ def test_unexpected_routing_cleanup_exception_still_stops_native_executor(tmp_pa
         def shutdown(self) -> None:
             actions.append("executor-shutdown")
 
-    stack = orchestrator._Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
+    stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
     stack._executors["reef"] = Executor()
     stack.shutdown(grace=0)
     assert "request_stop" in actions and "shutdown" in actions and "executor-shutdown" in actions
@@ -403,7 +405,7 @@ def test_watchdog_child_exit_interrupts_routing_recovery(tmp_path: Path) -> None
         def rpc(self, worker: int, method: str, **kwargs: object) -> tuple[str, int] | dict[str, int]:
             return ("", 0) if method == "read_log" else {"reef": 1}
 
-    stack = orchestrator._Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
+    stack = _Stack({}, [], tmp_path, 1, tmp_path / "config", routing_controller=Controller())
     stack._executors["reef"] = Executor()
     stack._watchdog()
     assert stopped == [True]

@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from reef.execution.executor import Executor, ExecutorFailedError, ExecutorLaunch, WorkerSpec, resolve
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec, resolve
+from reef.execution.executor.failure import ExecutorFailedError
 
 
 class Counter:

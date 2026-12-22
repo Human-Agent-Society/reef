@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.plugins import PluginConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
-from reef.train.component import training_component_factory_for
+from reef.train.component import TrainingComponentFactory
 
 #: The ``inference.backend`` that runs no engine: no weights leave the trainer and no request is served.
 NO_INFERENCE_BACKEND = "none"
@@ -48,9 +49,13 @@ class TrainingDeployment(ABC):
     ``requires_local_model`` is whether the host needs the model on disk when
     no local engine serves it. A hosted integration sets False, and deployment
     resolution then keeps the model identifier as written.
+    ``trains_scenario_models`` is whether the integration trains each scenario's own model, which the scenario
+    names. ``configured_model`` is the one model that the training options name, such as Spindle's ``base``: the
+    deployment's model (``ServiceSettings.model_path``). An integration that trains no scenario's model needs one.
     """
 
     requires_local_model: bool = True
+    trains_scenario_models: bool = False
     supports_teacher_engine: bool = False
     default_serving: DefaultServing = "engines"
 
@@ -77,6 +82,12 @@ class TrainingDeployment(ABC):
         The config's ``type`` is the dotted reference of the component's ``TrainingComponentFactory``. The config
         names no algorithm of a recipe: each job's parameters name the algorithm that trains it.
         """
+
+    def configured_model(self, settings: Mapping[str, Any]) -> str | None:
+        """The model that the training options in ``settings`` name, or None, the default, for options that name
+        none. Deployment resolution sets ``inference.model-path`` to it when the deployment names no model, and
+        refuses another ``inference.model-path``."""
+        return None
 
     def http_environment(self, settings: Mapping[str, Any]) -> Mapping[str, str]:
         """Variables the Reef server process gets, where the training component runs.
@@ -116,10 +127,10 @@ class InProcessTrainingDeployment(TrainingDeployment):
                 "in-process training owns its execution; remove Ray and training executor settings"
             )
         try:
-            factory = training_component_factory_for(self.component_type)
+            factory = TrainingComponentFactory.named(self.component_type)
             # Use the component's schema for both CLI and YAML options, without a model.
             factory.parse_config(self.component_config(settings), os.environ)
-        except RuntimeConfigError as exc:
+        except (PluginConfigError, RuntimeConfigError) as exc:
             raise DeployConfigError(str(exc)) from exc
         return ()
 

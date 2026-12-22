@@ -130,10 +130,20 @@ security:
 
 
 def mounted_recipe() -> dict[str, Any]:
-    """The recipe object of ``RECIPE_FILE``, as ``reef scenario mount`` sends it: the keys of its ``recipe``
-    section, and its ``activation`` and ``pipeline`` sections under their names."""
+    """The recipe object of ``RECIPE_FILE``, with the sections beside its ``recipe``."""
     sections = yaml.safe_load(RECIPE_FILE.read_text())
-    return {**sections["recipe"], **{name: sections[name] for name in ("activation", "pipeline") if name in sections}}
+    mounted = dict(sections["recipe"])
+    for name in ("activation", "pipeline"):
+        if name in sections:
+            if name in mounted:
+                raise ValueError(f"duplicate recipe section: {name}")
+            mounted[name] = sections[name]
+    return mounted
+
+
+def recipe_model() -> str:
+    """The model of ``RECIPE_FILE``, which each minted scenario serves and trains: serve.yaml names none."""
+    return str(yaml.safe_load(RECIPE_FILE.read_text())["model"])
 
 
 class HermesStreamAgent(BaseAgent):
@@ -206,7 +216,7 @@ class HermesStreamAgent(BaseAgent):
             ReefClient(self._reef_url, token=TOKEN).post,
             "/reef/scenarios",
             minted,
-            {"name": minted, "recipe": mounted_recipe()},
+            {"name": minted, "recipe": mounted_recipe(), "model": recipe_model()},
         )
         await self._exec(
             environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"

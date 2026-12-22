@@ -12,11 +12,10 @@ from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
-from reef.core.values import JsonValue
+from reef.protocol.base import JsonValue
 from reef.storage.scenario.commit_history import Closeable
 from reef.storage.scenario.store import OLDER_BUILTIN_RECIPES, WEIGHT_TRAINING_RECIPE, ScenarioSettings
 from reef.storage.sql.tables import ScopedTable
-
 
 #: The name under which a Reef before RFC #1918 stored the ``samples_config`` setting.
 OLDER_SAMPLES_CONFIG_NAME = "record2sample_config"
@@ -130,7 +129,10 @@ def move_older_recipes(connection: Connection, table: Table) -> None:
             continue
         key = [column == row[column.name] for column in table.primary_key.columns]
         value_json = json.dumps(mount, ensure_ascii=False)
-        connection.execute(update(table).where(*key).values(value_json=value_json))
+        # Control can replace this row while a PostgreSQL store opens.
+        connection.execute(
+            update(table).where(*key, table.c.value_json == row["value_json"]).values(value_json=value_json)
+        )
 
 
 class SQLScenarioDatabase(Closeable):
@@ -164,12 +166,17 @@ class SQLScenarioDatabase(Closeable):
 
     def read_settings(self) -> ScenarioSettings:
         """The scenario's settings; defaults when none are stored."""
-        table = self._settings.table
         with self._transaction(write=False) as connection:
-            rows = connection.execute(select(table.c.name, table.c.value_json).where(self._settings.condition()))
-            values = {name: json.loads(value_json) for name, value_json in rows}
+            return self.read_settings_in(connection, self._settings)
+
+    @staticmethod
+    def read_settings_in(connection: Connection, settings: ScopedTable) -> ScenarioSettings:
+        """Read a store's settings from the same snapshot that selected its generation."""
+        table = settings.table
+        rows = connection.execute(select(table.c.name, table.c.value_json).where(settings.condition()))
+        values = {name: json.loads(value_json) for name, value_json in rows}
         return ScenarioSettings(
-            training_mode=values.get("training_mode"),
+            owner_change_step=values.get("owner_change_step"),
             artifact_evaluation=values.get("artifact_evaluation"),
             activation=values.get("activation"),
             owner=values.get("owner"),
@@ -179,12 +186,29 @@ class SQLScenarioDatabase(Closeable):
             recipe=values.get("recipe"),
         )
 
+    @staticmethod
+    def advance_owner_change_in(
+        connection: Connection, settings: ScopedTable, expected: ScenarioSettings
+    ) -> ScenarioSettings | None:
+        """Advance only the marker. The caller holds the settings writer lock until commit."""
+        table = settings.table
+        current = SQLScenarioDatabase.read_settings_in(connection, settings)
+        changed = current.after_owner_step(expected)
+        if changed is None:
+            return None
+        marker = settings.condition() & (table.c.name == "owner_change_step")
+        if changed.owner_change_step is None:
+            connection.execute(delete(table).where(marker))
+        else:
+            connection.execute(update(table).where(marker).values(value_json=json.dumps(changed.owner_change_step)))
+        return changed
+
     def write_settings(self, settings: ScenarioSettings) -> None:
         """Replace the stored settings in one transaction; a ``None`` setting, a true ``serves`` and an empty
         ``samples_config`` are not stored."""
         table = self._settings.table
         values = {
-            "training_mode": settings.training_mode,
+            "owner_change_step": settings.owner_change_step,
             "artifact_evaluation": (
                 None if settings.artifact_evaluation is None else dict(settings.artifact_evaluation)
             ),

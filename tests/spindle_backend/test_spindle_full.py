@@ -11,23 +11,25 @@ import pytest
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.job_data import job_data_ref
 from tests.support.spindle import BASE, MODEL, RELEASES, SPINDLE, Exporter, SpindleClient, settings
+from tests.support.tinker_client import SameSampler
 
-from reef.artifact import (
-    BASE_FILE,
-    REFERENCE_FILE,
-    Artifact,
-    BaseRoot,
-    DirectoryFiles,
-    HuggingFaceRevision,
-    read_reference,
-)
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.files import DirectoryFiles
+from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, read_reference
 from reef.config.training import training_deployment_for
-from reef.core.evaluation import PolicyModel
-from reef.core.job_data import JobData, TrajectorySample
+from reef.core.errors import DeployConfigError
+from reef.core.evaluation.policy import PolicyModel
 from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.jobs import job_id_for
+from reef.deploy.orchestrator import resolve_deployment_config
 from reef.inference.tinker import TinkerInferenceRuntime
 from reef.integration.tinker.checkpoint import MANIFEST
-from reef.train.component import TrainingArtifactLayout, TrainingJob, job_id_for
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingArtifactLayout
+from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
 from reef.train.spindle_backend.launch import SpindleFullDeployment, spindle_full_settings
@@ -37,7 +39,6 @@ from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
-from reef.train.tinker_backend.signals import TrainingSignal
 
 FILES = {"config.json": b"{}", "model.safetensors": b"base-weights"}
 
@@ -107,8 +108,8 @@ def train(component, start=None):
     )
     parameters = {"objective": f"{__name__}:Objective"}
     start = component.base_start if start is None else start
-    job_id = job_id_for(component.name, start, data.to_dict()["samples"], parameters)
-    component.submit(TrainingJob(job_id, component.name, start, job_data_ref(data), parameters, scenario="s"))
+    job_id = job_id_for(component.facts.name, start, data.to_dict()["samples"], parameters)
+    component.submit(TrainingJob(job_id, component.facts.name, start, job_data_ref(data), parameters, scenario="s"))
     deadline = time.monotonic() + 10
     while (status := component.status(job_id)).state == "running":
         assert time.monotonic() < deadline, status
@@ -121,7 +122,7 @@ def train(component, start=None):
 def test_the_base_is_a_reference_to_the_base_revision_and_a_job_from_it_starts_fresh(
     component, client, exporter, objective
 ):
-    assert component.artifact_format == ArtifactFormat("full")
+    assert component.facts.artifact_format == ArtifactFormat("full")
     base = component.facts.default_start()
     assert dict(base.files) == {REFERENCE_FILE: json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()) + "\n"}
     assert base.inputs == {"model": BASE, "service": SPINDLE}
@@ -161,32 +162,32 @@ def test_an_import_is_a_full_parameter_manifest_or_the_bases_files(component, cl
     full = TinkerCheckpoint(MODEL, None, "tinker://f/state", "tinker://f/sampler", service=SPINDLE)
     full.write(tmp_path / "full")
     with pytest.raises(ValueError, match=f"holds {REFERENCE_FILE} beside its manifest"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(tmp_path / "full"))
+        TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
     # A snapshot's reference must resolve to full weights.
     (tmp_path / "full" / REFERENCE_FILE).write_text(json.dumps(HuggingFaceRevision(MODEL, COMMIT).to_dict()))
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(tmp_path / "full"))
+    TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
     assert client.checked[-1] == full
     del hub.files["config.json"]
     with pytest.raises(ValueError, match="holds no full weights"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(tmp_path / "full"))
+        TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "full"))
     hub.files["config.json"] = b"{}"
     TinkerCheckpoint(MODEL, 32, "tinker://l/state", "tinker://l/sampler", service=SPINDLE).write(tmp_path / "lora")
     with pytest.raises(ValueError, match="rank 32 LoRA, not all the parameters"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(tmp_path / "lora"))
+        TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "lora"))
 
     copy = tmp_path / "copy"
     copy.mkdir()
     for path, data in FILES.items():
         (copy / path).write_bytes(data)
-    TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(copy))
+    TrainingArtifactLayout(component).check(DirectoryFiles(copy))
     (copy / "model.safetensors").write_bytes(b"other-weights")
     with pytest.raises(ValueError, match=f"trains only its base {BASE}"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(copy))
+        TrainingArtifactLayout(component).check(DirectoryFiles(copy))
     # The base of this component is its reference to the base revision, so it takes no base root.
     (tmp_path / "base-root").mkdir()
     (tmp_path / "base-root" / BASE_FILE).write_text(BaseRoot(component.facts.default_start_inputs).to_text())
     with pytest.raises(ValueError, match=f"trains only its base {BASE}"):
-        TrainingArtifactLayout(component.facts, component).check(DirectoryFiles(tmp_path / "base-root"))
+        TrainingArtifactLayout(component).check(DirectoryFiles(tmp_path / "base-root"))
 
 
 @pytest.mark.unit
@@ -214,8 +215,8 @@ def test_the_component_trains_the_repo_of_its_base_on_a_spindle_deployment(tmp_p
 
 @pytest.mark.unit
 def test_spindles_sampler_serves_the_base_as_the_base_model_and_a_snapshot_by_its_sampler(client, tmp_path):
-    runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE, weight_kind="model")
-    lora_runtime = TinkerInferenceRuntime(client, base_model=MODEL, service=SPINDLE)
+    runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE, weight_kind="model")
+    lora_runtime = TinkerInferenceRuntime(SameSampler(client), base_model=MODEL, service=SPINDLE)
     try:
         assert runtime.served_weight_kind == "model"
         reference = tmp_path / "reference"
@@ -363,3 +364,23 @@ def test_the_export_commits_exactly_the_checkpoints_weights_and_the_bases_tokeni
     ]
     with pytest.raises(FileNotFoundError, match="holds no Hugging Face weights"):
         upload(str(tmp_path / "volume"), "step-3/model-7", RELEASES, MODEL, COMMIT, "tinker://model-7/weights/step-3")
+
+
+@pytest.mark.unit
+def test_a_spindle_deployment_takes_its_model_from_its_base(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "spindle-key")
+    options = {"state-dir": str(tmp_path / "state"), "base-url": SPINDLE, "base": BASE, "release-repo": RELEASES}
+    raw = {"training": {"backend": "spindle_full", "options": options}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert config["reef"]["model_path"] == MODEL
+    # The base is the deployment's one model: the deployment file names none.
+    with pytest.raises(DeployConfigError, match=r"inference\.model-path was removed"):
+        resolve_deployment_config({**raw, "inference": {"model-path": MODEL}}, None, tmp_path / "other.yaml")
+
+
+@pytest.mark.unit
+def test_a_tinker_deployment_names_no_model(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("TINKER_API_KEY", "tinker-key")
+    raw = {"training": {"backend": "tinker", "options": {"state-dir": str(tmp_path / "state")}}}
+    config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
+    assert not config["reef"].get("model_path")

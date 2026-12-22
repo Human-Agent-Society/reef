@@ -1,0 +1,201 @@
+"""The coordination tables of a deployment in a SQL database, for SQLite and PostgreSQL (``coordination_tables``).
+
+The services of a deployment hand work to each other through these tables:
+
+- ``served_model`` and ``scheduled_stop`` hold ``served_models`` (``reef.storage.coordination.served_models``);
+- ``control_lease`` holds the control lease (``reef.storage.coordination.control_lease``);
+- ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``);
+- ``coordination_sequence`` holds the two change counters of ``reef.storage.sql.coordination.database``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import sqlalchemy
+from sqlalchemy import BigInteger, Column, Float, Index, Integer, MetaData, PrimaryKeyConstraint, String, Table, Text
+
+
+@dataclass(frozen=True)
+class CoordinationTables:
+    """The tables of one coordination database.
+
+    Values: ten ``Table`` objects of one ``MetaData``, defined by ``coordination_tables``.
+
+    Purpose: a ``CoordinationDatabase`` makes it; the coordination stores query it.
+    """
+
+    sequence: Table
+    served_model: Table
+    serving_config: Table
+    traffic_weights: Table
+    scheduled_stop: Table
+    control_lease: Table
+    work_item: Table
+    work_log: Table
+    work_request: Table
+    work_signing_key: Table
+
+
+#: The indexes of ``work_item`` that a database of an earlier Reef can lack (``CoordinationDatabase.create``).
+ADDED_INDEXES = frozenset(
+    {
+        "work_item_by_state",
+        "work_item_by_lease",
+        "work_item_by_scenario",
+        "work_item_by_id",
+        "work_item_active_by_serial",
+    }
+)
+
+
+def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTables:
+    """Define the coordination tables in ``metadata``, for SQLite when ``sqlite``, else for PostgreSQL. Times are
+    seconds since the epoch; JSON is text."""
+    sequence = Table(
+        "coordination_sequence",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("value", BigInteger, nullable=False),
+    )
+    served_model = Table(
+        "served_model",
+        metadata,
+        Column("scenario", Text, nullable=False),
+        Column("name", Text, nullable=False),
+        Column("artifact_id", Text, nullable=False),
+        Column("url", Text, nullable=False),
+        Column("model_name", Text, nullable=False),
+        PrimaryKeyConstraint("scenario", "name"),
+    )
+    # The override of the served component that each scenario's routes serve with (RFC #1097); no row is no field.
+    serving_config = Table(
+        "serving_config",
+        metadata,
+        Column("scenario", Text, primary_key=True),
+        Column("value_json", Text, nullable=False),
+    )
+    # The weight of each artifact in each scenario's traffic split; no row is no split.
+    traffic_weights = Table(
+        "traffic_weights",
+        metadata,
+        Column("scenario", Text, primary_key=True),
+        Column("value_json", Text, nullable=False),
+    )
+    scheduled_stop = Table(
+        "scheduled_stop",
+        metadata,
+        Column("artifact_id", Text, nullable=False),
+        Column("url", Text, nullable=False),
+        Column("model_name", Text, nullable=False),
+        Column("stop_after", Float, nullable=False),
+        PrimaryKeyConstraint("artifact_id", "url", "model_name"),
+    )
+    control_lease = Table(
+        "control_lease",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("instance_id", Text, nullable=False),
+        Column("number", BigInteger, nullable=False),
+        Column("expires_at", Float, nullable=False),
+    )
+    work_item = Table(
+        "work_item",
+        metadata,
+        Column("queue", Text, nullable=False),
+        Column("item_id", Text, nullable=False),
+        Column("scenario", Text, nullable=False),
+        Column("kind", Text, nullable=False),
+        Column("payload_json", Text, nullable=False),
+        Column("state", String(16), nullable=False),
+        Column("cancelled", sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()),
+        Column("submission_mode", String(8), nullable=False, server_default="append"),
+        Column("serial_key", Text, nullable=True),
+        Column("available_at", Float, nullable=False),
+        Column("created_at", Float, nullable=False),
+        Column("changed_at", Float, nullable=False),
+        Column("started_at", Float, nullable=True),
+        Column("ended_at", Float, nullable=True),
+        Column("attempt_count", Integer, nullable=False),
+        Column("stopped_attempt_count", Integer, nullable=False, server_default="0"),
+        Column("worker_id", Text, nullable=True),
+        Column("lease_expires_at", Float, nullable=True),
+        Column("progress_json", Text, nullable=False),
+        Column("result_json", Text, nullable=True),
+        Column("error", Text, nullable=True),
+        Column("metadata_json", Text, nullable=False, server_default="{}"),
+        Column("created_sequence", BigInteger, nullable=False),
+        Column("changed_sequence", BigInteger, nullable=False),
+        Column("queue_sequence", BigInteger, nullable=True),
+        PrimaryKeyConstraint("queue", "item_id"),
+        # Each idle worker looks for a queued item (``take``) and for an expired lease (``requeue_expired``) several
+        # times a second. Without these indexes each look reads every item of the queue, ended ones too.
+        Index("work_item_by_state", "queue", "state", "created_sequence"),
+        Index("work_item_by_lease", "state", "lease_expires_at"),
+        # The items of one scenario of a queue, newest first (``page``), and their counts by state (``counts``).
+        Index("work_item_by_scenario", "queue", "scenario", "created_sequence"),
+        # Explicit short names avoid SQLAlchemy's 63-char PostgreSQL auto-name MD5 truncation collisions.
+        Index("work_item_by_serial_key", "serial_key"),
+        Index("work_item_by_created_sequence", "created_sequence"),
+        Index("work_item_by_changed_sequence", "changed_sequence"),
+    )
+    active_serial = sqlalchemy.and_(
+        work_item.c.state.in_(("queued", "assigned", "running")),
+        work_item.c.serial_key.is_not(None),
+    )
+    # Speed up serial-order checks in ``take`` by skipping ended items and rows without a serial key.
+    Index(
+        "work_item_active_by_serial",
+        work_item.c.queue,
+        work_item.c.serial_key,
+        work_item.c.created_sequence,
+        sqlite_where=active_serial,
+        postgresql_where=active_serial,
+    )
+    if not sqlite:
+        # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
+        # the database's collation, whose order is another one; SQLite's is that order already.
+        Index("work_item_by_id", work_item.c.queue, work_item.c.item_id.collate("C"))
+    work_log = Table(
+        "work_log",
+        metadata,
+        Column("queue", Text, nullable=False),
+        Column("item_id", Text, nullable=False),
+        Column("attempt", Integer, nullable=False),
+        Column("number", Integer, nullable=False),
+        Column("at", Float, nullable=False),
+        Column("level", String(16), nullable=False),
+        Column("logger", Text, nullable=False),
+        Column("message", Text, nullable=False),
+        PrimaryKeyConstraint("queue", "item_id", "attempt", "number"),
+    )
+    work_request = Table(
+        "work_request",
+        metadata,
+        Column("request_id", String(64), primary_key=True),
+        Column("fingerprint", String(64), nullable=False),
+        Column("reply_json", Text, nullable=False),
+        Column("expires_at", Float, nullable=False),
+        Index("work_request_by_expires_at", "expires_at"),
+    )
+    work_signing_key = Table(
+        "work_signing_key",
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("secret", String(64), nullable=False),
+    )
+    return CoordinationTables(
+        sequence,
+        served_model,
+        serving_config,
+        traffic_weights,
+        scheduled_stop,
+        control_lease,
+        work_item,
+        work_log,
+        work_request,
+        work_signing_key,
+    )
+
+
+__all__ = ["CoordinationTables", "coordination_tables"]

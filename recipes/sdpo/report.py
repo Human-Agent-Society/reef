@@ -1,29 +1,29 @@
-"""Control: what a client reports to SDPO, one scored attempt and its place in the sampling step.
+"""The report of one rollout in a sampling grid: its score, its coordinates, and the text its teacher may read.
 
-Control parses each ``POST /reef/report`` body with ``SDPOReport`` before it stores the report. A body that does
-not parse gets 400, and the message names the field. The samples service reads the stored reports of one step
-together (``samples.py``).
-
-SDPO samples each question several times from one policy. A step is a grid: ``group`` counts the questions and
-``rollout`` counts the attempts at one question. The coordinates let the recipe find the attempts at the same
-question, of which a correct one becomes the demonstration for the others (``jobs.py``).
+A client samples a grid from one policy: ``group`` counts the questions of a sampling step and ``rollout`` counts
+the attempts at one question. The coordinates let the samples class wait for the complete grid
+(``recipes.sdpo.samples``) and let the jobs class find the attempts at the same question, of which a correct one becomes
+the demonstration for the others (``recipes.sdpo.jobs``).
 """
 
 from dataclasses import dataclass
 
-from reef.core.reports import ReportValidationError, TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
+from reef.protocol.reports import ReportValidationError
+
+__all__ = ["GridRolloutReport"]
 
 
 @dataclass(frozen=True, kw_only=True)
-class SDPOReport(TeacherContextReport):
-    """The report of one attempt: its score, its coordinates in the step's grid, and the environment's feedback.
+class GridRolloutReport(TeacherContextReport):
+    """The report of one rollout: its score, its coordinates in the step's grid, and the environment's feedback.
 
-    Values: the fields of ``TeacherContextReport``, of which ``score`` is the attempt's score and
-    ``teacher_context`` the environment's feedback on the attempt, or empty; and ``step``, ``group`` and
+    Values: the fields of ``TeacherContextReport``, of which ``score`` is the rollout's score and
+    ``teacher_context`` the environment's feedback on the rollout, or empty; and ``step``, ``group`` and
     ``rollout``, three ints of at least 0 under the report's ``metadata``: the sampling step, the question in the
-    step, and the attempt at the question. The report's references name the one model call of the attempt.
-    Purpose: control parses each report with it and refuses one without the coordinates. ``SDPOGrouping`` places
-    the report by them, and ``SDPOSamples`` copies them into the sample.
+    step, and the attempt at the question. The report's references name the one model call of the rollout.
+    Purpose: control parses each report with it and refuses one without the coordinates. ``GridGrouping`` places
+    the report by them, and ``GridSamples`` copies them into the sample.
     """
 
     step: int
@@ -32,7 +32,4 @@ class SDPOReport(TeacherContextReport):
 
     def validate(self) -> None:
         if self.step < 0 or self.group < 0 or self.rollout < 0:
-            raise ReportValidationError("SDPO step, group and rollout must be non-negative")
-
-
-__all__ = ["SDPOReport"]
+            raise ReportValidationError("step, group and rollout must be non-negative")

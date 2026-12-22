@@ -29,24 +29,28 @@ import reef
 from reef.artifact.git_lfs import GitLFSSettings
 from reef.artifact.sources import S3ReaderSettings
 from reef.config.layout import deployment_config_arguments, public_name, translate_layout
-from reef.config.settings import recipe_config_arguments, service_config_arguments
+from reef.config.recipe_settings import recipe_config_arguments
+from reef.config.settings import service_config_arguments
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.deploy.generator import GeneratorSettings
 from reef.evaluation.harness.settings import EvaluationSettings
 from reef.execution.executor.config import ExecutorSettings, WorkerResources
 from reef.inference.http import InferenceProxySettings
+from reef.inference.local_engine import LocalEngineSettings
 from reef.inference.remote.config import RemoteInferenceSettings
 from reef.inference.tinker import TinkerInferenceSettings
 from reef.observability.tracing import TracingSettings
 from reef.observability.wandb import WandbSettings
 from reef.routing.managed.settings import RoutingDeploymentSettings
-from reef.samples.distill import DistillSamplesSettings
-from reef.samples.generated_tasks.samples import GeneratedTaskSettings
+from reef.samples.distill import DemonstrationSettings, DistillSamplesSettings
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
 from reef.samples.sft import SFTSettings
 from reef.samples.trajectories import TrajectorySettings
-from reef.storage.sql.data.store import PostgresDataStoreSettings
-from reef.storage.sql.scenario.postgres import PostgresStorageSettings
 from reef.train.harness_backend.agent.method import AgentMethodSettings
+from reef.train.harness_backend.methods.ace.algorithm import ACESettings
+from reef.train.harness_backend.methods.gepa.algorithm import GEPASettings
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarnessSettings
+from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBankSettings
 from reef.train.harness_backend.settings import EvolutionSettings, HarnessDeploymentSettings
 from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.traces import TraceJobDataSettings
@@ -137,12 +141,10 @@ DEPLOYMENT_FILE_SECTIONS = (
         "Deployment storage. Select a built-in backend name or a plugin with ``module`` and ``config``.",
         (
             Table("storage.artifact-backend.config", GitLFSSettings, "With ``module: git_lfs``."),
-            Table("storage.record-backend.config", PostgresStorageSettings, "With ``module: postgres``."),
-            Table("storage.data-store.config", PostgresDataStoreSettings, "With ``module: postgres``."),
             Table(
                 "storage.artifact-sources[].config",
                 S3ReaderSettings,
-                "With ``module: reef.artifact.sources:S3Reader``.",
+                "With ``module: reef.plugins.artifact_backend:S3Reader``.",
             ),
         ),
     ),
@@ -158,6 +160,12 @@ DEPLOYMENT_FILE_SECTIONS = (
             ),
             Table("inference.runtime", InferenceProxySettings, "With ``inference.runtime.type: inference_proxy``."),
             Table("inference.runtime", TinkerInferenceSettings, "With ``inference.runtime.type: tinker``."),
+            Table(
+                "inference.runtime",
+                LocalEngineSettings,
+                "With ``inference.runtime.type: local_engine``, which ``reef serve`` writes for ``inference.backend`` "
+                "on a deployment that trains no weights.",
+            ),
         ),
     ),
     Section(
@@ -253,6 +261,12 @@ RECIPE_FILE_SECTIONS = (
             ),
             Table("recipe.samples", TrajectorySettings, "The samples class ``TrajectorySamples``."),
             Table("recipe.samples", DistillSamplesSettings, "The samples class ``DistillSamples``."),
+            Table(
+                "recipe.samples",
+                DemonstrationSettings,
+                "The samples class ``DemonstrationSamples``, with the keys of ``DistillSamples``.",
+                own_fields_only=True,
+            ),
             Table("recipe.samples", SFTSettings, "The samples class ``SFTSamples``."),
             Table("recipe.samples", GeneratedTaskSettings, "The samples class ``GeneratedTaskSamples``."),
         ),
@@ -260,7 +274,7 @@ RECIPE_FILE_SECTIONS = (
     Section(
         "Harness evolution",
         (),
-        "The keys of ``recipe.config.evolution`` for ``reef.control.recipe.harness:HarnessEvolutionRecipe``: what each job "
+        "The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEvolutionRecipe``: what each job "
         "of the recipe runs with. The deployment file's ``harness`` section gives the harness that the recipe evolves.",
         (
             Table("recipe.config.evolution", EvolutionSettings),
@@ -268,7 +282,19 @@ RECIPE_FILE_SECTIONS = (
             Table(
                 "recipe.config.evolution.method.config",
                 AgentMethodSettings,
-                "With ``method.module: reef.train.harness_backend.agent:AgentMethod``.",
+                "With ``method.module: reef.plugins.training_backend:AgentMethod``.",
+            ),
+            Table("recipe.config.evolution.method.config", ACESettings, "With the built-in ``method.module: ace``."),
+            Table("recipe.config.evolution.method.config", GEPASettings, "With the built-in ``method.module: gepa``."),
+            Table(
+                "recipe.config.evolution.method.config",
+                MetaHarnessSettings,
+                "With the built-in ``method.module: meta_harness``.",
+            ),
+            Table(
+                "recipe.config.evolution.method.config",
+                ReasoningBankSettings,
+                "With the built-in ``method.module: reasoning_bank``.",
             ),
         ),
     ),
@@ -278,14 +304,14 @@ PARTS = (
     Part(
         "Deployment file",
         "The settings of the deployment file, such as ``serve.yaml``, which ``reef serve`` reads once at startup. "
-        "A ``reef serve`` flag uses the same path, such as ``--inference.model-path``. See `The deployment file "
+        "A ``reef serve`` flag uses the same path, such as ``--inference.backend``. See `The deployment file "
         "<configuration.rst>`__ for the sections and the value syntax.",
         DEPLOYMENT_FILE_SECTIONS,
     ),
     Part(
         "Recipe file",
         "The settings of the recipe file, such as ``recipe.yaml``, which a scenario mounts with ``reef scenario "
-        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <configuration-recipe.rst>`__ for "
+        "mount``. A ``reef serve`` flag does not set them. See `The recipe file <../user-guide/recipes/recipe-file.rst>`__ for "
         "the sections and for mounting.",
         RECIPE_FILE_SECTIONS,
     ),
@@ -298,10 +324,10 @@ DERIVED_DEFAULTS = {"inference.retry-timeout-s": "``inference.timeout-s``"}
 #: Settings classes that the page does not list, each with the reason.
 EXCLUDED = {
     "reef.config.settings.ServiceSettings": "its fields are the top-level keys, listed by their public paths",
-    "reef.config.settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
+    "reef.config.recipe_settings.RecipeSettings": "its fields are the top-level keys of the recipe file, by public paths",
     "reef.config.layout.DeploymentSettings": "its fields are top-level keys of the reef section",
     "reef.control.recipe.base.Recipe": "listed with WeightTrainingRecipe, which inherits its fields",
-    "reef.samples.assembly.SampleAssemblySettings": "the base of DistillSamplesSettings",
+    "reef.samples.recorded.SampleAssemblySettings": "the base of DistillSamplesSettings",
     "reef.inference.remote.runtime.RemoteServingRuntimeSettings": "Reef builds this config from the inference section",
     "reef.integration.tinker.weights.TinkerSamplerWeightsSettings": "the Tinker backend builds this config",
 }
@@ -321,7 +347,8 @@ def default_text(default: object) -> str:
     if isinstance(default, float) and default.is_integer():
         return str(int(default))
     if isinstance(default, str):
-        return default if default else "empty"
+        # A text of several lines stays on the row's one line, as a quoted string with its line breaks escaped.
+        return json.dumps(default) if "\n" in default else default or "empty"
     if isinstance(default, (tuple, list, dict)):
         return json.dumps(default)
     return str(default)

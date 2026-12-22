@@ -65,7 +65,7 @@ Reads the state of the deployment and of each loaded scenario that trains.
 
    ``serving`` : object
        The adapter residency that the runtime of the weights reports, as ``{"adapters": ...}``; empty when the
-       recipe trains no weights or the runtime reports none.
+       deployment trains no weights or the runtime reports none; ``{"error": ...}`` when the runtime fails to report.
 
    ``error``, ``preload_errors`` : string, object
        Failures of background work and of scenario preloads.

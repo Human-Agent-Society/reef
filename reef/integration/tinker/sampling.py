@@ -3,7 +3,8 @@
 The serving runtime ``reef.inference.tinker`` and the training component's rollouts
 (``reef.train.tinker_backend.rollouts``) both sample through these. ``chat_request`` validates an
 OpenAI text chat request into messages and sampling parameters, ``TinkerSampler`` renders and samples,
-and ``chat_completion`` shapes the answer with the training capture that Reef records: the token IDs,
+and ``TinkerSamplers`` holds one sampler per base model, and
+``chat_completion`` shapes the answer with the training capture that Reef records: the token IDs,
 the loss mask, the sampled log probabilities and, when asked, the sampler's top-k at each sampled token.
 
 A request that names no reply limit may reply up to the rest of the model's context window, as on an
@@ -17,6 +18,7 @@ reply starts in reasoning.
 from __future__ import annotations
 
 import math
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -24,14 +26,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import UpstreamStatusError
+from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.integration.tinker.service import close_service, served_context_windows, tinker_sdk
 
 #: The reply length of a request that names none, when the sampler does not know the model's context window.
 DEFAULT_MAX_TOKENS = 1024
-#: The OpenAI code and wording of a context overflow, which agents match to compact their history.
-CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded: the prompt exceeds this model's maximum context length."
 
 
 @dataclass(frozen=True)
@@ -230,6 +230,56 @@ class TinkerSDKSampler(TinkerSampler):
 
     def close(self) -> None:
         close_service(self._sdk, self._service, "success", timeout_s=self._timeout_s)
+
+
+class TinkerSamplers(ABC):
+    """The samplers of one process on one Tinker-compatible service: one ``TinkerSampler`` per base model.
+
+    ``sampler(model)`` is the sampler of the base model ``model``, the same object at each call for one model until
+    ``close``. ``close`` closes each sampler that ``sampler`` made.
+
+    Purpose: the Tinker serving runtime (``reef.inference.tinker``) and a Tinker training component sample the base
+    model that each scenario names through it.
+    """
+
+    @abstractmethod
+    def sampler(self, model: str) -> TinkerSampler:
+        """The sampler of the base model ``model``, made at the first call for that model."""
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class TinkerSDKSamplers(TinkerSamplers):
+    """A ``TinkerSDKSampler`` of each base model, with the same key, project, service and timeout.
+
+    Values: ``options`` are the keyword arguments of each ``TinkerSDKSampler``. ``samplers`` maps each model that
+    ``sampler`` got to its sampler, under ``lock``.
+    """
+
+    def __init__(
+        self, *, api_key: str, project_id: str | None = None, base_url: str | None = None, timeout_s: float = 300.0
+    ) -> None:
+        self.options: dict[str, Any] = {
+            "api_key": api_key,
+            "project_id": project_id,
+            "base_url": base_url,
+            "timeout_s": timeout_s,
+        }
+        self.samplers: dict[str, TinkerSDKSampler] = {}
+        self.lock = threading.Lock()
+
+    def sampler(self, model: str) -> TinkerSampler:
+        with self.lock:
+            if model not in self.samplers:
+                self.samplers[model] = TinkerSDKSampler(model, **self.options)
+            return self.samplers[model]
+
+    def close(self) -> None:
+        with self.lock:
+            samplers, self.samplers = list(self.samplers.values()), {}
+        for sampler in samplers:
+            sampler.close()
 
 
 def chat_completion(

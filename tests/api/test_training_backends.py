@@ -18,30 +18,25 @@ from tests.support.runtime_stubs import STUB_ROOT
 from tests.support.trainers import recipe_trainer
 from tests.support.training_deployment import LocalDeployment
 
-from reef.api.assembly.server import DeploymentRecipes, deployment_objects
-from reef.config.loading import DeployConfigError
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.core import plugins
-from reef.core.errors import RuntimeConfigError
+from reef.core.errors import DeployConfigError, RuntimeConfigError
 from reef.deploy import training
 from reef.deploy.inference import command_line_config
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
+from reef.deploy.server.startup_recipes import DeploymentRecipes, deployment_objects
 
 BACKEND = "tests.support.training_deployment:LocalDeployment"
-RECIPE = "recipes.sao.recipe:SAORecipe"
+RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
 def deployment():
-    return {
-        "inference": {"model-path": "/models/test"},
-        "training": {"backend": BACKEND, "options": {"lora-rank": 8, "checkpoint-layers": True}},
-    }
+    return {"training": {"backend": BACKEND, "options": {"lora-rank": 8, "checkpoint-layers": True}}}
 
 
 def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
     overrides = {
-        "inference.model-path": "/models/test",
         "training.backend": BACKEND,
         "training.options.lora-rank": "16",
         "training.options.checkpoint-layers": "false",
@@ -53,14 +48,42 @@ def test_cli_and_yaml_select_the_same_in_process_topology_and_runtime(tmp_path):
         assert "execution" not in config
         assert not {"ray_address", "ray_namespace", "inference_handler_factory"} & config["reef"].keys()
         settings = service_config_from_mapping(config)
-        runtime, inference = connect_training_objects(settings, model_path=settings.model_path)
-        assert runtime.received_model_path == "/models/test"
+        # The deployment names no model: each scenario names its own.
+        assert settings.model_path is None
+        runtime, inference = connect_training_objects(settings, model_path="")
         assert runtime.config["lora_rank"] == 16
         assert runtime.config["checkpoint_layers"] is False
         assert runtime.config["label"] == "001"
         inference.shutdown()
         runtime.close()
         assert runtime.closed
+
+
+def test_a_backend_that_trains_one_model_takes_it_from_its_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(LocalDeployment, "trains_scenario_models", False)
+    with pytest.raises(DeployConfigError, match=r"trains one model, but its training\.options name none"):
+        resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    # The model that the options name is the deployment's, and the component gets it.
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
+    settings = service_config_from_mapping(config)
+    assert settings.model_path == "/models/test"
+    runtime, inference = connect_training_objects(settings, model_path=settings.model_path)
+    assert runtime.received_model_path == "/models/test"
+    inference.shutdown()
+    runtime.close()
+
+
+def test_a_split_service_reads_the_model_that_the_training_options_name(tmp_path, monkeypatch):
+    """A process that reads the deployment file with ``load_service_settings``, as each split service of a Cell does,
+    gets the model that ``reef serve`` gets, and one of a backend that names none gets none."""
+    path = tmp_path / "serve.yaml"
+    path.write_text(yaml.safe_dump(deployment()))
+    assert load_service_settings(path).model_path is None
+    monkeypatch.setattr(LocalDeployment, "configured_model", lambda self, settings: "/models/test")
+    assert load_service_settings(path).model_path == "/models/test"
+    config, _ = resolve_deployment_config(deployment(), None, path)
+    assert service_config_from_mapping(config).model_path == "/models/test"
 
 
 @pytest.mark.parametrize("options", [{"lora-rank": 0}, {"unknown": 1}, {"type": "ray_training"}, {"connect": "x"}])
@@ -115,19 +138,23 @@ def test_a_component_factory_that_builds_no_training_component_is_refused(monkey
 
 
 def test_recipe_build_submits_jobs_to_the_backend_component_and_preserves_cleanup(tmp_path):
-    from recipes.sao.recipe import SAORecipe
+    from reef.control.recipe.base import WeightTrainingRecipe
 
     config, _ = resolve_deployment_config(deployment(), None, tmp_path / "serve.yaml")
     settings = service_config_from_mapping(config)
     recipe = DeploymentRecipes(settings, {}).load(
-        {"implementation": RECIPE, "pipeline": {"jobs": {"config": {"job_samples": 2}}}}
+        {
+            "implementation": RECIPE,
+            "config": {"job-parameters": {"objective": "sao"}},
+            "pipeline": {"jobs": {"config": {"job_samples": 2}}},
+        }
     )
     live = deployment_objects(settings, {}, runs_training=True)
     records = memory_records("scenario")
     try:
         trainer = recipe_trainer(recipe, live, "scenario", records, root=STUB_ROOT)
         assert trainer.job_loop.component is live.training_component
-        assert isinstance(recipe, SAORecipe)
+        assert isinstance(recipe, WeightTrainingRecipe)
         assert type(live.training_component).__name__ == "LocalRuntime"
         # The mounted recipe's pipeline section sets the job size.
         assert trainer.job_samples == 2
@@ -146,7 +173,7 @@ def test_a_failed_runtime_build_closes_the_training_component(tmp_path, monkeypa
     def refuse(*args, **kwargs):
         raise ValueError("bad runtime config")
 
-    monkeypatch.setattr("reef.api.assembly.server.RuntimeRegistry.build", refuse)
+    monkeypatch.setattr("reef.deploy.server.startup_recipes.RuntimeRegistry.build", refuse)
     with pytest.raises(ValueError, match="bad runtime config"):
         deployment_objects(service_config_from_mapping(config), {}, runs_training=True)
     assert marker.exists()
@@ -165,9 +192,6 @@ def test_in_process_serving_boots_on_cpu_without_loading_slime_or_ray(tmp_path):
     raw = deployment()
     raw["training"]["backend"] = "test-mlx"
     raw["training"]["options"]["marker"] = str(marker)
-    model = tmp_path / "model"
-    model.mkdir()
-    raw["inference"]["model-path"] = str(model)
     # reef serve binds a free port for port 0 before it starts any process, so no other process can take it.
     raw["reef"] = {"port": 0, "ready-timeout": 10}
     config_path = tmp_path / "serve.yaml"
@@ -210,7 +234,8 @@ main(sys.argv[1:])
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{base_url}/healthz", timeout=5) as response:
                 assert response.status == 200
-            assert json.loads(marker.read_text())["model_path"] == str(model)
+            # The deployment names no model: each scenario names its own.
+            assert json.loads(marker.read_text())["model_path"] == ""
         finally:
             process.send_signal(signal.SIGTERM)
             try:
@@ -238,12 +263,12 @@ class NoTrainingStack:
         if fullname.split('.')[0] in BLOCKED:
             raise RuntimeError('unexpected training dependency: ' + fullname)
 sys.meta_path.insert(0, NoTrainingStack())
-from reef.api.assembly.services import build_service_app
-from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.services import build_service_app
+from reef.deploy.orchestrator import load_service_settings, resolve_deployment_config
 from reef.config.parsing import service_config_from_mapping
 directory = Path(sys.argv[1])
 raw = {
-    'inference': {'model-path': '/models/demo', 'num-gpus': 2},
+    'inference': {'num-gpus': 2},
     'training': {
         'backend': 'slime',
         'ray-address': 'ray://head:10001',

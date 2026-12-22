@@ -15,7 +15,7 @@ from reef.core.errors import ConfigError
 from reef.core.model_metadata import ModelMetadata
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings, writes_model_metadata
-from reef.inference.interfaces import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 
 
 @dataclass(frozen=True)

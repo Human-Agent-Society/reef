@@ -30,20 +30,21 @@ from tests.routing.routing_fakes import (
 )
 from tests.support.runtime_stubs import DeclaredFacts
 
-from reef.api.app import REQUEST_HANDLING_KEY, InferenceRetryPolicy, create_app
-from reef.api.request_handling import RequestHandling
-from reef.api.routed_inference import RoutedAttempt
-from reef.api.streaming import stream_record
-from reef.artifact import InMemoryRepositoryBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.api.app import REQUEST_HANDLING_KEY, create_app
+from reef.control.api.request_handling import RequestHandling
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core import RequestType
-from reef.core.records_types import AgentRecord
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedAttempt
+from reef.inference.api.streaming import stream_record
+from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.interfaces import InferenceStream
 from reef.observability.operations import OperationMetrics
-from reef.routing.manifest import RoutingDecision
+from reef.protocol.records import AgentRecord, RequestType
+from reef.routing.adapter import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult
@@ -97,7 +98,9 @@ def test_routed_abort_retry_records_each_attempt_without_selecting_again(tmp_pat
                         provider_payload = {**payload, "model": "student-v1"}
                         assert received == [provider_payload, provider_payload]
                         assert len(router.selections) == 1
-                        aborted, succeeded = dispatcher.get_or_create_scenario("coding").records.replay("coding")
+                        aborted, succeeded = dispatcher.lifecycle.registry.get_or_create("coding").records.replay(
+                            "coding"
+                        )
                         assert artifact_ids == [None, None]
                         assert aborted.artifact_id is None and succeeded.artifact_id is None
                         assert "artifact_id" not in aborted.payload and "artifact_id" not in succeeded.payload
@@ -172,7 +175,7 @@ def test_routed_upstream_failure_is_diagnostic_and_has_no_success_receipt(
                         assert received_paths == ["/v1/chat/completions"]
                         assert "x-reef-agent-record-id" not in response.headers
                         assert len(router.selections) == 1
-                        scenario = dispatcher.get_or_create_scenario("coding")
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         [record] = scenario.records.replay("coding")
                         assert "training" not in record.payload
                         if failure != "timeout":
@@ -228,7 +231,7 @@ def test_routed_transport_failure_before_any_output_keeps_one_diagnostic_attempt
                         assert b'"reef"' not in await response.read()
                         # One selection and one provider attempt: a transport failure is not retried.
                         assert len(router.selections) == 1 and len(calls) == 1
-                        scenario = dispatcher.get_or_create_scenario("coding")
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         [record] = scenario.records.replay("coding")
                         assert record.payload["response"] == {"error_type": error_type.__name__}
                         routing = record.payload["metadata"]["routing"]
@@ -270,7 +273,7 @@ def test_routed_stream_flushes_then_records_before_issuing_receipt(tmp_path: Pat
                         assert response.status == 200
                         assert "x-reef-agent-record-id" not in response.headers
                         assert await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 1) == first_chunk
-                        scenario = dispatcher.get_or_create_scenario("coding")
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         assert scenario.records.replay("coding") == ()
                         finish.set()
                         receipt_frame = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 1)
@@ -368,7 +371,7 @@ def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) ->
                         response.close()
                         await asyncio.sleep(0.01)
                         continue_generation.set()
-                        scenario = dispatcher.get_or_create_scenario("coding")
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         async with asyncio.timeout(2):
                             while not scenario.records.replay("coding"):
                                 await asyncio.sleep(0.01)
@@ -429,7 +432,7 @@ def test_a_routed_stream_records_an_explicit_abort_apart_from_its_delivery(
                         # Provider frames reach the client unchanged, and a stream is never sent twice.
                         assert body.startswith(content + last)
                         assert len(calls) == 1 and len(router.selections) == 1
-                        [record] = dispatcher.get_or_create_scenario("coding").records.replay("coding")
+                        [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                         assert record.payload["response"]["complete"] is terminal
                         routing = record.payload["metadata"]["routing"]
                         assert (routing["execution_outcome"], routing["delivery_outcome"]) == (outcome, delivery)
@@ -499,7 +502,7 @@ def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_
                 [(sent, header_names)] = received
                 assert sent == {**payload, "model": "student-v1"}
                 assert not header_names & {"x-reef-artifact-id", "x-reef-served-model", "x-reef-artifact-path"}
-                [record] = dispatcher.get_or_create_scenario("coding").records.replay("coding")
+                [record] = dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding")
                 assert record.artifact_id is None
                 assert (record.payload["logprobs"], record.payload["top_logprobs"]) == (True, 2)
                 if streaming:
@@ -517,11 +520,11 @@ def test_routed_provider_logprobs_reach_the_client_and_the_record_unchanged(tmp_
 
 def publish_direct_model(dispatcher: Dispatcher, scenario: str, url: str, model: str) -> None:
     """Publish the row from which upstream's inference replica reads the direct model."""
-    current = dispatcher.get_or_create_scenario(scenario)
+    current = dispatcher.lifecycle.registry.get_or_create(scenario)
     dispatcher.coordination.served_models.write(
         ScenarioModel(scenario, ACTIVE),
         ServedArtifact(current.serving_artifact_id(), url, model),
-        control_lease_number=dispatcher.publisher.lease_number,
+        control_lease_number=dispatcher.lifecycle.publisher.lease_number,
     )
 
 
@@ -548,7 +551,7 @@ def test_routing_disabled_preserves_direct_inference(tmp_path: Path) -> None:
                     )
                     assert response.status == 200
                     assert received == [{**payload, "model": "legacy-upstream"}]
-                    [record] = dispatcher.get_or_create_scenario("legacy").records.replay("legacy")
+                    [record] = dispatcher.lifecycle.registry.get_or_create("legacy").records.replay("legacy")
                     assert response.headers["x-reef-agent-record-id"] == record.agent_record_id
                     assert "routing" not in record.payload.get("metadata", {})
             finally:
@@ -574,7 +577,7 @@ def test_direct_evaluation_keeps_no_record_or_receipt(tmp_path: Path, streaming:
 
         async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
             dispatcher = routing_dispatcher(tmp_path)
-            scenario = dispatcher.get_or_create_scenario("legacy")
+            scenario = dispatcher.lifecycle.registry.get_or_create("legacy")
             handler = HttpInferenceHandler(str(provider.make_url("")).rstrip("/"))
             publish_direct_model(dispatcher, "legacy", str(provider.make_url("")), "direct-model")
             payload = {"model": "direct-model", "messages": [], "stream": streaming}
@@ -725,7 +728,7 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
                             assert b'"reef"' not in trailing
                         else:
                             assert response.status == 500
-                        scenario = dispatcher.get_or_create_scenario("coding")
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         assert scenario.records.replay("coding") == ()
                         assert scenario.operations.snapshot()["serve/request/active"] == 0
 
@@ -747,13 +750,13 @@ def test_persistence_failure_has_no_receipt_and_releases_the_attempt(
 
 @pytest.mark.unit
 def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        live=LiveObjects(training_facts=DeclaredFacts(name="weights")),
+        live=LiveObjects(training=DeclaredFacts(name="weights")),
         local_artifact_dir=tmp_path / "local",
         scenario_storage=SQLiteScenarioStorage(),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
         adapter = routing_adapter(tmp_path, "http://127.0.0.1:1")
         with pytest.raises(ValueError, match="trains nothing"):
@@ -763,7 +766,7 @@ def test_routing_refuses_a_deployment_that_trains(tmp_path: Path) -> None:
                 routing=adapter,
                 preview=PreviewSettings("http://127.0.0.1:9", SELECTION_TOKEN),
             )
-        assert dispatcher.list_scenarios() == ()
+        assert dispatcher.scenarios.list() == ()
     finally:
         dispatcher.close()
 
@@ -828,7 +831,7 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
                         scenario_model="student-v1",
                     )
                 # Refused before any provider call, record or Scenario.
-                assert received == [] and opened == [] and dispatcher.list_scenarios() == ()
+                assert received == [] and opened == [] and dispatcher.scenarios.list() == ()
                 # The same Scenario, however its header is spelled, streams and is recorded under it.
                 stream, pending = await service.routed.start_routed_stream(
                     {"X-Reef-Scenario": " coding "},
@@ -844,12 +847,112 @@ def test_a_routed_stream_whose_headers_name_another_scenario_never_reaches_the_p
                 assert received == [payload] and record.scenario == "coding"
                 assert record.payload["metadata"]["routing"]["target_id"] == "student"
                 # The request created its Scenario, of the model of the Scenario's default target.
-                coding = dispatcher.get_or_create_scenario("coding")
+                coding = dispatcher.lifecycle.registry.get_or_create("coding")
                 assert coding is not None and coding.model == "student-v1"
-                assert dispatcher.registry.get_loaded("other") is None
+                assert dispatcher.lifecycle.registry.get_loaded("other") is None
             finally:
                 for stream in opened:
                     await stream.close()
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "provider_body",
+    [
+        b'event: error\ndata: {"error": "boom"}\n\ndata: [DONE]\n\n',
+        (
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"abort"}]}\n\n'
+            b'event: error\ndata: {"error": "boom"}\n\n'
+            b"data: [DONE]\n\n"
+        ),
+    ],
+    ids=["error_frame", "abort_then_error_frame"],
+)
+def test_routed_stream_records_error_frame_without_terminal_or_receipt(tmp_path: Path, provider_body: bytes) -> None:
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=provider_body, content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            adapter = routing_adapter(tmp_path, str(provider.make_url("")).rstrip("/"))
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "stream": True,
+                            },
+                        )
+                        body = await response.read()
+                        assert b"[DONE]" not in body
+                        assert b'"reef"' not in body
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        assert record.payload["response"]["complete"] is False
+                        assert record.payload["response"]["error"] == "the provider reported a stream error"
+            finally:
+                dispatcher.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_routed_stream_aborted_records_abort_error_and_writes_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.core.errors import INFERENCE_ABORT_ERROR
+
+    async def run() -> None:
+        async def upstream(request: web.Request) -> web.Response:
+            return web.Response(body=b"data: [DONE]\n\n", content_type="text/event-stream")
+
+        async with provider_server(("POST", "/v1/chat/completions", upstream)) as provider:
+            url = str(provider.make_url("")).rstrip("/")
+            adapter = routing_adapter(tmp_path, url)
+            original_post_stream = HttpInferenceHandler.post_stream
+
+            async def aborted_stream(
+                self: HttpInferenceHandler, path: str, payload: dict[str, object]
+            ) -> InferenceStream:
+                stream = await original_post_stream(self, path, payload)
+                stream.record_response = {"finish_reason": "abort"}
+                return stream
+
+            monkeypatch.setattr(HttpInferenceHandler, "post_stream", aborted_stream)
+            dispatcher = routing_dispatcher(tmp_path)
+            try:
+                async with running_router(adapter.snapshot) as router:
+                    app = create_app(dispatcher, tokens=SERVICE_TOKEN, routing=adapter, preview=router.settings)
+                    async with TestClient(TestServer(app)) as client:
+                        response = await client.post(
+                            "/v1/chat/completions",
+                            headers=routing_headers(),
+                            json={
+                                "model": "auto",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "stream": True,
+                            },
+                        )
+                        body = await response.read()
+                        assert b"[DONE]" in body
+                        assert b'"reef"' not in body
+                        scenario = dispatcher.lifecycle.registry.get_or_create("coding")
+                        assert scenario is not None
+                        [record] = scenario.records.replay("coding")
+                        delivery = record.payload["response"]["stream_delivery"]
+                        assert delivery["complete"] is False
+                        assert delivery["error"] == INFERENCE_ABORT_ERROR
+            finally:
                 dispatcher.close()
 
     asyncio.run(run())

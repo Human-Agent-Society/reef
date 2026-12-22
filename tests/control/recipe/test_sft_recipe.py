@@ -16,23 +16,23 @@ from tests.support.recipe_files import sft_recipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core import AgentRecord, RequestType
-from reef.core.job_data import JobData, TrajectorySample
 from reef.core.plugins import PluginConfigError
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import source_record_id
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory, rendered_job_data
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training.job_data import JobData
+from reef.samples.context import PipelineContext
 from reef.samples.sft import SFTSamples, SFTSettings
 from reef.samples.staleness import ServedArtifacts
-from reef.storage.data.store import NewItem
-from reef.train import PipelineContext
-from reef.train.jobs import DistillJobData
+from reef.storage.data.items import NewItem
+from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.sft import SFTJobData
-from reef.train.slime_backend.data_builder import to_slime_rollout_data
 from reef.train.slime_backend.objectives import resolve_objective
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
+from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rollout_data
 from reef.train.step_scheduling import StepScheduling
 
 GENERATION_PROMPT = 900
@@ -342,17 +342,18 @@ def test_the_sft_recipe_file_builds_its_stages_and_names_the_objective() -> None
     assert resolve_objective("sft").loss_family == "sft"
     assert SftAlgorithm.rollout_unit == "sample"
     pipeline = TrainingPipeline.of(recipe.stages(), PipelineContext("science", TeacherContextReport))
-    assert isinstance(pipeline.samples, SFTSamples)
-    assert pipeline.samples.settings == SFTSettings(target="response", max_tokens=8)
-    assert (pipeline.samples.target, pipeline.samples.max_tokens) == ("response", 8)
-    assert isinstance(pipeline.jobs, DistillJobData)
-    assert pipeline.jobs.buffer_size == 256
+    classic = pipeline.classic_recipe
+    assert isinstance(classic.samples, SFTSamples)
+    assert classic.samples.settings == SFTSettings(target="response", max_tokens=8)
+    assert (classic.samples.target, classic.samples.max_tokens) == ("response", 8)
+    assert isinstance(classic.jobs, DistillJobData)
+    assert pipeline.facts.buffer_size == 256
 
 
 @pytest.mark.unit
 def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_keys() -> None:
     context = PipelineContext("science", TeacherContextReport)
-    assert TrainingPipeline.of(sft_recipe({}).stages(), context).samples.target == "demonstration"
+    assert TrainingPipeline.of(sft_recipe({}).stages(), context).classic_recipe.samples.target == "demonstration"
     removed = {"pipeline": {"samples": {"config": {"tokenizer_path": "/models/served"}}}}
     with pytest.raises(PluginConfigError, match="unknown config fields: tokenizer_path"):
         TrainingPipeline.of(sft_recipe(removed).stages(), context)
@@ -361,7 +362,7 @@ def test_the_sft_recipe_file_builds_without_stage_config_and_rejects_removed_key
 @pytest.mark.unit
 def test_the_removed_sft_class_names_the_recipe_file_values() -> None:
     with pytest.raises(
-        RecipeConfigError, match=r"SFTRecipe was removed: mount reef\.control\.recipe:WeightTrainingRecipe"
+        RecipeConfigError, match=r"SFTRecipe was removed: mount reef\.plugins\.samples:WeightTrainingRecipe"
     ):
         recipe_class_for("reef.control.recipe.sft:SFTRecipe")
 
@@ -484,7 +485,7 @@ def test_copied_context_agent_steps_render_and_train_nothing(tokenizer: TurnToke
     ("steps", "reason"),
     [
         ((ASK, THANKS), "needs one or more agent steps"),
-        ((ASK, {**ANSWER, "is_copied_context": True}), "copied context steps train nothing"),
+        ((ASK, {**ANSWER, "is_copied_context": True}), "copied context steps and steps whose call ended abnormally"),
         ((ASK, {**ANSWER, "is_copied_context": "yes"}), "is_copied_context must be a boolean"),
         ((ANSWER, THANKS), "needs a system or user step before its first trained agent step"),
         (({"step_id": 1, "message": "no source"},), "string source"),
@@ -539,7 +540,7 @@ def test_the_sft_recipe_takes_uploaded_trajectories_as_rendered_samples(tokenize
     data = pipeline.build_job_data(1)
     (item,) = _rendered(data, tokenizer).samples
     assert item.training["loss_mask"] == [1] * (len(ANSWER_IDS) + 1)
-    assert pipeline.acknowledge(data.data_id) == {"sample:t1"}
+    assert pipeline.job_data.acknowledge(data.data_id) == {"sample:t1"}
 
 
 def test_sft_configures_trajectory_jobs_and_trains_imported_tasks_only_by_request() -> None:

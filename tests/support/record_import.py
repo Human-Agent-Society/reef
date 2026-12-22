@@ -4,27 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from tests.support.runtime_stubs import (
-    RecordedJob,
-    RecordingComponent,
-    StubFacts,
-    StubInferenceRuntime,
-    job_sized_stages,
-)
+from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, job_sized_stages
 from tests.support.samples import made_task
 
-from reef.artifact import InMemoryRepositoryBackend
-from reef.control.dispatcher import Dispatcher
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.reports import ScoredRolloutReport
-from reef.samples import ReportSamples
+from reef.core.reports.scored_rollout import ScoredRolloutReport
+from reef.protocol.training.job_data import JobData
+from reef.samples.reports import ReportSamples
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train import JobData
-from reef.train.jobs import Jobs, JobsSettings
+from reef.train.jobs.base import Jobs
 
 
 def inference_payload(text):
@@ -50,11 +44,6 @@ class FeedbackSamples(ReportSamples):
 
 
 class FeedbackJobData(Jobs):
-    @classmethod
-    def from_config(cls, config, *, context, samples, environ):
-        settings = JobsSettings.parse(config, plugin_class=cls)
-        return cls(context, settings.buffer_size, settings.job_samples)
-
     def make_job_data(self, samples, data_id):
         return JobData(data_id, samples)
 
@@ -87,13 +76,12 @@ def dispatcher_for(tmp_path, recipe, live=None):
         component = RecordingComponent(recipe.batches)
         live = replace(
             LiveObjects(runtime=StubInferenceRuntime()) if live is None else live,
-            training_component=component,
-            training_facts=StubFacts(component),
+            training=component,
         )
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()

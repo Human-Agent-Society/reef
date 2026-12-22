@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -13,16 +14,21 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
+from reef.core.work.images import PreparedImage
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.prepared_images import PreparedImage, TaskImages
+from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT
-from reef.samples.generator import GeneratedHarborTask, HarborReply, OracleUnavailableError, harbor_task, oracle_check
+from reef.samples.generator.designer import HarborReply
 from reef.samples.generator.harbor import (
+    GeneratedHarborTask,
+    OracleUnavailableError,
     content_hash,
     dockerfile_logical_lines,
     dockerfile_parse_errors,
+    harbor_task,
     missing_copy_sources,
+    oracle_check,
     reply_errors,
     run_harbor_agent,
 )
@@ -568,6 +574,29 @@ def test_a_harbor_run_that_exits_nonzero_raises_with_its_output(tmp_path: Path) 
     with pytest.raises(OracleUnavailableError, match="harbor run -a oracle exited 2: docker is not running") as raised:
         oracle_check(root, harbor=str(path))
     assert isinstance(raised.value.__cause__, RuntimeError), "the harbor run's own error is the cause"
+
+
+def test_a_harbor_run_that_writes_its_error_to_stdout_raises_with_that_error(tmp_path: Path) -> None:
+    # Harbor 0.30 prints an option error on stdout and exits 1 with an empty stderr.
+    path = tmp_path / "harbor"
+    error = "Invalid kwargs for environment 'e2b': Unknown option 'prepared_images'."
+    path.write_text(f"#!{sys.executable}\nimport sys\nprint({error!r})\nsys.exit(1)\n")
+    path.chmod(0o755)
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    with pytest.raises(OracleUnavailableError, match=re.escape(f"harbor run -a oracle exited 1: stdout: {error}")):
+        oracle_check(root, harbor=str(path))
+    stdout_path = root.parent / ".harbor-jobs" / root.name / "oracle" / "harbor-stdout.txt"
+    assert stdout_path.read_text() == error + "\n", "the whole stdout stays beside the run"
+
+
+def test_a_harbor_run_with_a_long_stderr_keeps_the_end_of_its_stdout(tmp_path: Path) -> None:
+    path = tmp_path / "harbor"
+    error = "Unknown option 'task_directory'."
+    path.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write('x' * 900)\nprint({error!r})\nsys.exit(1)\n")
+    path.chmod(0o755)
+    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
+    with pytest.raises(OracleUnavailableError, match=re.escape(f"| stdout: {error}")):
+        oracle_check(root, harbor=str(path))
 
 
 def test_a_nop_run_that_exits_nonzero_raises_after_a_good_oracle_run(tmp_path: Path) -> None:

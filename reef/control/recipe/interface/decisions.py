@@ -6,6 +6,7 @@ control gave the recipe or what the recipe made: records, samples, artifacts and
 
 from __future__ import annotations
 
+import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -13,8 +14,18 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.control.recipe.interface.plan import JobPlan
-from reef.core.job_data import Sample, sample_from_dict, sample_to_dict
-from reef.core.values import JsonValue
+from reef.core.work.samples import SetToMake
+from reef.protocol.base import JsonValue
+from reef.protocol.samples import Sample, sample_from_dict, sample_to_dict
+from reef.protocol.training import command_sets
+from reef.samples.generated_tasks.results import TaskRolloutResult
+from reef.samples.generated_tasks.training import TaskToStore
+
+
+def check_deadline(deadline: float | None) -> None:
+    """A finite UTC time in seconds since the epoch, or None for a call without a deadline."""
+    if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise ValueError("deadline must be finite epoch seconds")
 
 
 def check_ids(ids: tuple[str, ...], name: str) -> None:
@@ -221,6 +232,25 @@ class CallModel(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class RequestSamples(RecipeDecision):
+    """Ask the samples service for the samples of the record sets ``sets``; the results arrive as ``SamplesMade``.
+
+    Values: ``sets`` is a non-empty tuple of ``SetToMake`` with distinct set IDs. Control queues them as
+    ``make_samples`` items, with the trainer's samples class and its config, and gives each set's result back. A set
+    of an item that the queue lost is queued again; a set of an item that failed comes back ``skipped``.
+    """
+
+    kind: ClassVar[str] = "request_samples"
+    sets: tuple[SetToMake, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(record_set.set_id for record_set in self.sets), "the IDs of sets")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"sets": [record_set.to_json() for record_set in self.sets]}
+
+
+@dataclass(frozen=True)
 class GenerateTasks(RecipeDecision):
     """Ask the deployment's task generator for one round; the result arrives as ``CallFinished(call_id)``.
 
@@ -239,8 +269,204 @@ class GenerateTasks(RecipeDecision):
 
 
 @dataclass(frozen=True)
+class StartEvaluation(RecipeDecision):
+    """Start an evaluation of an artifact of the recipe's scenario; its end arrives as ``CallFinished(call_id)``.
+
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of an evaluation
+    request of the scenario, ``artifact_id`` when it evaluates an artifact and the evaluation's settings, without
+    ``start_id``: control makes the start ID from ``call_id``. So a ``call_id`` starts at most one evaluation, and a decision that repeats a
+    ``call_id`` with the same ``request`` gets the end of the first one.
+
+    The ``result`` of the ``CallFinished`` of an evaluation that finished is ``{"evaluation_id": <ID>,
+    "mean_score": <number or null>, "evaluation": <PolicyEvaluation JSON>}``. Its ``error`` says why control refused
+    the request, or why the evaluation failed.
+    If ``cancel`` is True, cancel this same call and report how it ended.
+    """
+
+    kind: ClassVar[str] = "start_evaluation"
+    call_id: str
+    request: Mapping[str, Any]
+    cancel: bool = False
+    deadline: float | None = None
+
+    def __post_init__(self) -> None:
+        check_deadline(self.deadline)
+        check_name(self.call_id, "call_id")
+        if type(self.cancel) is not bool:
+            raise ValueError("cancel must be a boolean")
+        if "start_id" in self.request:
+            raise ValueError("the request of StartEvaluation names no start_id: control makes it from call_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
+            "call_id": self.call_id,
+            "request": dict(self.request),
+            **({"cancel": self.cancel} if self.cancel else {}),
+        }
+
+
+@dataclass(frozen=True)
+class ProcessTrajectories(RecipeDecision):
+    """Ask the deployment's trajectory processor for one run; its end arrives as ``CallFinished(call_id)``.
+
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the processor's JSON request, such
+    as the evaluation whose trajectories the run reads and the steps that it applies. Control does not read it. A
+    ``call_id`` starts at most one run, and a decision that repeats a ``call_id`` gets the end of the first one.
+
+    The ``result`` of the ``CallFinished`` of a run that finished is the processor's JSON result, such as the name of
+    the trajectory set that the run wrote and its counts. Its ``error`` says why the processor refused the request,
+    why the run failed, or that the deployment has no trajectory processor.
+    """
+
+    kind: ClassVar[str] = "process_trajectories"
+    call_id: str
+    request: Mapping[str, Any]
+    deadline: float | None = None
+
+    def __post_init__(self) -> None:
+        check_deadline(self.deadline)
+        check_name(self.call_id, "call_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
+            "call_id": self.call_id,
+            "request": dict(self.request),
+        }
+
+
+@dataclass(frozen=True)
+class RequestTraining(RecipeDecision):
+    """File a training request of the recipe's scenario; control answers with ``CallFinished(call_id)``.
+
+    At or after ``deadline`` (epoch seconds), control may only cancel this call. None imposes no cutoff.
+
+    Values: ``call_id`` is a non-empty ID that the recipe chooses. ``request`` is the JSON body of a training request
+    (``POST /reef/train``): its ``text``, its trajectory sets or benchmarks in ``sets``, ``train_from`` and
+    ``parameters``. Control makes the request's ID from ``call_id``. So a ``call_id`` files at most one request, and
+    a decision that repeats a ``call_id`` gets the answer of the first one.
+
+    The ``result`` of the ``CallFinished`` of a request that control queued is ``{"request_id": <ID>, "samples":
+    <count>}``. Its ``error`` says why control refused the request. The request then trains as one that a client
+    filed: the recipe plans its job (``TrainingRequested``) and gets the job's end (``JobEnded``).
+    A non-empty ``cancel_request_id`` asks control to cancel the previously accepted request of this call.
+    """
+
+    kind: ClassVar[str] = "request_training"
+    call_id: str
+    request: Mapping[str, Any]
+    cancel_request_id: str | None = None
+    deadline: float | None = None
+
+    def __post_init__(self) -> None:
+        check_deadline(self.deadline)
+        check_name(self.call_id, "call_id")
+        command_sets(self.request)
+        if self.cancel_request_id is not None:
+            check_name(self.cancel_request_id, "cancel_request_id")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {
+            **({"deadline": self.deadline} if self.deadline is not None else {}),
+            "call_id": self.call_id,
+            "request": dict(self.request),
+            **({"cancel_request_id": self.cancel_request_id} if self.cancel_request_id else {}),
+        }
+
+
+@dataclass(frozen=True)
+class SaveTaskResults(RecipeDecision):
+    """Save the first rollout result of each train task of ``results`` in the trainer's generated-task store.
+
+    Values: ``results`` is a non-empty tuple of ``TaskRolloutResult`` with distinct task names. Control saves each
+    one unless its task has a result, and saves a result whose write failed again before it runs the next generation
+    job. Purpose: a generated-task stage gives the results of a task job's end.
+    """
+
+    kind: ClassVar[str] = "save_task_results"
+    results: tuple[TaskRolloutResult, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(result.task_name for result in self.results), "the task names of results")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"results": [result.document() for result in self.results]}
+
+
+@dataclass(frozen=True)
+class StorePublishedTasks(RecipeDecision):
+    """Store each sample of a published train task of ``tasks`` as the trainer's sample.
+
+    Values: ``tasks`` is a non-empty tuple of ``TaskToStore`` with distinct pairs of task name and use. Control reads
+    each task's files from the trainer's generated-task store and stores the sample of its use under
+    ``sample_name``, as ``MakeNamedSample`` does; a task whose files cannot be read now is left out. Purpose: a
+    generated-task stage names the samples that it needs, so the stage reads no task file.
+    """
+
+    kind: ClassVar[str] = "store_published_tasks"
+    tasks: tuple[TaskToStore, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(f"{task.task.name}@{task.use_index}" for task in self.tasks), "the uses of tasks")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"tasks": [task.to_json() for task in self.tasks]}
+
+
+@dataclass(frozen=True)
+class WriteTaskDocuments(RecipeDecision):
+    """Write each document of ``documents`` to the trainer's generated-task store.
+
+    Values: ``documents`` is a non-empty tuple of pairs ``(key, text)`` with distinct non-empty keys. A document is
+    written once: control writes each one, and an identical document that the store holds changes nothing
+    (``TaskStore.write_document``). Purpose: a generated-task stage's training pool keeps its uses, retirements and
+    reviews.
+    """
+
+    kind: ClassVar[str] = "write_task_documents"
+    documents: tuple[tuple[str, str], ...]
+
+    def __post_init__(self) -> None:
+        check_ids(tuple(key for key, _ in self.documents), "the keys of documents")
+        if not all(isinstance(text, str) for _, text in self.documents):
+            raise ValueError("a document is text")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"documents": [{"key": key, "text": text} for key, text in self.documents]}
+
+
+@dataclass(frozen=True)
+class WithdrawSamples(RecipeDecision):
+    """The stored samples ``sample_ids`` no longer train: control removes each one that is the trainer's own and
+    that no job of the trainer trained, and keeps the others.
+
+    Values: ``sample_ids`` is a non-empty tuple of distinct sample IDs. Purpose: a generated-task stage withdraws the
+    waiting samples of the tasks that its training pool retired.
+    """
+
+    kind: ClassVar[str] = "withdraw_samples"
+    sample_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        check_ids(self.sample_ids, "sample_ids")
+
+    def fields_json(self) -> dict[str, Any]:
+        return {"sample_ids": list(self.sample_ids)}
+
+
+@dataclass(frozen=True)
 class PutState(RecipeDecision):
-    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it."""
+    """Store the JSON value ``value`` under the non-empty ``key`` of the recipe's own state; None deletes it.
+
+    The recipe reads the value back with ``ControlQueries.state(key)``, also after a restart of control. The state
+    belongs to the trainer of the scenario, not to the recipe class: a recipe that replaces another on the scenario
+    reads what the other stored, so a recipe names its keys after itself.
+    """
 
     kind: ClassVar[str] = "put_state"
     key: str
@@ -248,6 +474,10 @@ class PutState(RecipeDecision):
 
     def __post_init__(self) -> None:
         check_name(self.key, "key")
+        try:
+            json.dumps(self.value, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"the value of the state {self.key!r} is a JSON value with finite numbers") from exc
 
     def fields_json(self) -> dict[str, Any]:
         return {"key": self.key, "value": self.value}
@@ -296,8 +526,31 @@ def decision_from_json(value: Mapping[str, Any]) -> RecipeDecision:
         return KeepInactive(value["artifact_id"])
     if kind == CallModel.kind:
         return CallModel(value["call_id"], value["model"], dict(value["request"]))
+    if kind == RequestSamples.kind:
+        return RequestSamples(tuple(SetToMake.from_json(entry) for entry in value["sets"]))
     if kind == GenerateTasks.kind:
         return GenerateTasks(value["call_id"], dict(value["request"]))
+    if kind == ProcessTrajectories.kind:
+        return ProcessTrajectories(value["call_id"], dict(value["request"]), deadline=value.get("deadline"))
+    if kind == RequestTraining.kind:
+        return RequestTraining(
+            value["call_id"],
+            dict(value["request"]),
+            value.get("cancel_request_id", None),
+            deadline=value.get("deadline"),
+        )
+    if kind == StartEvaluation.kind:
+        return StartEvaluation(
+            value["call_id"], dict(value["request"]), value.get("cancel", False), deadline=value.get("deadline")
+        )
+    if kind == SaveTaskResults.kind:
+        return SaveTaskResults(tuple(TaskRolloutResult.from_document(result) for result in value["results"]))
+    if kind == StorePublishedTasks.kind:
+        return StorePublishedTasks(tuple(TaskToStore.from_json(entry) for entry in value["tasks"]))
+    if kind == WriteTaskDocuments.kind:
+        return WriteTaskDocuments(tuple((entry["key"], entry["text"]) for entry in value["documents"]))
+    if kind == WithdrawSamples.kind:
+        return WithdrawSamples(tuple(value["sample_ids"]))
     if kind == PutState.kind:
         return PutState(value["key"], value["value"])
     if kind == LogMetrics.kind:

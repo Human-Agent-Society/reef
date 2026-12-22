@@ -13,21 +13,18 @@ from pathlib import Path
 import aiohttp
 
 from reef.core.errors import InternalError
-from reef.core.tasks import HarborTask
-from reef.harness.harbor.rollouts import TaskRollout
-from reef.samples.generator.designer import DesignerRequest
-from reef.samples.generator.harbor import OracleResult
-from reef.samples.generator.inputs import read_asset_files
-from reef.samples.generator.wire import (
+from reef.core.http import generator
+from reef.core.http.generator import (
     WireError,
     checked_object,
     checked_string,
-    designer_request_document,
     oracle_from_document,
     rollout_from_document,
-    task_document,
-    task_from_document,
 )
+from reef.core.tasks.harbor import HarborTask
+from reef.protocol.samples.generator import DesignerRequest, OracleResult, TaskRollout
+from reef.samples.generator.inputs import read_asset_files
+from reef.samples.generator.wire import task_document, task_from_document
 
 DEFAULT_POLL_S = 2.0
 DEFAULT_TIMEOUT_S = 60.0
@@ -66,7 +63,11 @@ class WrittenTask:
 
 
 class Generator(ABC):
-    """What a stage that generates tasks asks of the generator."""
+    """What a stage that generates tasks asks of the generator.
+
+    The ``model`` of ``propose`` and ``run_rollouts`` names a model that Reef serves for ``scenario``. None asks for
+    the scenario's active model, the model that the scenario serves.
+    """
 
     @abstractmethod
     async def propose(
@@ -168,7 +169,7 @@ class HttpGenerator(Generator):
         job_id = checked_string(submitted, "job", label="a submitted job")
         started = time.monotonic()
         while True:
-            job = await self.call("GET", f"/jobs/{job_id}")
+            job = await self.call(generator.JOB.method, generator.JOB.path.format(job_id=job_id))
             state = job.get("state")
             if state == "done":
                 return checked_object(job.get("result"), "a job result")
@@ -203,16 +204,10 @@ class HttpGenerator(Generator):
         if request.inputs.assets:
             asset_files = await asyncio.to_thread(read_asset_files, request.inputs.assets)
             request = replace(request, inputs=replace(request.inputs, assets=(), asset_files=asset_files))
-        body: dict[str, object] = {
-            "scenario": scenario,
-            "generation": generation,
-            "index": index,
-            "tags": dict(tags),
-            "request": designer_request_document(request),
-        }
-        if model is not None:
-            body["model"] = model
-        result = await self.job_result(await self.call("POST", "/proposals", body=body))
+        body = generator.propose_body(
+            request, scenario=scenario, generation=generation, index=index, tags=tags, model=model
+        )
+        result = await self.job_result(await self.call(generator.PROPOSE.method, generator.PROPOSE.path, body=body))
         try:
             task = task_from_document(result["task"]) if result.get("task") is not None else None
         except WireError as exc:
@@ -227,14 +222,14 @@ class HttpGenerator(Generator):
         self, record_id: str, *, scenario: str, score: float, metadata: Mapping[str, object]
     ) -> str:
         answer = await self.call(
-            "POST",
-            f"/proposals/{record_id}/report",
+            generator.REPORT.method,
+            generator.REPORT.path.format(record_id=record_id),
             body={"scenario": scenario, "score": score, "metadata": dict(metadata)},
         )
         return str(answer.get("agent_record_id", ""))
 
     async def write_task(self, task: HarborTask) -> WrittenTask:
-        status, document = await self.request("POST", "/tasks", body=task_document(task))
+        status, document = await self.request(generator.WRITE.method, generator.WRITE.path, body=task_document(task))
         if status == 409 and document.get("duplicate") is True:
             raise DuplicateTaskError(str(document.get("error")))
         if status == 409 and document.get("duplicate") is False:
@@ -249,10 +244,12 @@ class HttpGenerator(Generator):
         )
 
     async def delete_task(self, name: str) -> None:
-        await self.call("DELETE", f"/tasks/{name}")
+        await self.call(generator.DELETE.method, generator.DELETE.path.format(name=name))
 
     async def check(self, task_path: Path) -> OracleResult:
-        result = await self.job_result(await self.call("POST", "/checks", body={"path": str(task_path)}))
+        result = await self.job_result(
+            await self.call(generator.CHECK.method, generator.CHECK.path, body={"path": str(task_path)})
+        )
         try:
             return oracle_from_document(result)
         except WireError as exc:
@@ -269,17 +266,16 @@ class HttpGenerator(Generator):
         tags: Mapping[str, str],
         model: str | None = None,
     ) -> tuple[TaskRollout, ...]:
-        body: dict[str, object] = {
-            "scenario": scenario,
-            "path": str(task_path),
-            "arm": arm,
-            "count": count,
-            "extra_instruction_files": list(extra_instruction_files),
-            "tags": dict(tags),
-        }
-        if model is not None:
-            body["model"] = model
-        result = await self.job_result(await self.call("POST", "/rollouts", body=body))
+        body = generator.rollouts_body(
+            task_path,
+            scenario=scenario,
+            arm=arm,
+            count=count,
+            extra_instruction_files=extra_instruction_files,
+            tags=tags,
+            model=model,
+        )
+        result = await self.job_result(await self.call(generator.ROLLOUTS.method, generator.ROLLOUTS.path, body=body))
         rows = result.get("rollouts")
         if not isinstance(rows, list):
             raise GeneratorError("the rollout job's result holds no rollouts")

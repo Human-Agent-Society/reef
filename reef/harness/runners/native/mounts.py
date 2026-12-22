@@ -7,7 +7,8 @@ from pathlib import Path
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.selftools import HostTool
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 
 class HostMounts:

@@ -215,7 +215,7 @@ def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):
 
     config, _ = resolve_deployment_config(
         {
-            "inference": {"model-path": "/student", "num-gpus": 1},
+            "inference": {"num-gpus": 1},
             "teacher": {"model-path": "/teacher", "num-gpus": 2, "port": 30123},
             "training": {
                 "backend": "slime",
@@ -243,7 +243,6 @@ def test_unsupported_training_backend_rejects_teacher():
                 "reef": {
                     "training_backend": "tinker",
                     "training_backend_options": {"state-dir": "tinker-state"},
-                    "model_path": "student",
                     "teacher_model_path": "teacher",
                 }
             }
@@ -288,7 +287,7 @@ def test_engine_columns_match_native_actor_columns_on_identical_logits(monkeypat
     parsed = parse_teacher_scores({"meta_info": meta}, tokens, 2, 2, 6)
     _, native = gather_teacher_topk(
         logits,
-        args=SimpleNamespace(rollout_temperature=1.0, distill_top_k=2),
+        args=SimpleNamespace(rollout_temperature=1.0, distill_top_k=2, log_probs_chunk_size=1),
         unconcat_tokens=[torch.tensor(tokens)],
         total_lengths=[4],
         response_lengths=[2],

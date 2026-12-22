@@ -38,7 +38,7 @@ Stores a report about earlier inference records.
    ``metadata`` : object
        Data for the recipe, such as ``task`` or ``harbor.task_name`` of a Harbor task.
 
-The recipe's `report type <recipe-classes.rst#report>`__ checks ``score`` and its
+The recipe's `report type <../user-guide/recipes/recipe-classes.rst#report>`__ checks ``score`` and its
 ``metadata`` fields. ``report_schema`` of `GET .../contract
 <http-api-scenarios.rst#get-reef-scenarios-scenario-contract>`__ is the JSON Schema of the bodies that it takes.
 
@@ -157,8 +157,11 @@ Lists the retained records, oldest first, without payloads.
 (``inference`` or ``report``).
 
 **Response:** 200 with ``Cache-Control: no-store`` and ``{scenario, records, next_after_sequence}``. Each row is
-``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score}``; ``artifact_id`` is the
-artifact that answered, or null.
+``{sequence, agent_record_id, request_type, created_at, references, artifact_id, score, tags, parent}``;
+``artifact_id`` is the artifact that answered, or null. For a call, ``tags`` and ``parent`` are the
+``metadata.tags`` and ``metadata.parent`` of its payload, which the ``x-reef-tag-*`` and ``x-reef-parent`` headers
+set, such as ``{"session": "..."}`` for ``x-reef-tag-session``; Reef links the call's trajectory by the same
+``parent``. A report, and a call without them, has ``{}`` and null.
 
 Read a record
 -------------

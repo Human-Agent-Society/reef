@@ -1,5 +1,5 @@
-"""Shared pieces of the generated-task tests: a scripted generator, an inline worker, and a pipeline that commits each
-job's submission, with the helpers that build and train it."""
+"""Shared pieces of the generated-task tests: a scripted generator, inline generation jobs, and a pipeline that commits
+each job's submission, with the helpers that build and train it."""
 
 from __future__ import annotations
 
@@ -12,24 +12,35 @@ from typing import Any, Self
 from tests.support.samples import open_sample_store
 from tests.support.task_service_stubs import StandInGenerator, task_for
 
-from reef.artifact import SnapshotRef
 from reef.control.trainers.pipeline import TrainingPipeline
-from reef.core.job_data import JobOutcome
-from reef.core.tasks import HarborTask
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, SupportsReceipt
+from reef.control.trainers.pipeline_job_data import PipelineStores
+from reef.core.snapshot import SnapshotRef
+from reef.core.tasks.harbor import HarborTask
+from reef.execution.jobs import Failed
+from reef.protocol.samples.generator import TaskGenerationRequest
+from reef.protocol.training.job_data import JobOutcome
 from reef.samples.context import PipelineContext
+from reef.samples.generated_tasks.generation import (
+    DeliveryJob,
+    DeliveryOutcome,
+    GenerationJob,
+    GenerationOutcome,
+    GenerationRequests,
+    GenerationRunner,
+)
 from reef.samples.generated_tasks.generator import (
     GeneratedTaskResult,
     GeneratorState,
     TaskGenerator,
     TaskValidationResult,
 )
-from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskSettings
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples, GeneratedTaskStage
+from reef.samples.generated_tasks.settings import GeneratedTaskSettings
+from reef.storage.data.tasks import GenerationState, SplitName, StoredTask, TaskReads, TaskStoreError, TaskStoreReads
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioStore
-from reef.train.jobs import JobsSettings
+from reef.train.jobs.base import JobsSettings
 from reef.train.jobs.generated_tasks import GeneratedTaskJobData
 
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
@@ -92,38 +103,86 @@ def generated(round_number: int, *indices: int) -> tuple[HarborTask, ...]:
     )
 
 
-class Unbound(BackgroundJobRunner):
-    """The runner of a test worker that runs rounds itself. The real worker thread never calls it."""
-
-    async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        raise RuntimeError("no processor bound")
-
-
-class InlineWorker(BackgroundJobWorker):
-    """Runs each round the moment it is submitted, on this thread, so a test reads the outcome right away."""
+class InlineGenerations(GenerationRequests):
+    """Runs each generation and delivery job the moment control submits it, on this thread, with the stage's runner
+    (``runner``, bound once the stage exists), so a test reads the outcome right away. A job that raises ends as
+    ``Failed``; after ``close``, or before a runner is bound, it takes no job."""
 
     def __init__(self) -> None:
-        super().__init__(Unbound(), thread_name="test-rounds", concurrency=1)
-        self.generation: BackgroundJobRunner | None = None
-        self.submitted: list[SupportsReceipt] = []
-        self.outcomes: list[SupportsReceipt] = []
+        self.runner: GenerationRunner | None = None
+        self.submitted: list[GenerationJob | DeliveryJob] = []
+        self.outcomes: list[GenerationOutcome | DeliveryOutcome | Failed] = []
 
-    def submit(self, job: SupportsReceipt) -> bool:
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
         self.submitted.append(job)
-        if self.generation is None:
+        if self.runner is None:
             return False
         try:
-            self.outcomes.append(asyncio.run(self.generation.run(job)))
+            self.outcomes.append(asyncio.run(self.runner.run(job)))
         except Exception:
             self.outcomes.append(Failed(job.receipt))
         return True
 
-    def poll(self) -> list[SupportsReceipt]:
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
         outcomes, self.outcomes = self.outcomes, []
         return outcomes
 
     def close(self) -> None:
-        self.generation = None
+        self.runner = None
+
+
+def generation_runner(pipeline: TrainingPipeline) -> GenerationRunner:
+    """A runner with the pipeline's task generator, on the task store that control writes (``task_runner``), as the
+    samples service builds it to run the stage's jobs."""
+    return pipeline.generated_task_samples().generation_runner(pipeline.scenario, pipeline.task_runner().task_store)
+
+
+class FailingStoreReads(TaskStoreReads):
+    """The reads of ``store``, each of which raises ``TaskStoreError`` while ``failing`` is set, as a data service
+    that does not answer does."""
+
+    def __init__(self, store: TaskStoreReads, failing: list[bool]) -> None:
+        self.store = store
+        self.failing = failing
+
+    def check(self) -> None:
+        if self.failing[0]:
+            raise TaskStoreError("the data service did not answer")
+
+    def generation(self, generation: int) -> GenerationState | None:
+        self.check()
+        return self.store.generation(generation)
+
+    def generations(self) -> tuple[GenerationState, ...]:
+        self.check()
+        return self.store.generations()
+
+    def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
+        self.check()
+        return self.store.tasks(split=split)
+
+    def documents(self) -> Mapping[str, str]:
+        self.check()
+        return self.store.documents()
+
+    def state_document(self, key: str) -> str | None:
+        self.check()
+        return self.store.state_document(key)
+
+    def state_document_keys(self, *, prefix: str = "") -> tuple[str, ...]:
+        self.check()
+        return self.store.state_document_keys(prefix=prefix)
+
+
+class FailingTaskReads(TaskReads):
+    """Opens the reads of ``storage``'s stores as ``FailingStoreReads``: they fail while ``failing[0]`` is True."""
+
+    def __init__(self, storage: TaskReads) -> None:
+        self.storage = storage
+        self.failing = [True]
+
+    def open(self, name: str) -> TaskStoreReads:
+        return FailingStoreReads(self.storage.open(name), self.failing)
 
 
 class CommittingPipeline(TrainingPipeline):
@@ -140,7 +199,7 @@ class CommittingPipeline(TrainingPipeline):
         super().advance()
 
     def acknowledge(self, data_id: str) -> frozenset[str]:
-        consumed = super().acknowledge(data_id)
+        consumed = self.job_data.acknowledge(data_id)
         commit_number = len(self.session.history()) + 1
         commit = CommitRecord(
             scenario="tasks",
@@ -184,48 +243,59 @@ def rounds(
     task_generator: ScriptedGenerator,
     service: StandInGenerator | None = None,
     *,
-    worker: InlineWorker | None = None,
+    worker: InlineGenerations | None = None,
+    task_reads: TaskReads | None = None,
     **config: object,
 ) -> tuple[TrainingPipeline, StandInGenerator]:
     """A generated-task pipeline; ``worker`` runs the generation and delivery jobs, inline by default."""
     service = service if service is not None else StandInGenerator(tmp_path / "tasks")
-    worker = worker if worker is not None else InlineWorker()
+    worker = worker if worker is not None else InlineGenerations()
     session, samples = scenario_session(tmp_path)
+    trainer_samples = samples.for_trainer("")
     context = PipelineContext(
         "tasks",
-        task_storage=session.tasks,
-        samples=samples.for_trainer(""),
+        task_reads=session.tasks if task_reads is None else task_reads,
+        sample_listing=trainer_samples.store,
         training_mode=str(config.pop("training_mode", "auto")),
     )
     sample_settings, batch_settings = stage_settings(
         {"buffer_size": 2, "rounds": 3, "description": DESCRIPTION, "generation_retry_seconds": 0, **config}
     )
     generation = GeneratedTaskSamples(
-        context, sample_settings, task_generator=task_generator, generator_client=service, worker=worker
+        context, sample_settings, task_generator=task_generator, generator_client=service
     )
     built = CommittingPipeline(
         context,
         session,
         samples=generation,
         jobs=job_data_stage(batch_settings, context),
+        stores=PipelineStores(session.tasks, trainer_samples),
     )
-    worker.generation = built.stage
+    built.use_generations(worker)
+    worker.runner = generation_runner(built)
     return built, service
+
+
+def task_stage(pipeline: TrainingPipeline) -> GeneratedTaskStage:
+    """The generated-task stage that the local recipe built for this test."""
+    stage = pipeline.classic_recipe.stage
+    assert isinstance(stage, GeneratedTaskStage)
+    return stage
 
 
 def handed_out_names(p: TrainingPipeline) -> list[str]:
     """The names of the tasks that the next job's data takes: in ``manual``, the oldest training request's."""
-    if p.training_mode == "auto":
-        entries = p.auto_entries()
+    if p.context.training_mode == "auto":
+        entries = p.sample_reads.auto_entries()
     else:
-        request = next(iter(p.training_requests.values()), None)
-        entries = () if request is None else p.request_entries(request)
+        request = p.sample_reads.next_request()
+        entries = () if request is None else p.sample_reads.request_entries(request)
     return [sample.metadata["task"]["name"] for _, sample in entries]
 
 
 def job_size(p: TrainingPipeline) -> int:
     """The tasks that one task job takes: the ``job_samples`` of the pipeline's ``GeneratedTaskJobData``."""
-    size = p.jobs.job_samples
+    size = p.facts.job_samples
     assert size is not None
     return size
 
@@ -241,7 +311,7 @@ def submit_job(p: TrainingPipeline) -> list[str]:
     submission's commit counts the tasks trained."""
     data = p.build_job_data(job_size(p))
     # A stage that builds job data in batches writes the rows and keeps none, so read back what the job trains.
-    samples = data.samples if p.pending_directory is None else p.pending_directory.read().samples
+    samples = data.samples if p.job_data.pending.directory is None else p.job_data.pending.directory.read().samples
     p.acknowledge(data.data_id)
     return [item.metadata["task"]["name"] for item in samples]
 

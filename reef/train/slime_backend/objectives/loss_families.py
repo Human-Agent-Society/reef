@@ -20,8 +20,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from reef.core.errors import InternalError
-from reef.core.plugins import PluginConfigError, import_plugin_class
-from reef.train.objectives import class_reference
+from reef.core.plugins import PluginConfigError, class_reference, import_plugin_class
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm
 
 
@@ -35,6 +34,13 @@ BUILTIN_LOSS_FAMILIES: Mapping[str, str] = MappingProxyType(
         "sft": "reef.train.slime_backend.objectives.sft:SftAlgorithm",
         "importance_sampling": "reef.train.slime_backend.objectives.importance_sampling:ImportanceSamplingAlgorithm",
         "slime": "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm",
+        "sao": "reef.train.slime_backend.objectives.sao.algorithm:SaoAlgorithm",
+        "sdft": "reef.train.slime_backend.objectives.sdft.algorithm:SdftAlgorithm",
+        "opd": "reef.train.slime_backend.objectives.opd.algorithm:OpdAlgorithm",
+        "opsd": "reef.train.slime_backend.objectives.opsd.algorithm:OpsdAlgorithm",
+        "sdpo": "reef.train.slime_backend.objectives.sdpo.algorithm:SdpoAlgorithm",
+        "tttd": "reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm",
+        "openclawrl": "reef.train.slime_backend.objectives.openclawrl.algorithm:OpenclawrlAlgorithm",
     }
 )
 

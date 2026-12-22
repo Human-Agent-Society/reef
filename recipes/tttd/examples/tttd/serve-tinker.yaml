@@ -10,14 +10,13 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: ${TTTD_STATE_DIR}/stack
   # The in-process Tinker runtime saves the initial checkpoint and fetches
   # tokenizer files before /healthz answers.
   ready-timeout: 600
 
 inference:
-  model-path: Qwen/Qwen3-8B
   timeout-s: 7200
 training:
   backend: tinker

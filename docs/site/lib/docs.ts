@@ -65,43 +65,62 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "getting-started/quickstart.rst",
       "getting-started/concepts.rst",
       "getting-started/installation.rst",
+      "reference/glossary.rst",
     ],
   },
   {
-    title: "Core Guides",
+    title: "Guides",
     files: [
       "user-guide/use-reef.rst",
-      "developer-guide/write-a-recipe.rst",
+      "user-guide/connect-an-agent.rst",
       "user-guide/evolve-your-model.rst",
       "user-guide/evolve-your-harness.rst",
-      "user-guide/connect-an-agent.rst",
-      "user-guide/production.rst",
+      "user-guide/evolve-your-harness-memory.rst",
     ],
   },
   {
-    title: "More Guides",
+    title: "Python API",
     files: [
-      "user-guide/evolve-your-harness-memory.rst",
+      "reference/python-protocols.rst",
+      "developer-guide/write-a-recipe.rst",
       "developer-guide/write-an-algorithm.rst",
-      "developer-guide/production-interfaces.rst",
+      "user-guide/recipes/recipe-classes.rst",
+    ],
+  },
+  {
+    title: "Deployment",
+    files: [
+      "user-guide/production.rst",
       "user-guide/operate.rst",
       "concepts/state-model.rst",
+      "developer-guide/production-interfaces.rst",
+      "reference/cli.rst",
+      "reference/configuration.rst",
+      "reference/configuration-inference.rst",
+      "reference/configuration-training.rst",
+      "reference/configuration-harness.rst",
+      "reference/configuration-routing.rst",
+      "reference/configuration-observability.rst",
+      "reference/configuration-settings.rst",
     ],
   },
   {
+    // Recipes: what a scenario mounts, the recipes, and the built-in algorithms that a recipe file names.
     title: "Recipes",
     files: [
       "user-guide/recipes.rst",
+      "user-guide/recipes/recipe-file.rst",
+      // Methods of Reef's own classes
       "user-guide/recipes/sft.rst",
       "user-guide/recipes/generated-tasks.rst",
-      // Weight training
+      // Recipes with control of their own
+      "../recipes/tttd/README.md",
+      "../recipes/openclawrl/README.md",
+      // The examples of the built-in algorithms: weight training, then harness evolution
       "../recipes/sao/README.md",
       "../recipes/sdft/README.md",
       "../recipes/sdpo/README.md",
       "../recipes/opd/README.md",
-      "../recipes/tttd/README.md",
-      "../recipes/openclawrl/README.md",
-      // Harness evolution
       "../recipes/gepa/README.md",
       "../recipes/meta_harness/README.md",
       "../recipes/ace/README.md",
@@ -118,28 +137,8 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    // The deployment file: what reef serve reads once.
-    title: "Deployment Reference",
+    title: "HTTP API",
     files: [
-      "reference/cli.rst",
-      "reference/configuration.rst",
-      "reference/configuration-inference.rst",
-      "reference/configuration-training.rst",
-      "reference/configuration-harness.rst",
-      "reference/configuration-routing.rst",
-      "reference/configuration-observability.rst",
-      "reference/configuration-settings.rst",
-    ],
-  },
-  {
-    // The recipe file: what a scenario mounts.
-    title: "Recipe Reference",
-    files: ["reference/recipe-classes.rst", "reference/configuration-recipe.rst"],
-  },
-  {
-    title: "API Reference",
-    files: [
-      "reference/services.rst",
       "reference/http-api.rst",
       "reference/http-api-inference.rst",
       "reference/http-api-records.rst",
@@ -150,15 +149,28 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
       "reference/http-api-harness.rst",
       "reference/http-api-data-items.rst",
       "reference/http-api-data-upload.rst",
+      "reference/http-api-recipe-runs.rst",
       "reference/http-api-status.rst",
-      "reference/glossary.rst",
     ],
   },
   {
     title: "Contributing",
     files: [
       "contributing/codebase-structure.rst",
+      "reference/services.rst",
+      "reference/plugins.rst",
       "contributing/development.rst",
+    ],
+  },
+  {
+    title: "Service API Proposal",
+    files: [
+      "reference/data-service-rest/overview.rst",
+      "reference/data-service-rest/runtime-training.rst",
+      "reference/data-service-rest/proposal.rst",
+      "reference/data-service-rest/walkthrough.rst",
+      "reference/data-service-rest/messages.rst",
+      "reference/data-service-rest/resources.rst",
     ],
   },
 ];
@@ -169,7 +181,7 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
 const navigated = new Set<string>(navigationSources.flatMap((group) => group.files));
 // Pages live in one directory per navigation section, so a page's path names
 // its section and the URL follows the path.
-const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "concepts", "contributing"];
+const sectionDirectories = ["getting-started", "user-guide", "user-guide/recipes", "developer-guide", "reference", "reference/data-service-rest", "concepts", "contributing"];
 const navigableSources = [
   ...readdirSync(docsRoot),
   ...sectionDirectories.flatMap((directory) =>
@@ -628,8 +640,14 @@ const docDescriptions: Partial<Record<string, string>> = {
     "Install the service, GPU training image, or client.",
   "user-guide/use-reef":
     "One workload through the whole loop: call, report, train, serve.",
+  "reference/python-protocols":
+    "Find the reef.protocol types for feedback, samples, jobs and evaluation.",
   "developer-guide/write-a-recipe":
-    "Write a whole recipe, one class for each step of the loop.",
+    "Write a recipe directory that trains on passing runs, test it, and run it on a scenario.",
+  "developer-guide/write-an-algorithm":
+    "Use JobData to assign an advantage to each trajectory and test the loss without a GPU.",
+  "user-guide/recipes/recipe-classes":
+    "Look up the inputs and return values of each recipe method.",
   "user-guide/recipes":
     "Choose a recipe for your workload, feedback and compute budget.",
   "user-guide/evolve-your-harness":

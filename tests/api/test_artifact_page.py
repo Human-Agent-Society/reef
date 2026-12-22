@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import inspect
 import json
 import re
 from collections.abc import Iterator
@@ -25,18 +26,17 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
 from tests.support.harness_service import catalog, harness_dispatcher, report_records, wait_for_rows
 
-from reef.api.app import create_app
-from reef.api.pages.artifact import build_artifact_page, served_step
-from reef.api.pages.layout import status_label
+from reef.control.api.app import create_app
+from reef.control.api.pages.artifact import build_artifact_page, served_step
+from reef.control.api.pages.layout import status_label
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import before_artifact_id, result_of
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import AlwaysActivate
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
-MODULE = Path(__file__).parents[2] / "reef" / "api" / "pages" / "artifact.py"
-LAYOUT = Path(__file__).parents[2] / "reef" / "api" / "pages" / "layout.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 OLD_CODE = "export default function hello(pi) {\n  if (1 < 2) return;\n}\n"
 NEW_CODE = 'export default function hello(pi) {\n  if (1 < 2) return;\n  pi.on("session_start", () => {});\n}\n'
@@ -98,8 +98,14 @@ def _dispatcher(tmp_path: Path) -> Dispatcher:
 def _chain(tmp_path: Path) -> Dispatcher:
     """Steps 1 to 4 on one scenario: published, rejected, rejected without a request, inactive extension."""
     dispatcher = _dispatcher(tmp_path)
-    scenario = dispatcher.get_or_create_scenario(SCENARIO)
+    scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
     assert scenario is not None
+
+    def select_mode(training_mode: str) -> None:
+        # The pipeline's own switch, as a mount of a recipe with another mode gives the new instance.
+        with dispatcher.lifecycle.registry.lock_for(SCENARIO):
+            scenario.trainer.set_training_mode(training_mode)
+        dispatcher.lifecycle.local_workers.wake(scenario)
 
     async def run() -> None:
         client = TestClient(TestServer(create_app(dispatcher)))
@@ -111,11 +117,11 @@ def _chain(tmp_path: Path) -> Dispatcher:
                 response = await client.post("/reef/train", headers=headers, json=body)
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, count)
-            dispatcher.set_training_mode(SCENARIO, "auto")
+            select_mode("auto")
             for record in report_records(SCENARIO, "3"):
-                dispatcher.accept_record(record)
+                dispatcher.records.accept_record(record)
             await wait_for_rows(scenario, 4)
-            dispatcher.set_training_mode(SCENARIO, "manual")
+            select_mode("manual")
             body = train_request(FOURTH, session="s4", artifact_id="rel-1")
             response = await client.post("/reef/train", headers=headers, json=body)
             assert response.status == 200, await response.text()
@@ -198,7 +204,7 @@ def _hero(page: str) -> str:
 
 def test_artifact_pages_show_the_chain_active_artifact_and_unknown_steps(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.get_or_create_scenario(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 1)
     assert page.startswith("<!doctype html>") and "<title>Harness v1</title>" in page
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
@@ -271,7 +277,7 @@ def test_artifact_pages_show_the_chain_active_artifact_and_unknown_steps(chain_d
 
 def test_the_page_for_an_inactive_extension_step_diffs_the_file_against_the_head(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.get_or_create_scenario(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 4)
     assert "<title>Harness v4</title>" in page
     assert FOURTH.replace("<", "&lt;") in _section(page, "Why")
@@ -296,7 +302,7 @@ def test_the_page_for_an_inactive_extension_step_diffs_the_file_against_the_head
 
 def test_the_page_for_a_rejected_step_names_the_head_it_ran_on_and_the_candidate(chain_dispatcher: Dispatcher) -> None:
     dispatcher = chain_dispatcher
-    rows = list(reversed(catalog(dispatcher.get_or_create_scenario(SCENARIO))))
+    rows = list(reversed(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO))))
     page = _page(dispatcher, 2)
     assert SECOND in _section(page, "Why") and "s2" in _section(page, "Why")
     # A rejected step ran on the head, so its patch reads against the head's files.
@@ -345,7 +351,7 @@ def test_the_page_carries_the_shared_layout_and_links_the_other_steps_with_the_q
     query = {"scenario": "a b", "token": "t&<"}
     page = build_artifact_page(0, [creation, row], link_query=query)
     page.encode("ascii")
-    logo = (MODULE.parents[3] / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
+    logo = (REPO_ROOT / "docs" / "assets" / "reef-logo-light.svg").read_text().strip()
     # The same logo the request page carries, which its own test pins against the same file.
     assert logo in page
     assert page.startswith("<!doctype html>") and '<html lang="en">' in page
@@ -434,8 +440,8 @@ def test_the_page_names_each_state_and_metric_in_the_words_the_request_page_uses
 
 
 def test_the_page_module_is_ascii_and_the_builder_escapes_every_angle_bracket() -> None:
-    MODULE.read_text(encoding="utf-8").encode("ascii")
-    LAYOUT.read_text(encoding="utf-8").encode("ascii")
+    Path(inspect.getfile(build_artifact_page)).read_text(encoding="utf-8").encode("ascii")
+    Path(inspect.getfile(status_label)).read_text(encoding="utf-8").encode("ascii")
     creation = {**CREATION, "active": False}
     row = {
         **PUBLISHED,
@@ -623,7 +629,7 @@ def test_each_file_of_the_patch_reads_against_the_artifact_the_step_ran_on() -> 
 def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> None:
     dispatcher = _chain(tmp_path)
     try:
-        scenario = dispatcher.get_or_create_scenario(SCENARIO)
+        scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
         artifact_id = list(reversed(catalog(scenario)))[4]["artifact_id"]
         assert dispatcher.serving.activate(SCENARIO, artifact_id).artifact_id == artifact_id
         rows = list(reversed(catalog(scenario)))

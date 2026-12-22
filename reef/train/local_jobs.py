@@ -2,8 +2,8 @@
 
 ``LocalJobComponent`` is the base of the Tinker and Slime components. It owns
 the job bookkeeping that the ``TrainingComponent`` contract asks for: a job is
-durable once ``submit`` returns, jobs run one at a time in submission order (or at once, for a subclass with
-``concurrent_jobs``),
+durable once ``submit`` returns, jobs run one at a time in submission order (or at once, for a component
+whose facts have ``concurrent_jobs``),
 ``status`` reads a job from its files, and a restarted component resumes each
 job that has not ended. A subclass trains one job in :meth:`run`.
 """
@@ -22,9 +22,11 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.storage.data.job_data import JobDataRef, LocalJobData
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob
+from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +70,9 @@ def submitted_job(job_id: str, backend: str, submitted: Mapping[str, Any]) -> Tr
 
 class LocalJobComponent(TrainingComponent):
     """A training component that runs its jobs in threads of its own process: one job at a time, or every submitted
-    job at once when the subclass has ``concurrent_jobs``.
+    job at once when its facts have ``concurrent_jobs``.
 
+    ``facts`` are the component's ``TrainingBackendFacts`` (``TrainingComponent``).
     ``jobs_root`` holds one directory per job, named by the job ID, with
     ``job.json`` (the submitted job, whose data is the reference of its job data directory with its local
     ``path`` and the local ``task_paths`` of its tasks), ``checkpoints.json`` (the checkpoints
@@ -83,7 +86,8 @@ class LocalJobComponent(TrainingComponent):
     until then no job runs.
     """
 
-    def __init__(self, jobs_root: Path) -> None:
+    def __init__(self, facts: TrainingBackendFacts, jobs_root: Path) -> None:
+        super().__init__(facts)
         self.jobs_root = jobs_root
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self.jobs_lock = threading.Condition()
@@ -129,7 +133,7 @@ class LocalJobComponent(TrainingComponent):
             self.queue = deque(
                 path.name for path in sorted(unfinished, key=lambda path: (path / JOB_FILE).stat().st_mtime)
             )
-        self.job_thread = threading.Thread(target=self.run_jobs, name=f"reef-{self.name}-jobs", daemon=True)
+        self.job_thread = threading.Thread(target=self.run_jobs, name=f"reef-{self.facts.name}-jobs", daemon=True)
         self.job_thread.start()
 
     def job_directory(self, job_id: str) -> Path:
@@ -146,7 +150,8 @@ class LocalJobComponent(TrainingComponent):
         """Train ``job`` to its end and return its metrics; record each checkpoint with :meth:`save_checkpoint`.
 
         A resumed job finds the checkpoints it saved before in :meth:`saved`
-        and continues after them. Raising ends the job as failed.
+        and continues after them. Raising ends the job as failed: with the metrics of a
+        ``JobFailedWithMetricsError``, else with none.
         """
 
     def close_resources(self) -> None:
@@ -167,7 +172,7 @@ class LocalJobComponent(TrainingComponent):
         """
         with self.jobs_lock:
             if (directory / RESULT_FILE).exists():
-                logger.info("%s dropped checkpoint %d of an ended job", self.name, checkpoint.step)
+                logger.info("%s dropped checkpoint %d of an ended job", self.facts.name, checkpoint.step)
                 return
             entries = [
                 {
@@ -191,7 +196,7 @@ class LocalJobComponent(TrainingComponent):
         directory = self.job_directory(job.job_id)
         with self.jobs_lock:
             if self.closed:
-                raise RuntimeError(f"the {self.name} training component is closed")
+                raise RuntimeError(f"the {self.facts.name} training component is closed")
             if (directory / JOB_FILE).exists():
                 return
             self.check_job(job)
@@ -203,7 +208,7 @@ class LocalJobComponent(TrainingComponent):
                     # The job's process has no data store, so the file names the local copies.
                     "data": {
                         **job.data.to_dict(),
-                        "path": str(job.data_dir),
+                        "path": str(job.data.path),
                         "task_paths": [str(path) for path in job.data.task_paths],
                     },
                     "parameters": dict(job.parameters),
@@ -262,9 +267,12 @@ class LocalJobComponent(TrainingComponent):
                 if self.closed:
                     return
                 job_id = self.queue.popleft()
-                if self.concurrent_jobs:
+                if self.facts.concurrent_jobs:
                     thread = threading.Thread(
-                        target=self.run_job, args=(job_id,), name=f"reef-{self.name}-job-{job_id[:8]}", daemon=True
+                        target=self.run_job,
+                        args=(job_id,),
+                        name=f"reef-{self.facts.name}-job-{job_id[:8]}",
+                        daemon=True,
                     )
                     self.concurrent_threads = [*(live for live in self.concurrent_threads if live.is_alive()), thread]
                     thread.start()
@@ -282,11 +290,12 @@ class LocalJobComponent(TrainingComponent):
                 submitted = read_json(directory / JOB_FILE)
                 if submitted is None:
                     raise RuntimeError(f"training job {job_id} has no job file")
-                job = submitted_job(job_id, self.name, submitted)
+                job = submitted_job(job_id, self.facts.name, submitted)
                 result = {"state": "finished", "metrics": dict(self.run(job, directory))}
             except Exception as exc:
-                logger.exception("%s training job %s failed", self.name, job_id)
-                result = {"state": "failed", "metrics": {}, "error": f"{type(exc).__name__}: {exc}"}
+                logger.exception("%s training job %s failed", self.facts.name, job_id)
+                metrics = exc.metrics if isinstance(exc, JobFailedWithMetricsError) else {}
+                result = {"state": "failed", "metrics": metrics, "error": f"{type(exc).__name__}: {exc}"}
         with self.jobs_lock:
             # A job of a closed component did not end: a restart resumes it.
             if not self.closed and result is not None and not (directory / RESULT_FILE).exists():

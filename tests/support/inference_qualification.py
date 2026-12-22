@@ -20,11 +20,13 @@ from uuid import uuid4
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from reef.api.inference.service import ARTIFACT_HEADER, RECORD_HEADER, build_inference_app
-from reef.artifact import Artifact
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
-from reef.core.values import JsonValue
-from reef.inference.interfaces import EngineClients, InferenceRuntime, RuntimeContractError
+from reef.artifact.artifact import Artifact
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.app import build_inference_app
+from reef.inference.contracts import EngineClients, InferenceRuntime, RuntimeContractError
+from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -101,7 +103,7 @@ async def qualify_inference(
     storage = SQLiteScenarioStorage(directory / "records")
     table = coordination.served_models
     app = build_inference_app(
-        table, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
+        coordination, storage, case.engines, tokens=token, timeout_seconds=case.runtime.inference_timeout_s
     )
     runner = web.AppRunner(app)
     completed = 0

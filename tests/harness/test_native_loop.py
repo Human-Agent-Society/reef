@@ -35,26 +35,30 @@ from tests.support.strategies import resolve_task_scorer
 from tests.support.trajectories import recorded_trajectory
 
 from reef.core.activation import MadeArtifact
-from reef.core.evaluation import RolloutScore
 from reef.core.plugins import PluginReference
 from reef.evaluation.activation import AlwaysActivate
-from reef.evaluation.harness import TaskEvaluationWorker
+from reef.evaluation.harness.runner import TaskEvaluationWorker
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
-from reef.harness.runners.native import LoadError, load_loop, run_loop, serve
+from reef.harness.adapters.descriptor import RenderError
+from reef.harness.runners.native import run_loop, serve
 from reef.harness.runners.native.artifact_client import ArtifactClient
 from reef.harness.runners.native.enforce import ToolFailedError
 from reef.harness.runners.native.graph import LOOP_LOG_CHARS, TRANSITIONS_PER_STEP
 from reef.harness.runners.native.host import NativeHost
+from reef.harness.runners.native.loader import LoadError, load_loop
 from reef.harness.runners.native.selftools import SelfTools, ServeState
 from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import stage_path
-from reef.harness.tree import HarnessTree, RenderError, TreePatch, render_tree, validate_tree
 from reef.harness.tree.checks import NATIVE_GRAPH_MAX_STEPS, validate_native_loop
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.harness.tree.validate import validate_tree
+from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 NATIVE = get_adapter("native")
 # The seed graph as code: ask the model, run its tool calls while it asks for them, return on text.

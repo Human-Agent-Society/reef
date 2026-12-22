@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from reef.core.tasks import (
+from reef.core.http.generator import BINARY_FILE_KEY
+from reef.core.tasks.harbor import (
     TASK_CONFIG_VERSION,
     HarborTask,
     HarborTaskConflictError,
@@ -19,7 +20,6 @@ from reef.core.tasks import (
     read_harbor_task,
     write_harbor_task,
 )
-from reef.core.tasks.harbor import BINARY_FILE_KEY
 
 VERIFIER = (
     "#!/bin/sh\nset -eu\n"

@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from reef.core.config import config_option
-from reef.samples import GroupDecision, ReportContext, ReportGrouping, ReportSamples
-from reef.samples.assembly import SampleAssembly, SampleAssemblySettings
-from reef.train.types import TrajectorySample
+from reef.protocol.samples import TrajectorySample
+from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 
 logger = logging.getLogger(__name__)
 

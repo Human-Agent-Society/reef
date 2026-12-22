@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.config import ExecutorSettings, select_executor
 
 DEFAULT_EXECUTOR_BACKEND = "reef.train.slime_backend.reef_adapters.executors.ray:SlimeRayExecutor"

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import importlib
+import inspect
 import json
 import math
 import os
@@ -18,9 +20,7 @@ import types
 from abc import ABC
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn, Self, Union, get_args, get_origin, get_type_hints
-
-import yaml
+from typing import Any, ClassVar, NoReturn, Self, Union, get_args, get_origin, get_type_hints
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
 
@@ -100,6 +100,9 @@ class ConfigArgument:
 
     def parse(self, raw: str) -> Any:
         """Convert either source with the same rules; never echo credentials."""
+        # Importing Reef protocols loads Core, but only parsing settings needs YAML.
+        import yaml
+
         try:
             if self.kind == "str":
                 return raw
@@ -368,9 +371,49 @@ class ConfiguredFactory(ABC):
     or None for a factory that reads the section as it is. ``parse_config``
     reads the section into those fields. ``RuntimeFactory`` and
     ``TrainingComponentFactory`` add what they build.
+
+    ``named`` selects the factory that a ``type`` value names. A base sets ``SETTING``, the name of that value in
+    errors, and ``BUILTINS``, its built-in names.
     """
 
     kind: str
+    #: The name of the ``type`` value in errors.
+    SETTING: ClassVar[str] = "factory type"
+    #: Built-in names, each to a class or to a ``package.module:name`` reference, so that reading the table imports
+    #: nothing.
+    BUILTINS: ClassVar[Mapping[str, type | str]] = {}
+
+    @classmethod
+    def named(cls, kind: str) -> Self:
+        """The factory that the ``type`` value ``kind`` selects: a key of ``BUILTINS``, or a ``package.module:name``
+        reference to a concrete subclass of this base, made with no arguments, or to an instance of it.
+
+        Raise ``PluginConfigError``, which names ``SETTING``, for any other value.
+        """
+        from reef.core.plugins import PluginConfigError, plugin_class_reference
+
+        selected: type | str = plugin_class_reference(kind, builtins=cls.BUILTINS, setting=cls.SETTING)
+        candidate: object
+        if isinstance(selected, type):
+            reference, candidate = kind, selected
+        else:
+            reference = selected
+            module_name, separator, attribute = reference.partition(":")
+            if not separator or not module_name or not attribute:
+                raise PluginConfigError(f"{cls.SETTING} {reference!r} must be 'package.module:ClassName'")
+            try:
+                candidate = getattr(importlib.import_module(module_name), attribute)
+            except (ImportError, AttributeError) as exc:
+                raise PluginConfigError(f"cannot import {cls.SETTING} {reference!r}: {exc}") from exc
+        if isinstance(candidate, type) and issubclass(candidate, cls):
+            if inspect.isabstract(candidate):
+                raise PluginConfigError(f"{cls.SETTING} {reference!r} names an abstract class")
+            candidate = candidate()
+        if not isinstance(candidate, cls):
+            raise PluginConfigError(
+                f"{cls.SETTING} {reference!r} must name a class that inherits {cls.__name__}, or an instance of it"
+            )
+        return candidate
 
     def config_type(self) -> type | None:
         """Return this adapter's settings dataclass, or None when the factory reads the section as it is.

@@ -1,16 +1,22 @@
 # The minimal recipe on two GPUs: Slime trains on one GPU, and an SGLang engine serves on the other.
-# See recipes/minimal/README.md. Start it, then mount the recipe file beside it on the client's scenario:
+# See recipes/minimal/README.md. Start it, then run the recipe directory on the client's scenario:
 #   reef serve -c recipes/minimal/examples/slime/serve.yaml
-#   reef scenario mount demo recipes/minimal/examples/slime/recipe.yaml
+#   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct --config @recipes/minimal/examples/slime/config.json
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN:?}
+  tokens: ["${REEF_TOKEN:?}"]
+  # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${REEF_MINIMAL_STATE_DIR:?}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
+  recipe-api-url: http://host.docker.internal:8900
   run-dir: ${REEF_MINIMAL_STATE_DIR:?}/run
   # The engine loads the model before /healthz answers.
   ready-timeout: 3600
 inference:
-  model-path: ~/models/Qwen2.5-1.5B-Instruct
   num-gpus: 1
   tensor-parallel-size: 1
   options:
@@ -32,13 +38,7 @@ training:
     tensor-model-parallel-size: 1
     pipeline-model-parallel-size: 1
     seq-length: 2048
-    # Qwen2.5 architecture flags beyond the sizes that Reef reads from the model's config.
-    padded-vocab-size: 151936
-    position-embedding-type: rope
-    swiglu: true
-    disable-bias-linear: true
-    add-qkv-bias: true
-    normalization: RMSNorm
+    # Reef reads the architecture of each scenario's model from its config: no architecture flag here.
 storage:
   artifact-repository: ${REEF_MINIMAL_STATE_DIR:?}/artifacts.git
   artifact-work-dir: ${REEF_MINIMAL_STATE_DIR:?}/artifact-work

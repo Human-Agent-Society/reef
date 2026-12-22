@@ -18,18 +18,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.support.harness_jobs import TreeArtifacts, objects_of
-from tests.support.harness_service import job_backend, seed_root
-from tests.support.records import memory_records
+from tests.support.harness_jobs import objects_of
+from tests.support.harness_service import job_backend
 from tests.support.serving import wait_for_serving
-from tests.support.trainers import recipe_trainer
 
-from reef.core.evaluation import PolicyHarness, RolloutRequest
-from reef.harness import TaskResult
+from reef.core.evaluation.policy import PolicyHarness, RolloutRequest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree import HarnessTree
-from reef.train.backend import ComponentArtifacts
+from reef.harness.runs.run import TaskResult
+from reef.harness.tree.tree import HarnessTree
 
 
 def run_requests(evaluator, *pairings):
@@ -69,11 +66,6 @@ def read_in_place(monkeypatch, driver, files) -> None:
     """Make the driver read ``files``, configs by file name, in place of the example's files of those names."""
     read = driver.load_config
     monkeypatch.setattr(driver, "load_config", lambda path: files[path.name] if path.name in files else read(path))
-
-
-def artifacts_of(recipe) -> ComponentArtifacts:
-    """A commit history whose head is the recipe's seed, as a new scenario's root snapshot is."""
-    return ComponentArtifacts(TreeArtifacts(recipe.seed), "harness")
 
 
 @pytest.fixture
@@ -129,31 +121,37 @@ def test_scorer_snapshot_and_feedback_survive_serialization_without_registry(aim
         evaluate("unknown", pi_run("### 17"))
 
 
-def test_the_example_config_loads_the_gepa_recipe(load):
-    """recipe.yaml names the recipe class, and no method class, policy, statistic or job size: the class gives
-    them."""
+def test_the_example_config_loads_the_built_in_gepa_method(load):
+    """recipe.yaml names the harness recipe, the built-in method gepa and GEPA's validation pass, and no job size:
+    the method's minibatch_size gives it."""
     import yaml
 
-    from recipes.gepa import GEPA, GEPARecipe, MinibatchJobData, ValidationMeanPolicy
+    from reef.control.recipe.harness import HarnessEvolutionRecipe
+    from reef.train.harness_backend.methods.gepa.algorithm import GEPA
+    from reef.train.jobs.traces import TraceJobData
 
     section = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text(encoding="utf-8"))["recipe"]
-    assert section["implementation"] == "recipes.gepa.recipe:GEPARecipe" and "jobs" not in section
+    assert section["implementation"] == "reef.plugins.recipe_host:HarnessEvolutionRecipe" and "jobs" not in section
     evolution = section["config"]["evolution"]
-    assert set(evolution["method"]) == {"config"} and set(evolution["evaluation"]) == {"tasks", "scorer"}
+    assert evolution["method"]["module"] == "gepa"
+    assert {key: evolution["evaluation"][key] for key in ("policy", "statistic")} == {
+        "policy": "compare",
+        "statistic": "mean",
+    }
 
     driver = load("run")
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
-    assert isinstance(recipe, GEPARecipe)
+    assert type(recipe) is HarnessEvolutionRecipe
     assert type(objects_of(driver.harness_component(live)).method) is GEPA
     # One job is one minibatch: the job stage takes the method's minibatch_size.
     job_stage = recipe.stages().jobs
-    assert (job_stage.plugin_class, job_stage.config) == (MinibatchJobData, {"job_samples": 3})
-    # The validation pass keeps a candidate by its mean score.
+    assert (job_stage.plugin_class, job_stage.config) == (TraceJobData, {"job_samples": 3})
+    # The validation pass keeps a candidate by its mean score: Reef's compare policy on the mean.
     assert (recipe.evaluation_settings.policy, recipe.evaluation_settings.statistic) == ("compare", "mean")
-    assert recipe.publication_policy() is ValidationMeanPolicy
+    assert recipe.publication_policy() is None
 
 
-def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
+def test_driver_preserves_executor_profiles(load, monkeypatch):
     driver = load("run")
     config = driver.load_config(EXAMPLE_DIR / "serve.yaml")
     config["executors"] = {"cpu-pool": {"backend": "mp", "workers": 2}}
@@ -166,7 +164,7 @@ def test_driver_preserves_executor_profiles(load, monkeypatch, tmp_path):
     assert (settings.seed, settings.trainset_size) == (0, 45)
 
 
-def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tmp_path):
+def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch):
 
     driver = load("run")
     driver.aime.register([{"input": "problem", "answer": "### 17"}])
@@ -176,10 +174,10 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
     read_in_place(monkeypatch, driver, {"serve.yaml": config})
     monkeypatch.setattr("reef.evaluation.harness.runner.run_task", lambda *args, **kwargs: pi_run("### 17"))
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
-    records = memory_records("test")
-    trainer = recipe_trainer(recipe, live, "test", records, artifacts=artifacts_of(recipe), root=seed_root(recipe))
+    component = driver.harness_component(live)
     try:
-        evaluator = job_backend(trainer).evaluator
+        objects = component.job_objects(recipe.job_settings())
+        evaluator = component.backend_for("test", "harness", objects).evaluator
         assert evaluator.worker_pool.selection.settings.backend == "uni"
         rows = evaluator.run_rollouts(run_requests(evaluator, ({}, "problem"), ({}, "problem")))
         assert [row.score.value for row in rows] == [1.0, 1.0]
@@ -187,7 +185,7 @@ def test_default_driver_pool_uses_a_stable_answer_snapshot(load, monkeypatch, tm
         driver.aime.register([{"input": "problem", "answer": "### 18"}])
         assert evaluator.run_rollouts(run_requests(evaluator, ({}, "problem")))[0].score.value == 1.0
     finally:
-        trainer.close()
+        component.close()
 
 
 @pytest.mark.parametrize(
@@ -226,27 +224,25 @@ def test_driver_evaluates_with_isolated_workers(load, monkeypatch, tmp_path, exe
     _, recipe, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     # Validation workers use the runtime's upstream, not the loopback service
     # used by the driver's minibatch and held-out passes.
-    assert driver.harness_component(live).models.served().base_url == driver.aime.OPENAI_BASE_URL
+    component = driver.harness_component(live)
+    assert component.models.served().base_url == driver.aime.OPENAI_BASE_URL
     driver.aime.ANSWERS.clear()
-    records = memory_records("test")
     with driver.worker_runtime(recipe, live):
-        trainer = recipe_trainer(
-            recipe, live, "isolated", records, artifacts=artifacts_of(recipe), root=seed_root(recipe)
-        )
         try:
-            evaluator = job_backend(trainer).evaluator
+            objects = component.job_objects(recipe.job_settings())
+            evaluator = component.backend_for("isolated", "harness", objects).evaluator
             assert evaluator.worker_pool.selection.settings.backend == ("mp" if executor == "auto" else executor)
             rows = evaluator.run_rollouts(run_requests(evaluator, ({}, "problem"), ({}, "problem")))
             assert [row.score.value for row in rows] == [1.0, 1.0]
             with pytest.raises(Exception, match="no AIME answer is registered"):
                 evaluator.run_rollouts(run_requests(evaluator, ({}, "unknown")))
         finally:
-            trainer.close()
+            component.close()
 
 
 def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(load, monkeypatch):
-    from recipes.gepa import ScoreFeedback
-    from reef.evaluation.harness import VerifierRewardScorer
+    from reef.evaluation.harness.scoring import VerifierRewardScorer
+    from reef.train.harness_backend.methods.gepa.feedback import ScoreFeedback
 
     driver = load("run")
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
@@ -257,8 +253,8 @@ def test_driver_binds_the_example_hooks_to_one_snapshot_and_keeps_other_hooks(lo
     )
     recipe_file = driver.load_config(EXAMPLE_DIR / "recipe.yaml")
     evolution = recipe_file["recipe"]["config"]["evolution"]
-    evolution["evaluation"]["scorer"] = "reef.evaluation.harness:VerifierRewardScorer"
-    evolution["method"]["config"]["feedback"] = "recipes.gepa:ScoreFeedback"
+    evolution["evaluation"]["scorer"] = "reef.plugins.evaluation:VerifierRewardScorer"
+    evolution["method"]["config"]["feedback"] = "reef.train.harness_backend.methods.gepa.feedback:ScoreFeedback"
     read_in_place(monkeypatch, driver, {"recipe.yaml": recipe_file})
     _, _, live = driver.load_recipe(["problem"], api_key="dummy", trainset_size=45)
     component = driver.harness_component(live)
@@ -385,7 +381,7 @@ def test_run_files_render_the_served_tree_with_the_transient_binding(load):
 
 
 def stub_backend():
-    from reef.inference.interfaces import InferenceHandler
+    from reef.inference.contracts import InferenceHandler
 
     class StubModel(InferenceHandler):
         async def inference(self, artifact, path, payload):
@@ -427,7 +423,8 @@ def test_driver_reports_each_problem_against_its_recorded_request(load, monkeypa
         # The driver plans from the history where the scenario's backend writes it; before any step the archive
         # holds the seed alone, charged GEPA's seed validation.
         backend = job_backend(
-            service.dispatcher.get_or_create_scenario(service.scenario).trainer, dispatcher=service.dispatcher
+            service.dispatcher.lifecycle.registry.get_or_create(service.scenario).trainer,
+            dispatcher=service.dispatcher,
         )
         assert service.history().root == backend.history.root
         archive = driver.committed_archive(service, problems, recipe.seed, 0)

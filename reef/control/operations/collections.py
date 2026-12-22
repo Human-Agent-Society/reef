@@ -2,41 +2,48 @@
 
 A collection names benchmarks and other collections of one owner (``reef.storage.data.task_collections``). A client
 stores, lists, reads and deletes the collections of an owner. A scenario holds sets of items: benchmarks, each in one
-split, and trajectory sets. It then uses the items of the set, and no item changes (``DataStore.hold``). A client
+split, and trajectory sets. It then uses the items of the set, and no item changes (``ScenarioHolds.hold``). A client
 holds and releases a set, lists a scenario's holds, and holds each benchmark of a collection in one call. No aiohttp
-types appear here. ``reef.api.routes.data`` adapts it to HTTP.
+types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
-from reef.control.operations.data import DataAccess, Use, check_uses, sync_touched
-from reef.storage.data.store import MAX_QUERY_LIMIT, DataStore, check_hold, check_owner
+from reef.control.data_access import DataAccess
+from reef.control.operations.data import Use, check_uses, sync_touched
+from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
+from reef.storage.data.items import StoredItem
+from reef.storage.data.sets import check_hold
+from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import SPLIT_NAMES
 
 
+def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterator[StoredItem]:
+    """The task items of ``benchmark`` that ``owner`` stores, without their content, in the order stored."""
+    after = 0
+    while page := store.query(
+        owner, kind="task", benchmark=benchmark, after=after, limit=MAX_QUERY_LIMIT, content=False
+    ):
+        yield from page
+        after = page[-1].sequence
+
+
 def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
     """The item IDs of the tasks of each benchmark of ``benchmarks`` that ``owner`` stores, in the order stored."""
-    found: dict[str, tuple[str, ...]] = {}
-    for benchmark in benchmarks:
-        item_ids: list[str] = []
-        after = 0
-        while page := store.query(
-            owner, kind="task", benchmark=benchmark, after=after, limit=MAX_QUERY_LIMIT, content=False
-        ):
-            item_ids.extend(item.item_id for item in page)
-            after = page[-1].sequence
-        found[benchmark] = tuple(item_ids)
-    return found
+    return {
+        benchmark: tuple(item.item_id for item in benchmark_task_items(store, owner, benchmark))
+        for benchmark in benchmarks
+    }
 
 
 def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
     """The collection ``name`` of ``owner``, and the tasks of each of its benchmarks (``collection_benchmarks``,
     ``benchmark_tasks``); ``CollectionNotFoundError`` for an unknown name."""
-    stored = {collection.name: collection for collection in store.collections(owner)}
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     if name not in stored:
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return stored[name], benchmark_tasks(store, owner, collection_benchmarks(stored, name))
@@ -54,10 +61,10 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         raise ValueError("the path gives the name of a collection, not the body")
     collection = TaskCollection.from_json({**body, "name": name})
     store = data.require_store()
-    stored = {other.name: other for other in store.collections(owner)}
+    stored = {other.name: other for other in store.task_collections.read_all(owner)}
     # A new cycle goes through this collection, so the check from it finds every one.
     collection_benchmarks({**stored, name: collection}, name)
-    store.write_collection(owner, collection)
+    store.task_collections.write(owner, collection)
     return {"owner": owner, **collection.to_json()}
 
 
@@ -67,7 +74,7 @@ def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> d
     With ``counts``, add the distinct benchmark and task counts to each collection.
     """
     store = data.require_store()
-    stored = {collection.name: collection for collection in store.collections(owner)}
+    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
     records = [collection.to_json() for collection in stored.values()]
     if counts:
         expanded = {name: collection_benchmarks(stored, name) for name in stored}
@@ -103,16 +110,12 @@ def delete_collection(data: DataAccess, owner: str, name: str) -> dict[str, Any]
     Raise ``ValueError`` while another collection of ``owner`` names it.
     """
     store = data.require_store()
-    users = [other.name for other in store.collections(owner) if name in other.collections]
+    users = [other.name for other in store.task_collections.read_all(owner) if name in other.collections]
     if users:
         raise ValueError(f"the collections {users} name the collection {name!r}")
-    if not store.delete_collection(owner, name):
+    if not store.task_collections.delete(owner, name):
         raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
     return {"owner": owner, "name": name, "deleted": True}
-
-
-#: The kinds of sets that a scenario holds, by the name of their routes.
-HOLD_ROUTES = {"benchmarks": "benchmark", "trajectory-sets": "trajectory_set"}
 
 
 def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: object) -> str:
@@ -146,7 +149,7 @@ def hold_set(
         if body.keys() != {"split"}:
             raise ValueError("the body holds only 'split'")
         split = checked_hold(data, owner, scenario, kind, body["split"])
-    hold = data.require_store().hold(owner, scenario, kind, name, split)
+    hold = data.require_store().holds.hold(owner, scenario, kind, name, split)
     return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}
 
 
@@ -164,7 +167,7 @@ def release_set(
         split = "train"
     if split not in SPLIT_NAMES:
         raise ValueError(f"split is one of {', '.join(SPLIT_NAMES)}")
-    released = data.require_store().release(owner, scenario, kind, name, split)
+    released = data.require_store().holds.release(owner, scenario, kind, name, split)
     synced = sync_touched(data, owner, [scenario]) if released else True
     return {
         "owner": owner,
@@ -180,7 +183,7 @@ def release_set(
 def list_holds(data: DataAccess, owner: str, scenario: str, kind: str) -> dict[str, Any]:
     """The sets of ``kind`` that ``scenario`` of ``owner`` holds, by name: ``{owner, scenario, kind, holds}``, each
     ``{scenario, kind, name, split, item_count}``."""
-    holds = [hold for hold in data.require_store().holds(owner, scenario) if hold.kind == kind]
+    holds = [hold for hold in data.require_store().holds.of_scenario(owner, scenario) if hold.kind == kind]
     return {"owner": owner, "scenario": scenario, "kind": kind, "holds": [hold.to_json() for hold in holds]}
 
 
@@ -200,7 +203,7 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     _, tasks = collection_tasks(store, owner, name)
     if not tasks:
         raise ValueError(f"the collection {name!r} has no benchmark")
-    holds = [store.hold(owner, scenario, "benchmark", benchmark, split) for benchmark in tasks]
+    holds = [store.holds.hold(owner, scenario, "benchmark", benchmark, split) for benchmark in tasks]
     return {
         "owner": owner,
         "name": name,
@@ -213,8 +216,8 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
 
 __all__ = [
-    "HOLD_ROUTES",
     "add_to_scenario",
+    "benchmark_task_items",
     "benchmark_tasks",
     "collection_tasks",
     "delete_collection",

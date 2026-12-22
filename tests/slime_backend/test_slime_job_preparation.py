@@ -10,11 +10,12 @@ from tests.support.grouped_pg import GROUPED_PG_OBJECTIVE, PgAlgorithm
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.trajectories import policy_trajectory
 
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData, trajectories
+from reef.train.objectives import TrainingSignal
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
-from reef.train.slime_backend.reef_adapters.preparation import prepare_slime_job
-from reef.train.slime_backend.signals import TrainingSignal
+from reef.train.slime_backend.preparation import prepare_slime_job
 from reef.train.step_scheduling import StepScheduling
-from reef.train.types import JobData, TaskSample, trajectories
 
 SFT_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:SampleSftObjective"
 TWO_EPOCH_OBJECTIVE = "tests.slime_backend.test_slime_job_preparation:TwoEpochObjective"
@@ -101,7 +102,7 @@ def test_preparation_emits_framework_agnostic_sft_rows() -> None:
 @pytest.mark.parametrize(
     ("batch", "objective", "advantages", "loss"),
     [
-        (policy_batch(), SLIME_ALGORITHMS["openclawrl"], (1.0, 0.5), "openclawrl"),
+        (policy_batch(), "openclawrl", (1.0, 0.5), "openclawrl"),
         (grouped_policy_batch(), GROUPED_PG_OBJECTIVE, (-1.0, 1.0), "pg"),
     ],
 )

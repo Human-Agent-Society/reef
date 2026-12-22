@@ -3,7 +3,8 @@
 A client asks Reef to evaluate one artifact: a component of one of the scenario's artifacts, with the other side
 of its policy configured (RFC #959). A scenario can also hold settings that Reef evaluates each new artifact with:
 when a commit publishes a checkpoint as a new artifact, Reef queues its evaluation. ``ArtifactEvaluations``
-checks each request against the scenario and stores it in the scenario's evaluation store. It adds one
+checks each request against the scenario and stores it in the scenario's evaluation store. For a dedicated
+evaluation, control first sends a single serving request. Once inference reports readiness, control adds one
 ``evaluation_rollout`` item for each rollout to the ``evaluations`` work queue, where the evaluation service's
 workers run them (``reef.evaluation.service.worker``). With ``max_concurrent_rollouts``, it keeps at most that many
 rollouts that are not final in the queue, and adds the next ones as rollouts end (RFC #1276). A retry runs the
@@ -13,14 +14,15 @@ keep the same limit. With
 evaluation is final, ``EvaluationResults`` (``evaluation_results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
-``reef.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
-their rollouts and the calls of their rollouts; the app gives it the ``results`` of ``ArtifactEvaluations``.
+``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
+their rollouts and the calls of their rollouts; settlement uses the same reader as the routes.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
 artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor tasks of the eval split of the
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
-the scenario's owner names, also from another scenario. It refuses a harness artifact, and a model artifact on any
-other runtime.
+the scenario's owner names, also from another scenario. It refuses a model artifact on any other runtime. A harness
+artifact runs in the task's container and calls the model that the scenario serves now. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
+artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario.
 """
 
 from __future__ import annotations
@@ -28,203 +30,81 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import queue
 import threading
-import time
-import uuid
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
-from typing import Any, Literal, cast
+from contextlib import nullcontext
+from dataclasses import replace
+from typing import Literal, cast
 
-from reef.artifact.artifact import Artifact
-from reef.artifact.sources import ArtifactSources
-from reef.control.dispatcher import Dispatcher
-from reef.control.operations import evaluation_results
-from reef.control.operations.collections import collection_tasks
-from reef.control.operations.data import DataAccess, DataStoreUnavailableError
-from reef.control.operations.evaluation_results import (
-    CANCELLED_ERROR,
-    FAILURE_STOP_PREFIX,
-    EvaluationResults,
-    rollout_cancelled,
-    rollout_ended,
-    rollout_failed,
-    rollout_work,
-    template_work,
-)
-from reef.control.scenario.scenario import Scenario
-from reef.core.errors import ReefError
-from reef.core.evaluation import (
-    ArtifactEvaluationRequest,
+from reef.control.dispatcher_settings import DispatcherSettings
+from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
+from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
+from reef.control.operations.evaluation_admission import EvaluationAdmission
+from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
+from reef.control.operations.evaluation_scheduling import apply_admission
+from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
-    EvaluationCollection,
-    PolicyModel,
     harness_item,
-    harness_item_config,
-    harness_item_env,
     refuse_legacy_sandbox_key,
+    request_settings,
 )
-from reef.core.values import deep_merge
-from reef.evaluation.service.harnesses import TreeHarness, harbor_agent
-from reef.evaluation.service.messages import EvaluationRollout, item_position, rollout_item_id
-from reef.evaluation.service.worker import EVALUATIONS_QUEUE, RETRY_STOP_METADATA, RETRY_WAIT_METADATA, rollout_of
-from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import DescriptorError
-from reef.harness.adapters.parts import PLACEHOLDER
-from reef.harness.harbor.agent import can_run_in_task_container
-from reef.harness.tree import HarnessTree, validate_tree
-from reef.storage.coordination.work_queue import DEFERRED_ATTEMPTS, JsonValue, NewWork, WorkItem
-from reef.storage.data.task_collections import CollectionNotFoundError
-from reef.storage.scenario.commits import CommitRecord
+from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
+from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.queue import NewWork, WorkItem
+from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.evaluations import (
-    EvaluationStart,
+    EvaluationRecipeCall,
     EvaluationStartConflictError,
     EvaluationStateConflictError,
     KeyedEvaluationStore,
     StoredEvaluation,
     check_evaluation_start_id,
 )
-from reef.storage.scenario.observer import RecordObserver
 
 logger = logging.getLogger(__name__)
-
-#: The owner that every evaluation of the work queue stores: any service instance reads its rollouts.
-QUEUE_OWNER = "evaluations-queue"
-
-
-@dataclass(frozen=True)
-class NewArtifact:
-    """An artifact that a training commit published: the scenario, the artifact's ID, the component whose artifact
-    it is (None for a scenario with one component), and ``revision``, the storage revision of the commit's snapshot.
-
-    ``NewArtifacts`` makes it. ``ArtifactEvaluations`` evaluates it with the scenario's settings when the commit
-    made the artifact, and skips a component that the snapshot carried from an earlier commit.
-    """
-
-    scenario: str
-    artifact_id: str
-    component: str | None
-    revision: str
-
-
-class NewArtifacts(RecordObserver):
-    """Reports each artifact that a committed training step published, for the automatic evaluations.
-
-    Values: ``queue`` holds a ``NewArtifact`` for each committed training step that published a checkpoint, in
-    commit order, and None once the observer closes. Purpose: the service wraps its scenario storage with
-    ``ObservedScenarioStorage(storage, new_artifacts)``, so a commit reports here without the committer knowing,
-    and ``ArtifactEvaluations`` reads ``queue`` on its own thread.
-    """
-
-    def __init__(self) -> None:
-        self.queue: queue.SimpleQueue[NewArtifact | None] = queue.SimpleQueue()
-
-    def record_committed(self, commit: CommitRecord) -> None:
-        # Only training makes the artifacts that Reef evaluates on its own: an activation or a new training start
-        # names one that exists, and a person who imports an artifact decides what to do with it.
-        if not commit.trained_artifact:
-            return
-        revision = commit.snapshot.revision
-        selected = commit.artifact_ids
-        if selected is None:
-            raise ValueError(f"commit {commit.commit_number} made an artifact and names no artifact ID")
-        names = tuple(selected) if commit.component is None else (commit.component,)
-        for name in names:
-            component = None if len(selected) == 1 and commit.component is None else name
-            self.queue.put(NewArtifact(commit.scenario, selected[name], component, revision))
-
-    def close(self) -> None:
-        self.queue.put(None)
-
-
-def request_settings(body: object) -> tuple[str, ArtifactEvaluationSettings]:
-    """The artifact ID and the settings of a client's evaluation request ``body``.
-
-    Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id``, names the old key
-    ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
-    refuses.
-    """
-    if not isinstance(body, Mapping):
-        raise ValueError("an evaluation request is a JSON object")
-    artifact_id = body.get("artifact_id")
-    if not isinstance(artifact_id, str) or not artifact_id:
-        raise ValueError("an evaluation request names a non-empty artifact_id")
-    refuse_legacy_sandbox_key(body)
-    return artifact_id, ArtifactEvaluationSettings.from_json(
-        {key: value for key, value in body.items() if key != "artifact_id"}
-    )
-
-
-class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
-    """A retry selection that the queue no longer matches.
-
-    Values: an error belongs to the type if and only if ``ArtifactEvaluations.retry`` raised it for an
-    ``expected_attempts`` mapping in which each ID is a rollout ID of the evaluation (``rollout_item_id`` with a
-    task index and a repeat in the evaluation's range), that passes the other input checks of ``retry``, and in which
-    at least one ID with a count of 1 or more names a rollout that the queue no longer holds, while it holds a later
-    rollout of the same run (the rollout's task on e2b, else the evaluation). Settle adds the rollouts of a run in
-    order, so that rollout was added and then lost: retention deleted it after the caller read it. A rollout with no
-    later held rollout in its run was never added, and ``retry`` refuses its selection with a plain ``ValueError``.
-    The error adds no field to its base classes.
-    Purpose: ``retry`` raises it before any change, so the evaluation and its queue items stay as they were. A caller
-    reads it as a conflict with the current state: it reads the rollouts again and makes a new selection. It is also
-    a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it. A selected count
-    below the stored count, or equal to the count of an unended attempt, is a replay, not a conflict: ``retry``
-    accepts it and leaves that rollout unchanged.
-    """
 
 
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    Values: ``dispatcher`` holds the scenarios. ``queue`` is the dispatcher's work queue, which carries the rollouts
-    to the evaluation service's workers. ``sources`` reads the harness tree of an artifact item. ``new_artifacts``
-    reports the new artifacts that Reef evaluates with each scenario's settings, or is None for no automatic evaluation.
-    ``task_sandbox_provider`` is the deployment's ``sandbox.tasks.provider``: the sandbox of each evaluation whose
-    settings name none.
-    ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
-    on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
-    If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation.
-    ``results`` ends each evaluation as its rollouts end. ``reader`` is the thread that reads ``new_artifacts`` while
-    the object is open, else None.
+    Admission supplies scenario access, result processing and the work queue for one deployment.
+    Settings applies evaluation changes to the same deployment.
+    ``new_artifacts`` reports the new artifacts that Reef evaluates with each
+    scenario's settings, or is None for no automatic evaluation.
+    ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
+    ``task_sandbox_provider``, ``sources``, ``requires_prepared_templates`` and ``pin_task_files``.
+    ``results`` ends each evaluation as its rollouts end. ``automatic`` uses the same ``admission`` to evaluate
+    new artifacts and track automatic evaluations. ``reader`` is its thread when automatic evaluation is
+    running, else None.
 
-    Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel``, ``retry`` and
-    ``resume``, and the scenario update route calls ``configure``. The app gives ``results`` to the
-    ``EvaluationReads`` of the evaluation read routes. ``open`` starts ``results`` and the reader of
-    ``new_artifacts``; ``close`` stops them. No method reads through ``EvaluationReads``.
-    The methods that change evaluations or their settings are ``start``, ``cancel``, ``retry``, ``resume``,
-    ``run_again``, ``configure``, ``accept``, ``evaluate_new`` and ``read_new_artifacts``.
+    Purpose: the evaluation write routes call ``supports_keyed_start``, ``start``, ``cancel`` and ``run_again``.
+    The scenario update route calls ``configure``. The read routes and settlement share ``reads``. ``open`` starts ``results`` and the reader of
+    ``new_artifacts``; ``close`` stops them.
     """
 
     def __init__(
-        self,
-        dispatcher: Dispatcher,
-        *,
-        task_sandbox_provider: str = "docker",
-        new_artifacts: NewArtifacts | None = None,
-        sources: ArtifactSources | None = None,
-        requires_prepared_templates: bool = False,
-        pin_task_files: bool = False,
+        self, admission: EvaluationAdmission, settings: DispatcherSettings, new_artifacts: NewArtifacts | None
     ) -> None:
-        if not isinstance(requires_prepared_templates, bool):
-            raise TypeError("requires_prepared_templates is a bool")
-        if not isinstance(pin_task_files, bool):
-            raise TypeError("pin_task_files is a bool")
-        self.dispatcher = dispatcher
-        self.task_sandbox_provider = task_sandbox_provider
-        self.sources = ArtifactSources.from_setting(()) if sources is None else sources
+        self.admission = admission
+        self.settings = settings
         self.new_artifacts = new_artifacts
-        self.requires_prepared_templates = requires_prepared_templates
-        self.pin_task_files = pin_task_files
-        self.queue = dispatcher.queue
-        self.results = EvaluationResults(dispatcher)
+        self.results = admission.results
+        self.reads = self.results.reads
+        self.access = admission.access
+        self.queue = admission.queue
         self.reader: threading.Thread | None = None
+        self.automatic = AutomaticEvaluations(admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
-            self.reader = threading.Thread(target=self.read_new_artifacts, name="reef-new-artifacts", daemon=True)
+            self.reader = threading.Thread(
+                target=self.automatic.read_new_artifacts,
+                args=(self.new_artifacts,),
+                name="reef-new-artifacts",
+                daemon=True,
+            )
             self.reader.start()
 
     def close(self) -> None:
@@ -235,69 +115,77 @@ class ArtifactEvaluations:
             self.reader = None
         self.results.close()
 
-    def read_new_artifacts(self) -> None:
-        """Queue the evaluation of each new artifact that ``new_artifacts`` reports, until it reports None."""
-        if self.new_artifacts is None:
-            return
-        while (new := self.new_artifacts.queue.get()) is not None:
-            try:
-                self.evaluate_new(new)
-            except Exception:
-                logger.exception("could not queue the evaluation of artifact %s of %s", new.artifact_id, new.scenario)
-
-    def evaluate_new(self, new: NewArtifact) -> StoredEvaluation | None:
-        """Queue the evaluation of ``new`` with its scenario's settings.
-
-        Return None when the scenario has no settings, or when the artifact catalog lists ``new`` at an earlier
-        snapshot: the commit carried that component, and it was evaluated when it was made.
-        """
-        stored = self.dispatcher.stored_settings(new.scenario).artifact_evaluation
-        if stored is None:
-            return None
-        with self.dispatcher.locked_scenario(new.scenario) as current:
-            made = any(
-                row["artifact_id"] == new.artifact_id and row["snapshot"].revision == new.revision
-                for row in current.artifact_rows()
-            )
-        if not made:
-            return None
-        settings = ArtifactEvaluationSettings.from_json(stored)
-        if settings.component is None and new.component is not None:
-            settings = replace(settings, component=new.component)
-        elif settings.component is not None and new.component not in (None, settings.component):
-            # Another component's trainer published the artifact: these settings evaluate their own component.
-            return None
-        return self.accept(new.scenario, new.artifact_id, settings, state="queued")
-
     def supports_keyed_start(self, scenario: str) -> bool:
         """Return whether the scenario store can reserve evaluation start IDs."""
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             return isinstance(current.store.evaluations, KeyedEvaluationStore)
 
-    def start(self, scenario: str, body: object) -> StoredEvaluation:
-        """Check a client's request ``body`` against ``scenario``, store it, and queue its rollouts.
+    def capabilities(self, scenario: str, *, harbor_packages: bool) -> dict[str, object]:
+        """The store's start support and, on request, the default sandbox's package policy."""
+        result: dict[str, object] = {"evaluation_start_id": self.supports_keyed_start(scenario)}
+        if harbor_packages:
+            result["harbor_packages"] = package_capabilities(self.admission.task_sandbox_provider)
+        return result
+
+    def start(
+        self,
+        scenario: str,
+        body: object,
+        *,
+        recipe_call: EvaluationRecipeCall | None = None,
+        existing_only: bool = False,
+    ) -> StoredEvaluation:
+        """Check the request ``body`` against ``scenario``, store it, and queue its rollouts. ``recipe_call`` is the
+        call of the recipe that asks for the evaluation, or None for a client's request.
+        With ``existing_only``, find that recipe call for cancellation. Never start or publish work.
 
         Raise ``ValueError`` or ``ReefError`` for a request that the scenario cannot run, ``ScenarioNotFoundError``
         for an unknown scenario, and ``ArtifactNotFoundError`` for an unknown artifact.
         """
+        if existing_only and (recipe_call is None or not isinstance(body, Mapping) or "start_id" not in body):
+            raise ValueError("looking up an evaluation requires a recipe call and its start ID")
+        # Keep the complete body in the start fingerprint. Only a direct start can override serving fields.
+        override = None
+        if isinstance(body, Mapping) and "serving_config" in body:
+            override = body["serving_config"]
+            if recipe_call is not None or not isinstance(override, Mapping):
+                raise ValueError("serving_config must be an object on a manual evaluation")
+            body = dict(body)
+            body.pop("serving_config")
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            return self.accept(scenario, artifact_id, settings, state="running")
+            # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
+            # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
+            with self.access.locked(scenario) if settings.benchmark is not None else nullcontext():
+                return self.admission.accept(
+                    scenario, artifact_id, settings, state="running", recipe_call=recipe_call, override=override
+                )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
-        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        identity = payload if override is None else {**payload, "serving_config": override}
+        canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             if not isinstance(evaluations, KeyedEvaluationStore):
                 raise NotImplementedError("the scenario store does not support evaluation start IDs")
             previous = evaluations.read_started(start_id, fingerprint)
+            if existing_only:
+                if previous is None or previous[0].recipe_call != recipe_call:
+                    raise ValueError("no evaluation matches this recipe call")
+                return previous[0]
             if previous is None:
                 artifact_id, settings = request_settings(payload)
                 try:
-                    stored = self.accept(
-                        scenario, artifact_id, settings, state="running", start=(start_id, fingerprint)
+                    stored = self.admission.accept(
+                        scenario,
+                        artifact_id,
+                        settings,
+                        state="running",
+                        recipe_call=recipe_call,
+                        start=(start_id, fingerprint),
+                        override=override,
                     )
                 except EvaluationStartConflictError:
                     previous = evaluations.read_started(start_id, fingerprint)
@@ -319,101 +207,35 @@ class ArtifactEvaluations:
         fails with the same error. A worker that runs one of them stops its trial at its next lease extension. No
         rollout that waits for ``max_concurrent_rollouts`` starts. An evaluation that ended stays as it is.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
+        with self.access.locked(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
                 return stored
-            # ``settle`` adds rollouts under this lock and adds none to a failed evaluation, so the listed rollouts
-            # are all that it will ever have.
-            cancelled = current.store.evaluations.fail(evaluation_id, error=CANCELLED_ERROR, finished_at=time.time())
-            # Only the IDs, the states and the metadata are read here, so the payloads stay in the store.
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
-            templates = self.results.templates(evaluation_id, scenario, payload=False)
-            self.queue.cancel_items(
-                EVALUATIONS_QUEUE, [item.id for item in (*items, *templates.values())], CANCELLED_ERROR
-            )
-            # A waiting rollout keeps the error of its last attempt; one parked for capacity is cancelled.
-            self.results.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
-            self.results.keep_progress(scenario, current.store.evaluations, cancelled)
-        return cancelled
-
-    def retry(
-        self,
-        scenario: str,
-        evaluation_id: str,
-        changes: Mapping[str, object] | None = None,
-        *,
-        expected_attempts: Mapping[str, int] | None = None,
-    ) -> StoredEvaluation | None:
-        """Run the failed rollouts of the evaluation ``evaluation_id`` of ``scenario`` once more, and return the
-        evaluation, which runs (RFC #1340); None when the scenario has no such evaluation.
-
-        A rollout failed when its own run ended with no score: its work item failed, or it finished with a failed
-        score (``rollout_failed``). A rollout that a cancel or a stop of the evaluation ended did not fail
-        (``rollout_cancelled``): a retry leaves it, and the rollouts that never started, to ``resume``. After a retry
-        of a cancelled or stopped evaluation, the evaluation fails with that error again once the failed rollouts end.
-
-        ``expected_attempts`` optionally maps rollout IDs to their attempt counts when the caller selected them.
-        Only those failed attempts run again. Replays leave queued, running, waiting, and later attempts unchanged.
-        Each ID must belong to this evaluation. Each count must be a non-negative int and cannot exceed its stored count.
-        The mapping must not be empty. These checks precede every change. ``ValueError`` for an ID that is not a
-        rollout of this evaluation, a count above the stored count, a count of 0 for a rollout that the queue does not
-        hold, a rollout that was never added to the queue, or an ended attempt that did not fail.
-        ``RetrySelectionConflictError`` when the queue no longer holds a selected rollout with a count of 1 or more,
-        but holds a later rollout of its run: retention deleted it after the caller read it.
-
-        ``EvaluationStateConflictError`` for an unbounded retry with no failed rollout. ``run_again`` gives the rest.
-        """
-        return self.run_again(
-            scenario, evaluation_id, resumes=False, changes=changes, expected_attempts=expected_attempts
-        )
-
-    def resume(
-        self, scenario: str, evaluation_id: str, changes: Mapping[str, object] | None = None
-    ) -> StoredEvaluation | None:
-        """Run the rollouts of the evaluation ``evaluation_id`` of ``scenario`` that a cancel or a stop ended
-        (``rollout_cancelled``), and start the rollouts that never started, and return the evaluation, which runs;
-        None when the scenario has no such evaluation.
-
-        A rollout that a cancel stopped in the middle of its run starts again from the start of its task. The failed
-        rollouts keep their failures: ``retry`` runs them again.
-
-        ``EvaluationStateConflictError`` for an evaluation with no rollout that a cancel or a stop ended and no
-        rollout that never started. ``run_again`` gives the rest, and what ``changes`` can hold.
-        """
-        return self.run_again(scenario, evaluation_id, resumes=True, changes=changes)
+            return self.results.cancel_active(scenario, current.store.evaluations, evaluation_id)
 
     def run_again(
         self,
         scenario: str,
         evaluation_id: str,
-        *,
-        resumes: bool,
+        operation: Literal["retry", "resume"],
         changes: Mapping[str, object] | None = None,
+        *,
         expected_attempts: Mapping[str, int] | None = None,
+        timed_out: bool = False,
     ) -> StoredEvaluation | None:
-        """Run once more the rollouts of the evaluation ``evaluation_id`` of ``scenario`` that ``resume`` (when
-        ``resumes``) or ``retry`` chooses, and return the evaluation, which runs; None when the scenario has no such
-        evaluation.
+        """Run selected rollouts again, or return None if the evaluation does not exist.
 
-        Each chosen rollout goes back to the queue with its earlier attempts kept, while fewer than
-        ``max_concurrent_rollouts`` rollouts are not final; the others wait (``rollout_waits``) and go back as
-        rollouts end (``EvaluationResults.settle``). In an evaluation that requires prepared templates, a chosen
-        rollout whose task's template item did not finish also waits: the template item goes to the queue again, and
-        the rollout goes back once that item is final. The other rollouts stay as they are, and a scored rollout keeps
-        its score. An evaluation that runs goes on with those rollouts in the queue again. An evaluation that ended
-        runs again, without its result or its error. When the rollouts are final, ``EvaluationResults`` ends the
-        evaluation as it ends a first run, and gives a finished one to the activation rule.
-
-        ``changes`` is None or empty to keep the evaluation's request, or holds only ``max_concurrent_rollouts``: a
-        positive int, or None for no limit. The evaluation then keeps that limit from now on, for these rollouts and
-        for each rollout that waits. A lower limit stops no rollout that runs: fewer rollouts start until the
-        rollouts that are not final are fewer than the limit.
-
-        ``ValueError`` for any other ``changes``. ``EvaluationStateConflictError`` for an evaluation with no rollout
-        to run again, and for an ended one whose
-        rollouts the queue no longer keeps (``WorkQueue.delete_final``).
+        Retry selects failures and optionally scored timeouts. Expected attempts select a subset
+        by rollout ID and nonnegative attempt count. Replayed attempts leave the request unchanged.
+        Resume selects cancelled rollouts and admits unstarted work. Either operation can change
+        max_concurrent_rollouts without cancelling active work. A missing retained rollout or an
+        empty selection other than a replay raises EvaluationStateConflictError.
         """
+        if operation not in ("retry", "resume"):
+            raise ValueError("operation must be retry or resume")
+        resumes = operation == "resume"
+        if resumes and timed_out:
+            raise ValueError("only a retry can select timed-out rollouts")
         changes = {} if changes is None else changes
         if set(changes) - {"max_concurrent_rollouts"}:
             raise ValueError("a retry or a resume of an evaluation can change only max_concurrent_rollouts")
@@ -427,7 +249,9 @@ class ArtifactEvaluations:
             )
         ):
             raise ValueError("expected_attempts must name failed rollout attempts for a retry")
-        with self.dispatcher.locked_scenario(scenario) as current:
+        lost_error = f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
+        with self.access.locked(scenario) as current:
+            # Read the evaluation and its queue items.
             stored = current.store.evaluations.read(evaluation_id)
             if stored is None:
                 return None
@@ -436,197 +260,141 @@ class ArtifactEvaluations:
                 # ``replace`` checks the new limit before any change, so that a refused one changes nothing.
                 limit = cast(int | None, changes["max_concurrent_rollouts"])
                 request = replace(request, max_concurrent_rollouts=limit)
-            total = len(request.task_names) * request.rollouts_per_task
             # Each rollout's payload repeats the harness: the reads of all the items leave the payloads out, as
             # ``cancel`` and ``settle`` do. Only a rollout that runs again gives its payload, read by its ID.
-            items = self.results.rollouts(evaluation_id, scenario, payload=False)
+            items = self.reads.rollouts(evaluation_id, scenario, payload=False)
             # An evaluation on e2b can end before it added a rollout: its template items are then all it has.
             templates = (
-                self.results.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
+                self.reads.templates(evaluation_id, scenario, payload=False) if request.sandbox == "e2b" else {}
             )
             ended = stored.state in ("finished", "failed")
+            preparation = self.reads.preparation(evaluation_id)
             evaluations = current.store.evaluations
             start_store = evaluations if isinstance(evaluations, KeyedEvaluationStore) else None
+            # A resume of an evaluation that a cancel stopped before its first work item publishes that work item.
             first_work_json = (
                 start_store.pending_start(evaluation_id)
                 if start_store is not None
                 and resumes
                 and not items
                 and not templates
-                and (not ended or stored.error == CANCELLED_ERROR)
+                and (not ended or evaluation_stop_reason(stored) == "cancelled")
                 and not self.results.start_work_expired(stored)
                 else None
             )
-            # Off e2b, the queue holds a prefix of the rollouts in task and repeat order (``settle``). On e2b it holds
-            # template items for a range of tasks with no gap, and rollouts only of those tasks and of the tasks before
-            # the range. Each task before the range has all its rollouts. The range starts at the first task, or at a
-            # later one: an evaluation that started before Reef had template items ran its first tasks without them,
-            # and the retention deletes a task's template item before its rollouts. Anything else means that the
-            # retention deleted some rollouts.
-            per_task = request.rollouts_per_task
-            start = min(templates, default=len(request.task_names))
-            before = [item.id for item in items if item_position(item.id)[1] < start]
-            kept = before == [
-                rollout_item_id(evaluation_id, *divmod(position, per_task)) for position in range(len(before))
-            ]
-            if templates:
-                tasks = {item_position(item.id)[1] for item in items}
-                kept = (
-                    kept
-                    and len(before) == start * per_task
-                    and sorted(templates) == list(range(start, start + len(templates)))
-                    and tasks <= set(range(start)) | set(templates)
-                )
-            if ended and (
-                (not items and not templates and first_work_json is None)
-                or not kept
-                or (stored.state == "finished" and len(items) < total)
-            ):
-                raise EvaluationStateConflictError(f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts")
-            if resumes:
-                again = [item for item in items if rollout_cancelled(item)]
-                # The rollouts that never started have no item yet: the settle below adds them.
-                if not again and not (ended and len(items) < total) and first_work_json is None:
-                    raise EvaluationStateConflictError(
-                        f"evaluation {evaluation_id!r} has no rollout that a cancel or a stop ended, "
-                        "and no rollout that never started"
-                    )
-            else:
-                again = [
-                    item
-                    for item in items
-                    if rollout_ended(item) and rollout_failed(item) and not rollout_cancelled(item)
-                ]
-                if expected_attempts is not None:
-                    by_id = {item.id: item for item in items}
-                    failed_ids = {item.id for item in again}
-                    rollout_ids = {
-                        rollout_item_id(evaluation_id, *divmod(position, per_task)) for position in range(total)
-                    }
-                    # Settle adds the rollouts of a run (a task on e2b, else the evaluation) in order. A selected
-                    # rollout that the queue does not hold below the highest held one of its run was added and lost;
-                    # one above it was never added. A lost rollout is checked after these input errors.
-                    e2b = request.sandbox == "e2b"
-                    run_positions: dict[str, tuple[int, int]] = {}
-                    for item_id in by_id.keys() | (expected_attempts.keys() & rollout_ids):
-                        index, repeat = item_position(item_id)[1:]
-                        run_positions[item_id] = (index, repeat) if e2b else (0, index * per_task + repeat)
-                    highest: dict[int, int] = {}
-                    for item_id in by_id:
-                        run, position = run_positions[item_id]
-                        highest[run] = max(highest.get(run, -1), position)
-                    lost = {
-                        key
-                        for key in expected_attempts.keys() & rollout_ids - by_id.keys()
-                        if run_positions[key][1] < highest.get(run_positions[key][0], -1)
-                    }
-                    if any(
-                        key not in rollout_ids
-                        or (key not in by_id and (count == 0 or key not in lost))
-                        or (
-                            key in by_id
-                            and (
-                                by_id[key].attempt_count < count
-                                or (
-                                    by_id[key].attempt_count == count
-                                    and rollout_ended(by_id[key])
-                                    and key not in failed_ids
-                                )
-                            )
-                        )
-                        for key, count in expected_attempts.items()
-                    ):
-                        raise ValueError("the expected attempts must belong to failed rollouts of this evaluation")
-                    if deleted := sorted(lost):
-                        raise RetrySelectionConflictError(
-                            f"evaluation {evaluation_id!r}: Reef no longer keeps the selected rollouts {deleted}"
-                        )
-                    again = [item for item in again if expected_attempts.get(item.id) == item.attempt_count]
-                    if not again:
-                        self.results.settle_changed(scenario, evaluation_id)
-                        return stored
-                if not again:
-                    raise EvaluationStateConflictError(f"evaluation {evaluation_id!r} has no failed rollout")
-            # Before any change, read by ID the payloads that the run needs: the first rollout's, for the rollouts'
-            # settings, and one rollout's of each task whose template item the queue no longer holds.
-            first_again = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None
-            if again and first_again is None:
-                raise EvaluationStateConflictError(f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts")
-            requires_templates = first_again is not None and rollout_of(first_again).requires_prepared_templates
-            template_sources: dict[int, WorkItem] = {}
-            for item in again if requires_templates else []:
-                index = item_position(item.id)[1]
-                if index in templates or index in template_sources:
+            selection = plan_rerun(
+                stored,
+                request,
+                items,
+                templates,
+                operation=operation,
+                timed_out=timed_out,
+                expected_attempts=expected_attempts,
+                pending_start=first_work_json is not None,
+                has_preparation=preparation is not None,
+            )
+            if selection is None:
+                self.results.settle_changed(scenario, evaluation_id)
+                return stored
+
+            # Read the shared settings and one payload per missing template before any durable change.
+            again = selection.rollouts
+            first = self.queue.read(EVALUATIONS_QUEUE, again[0].id) if again else None
+            if again and first is None:
+                raise EvaluationStateConflictError(lost_error)
+            admission = RolloutAdmission(
+                selection,
+                items,
+                templates,
+                requires_templates=first is not None and rollout_of(first).requires_prepared_templates,
+                limit=request.max_concurrent_rollouts,
+                waits_for_server=preparation is not None and (ended or not preparation.final),
+            )
+            template_work_items: list[NewWork | WorkItem] = []
+            for item in admission.template_sources:
+                template = templates.get(item_position(item.id)[1])
+                if template is not None:
+                    template_work_items.append(template)
                     continue
-                source = self.queue.read(EVALUATIONS_QUEUE, item.id)
+                source = (
+                    first if first is not None and first.id == item.id else self.queue.read(EVALUATIONS_QUEUE, item.id)
+                )
                 if source is None:
-                    raise EvaluationStateConflictError(
-                        f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts"
-                    )
-                template_sources[index] = source
+                    raise EvaluationStateConflictError(lost_error)
+                template_work_items.append(template_work(rollout_of(source)))
+
+            # Change the evaluation and its items.
             if request.max_concurrent_rollouts != stored.request.max_concurrent_rollouts:
                 # The settles that follow read the new limit from the store.
-                stored = current.store.evaluations.limit_rollouts(evaluation_id, request.max_concurrent_rollouts)
+                stored = evaluations.limit_rollouts(evaluation_id, request.max_concurrent_rollouts)
                 logger.info(
                     "evaluation %s of %s runs at most %s rollouts at once",
                     evaluation_id,
                     scenario,
                     request.max_concurrent_rollouts,
                 )
-            if resumes:
-                for item in items:
-                    if item.metadata.get(RETRY_STOP_METADATA):
-                        self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_STOP_METADATA, False)
-            elif (
-                stored.error is not None
-                and stored.error.startswith(FAILURE_STOP_PREFIX)
-                and len(items) < total
-                and not any(rollout_cancelled(item) for item in items)
-            ):
-                # The prefix scheduler reads the first rollout before admission. A retried rollout must
-                # also retain the stop if queue retention removes an older completed item during the retry.
-                for item_id in dict.fromkeys(item.id for item in (items[0], *again)):
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_STOP_METADATA, total - len(items))
+            for item_id, key, value in selection.marks:
+                written = self.queue.write_metadata(EVALUATIONS_QUEUE, item_id, key, value)
+                if key == DECIDED_STOP_BYPASS_METADATA and written is None:
+                    raise EvaluationStateConflictError(lost_error)
             # An ended evaluation runs before its rollouts change, so the settle that follows each change sees it
             # running.
-            reopened = current.store.evaluations.reopen(evaluation_id) if ended else stored
+            reopened = evaluations.reopen(evaluation_id) if ended else stored
             if start_store is not None and first_work_json is not None:
-                self.queue.append(NewWork(**json.loads(first_work_json)))
-                start_store.complete_start(evaluation_id)
-            # A rollout that requires prepared templates runs again only once its task's template item finished.
-            # Each template item of these tasks that did not finish goes to the queue again, or back to it when the
-            # queue no longer holds it, and the task's rollouts wait until it is final (``settle``).
-            unprepared: set[int] = set()
-            if requires_templates:
-                for item in again:
-                    index = item_position(item.id)[1]
-                    template = templates.get(index)
-                    if index in unprepared or (template is not None and template.state == "finished"):
-                        continue
-                    if template is None:
-                        self.queue.append(template_work(rollout_of(template_sources[index])))
-                    else:
-                        self.queue.retry(EVALUATIONS_QUEUE, template.id)
-                    unprepared.add(index)
-            waits = [item for item in again if item_position(item.id)[1] in unprepared]
-            runs = [item for item in again if item_position(item.id)[1] not in unprepared]
-            limit = request.max_concurrent_rollouts
-            free = len(runs) if limit is None else max(limit - sum(not item.final for item in items), 0)
-            # Under the scenario lock, a settle sees each of these rollouts either queued or marked to wait.
-            for item in (*waits, *runs[free:]):
-                # A chosen rollout waits for capacity again from the first wait, as one that is queued at once does
-                # (``WorkQueue.retry``). With a count of 0, it is no parked rollout (``rollout_parked``): the settle
-                # queues it without the rest of its old wait.
-                if item.deferred_attempt_count:
-                    self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, DEFERRED_ATTEMPTS, 0)
-                self.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, True)
-            for item in runs[:free]:
-                self.queue.retry(EVALUATIONS_QUEUE, item.id)
-        operation = "resumes" if resumes else "retries"
-        logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, operation, len(again))
+                self.publish_pending_start(
+                    start_store, evaluation_id, first_work_json, bypass_decided_stop=selection.bypass_decided_stop
+                )
+            if ended and preparation is not None:
+                # Retry the same serving item under a fresh lease. Mark the selected rollouts as waiting
+                # until settlement sees the new endpoint, even if the old endpoint was already ready.
+                self.queue.retry(SERVING_QUEUE, preparation.id)
+            apply_admission(self.queue, admission, template_work_items)
+            # Transfer ownership out of automatic tracking under this lock so supersession cannot cancel it.
+            if reopened.request.component is not None:
+                self.automatic.release_automatic_ownership(scenario, reopened.request.component, evaluation_id)
+        action = "resumes" if resumes else "retries"
+        logger.info("evaluation %s of %s %s %d rollouts", evaluation_id, scenario, action, len(again))
         # The settle starts the rollouts that never started, and ends an evaluation that has only waiting rollouts.
         self.results.settle_changed(scenario, evaluation_id)
         return reopened
+
+    def publish_pending_start(
+        self,
+        start_store: KeyedEvaluationStore,
+        evaluation_id: str,
+        first_work_json: str,
+        *,
+        bypass_decided_stop: bool,
+    ) -> None:
+        """Append the first work item of a keyed start that a cancel stopped before its publication
+        (``KeyedEvaluationStore.pending_start``), and mark the start complete in ``start_store``.
+
+        ``first_work_json`` is the stored ``NewWork`` of that item. With ``bypass_decided_stop``, an item of the
+        evaluations queue also gets ``DECIDED_STOP_BYPASS_METADATA``. When that write fails or finds no item, the
+        item is cancelled with ``CANCELLED_ERROR``, the start stays pending, and the write's error or an
+        ``EvaluationStateConflictError`` propagates.
+        """
+        first_work = NewWork(**json.loads(first_work_json))
+        self.queue.append(first_work)
+        if bypass_decided_stop and first_work.queue == EVALUATIONS_QUEUE:
+
+            def _cancel_unbypassed() -> None:
+                try:
+                    self.queue.cancel_items(EVALUATIONS_QUEUE, [first_work.id], CANCELLED_ERROR)
+                except Exception as cancel_exc:
+                    logger.warning("could not cancel pending-start item %s: %s", first_work.id, cancel_exc)
+
+            try:
+                written = self.queue.write_metadata(
+                    EVALUATIONS_QUEUE, first_work.id, DECIDED_STOP_BYPASS_METADATA, True
+                )
+            except Exception:
+                _cancel_unbypassed()
+                raise
+            if written is None:
+                _cancel_unbypassed()
+                raise EvaluationStateConflictError(f"evaluation {evaluation_id!r}: Reef no longer keeps its rollouts")
+        start_store.complete_start(evaluation_id)
 
     def configure(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
         """Store how Reef evaluates and activates each new artifact of ``scenario``, and return each changed
@@ -640,11 +408,11 @@ class ArtifactEvaluations:
         - ``activation`` is the scenario's own built-in activation rule, or None to follow the deployment's rule.
 
         A setting that ``changes`` leaves out keeps its stored value. Reef checks the two settings together, and
-        stores both or neither (``Dispatcher.set_evaluation_and_activation``). Raise ``ValueError`` or
+        stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
         ``ReefError`` for settings that the scenario cannot run.
         """
-        with self.dispatcher.locked_scenario(scenario) as current:
-            stored = self.dispatcher.stored_settings(scenario)
+        with self.access.locked(scenario) as current:
+            stored = self.access.registry.storage.read_settings(scenario)
             artifact_evaluation = stored.artifact_evaluation
             value = changes.get("artifact_evaluation")
             if value is not None:
@@ -652,288 +420,16 @@ class ArtifactEvaluations:
                 settings = ArtifactEvaluationSettings.from_json(value)
                 if harness_item(settings.harness) is not None:
                     raise ValueError("an automatic evaluation's harness is a Harbor agent, not an artifact item")
-                self.checked(current, None, settings)
+                if settings.benchmark is not None:
+                    raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
+                self.admission.checked(current, None, settings)
                 artifact_evaluation = settings.to_json()
             elif "artifact_evaluation" in changes:
                 artifact_evaluation = None
-            activation = self.dispatcher.set_evaluation_and_activation(
+            activation = self.settings.set_evaluation_and_activation(
                 scenario,
                 artifact_evaluation=artifact_evaluation,
                 activation=changes.get("activation", stored.activation),
             )
         changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
         return {key: changed[key] for key in changed if key in changes}
-
-    def checked(
-        self, current: Scenario, artifact_id: str | None, settings: ArtifactEvaluationSettings
-    ) -> tuple[ArtifactEvaluationRequest, Artifact, PolicyModel, str]:
-        """The request of ``settings`` for ``artifact_id`` (None: the component's active artifact), the materialized
-        artifact, the model that the runtime serves for it, and the runtime's API dialect; ``ValueError`` or
-        ``ReefError`` when ``current`` cannot run it."""
-        kinds = {name: component.kind for name, component in current.components.components.items()}
-        component = settings.component
-        if component is None:
-            named = [name for name, kind in kinds.items() if kind is not None]
-            if len(named) != 1:
-                raise ValueError(f"name the component to evaluate: the artifacts hold {sorted(named)}")
-            component = named[0]
-        if component not in kinds:
-            raise ValueError(f"the artifacts of scenario {current.name!r} hold no component {component!r}")
-        if artifact_id is None:
-            artifact_id = current.artifact_selection().components[component]
-        request = settings.request(artifact_id, component, task_sandbox_provider=self.task_sandbox_provider)
-        kind = kinds[component]
-        if kind is None:
-            raise ValueError(f"component {component!r} is no side of a policy, so Reef cannot evaluate it")
-        runtime = current.runtime
-        refusal = current.evaluation_refusal(component)
-        if refusal is not None or runtime is None:
-            # A scenario without a runtime always has a refusal, which names the reason.
-            raise ReefError(refusal or f"scenario {current.name!r} has no runtime")
-        if request.harness is None:
-            raise ValueError(f"component {component!r} is a {kind}: configure the harness that runs it")
-        # The evaluated component alone is made local: the snapshot's other components stay in the store.
-        selected, snapshot = current.resolve_artifact(artifact_id, component)
-        artifact = current.components.component_artifact(snapshot, selected.component).materialize()
-        return request, artifact, runtime.artifact_model(artifact), runtime.api
-
-    def held_collection(self, scenario: str, name: str, held: frozenset[str]) -> EvaluationCollection:
-        """The collection ``name`` of the owner of ``scenario``, with the tasks of each benchmark that are in
-        ``held``: the item IDs of the tasks of the scenario's eval split. A benchmark with no such task is left out.
-
-        Raise ``ValueError`` when the owner stores no such collection, or when no task of it is in ``held``.
-        """
-        owner = self.dispatcher.scenario_owner(scenario)
-        if owner is None:
-            raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
-        try:
-            stored, tasks = collection_tasks(DataAccess.of(self.dispatcher).require_store(), owner, name)
-        except (DataStoreUnavailableError, CollectionNotFoundError) as exc:
-            raise ValueError(str(exc)) from exc
-        benchmarks = tuple(
-            (benchmark, in_split)
-            for benchmark, item_ids in tasks.items()
-            if (in_split := tuple(item_id for item_id in item_ids if item_id in held))
-        )
-        if not benchmarks:
-            raise ValueError(f"the eval split of the imported tasks holds no task of the collection {name!r}")
-        return EvaluationCollection(name, stored.average, benchmarks)
-
-    def tree_harness(
-        self,
-        scenario: str,
-        item_id: str,
-        api: str,
-        env: Mapping[str, str],
-        config: Mapping[str, Mapping[str, Any]],
-    ) -> TreeHarness:
-        """The harness tree of the artifact item ``item_id`` of the owner of ``scenario``, for model calls of the
-        dialect ``api``, whose agent's commands get the variables ``env``. Each object of ``config`` merges into the
-        tree's ``config/<target>.json`` of its config target, as a tree's own config would.
-
-        Raise ``ValueError`` when the item is not a tree that a task's container can run, when the tree with
-        ``config`` fails the adapter's validation, such as for a key that Reef's model binding writes, or when
-        ``env`` sets a token limit that is not a positive integer. The tasks are not read
-        here: each rollout checks its own task against the tree's agent (``EvaluationRolloutWorker.score``).
-        """
-        owner = self.dispatcher.scenario_owner(scenario)
-        if owner is None:
-            raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
-        try:
-            item = DataAccess.of(self.dispatcher).require_store().read(owner, item_id)
-        except DataStoreUnavailableError as exc:
-            raise ValueError(str(exc)) from exc
-        if item is None:
-            raise ValueError(f"{owner!r} stores no item {item_id!r}")
-        if item.kind != "artifact" or item.content is None or item.content["kind"] != "harness_plugin":
-            raise ValueError(f"item {item_id!r} is not an artifact of the kind harness_plugin")
-        uri, adapter = item.content["source_uri"], item.metadata.get("adapter")
-        if uri is None:
-            raise ValueError(
-                f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
-            )
-        if not isinstance(adapter, str):
-            raise ValueError(f"artifact item {item_id!r} names no adapter in its metadata")
-        try:
-            descriptor = get_adapter(adapter)
-        except DescriptorError as exc:
-            raise ValueError(str(exc)) from exc
-        if not can_run_in_task_container(descriptor):
-            raise ValueError(f"adapter {adapter!r} cannot run in a task's container")
-        if api not in descriptor.model_binding:
-            raise ValueError(f"adapter {adapter!r} cannot call this runtime's API dialect {api!r}")
-        files = self.sources.open(uri)
-        tree = HarnessTree({path: files.read_bytes(path).decode("utf-8") for path in files.paths()})
-        validation = validate_tree(tree, descriptor)
-        if not validation.passed:
-            raise ValueError(f"the harness tree of item {item_id!r} fails validation: {validation.message()}")
-        if config:
-            configured = dict(tree.files)
-            for target, data in config.items():
-                path = descriptor.layout.parts["config"].path.replace(PLACEHOLDER, target)
-                configured[path] = (
-                    json.dumps(deep_merge(json.loads(configured.get(path, "{}")), data), indent=2) + "\n"
-                )
-            tree = HarnessTree(configured)
-            validation = validate_tree(tree, descriptor)
-            if not validation.passed:
-                raise ValueError(f"the harness config fails validation: {validation.message()}")
-        harness = TreeHarness(adapter, api, tree.files, env)
-        # Rendering now refuses a bad tree here, and not at the end of the evaluation.
-        harness.policy_harness()
-        return harness
-
-    def accept(
-        self,
-        scenario: str,
-        artifact_id: str,
-        settings: ArtifactEvaluationSettings,
-        *,
-        state: Literal["queued", "running"],
-        start: tuple[str, str] | None = None,
-    ) -> StoredEvaluation:
-        """Check and store the evaluation of ``artifact_id`` with ``settings``, and add its rollouts to the queue.
-
-        A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
-        rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
-        """
-        with self.dispatcher.locked_scenario(scenario) as current:
-            request, _artifact, model, api = self.checked(current, artifact_id, settings)
-            owner = self.dispatcher.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
-            selection = {**current.artifact_selection().to_dict(), request.component: request.artifact_id}
-            samples = self.dispatcher.storage.sample_store(scenario, current.store)
-            # The listing reads no task files: the eval split can hold many more tasks than the evaluation runs.
-            # A scenario can use a task more than once (RFC #1420): an evaluation runs it once.
-            held: dict[str, str] = {}
-            for listed in () if samples is None else samples.listed_imported_tasks():
-                if listed.split == "eval":
-                    held.setdefault(listed.sample_id, listed.digest)
-        held_names = frozenset(held)
-        unknown = sorted(set(request.task_names) - held_names)
-        if unknown:
-            raise ValueError(f"the eval split of the imported tasks holds no tasks {unknown}")
-        collection = (
-            None if settings.collection is None else self.held_collection(scenario, settings.collection, held_names)
-        )
-        if collection is not None:
-            collection_names = collection.task_names()
-            names = tuple(name for name in held if name in collection_names)
-        else:
-            names = request.task_names or tuple(held)
-        if not names:
-            raise ValueError("the eval split of the imported tasks holds no task to evaluate on")
-        sampled = settings.sampled_task_names(names, collection)
-        if collection is not None and len(sampled) < len(names):
-            # A stored benchmark contains only the tasks that run.
-            sampled_names = frozenset(sampled)
-            collection = replace(
-                collection,
-                benchmarks=tuple(
-                    (benchmark, kept)
-                    for benchmark, task_names in collection.benchmarks
-                    if (kept := tuple(name for name in task_names if name in sampled_names))
-                ),
-            )
-        names = sampled
-        evaluation_id = uuid.uuid4().hex
-        item = harness_item(request.harness)
-        tree = (
-            None
-            if item is None
-            else self.tree_harness(
-                scenario, item, api, harness_item_env(request.harness), harness_item_config(request.harness)
-            )
-        )
-        agent = None if tree is not None else harbor_agent(request.harness)
-        # Deferred rollouts use the task names and, when pinned, the digests recorded here.
-        request = replace(
-            request,
-            task_names=names,
-            collection=collection,
-            task_digests=tuple(held[name] for name in names) if self.pin_task_files else None,
-        )
-        planned_rollouts = (
-            EvaluationRollout(
-                scenario,
-                evaluation_id,
-                request.artifact_id,
-                request.component,
-                index,
-                name,
-                repeat,
-                model,
-                agent,
-                request.sandbox,
-                cast(dict[str, JsonValue], selection),
-                tree,
-                request.log_probs,
-                owner=owner,
-                requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
-                task_digest=request.task_digest(index),
-            )
-            for index, name in enumerate(names)
-            for repeat in range(request.rollouts_per_task)
-        )
-        if start is not None:
-            # Store the first work item before workers can take it. A replay or restart can publish it again.
-            first = next(planned_rollouts)
-            first_work = template_work(first) if request.sandbox == "e2b" else rollout_work(first)
-            with self.dispatcher.locked_scenario(scenario) as current:
-                evaluations = current.store.evaluations
-                if not isinstance(evaluations, KeyedEvaluationStore):
-                    raise NotImplementedError("the scenario store does not support evaluation start IDs")
-                stored = evaluations.create(
-                    evaluation_id=evaluation_id,
-                    owner=QUEUE_OWNER,
-                    request=request,
-                    created_at=time.time(),
-                    state=state,
-                    start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
-                )
-                self.queue.append(first_work)
-                evaluations.complete_start(evaluation_id)
-            return stored
-        # The rollouts go to the queue before the evaluation exists, so that no reader sees an evaluation whose
-        # rollouts are missing. An evaluation runs on all of its tasks or on none: when a step fails, the added
-        # rollouts are cancelled and no evaluation is stored.
-        # On e2b, the first tasks' template items go first; ``settle`` adds each task's rollouts once its template
-        # item is final.
-        rollouts = list(planned_rollouts)
-        initial_work = (
-            [
-                template_work(rollout)
-                for rollout in rollouts[:: request.rollouts_per_task][: evaluation_results.TEMPLATE_TASKS_AHEAD]
-            ]
-            if request.sandbox == "e2b"
-            else [rollout_work(rollout) for rollout in rollouts[: request.max_concurrent_rollouts]]
-        )
-        added: list[str] = []
-        try:
-            for work in initial_work:
-                self.queue.append(work)
-                added.append(work.id)
-            with self.dispatcher.locked_scenario(scenario) as current:
-                stored = current.store.evaluations.create(
-                    evaluation_id=evaluation_id,
-                    owner=QUEUE_OWNER,
-                    request=request,
-                    created_at=time.time(),
-                    state=state,
-                )
-        except BaseException as exc:
-            error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"
-            for item_id in added:
-                self.queue.cancel(EVALUATIONS_QUEUE, item_id, error)
-            raise
-        # The workers can end every rollout before the evaluation exists; the results thread then found nothing to
-        # end, so end it here.
-        self.results.settle(scenario, evaluation_id)
-        return stored
-
-
-__all__ = [
-    "QUEUE_OWNER",
-    "ArtifactEvaluations",
-    "NewArtifact",
-    "NewArtifacts",
-]

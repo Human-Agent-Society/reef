@@ -11,18 +11,14 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, BinaryIO, Self
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
+from reef.core.http import remote
+from reef.core.http.remote import CONTROL_PATH, DEFAULT_ENGINE_GROUP, OWNER_SEQUENCE_HEADER, engine_group_url
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
+from reef.inference.contracts import InferenceBackend, InferenceOwnerLostError
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
-from reef.inference.interfaces import InferenceBackend, InferenceOwnerLostError
-from reef.inference.remote.config import (
-    CONTROL_PATH,
-    DEFAULT_ENGINE_GROUP,
-    OWNER_SEQUENCE_HEADER,
-    RemoteInferenceSettings,
-    engine_group_url,
-)
+from reef.inference.remote.config import RemoteInferenceSettings
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
@@ -108,7 +104,7 @@ class RemoteInferenceBackend(InferenceBackend):
         self.initial_version: str | None = None
 
     def initialize_version(self, runtime_load_id: str) -> None:
-        self.control.call("POST", "initialize-version", payload={"runtime_load_id": runtime_load_id})
+        self.control.call(*remote.INITIALIZE, payload={"runtime_load_id": runtime_load_id})
         self.initial_version = runtime_load_id
 
     def inference_url(self) -> str:
@@ -116,28 +112,25 @@ class RemoteInferenceBackend(InferenceBackend):
         return self.control.url
 
     def runtime_load_ids(self) -> Sequence[str]:
-        answer = self.control.call("GET", "runtime-load-ids")
-        versions = answer.get("runtime_load_ids") if isinstance(answer, Mapping) else None
-        if not isinstance(versions, list) or not all(isinstance(version, str) for version in versions):
-            raise RuntimeError(f"remote inference returned invalid runtime load IDs: {answer!r}")
-        return versions
+        answer = self.control.call(*remote.LOAD_IDS)
+        return remote.loaded_versions(answer)
 
     def pause(self) -> None:
         # A component that lost the engines runs none that generate; ``recover`` starts them paused.
         if self.service.engines_lost():
             return
         if self.service.request_pinning:
-            health = self.control.call("GET", "health", timeout_s=HEALTH_TIMEOUT_S)
+            health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
             if health.get("binding_uncertain") is True:
                 return
-        self.control.call("POST", "pause")
+        self.control.call(*remote.PAUSE)
 
     def resume(self) -> None:
-        self.control.call("POST", "resume")
+        self.control.call(*remote.RESUME)
 
     def recover(self) -> int:
         if self.service.request_pinning:
-            health = self.control.call("GET", "health", timeout_s=HEALTH_TIMEOUT_S)
+            health = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
             if health.get("binding_uncertain") is True:
                 self.abort()
         if self.service.engines_lost():
@@ -145,10 +138,8 @@ class RemoteInferenceBackend(InferenceBackend):
             if self.initial_version is not None:
                 self.initialize_version(self.initial_version)
             return engines
-        answer = self.control.call("POST", "recover")
-        replaced = answer.get("replaced") if isinstance(answer, Mapping) else None
-        if isinstance(replaced, bool) or not isinstance(replaced, int) or replaced < 0:
-            raise RuntimeError(f"remote inference returned an invalid replaced-engine count: {answer!r}")
+        answer = self.control.call(*remote.RECOVER)
+        replaced = remote.replaced_engines(answer)
         if self.service.request_pinning and replaced:
             # A fresh component-owned stack has a fresh upstream route; old engine survivors cannot join it.
             self.abort()
@@ -161,25 +152,21 @@ class RemoteInferenceBackend(InferenceBackend):
     def abort(self) -> None:
         """Stop generation: a pinning component retires its whole engine stack, any other aborts the requests."""
         if self.service.request_pinning:
-            self.control.call("DELETE", "engines")
+            self.control.call(*remote.STOP)
         else:
-            self.control.call("POST", "abort")
+            self.control.call(*remote.ABORT)
 
     def unload_adapter(self, name: str) -> None:
-        self.control.call("DELETE", f"adapters/{quote(name, safe='')}")
+        self.control.call(*remote.unload_adapter(name))
 
     def load_weight_files(self, files: WeightFiles, *, adapter_name: str | None, runtime_load_id: str | None) -> None:
         if (adapter_name is None) != (files.layout == "full"):
             raise ValueError("an adapter name is given exactly for adapter weight files")
         if not files.path.is_dir():
             raise RuntimeError(f"weight files directory does not exist: {files.path}")
-        query: dict[str, str] = {"layout": files.layout}
-        if adapter_name is not None:
-            query["adapter_name"] = adapter_name
-        if runtime_load_id is not None:
-            query["runtime_load_id"] = runtime_load_id
+        query = remote.weight_query(files.layout, adapter_name, runtime_load_id)
         if self.service.settings.shared_filesystem and files.layout == "full":
-            self.control.call("PUT", "weights", query={**query, "path": str(files.path.resolve())})
+            self.control.call(*remote.WEIGHTS, query={**query, "path": str(files.path.resolve())})
             return
         with tempfile.TemporaryFile() as archive:
             # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
@@ -189,7 +176,7 @@ class RemoteInferenceBackend(InferenceBackend):
                     tar.add(entry, arcname=entry.name)
             size = archive.tell()
             archive.seek(0)
-            self.control.call("PUT", "weights", upload=archive, upload_bytes=size, query=query)
+            self.control.call(*remote.WEIGHTS, upload=archive, upload_bytes=size, query=query)
 
 
 class RemoteInferenceService(InferenceService):
@@ -300,35 +287,30 @@ class RemoteInferenceService(InferenceService):
 
     def restart_engines(self) -> int:
         """Start the group's engines on the component, replacing any that the group runs; return their number."""
-        payload: dict[str, Any] = {"backend": self.engine, "config": self.engine_config, "num_gpus": self.num_gpus}
-        if self.request_pinning:
-            if self.control.owner_sequence is None:
-                raise RuntimeError("request pinning needs a serving-owner sequence before engine startup")
-            payload.update(
-                request_pinning=True, weight_layout=self.weight_layout, drain_timeout_s=self.drain_timeout_s
-            )
+        if self.request_pinning and self.control.owner_sequence is None:
+            raise RuntimeError("request pinning needs a serving-owner sequence before engine startup")
+        payload = remote.EngineStart(
+            self.engine,
+            self.engine_config,
+            self.num_gpus,
+            self.request_pinning,
+            self.weight_layout,
+            self.drain_timeout_s,
+        ).to_json()
         answer = self.control.call(
-            "PUT",
-            "engines",
+            *remote.START,
             payload=payload,
             timeout_s=self.settings.startup_timeout_s,
         )
-        instance = answer.get("instance") if isinstance(answer, Mapping) else None
-        if not isinstance(instance, str) or not instance:
-            raise RuntimeError(f"remote inference started engines without naming its process: {answer!r}")
-        if self.request_pinning and answer.get("request_pinning") is not True:
-            raise RuntimeError("the inference component did not confirm request pinning")
-        self.instance = instance
+        self.instance = remote.started_instance(answer, pinned=self.request_pinning)
         return max(1, self.num_gpus // int(self.engine_config.get("gpus_per_engine") or self.num_gpus))
 
     def engines_lost(self) -> bool:
         """Whether the component restarted or stopped the engines; raise for engines that failed."""
         if not self.started or self.closed:
             raise RuntimeError("remote inference service is not running")
-        answer = self.control.call("GET", "health", timeout_s=HEALTH_TIMEOUT_S)
-        if not isinstance(answer, Mapping) or not isinstance(answer.get("engines"), bool):
-            raise RuntimeError(f"remote inference returned an invalid health report: {answer!r}")
-        return answer.get("instance") != self.instance or not answer["engines"]
+        answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
+        return remote.engines_lost(answer, self.instance)
 
     def backend(self, connection: InferenceConnection) -> InferenceBackend:
         return RemoteInferenceBackend(self.control, self)
@@ -337,7 +319,7 @@ class RemoteInferenceService(InferenceService):
         if self.engines_lost():
             raise RuntimeError("the remote inference component restarted and runs none of this service's engines")
         if self.request_pinning:
-            answer = self.control.call("GET", "health", timeout_s=HEALTH_TIMEOUT_S)
+            answer = self.control.call(*remote.HEALTH, timeout_s=HEALTH_TIMEOUT_S)
             if answer.get("request_pinning") is not True or answer.get("binding_uncertain") is not False:
                 raise RuntimeError("the inference component needs binding recovery")
 
@@ -349,4 +331,4 @@ class RemoteInferenceService(InferenceService):
             return
         self.closed = True
         if self.started:
-            self.control.call("DELETE", "engines", timeout_s=HEALTH_TIMEOUT_S)
+            self.control.call(*remote.STOP, timeout_s=HEALTH_TIMEOUT_S)

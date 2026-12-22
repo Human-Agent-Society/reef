@@ -1,5 +1,5 @@
 # AutoEnvScaling on Tinker: a coding agent rebuilds recorded sessions as Harbor tasks, and the served model trains on them.
-# The generated-task recipe hands the tasks to Tinker, which rolls them out and trains; AutoEnvScaling is the task generator.
+# The generated-task method hands the tasks to Tinker, which rolls them out and trains; AutoEnvScaling is the task generator.
 # The harness and training settings are those of examples/tmax_seeds/serve-tinker.yaml.
 # Supply TINKER_API_KEY, E2B_API_KEY and REEF_AUTOENVSCALING_DESIGNER_TOKEN through the shell, never here.
 # REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state; REEF_AUTOENVSCALING_SOURCES_PATH lists the
@@ -10,12 +10,11 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   run-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/stack
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3.5-9B
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
 # The generator: checks the agent's tasks and runs the calibration rollouts, with the harbor command line.
@@ -26,7 +25,7 @@ generator:
   # The agent of the calibration rollouts: the training rollouts' agent, so both measure the same thing.
   agent:
     # A training rollout whose context fills ends and is scored; terminus-2 gives it no reward, which trains as 0.
-    import_path: reef.samples.generator.terminus:VerifiedTerminus2
+    import_path: reef.plugins.task_generator:VerifiedTerminus2
     model_name: openai/{model}
     # Optional: an upstream that serves only the Responses API needs model_name: "openai/responses/{model}".
     kwargs:

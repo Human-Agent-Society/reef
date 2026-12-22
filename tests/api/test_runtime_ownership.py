@@ -6,17 +6,19 @@ import asyncio
 
 import pytest
 from aiohttp import web
-from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
+from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 
-from reef.api.assembly import server as assembly
-from reef.api.assembly.server import deployment_objects
-from reef.artifact import GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.deploy.server import startup as assembly
+from reef.deploy.server.startup_recipes import deployment_objects
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -52,14 +54,14 @@ def dispatcher_for(recipe: Recipe, live: LiveObjects, tmp_path) -> Dispatcher:
     """Exercise dispatcher ownership without the inference worker's separate runtime lifecycle."""
     initial = tmp_path / "initial"
     initial.mkdir()
-    return Dispatcher(
+    return assemble_dispatcher(
         InMemoryRepositoryBackend.factory(),
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
         components=frozenset({"control", "training"}),
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not_on_reload(tmp_path):
@@ -67,12 +69,12 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
     component, runtime = owned_pair(events)
     dispatcher = dispatcher_for(
         Recipe(),
-        LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
+        LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    dispatcher.get_or_create_scenario("math")
-    dispatcher.get_or_create_scenario("code")
-    dispatcher.registry.reload("math")
+    dispatcher.lifecycle.registry.get_or_create("math")
+    dispatcher.lifecycle.registry.get_or_create("code")
+    dispatcher.lifecycle.registry.reload("math")
     assert events == []
 
     def track_close(scenario):
@@ -84,8 +86,8 @@ def test_dispatcher_closes_the_component_and_runtime_after_all_scenarios_but_not
 
         scenario.close = close
 
-    track_close(dispatcher.get_or_create_scenario("math"))
-    track_close(dispatcher.get_or_create_scenario("code"))
+    track_close(dispatcher.lifecycle.registry.get_or_create("math"))
+    track_close(dispatcher.lifecycle.registry.get_or_create("code"))
     dispatcher.close()
     dispatcher.close()
     # The training worker owns the component and closes it when the dispatcher stops its workers, before the
@@ -99,10 +101,10 @@ def test_dispatcher_releases_the_runtime_when_scenario_teardown_fails(tmp_path):
     component, runtime = owned_pair(events)
     dispatcher = dispatcher_for(
         Recipe(),
-        LiveObjects(runtime=runtime, training_component=component, training_facts=StubFacts(component)),
+        LiveObjects(runtime=runtime, training=component),
         tmp_path,
     )
-    scenario = dispatcher.get_or_create_scenario("math")
+    scenario = dispatcher.lifecycle.registry.get_or_create("math")
     original_close = scenario.close
 
     def failed_close():
@@ -134,8 +136,10 @@ def test_a_deployment_takes_its_configured_runtime_and_refuses_a_training_compon
         def __call__(self, config, model_path, recipe_config, environ):
             return OwnedComponent(events)
 
+    from reef.deploy.server import startup_recipes
+
     registry = RuntimeRegistry({"injected": RuntimeBuilder(), "component": ComponentBuilder()})
-    monkeypatch.setattr(assembly, "RuntimeRegistry", lambda: registry)
+    monkeypatch.setattr(startup_recipes, "RuntimeRegistry", lambda: registry)
 
     def settings(runtime_type):
         return service_config_from_mapping(
@@ -157,11 +161,11 @@ def test_service_app_cleanup_closes_its_owned_runtime_once(monkeypatch, tmp_path
     monkeypatch.setattr(
         assembly,
         "deployment_objects",
-        lambda *args, **kwargs: LiveObjects(
-            runtime=runtime, training_component=component, training_facts=StubFacts(component)
-        ),
+        lambda *args, **kwargs: LiveObjects(runtime=runtime, training=component),
     )
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
+    monkeypatch.setattr(
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
+    )
 
     async def run():
         app = assembly.build_app(ServiceSettings(agent_record_dir=str(tmp_path)))
@@ -180,11 +184,11 @@ def test_failed_service_assembly_releases_its_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(
         assembly,
         "deployment_objects",
-        lambda *args, **kwargs: LiveObjects(
-            runtime=runtime, training_component=component, training_facts=StubFacts(component)
-        ),
+        lambda *args, **kwargs: LiveObjects(runtime=runtime, training=component),
     )
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda name: object())
+    monkeypatch.setattr(
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
+    )
     with pytest.raises(ValueError, match="training must be an object"):
         assembly.build_dispatcher(ServiceSettings(agent_record_dir=str(tmp_path), training_settings="invalid"))
     assert events == ["close component", "shutdown runtime"]

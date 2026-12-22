@@ -12,18 +12,14 @@ import pytest
 from tests.support.runtime_stubs import RunningEngines, StubInferenceRuntime
 from tests.support.serving import Engines
 
-from reef.artifact import (
-    BASE_FILE,
-    REFERENCE_FILE,
-    BaseRoot,
-    DownloadedSnapshot,
-    HuggingFaceRevision,
-    HuggingFaceSource,
-)
-from reef.artifact.artifact import Artifact, SnapshotRef
-from reef.core.errors import ReefError
-from reef.core.served_models import ServedArtifact
+from reef.artifact.artifact import Artifact
+from reef.artifact.base_root import BASE_FILE, BaseRoot
+from reef.artifact.sources import REFERENCE_FILE, DownloadedSnapshot, HuggingFaceRevision, HuggingFaceSource
+from reef.core.http.remote import ENGINE_GROUP_NAME
+from reef.core.serving import ServedArtifact
+from reef.core.snapshot import SnapshotRef
 from reef.core.weight_layout import ADAPTER_DIR
+from reef.inference.contracts import InferenceHandler, RuntimeContractError, full_weight_name
 from reef.inference.deployment import InferenceService
 from reef.inference.engine_groups import (
     EngineGroupLauncher,
@@ -31,8 +27,6 @@ from reef.inference.engine_groups import (
     engine_group_model,
     engine_group_name,
 )
-from reef.inference.interfaces import InferenceHandler, RuntimeContractError, full_weight_name
-from reef.inference.remote.config import ENGINE_GROUP_NAME
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterResidencyError,
@@ -40,6 +34,7 @@ from reef.inference.residency import (
     parse_adapter_name,
 )
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime, OpenedEngines, ServingEngines
+from reef.protocol.base import ReefError
 
 
 def full(number: int) -> str:
@@ -335,6 +330,21 @@ def test_shutdown_closes_admission_and_the_service_that_owns_the_engines(engines
     serving.shutdown()
     assert service.closed == 1
     assert serving.inference_admission_status["open"] is False
+
+
+def test_shutdown_closes_engines_after_version_initialization_fails(engines, monkeypatch):
+    service = Service()
+    serving = AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1)
+
+    def fail_version(version):
+        raise OSError("version unavailable")
+
+    monkeypatch.setattr(engines, "initialize_version", fail_version)
+    with pytest.raises(OSError, match="version unavailable"):
+        serving.open()
+    serving.shutdown()
+    serving.shutdown()
+    assert service.closed == 1
 
 
 def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothing(engines, tmp_path):
@@ -866,6 +876,28 @@ def test_a_shutdown_shuts_every_group_down_and_starts_no_group_after_it(tmp_path
         serving.activate_checkpoint(a, scenario="other")
     with pytest.raises(ReefError, match="shut down"):
         serving.open()
+
+
+def test_shutdown_retries_only_groups_that_failed_to_close(tmp_path, monkeypatch):
+    serving = opened(EngineGroupsRuntime(GroupLauncher()))
+    a, b, _ = checkpoints(tmp_path)
+    serving.activate_checkpoint(a, scenario="math")
+    serving.activate_checkpoint(b, scenario="code")
+    first, second = serving.groups.values()
+    attempts = []
+
+    def interrupted():
+        attempts.append("first")
+        if attempts.count("first") == 1:
+            raise OSError("close interrupted")
+
+    monkeypatch.setattr(first.engines, "close", interrupted)
+    monkeypatch.setattr(second.engines, "close", lambda: attempts.append("second"))
+    with pytest.raises(OSError, match="close interrupted"):
+        serving.shutdown()
+    assert attempts == ["first", "second"]
+    serving.shutdown()
+    assert attempts == ["first", "second", "first"]
 
 
 def test_only_a_runtime_that_answers_from_any_artifact_has_unlimited_artifact_capacity():

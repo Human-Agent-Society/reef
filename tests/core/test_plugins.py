@@ -8,7 +8,7 @@ import pytest
 
 from reef.core import plugins
 from reef.core.plugins import ConfiguredPlugin, PluginConfigError, PluginReference, resolve_plugin_class
-from reef.evaluation.harness import TaskScorer, VerifierRewardScorer
+from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer
 
 MODULE = "tests.core.test_plugins"
 
@@ -81,7 +81,7 @@ def test_the_default_from_config_refuses_config() -> None:
         ("no-colon", r"must be 'package\.module:ClassName'"),
         (f"{MODULE}:Missing", r"cannot import evolution\.evaluation\.scorer"),
         (f"{MODULE}:plain_function", r"must name a class that inherits TaskScorer"),
-        ("reef.train.harness_backend:HarnessAlgorithm", r"must name a class that inherits TaskScorer"),
+        ("reef.train.harness_backend.contract:HarnessAlgorithm", r"must name a class that inherits TaskScorer"),
         (f"{MODULE}:AbstractScorer", r"names an abstract class"),
         ({"module": f"{MODULE}:FixedScore", "extra": 1}, r"unknown key\(s\) extra"),
         ({"module": f"{MODULE}:FixedScore", "config": []}, r"evolution\.evaluation\.scorer\.config must be a mapping"),

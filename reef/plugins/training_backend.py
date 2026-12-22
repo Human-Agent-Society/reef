@@ -1,0 +1,161 @@
+"""A training backend: what turns a job of samples into a new artifact.
+
+The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints
+that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that
+control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it
+reads the options of the backend and says which component and which serving the deployment gets.
+
+The base classes of this kind: ``TrainingComponent``, ``TrainingComponentFactory``, ``TrainingBackendFacts``,
+``TrainingDeployment``.
+"""
+
+from reef.artifact.artifact import (
+    Artifact,
+    ArtifactConflictError,
+    ArtifactError,
+    ArtifactMaterializationError,
+    ArtifactNotFoundError,
+    ArtifactPublicationError,
+    ArtifactRepository,
+    ArtifactSourceError,
+    ArtifactValidator,
+)
+from reef.artifact.backend import DefaultStart
+from reef.artifact.components import ArtifactLayout, ComponentSpec, FileTree
+from reef.artifact.files import ArtifactFiles
+from reef.artifact.sources import SourceFiles
+from reef.core.components import ComponentEntry, SnapshotComponents
+from reef.core.config import ConfiguredFactory
+from reef.core.errors import DeployConfigError
+from reef.core.messages import Message
+from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.tasks.harbor import primary_reward
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.trajectory.atif import CONVERSATION_FIELDS, atif_messages, exchange_messages, make_trajectory
+from reef.core.trajectory.index import trajectory_calls
+from reef.core.trajectory.payloads import atif_agent
+from reef.core.trajectory.rendering import (
+    TeacherRequest,
+    TokenizerChatTemplate,
+    flatten_content,
+    normalize_tool_call,
+    recorded_template_arguments,
+    rendered_job_data,
+    trained_turns,
+    trajectory_tools,
+)
+from reef.core.values import deep_merge
+from reef.core.weight_layout import ArtifactFormat
+from reef.core.work.jobs import JobPayload, JobRequestSummary, JobSource
+from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
+from reef.integration.tinker.weights import TinkerSamplerWeights
+from reef.storage.data.job_data import (
+    JOB_DATA_PREFIX,
+    SAMPLES_FILE,
+    JobDataReader,
+    JobDataRef,
+    job_data_key,
+    job_data_kind,
+    job_data_samples,
+    job_task_files,
+    read_job_data,
+    write_job_data,
+)
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import (
+    JobCheckPendingError,
+    JobFailedWithMetricsError,
+    ScenarioRoot,
+    TrainingBackendFacts,
+    TrainingComponent,
+    TrainingComponentFactory,
+)
+from reef.train.deployment import EngineWeights, InProcessTrainingDeployment, TrainingDeployment
+from reef.train.harness_backend.agent.method import AgentMethod
+from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.reef_adapters.startup import job_runtime_env
+from reef.train.slime_backend.single_job import (
+    SaveRoot,
+    objective_family,
+    saved_rollout_id,
+    single_job_arguments,
+    start_single_job,
+)
+
+__all__ = [
+    "CONVERSATION_FIELDS",
+    "JOB_DATA_PREFIX",
+    "MANIFEST",
+    "SAMPLES_FILE",
+    "AgentMethod",
+    "Artifact",
+    "ArtifactConflictError",
+    "ArtifactError",
+    "ArtifactFiles",
+    "ArtifactFormat",
+    "ArtifactLayout",
+    "ArtifactMaterializationError",
+    "ArtifactNotFoundError",
+    "ArtifactPublicationError",
+    "ArtifactRepository",
+    "ArtifactSourceError",
+    "ArtifactValidator",
+    "ComponentEntry",
+    "ComponentSpec",
+    "ConfiguredFactory",
+    "DefaultStart",
+    "DeployConfigError",
+    "EngineWeights",
+    "FileTree",
+    "InProcessTrainingDeployment",
+    "JobCheckPendingError",
+    "JobDataReader",
+    "JobDataRef",
+    "JobFailedWithMetricsError",
+    "JobPayload",
+    "JobRequestSummary",
+    "JobSource",
+    "JobStatus",
+    "Message",
+    "RootSource",
+    "SaveRoot",
+    "SavedCheckpoint",
+    "ScenarioRoot",
+    "SlimeJobParameters",
+    "SnapshotComponents",
+    "SnapshotRef",
+    "SourceFiles",
+    "TeacherRequest",
+    "TinkerArtifact",
+    "TinkerSamplerWeights",
+    "TokenizerChatTemplate",
+    "TrainingBackendFacts",
+    "TrainingComponent",
+    "TrainingComponentFactory",
+    "TrainingDeployment",
+    "TrainingJob",
+    "atif_agent",
+    "atif_messages",
+    "deep_merge",
+    "exchange_messages",
+    "flatten_content",
+    "job_data_key",
+    "job_data_kind",
+    "job_data_samples",
+    "job_runtime_env",
+    "job_task_files",
+    "make_trajectory",
+    "normalize_tool_call",
+    "objective_family",
+    "primary_reward",
+    "read_job_data",
+    "recorded_template_arguments",
+    "rendered_job_data",
+    "saved_rollout_id",
+    "single_job_arguments",
+    "start_single_job",
+    "trained_turns",
+    "trajectory_calls",
+    "trajectory_tools",
+    "write_job_data",
+]

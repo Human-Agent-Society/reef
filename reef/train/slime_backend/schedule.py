@@ -5,8 +5,8 @@ the passes over the job data, the packing of its rollouts into steps by token
 count, and what happens to a partial last step. The component parses it from
 its job parameters. The objective's ``rollout_unit``
 says which rows one step keeps together. ``schedule_job_data`` expands both
-into a row order and a step layout, which ``reef_adapters.preparation`` turns
-into Slime's wire rows. ``next_steps`` is the step counter that an objective
+into a row order and a step layout, which ``preparation`` turns
+into Slime's wire rows. ``reef.train.objectives.next_steps`` is the step counter that an objective
 keeps in its state. Reef's control plane reads none of it.
 """
 
@@ -17,8 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
-from reef.core.job_data import JobData, trajectories
-from reef.train import objectives
+from reef.protocol.training.job_data import JobData, trajectories
 from reef.train.step_scheduling import RolloutUnit, StepScheduling, job_data_schedule_seed, pack_rollouts, rollout_ids
 
 
@@ -179,7 +178,3 @@ def schedule_job_data(
         seed=job_data_schedule_seed(data),
         token_counts=token_counts,
     )
-
-
-#: The step counter of an algorithm's ``state`` plus one: the function of ``reef.train.objectives``.
-next_steps = objectives.next_steps

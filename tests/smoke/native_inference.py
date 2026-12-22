@@ -71,27 +71,19 @@ from tests.smoke.inference_features import (
 from tests.smoke.inference_lifecycle import NoTraining, SeededWeights
 from tests.smoke.inference_recovery import ObservedEngines, ServingLog, ended_checks, first_check, serving_log
 
-from reef.api.inference.service import (
-    ARTIFACT_HEADER,
-    RECORD_HEADER,
-    SESSION_KEY_HEADER,
-    build_inference_app,
-    conversation_bucket,
-)
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.recipe.base import WEIGHTS_COMPONENT, Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
-from reef.core.records_types import ROLLOUT_HEADER, SCENARIO_HEADER, AgentRecord
-from reef.core.served_models import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop, ServedArtifact
-from reef.core.values import JsonValue
+from reef.core.http.remote import ENGINE_GROUPS_PATH, engine_group_url
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER, SCENARIO_HEADER, SESSION_KEY_HEADER
+from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ArtifactFormat
-from reef.inference.deployment import BUILTIN_ENGINES
-from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.engine_groups import EngineGroupsRuntime
-from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
-from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
-from reef.inference.interfaces import (
+from reef.core.work.inference import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop
+from reef.inference.api.app import build_inference_app
+from reef.inference.api.served_models import conversation_bucket
+from reef.inference.contracts import (
     InferenceHandler,
     InferenceRuntime,
     RuntimeLoadId,
@@ -99,21 +91,26 @@ from reef.inference.interfaces import (
     new_runtime_load_id_incarnation,
     parse_full_weight_name,
 )
+from reef.inference.deployment import BUILTIN_ENGINES
+from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_groups import EngineGroupsRuntime
+from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
+from reef.inference.http import InferenceProxyRuntime, ProviderRequestHeaders
 from reef.inference.registry import RuntimeRegistry
 from reef.inference.remote.config import (
     DEFAULT_CONTROL_TOKEN_ENV,
     DEFAULT_INFERENCE_TOKEN_ENV,
-    ENGINE_GROUPS_PATH,
     RemoteComponent,
     RemoteInferenceSettings,
-    engine_group_url,
 )
 from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.protocol.base import JsonValue
+from reef.protocol.records import AgentRecord
+from reef.routing.adapter import RoutingAdapter
 from reef.routing.manifest import (
     DEFAULT_RULE,
-    RoutingAdapter,
     RoutingSnapshot,
     is_router_config_hash,
     parse_scenario,
@@ -910,7 +907,7 @@ async def inference_app(run: Run, runtime: FullWeightServingRuntime) -> AsyncIte
     storage = SQLiteScenarioStorage(run.layout.records)
     try:
         app = build_inference_app(
-            coordination.served_models,
+            coordination,
             storage,
             DeploymentEngineClients(runtime, provider_key=None, timeout_seconds=INFERENCE_TIMEOUT_S),
             tokens=run.credentials.service,
@@ -1949,7 +1946,7 @@ class LifecycleChecks(RequestChecks):
         active_id = active_artifact(served)
         deadline = time.monotonic() + ENGINE_START_TIMEOUT_S
         while True:
-            request = self.coordination.served_models.current_request(SCENARIO)
+            request = self.coordination.serving_requests.current_request(SCENARIO)
             if request is not None and request.state == "failed":
                 raise AssertionError(f"{label}: the serving request {request.id} failed: {request.error}")
             routes = dict(self.coordination.served_models.read_scenario(SCENARIO))
@@ -1993,7 +1990,7 @@ class LifecycleChecks(RequestChecks):
         artifacts = await self.client.control(f"{label}: artifacts", "GET", f"{path}/artifacts")
         operations = await self.client.control(f"{label}: operations", "GET", f"{path}/operations")
         store = self.coordination.served_models
-        request = store.current_request(SCENARIO)
+        request = self.coordination.serving_requests.current_request(SCENARIO)
         return ScenarioState(
             settings,
             artifacts,
@@ -2624,18 +2621,18 @@ async def public_app(
     the runtime of ``live`` and closes the record store.
     """
     # The dispatcher and the public app load only for the lifecycle profile.
-    from reef.api.app import create_app
-    from reef.control.dispatcher import Dispatcher
+    from reef.control.api.app import create_app
+    from reef.control.assembly import assemble_dispatcher
 
     coordination = memory_coordination()
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=phase / "repository"),
         live=live,
         scenario_storage=SQLiteScenarioStorage(phase / "records"),
         coordination=coordination,
         local_artifact_dir=phase / "staged",
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
     try:
         app = create_app(dispatcher, tokens=run.credentials.service)
         async with serving(run, app) as client:
@@ -2648,12 +2645,11 @@ async def qualify_lifecycle(run: Run) -> None:
     # The recipes of the two scenarios load only for this profile.
     from tests.support.harness_jobs import with_harness_component
     from tests.support.policy_recipe import TestPolicyRecipe
-    from tests.support.runtime_stubs import StubFacts
 
     from reef.control.recipe.harness import HarnessEvolutionRecipe
-    from reef.evaluation.harness import EvaluationSettings
+    from reef.evaluation.harness.settings import EvaluationSettings
     from reef.harness.sync import HARNESS_COMPONENT
-    from reef.harness.tree import HarnessTree
+    from reef.harness.tree.tree import HarnessTree
     from reef.train.harness_backend.settings import EvolutionSettings
 
     native, provider = run.native, run.provider
@@ -2667,7 +2663,7 @@ async def qualify_lifecycle(run: Run) -> None:
     weight_phase.mkdir()
     trainer = SeededWeights(native.directory)
     # The app runs every service, so its process holds the training component beside the facts of its backend.
-    weight_live = LiveObjects(runtime=runtime, training_component=trainer, training_facts=StubFacts(trainer))
+    weight_live = LiveObjects(runtime=runtime, training=trainer)
     async with public_app(run, weight_phase, TestPolicyRecipe(), weight_live, WEIGHTS_COMPONENT) as weight_checks:
         weight_ids = await weight_checks.native_weights(runtime, slots, native, provider)
     assert not trainer.submitted, f"the weight scenario submitted {len(trainer.submitted)} training jobs"
@@ -2910,8 +2906,8 @@ def routing_policy(run: Run, engines: Engines) -> tuple[dict[str, Any], str, str
 
 async def qualify_routing(run: Run) -> None:
     # The routed one-process app, its dispatcher and the router's deployment code load only for this profile.
-    from reef.api.app import create_app
-    from reef.control.dispatcher import build_default_dispatcher
+    from reef.control.api.app import create_app
+    from reef.control.assembly import assemble_dispatcher
     from reef.routing.managed.policy import RouterManagementClient, RouterPolicyError, RouterRuntime
     from reef.routing.managed.renderer import (
         MANAGEMENT_TOKEN_ENV,
@@ -3012,11 +3008,11 @@ async def qualify_routing(run: Run) -> None:
         credential_environment={COMPONENT_TOKEN_ENV: run.credentials.inference},
         timeout_s=INFERENCE_TIMEOUT_S,
     )
-    dispatcher = build_default_dispatcher(
+    dispatcher = assemble_dispatcher(
         local_artifact_dir=run.layout.dispatcher,
         scenario_storage=SQLiteScenarioStorage(run.layout.records),
         coordination=memory_coordination(),
-    )
+    ).start()
     try:
         app = create_app(
             dispatcher,

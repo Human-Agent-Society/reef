@@ -41,7 +41,8 @@ class SlimeArguments(Namespace):
     num_critic_only_steps: int
     critic_lr: float | None
     lr: float
-    hf_checkpoint: str
+    # None for a deployment that names no model: each job's driver adds the model of its scenario.
+    hf_checkpoint: str | None
     # The chat template arguments with which the component renders a recorded trajectory, as serving renders it.
     apply_chat_template_kwargs: dict[str, object] | None = None
     load: str | None
@@ -91,6 +92,10 @@ class SlimeArguments(Namespace):
     rollout_top_p: float
     rollout_top_k: int
     rollout_max_response_len: int | None
+    # The prompt and response tokens of one rollout call together, or None for the engines' own context.
+    rollout_max_context_len: int | None
+    # The engines' context length that the deployment sets, or None for the model's own.
+    sglang_context_length: int | None
     sglang_router_ip: str
     sglang_router_port: int
     reef_rollout_tensor_dtypes: dict[str, str]

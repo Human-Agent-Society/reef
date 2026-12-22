@@ -8,7 +8,7 @@ from tests.support.runtime_stubs import StubInferenceRuntime
 from reef.core.errors import RuntimeConfigError
 from reef.core.plugins import PluginConfigError
 from reef.inference.null import NullRuntimeFactory
-from reef.inference.registry import RuntimeFactory, RuntimeRegistry, runtime_factory_for
+from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 
 #: A value a runtime kind reference can name that is not a factory class.
 NOT_A_FACTORY = 7
@@ -28,10 +28,12 @@ def build_proxy(config, model_path, recipe_config, environ):
 
 
 def test_bundled_kinds_resolve_lazily_to_their_factories():
-    assert set(RuntimeRegistry().names) == {"inference_proxy", "none", "remote_serving", "tinker"}
-    assert isinstance(runtime_factory_for("none"), NullRuntimeFactory)
-    with pytest.raises(PluginConfigError, match="unknown runtime type 'unknown'; use one of: inference_proxy, none"):
-        runtime_factory_for("unknown")
+    assert set(RuntimeRegistry().names) == {"inference_proxy", "local_engine", "none", "remote_serving", "tinker"}
+    assert isinstance(RuntimeFactory.named("none"), NullRuntimeFactory)
+    with pytest.raises(
+        PluginConfigError, match="unknown runtime type 'unknown'; use one of: inference_proxy, local_engine, none"
+    ):
+        RuntimeFactory.named("unknown")
 
 
 def test_a_reference_kind_names_a_factory_class():

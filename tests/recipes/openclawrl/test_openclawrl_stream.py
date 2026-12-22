@@ -254,6 +254,18 @@ class TestHarness:
         with pytest.raises(ValueError, match="reef_url"):
             HermesStreamAgent(logs_dir=Path("/tmp"))
 
+    def test_mount_keeps_the_sections_beside_the_recipe(self, harbor_runtime, tmp_path, monkeypatch):
+        from recipes.openclawrl.examples.openclawrl.harness import agent as agent_module
+
+        path = tmp_path / "recipe.yaml"
+        path.write_text(
+            "recipe: {implementation: recipe}\n"
+            "pipeline: {samples: {module: reef.plugins.samples:SFTSamples}}\n"
+            "activation: {module: never}\n"
+        )
+        monkeypatch.setattr(agent_module, "RECIPE_FILE", path)
+        assert agent_module.mounted_recipe() == recipe_object(path)
+
     def test_session_loop_drives_hermes_against_the_judge(self, harbor_runtime, monkeypatch):
         import asyncio
         from types import SimpleNamespace
@@ -323,7 +335,15 @@ class TestHarness:
         assert context.metadata["openclawrl"]["scenario"].startswith("openclawrl-stream-")
         # The harness creates its scenario on Reef, with the recipe file mounted, before hermes makes its first call.
         scenario = context.metadata["openclawrl"]["scenario"]
-        assert created == [("/reef/scenarios", scenario, {"name": scenario, "recipe": agent_module.mounted_recipe()})]
+        # serve.yaml names no model: the harness creates the scenario with recipe.yaml's model.
+        assert created == [
+            (
+                "/reef/scenarios",
+                scenario,
+                {"name": scenario, "recipe": agent_module.mounted_recipe(), "model": agent_module.recipe_model()},
+            )
+        ]
+        assert agent_module.recipe_model() == "/root/models/Qwen3-4B-Thinking-2507"
         # The same recipe object as reef scenario mount reads from the file.
         assert agent_module.mounted_recipe() == recipe_object(agent_module.RECIPE_FILE)
         # One position, one tagged conversation: the processor correlates on

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from reef.train.component import JobStatus
+from reef.core.training_jobs import JobStatus
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
@@ -21,11 +21,11 @@ from tests.support.job_data import job_data_ref
 from tests.support.slime_component import FakeTrainGroup, RecordingBatchProcessor, checkpoint_storage, finished
 from tests.support.trajectories import policy_trajectory
 
-from reef.train.component import TrainingJob
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.training_job import TrainingJob
 from reef.train.learning_rate import LearningRateSchedule
-from reef.train.slime_backend.component import SlimeJobRunner
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY
-from reef.train.types import JobData
+from reef.train.slime_backend.runner import SlimeJobRunner
 
 
 def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
@@ -60,6 +60,10 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "attention_dropout": 0.0,
         "hidden_dropout": 0.0,
         "hf_checkpoint": str(tmp_path / "model"),
+        # Slime's parser gives these to every run; the facts of a LoRA actor read them.
+        "megatron_lora_rank": 8,
+        "megatron_lora_alpha": 8,
+        "megatron_lora_target_modules": None,
         "save_hf": str(tmp_path / "hf" / "{rollout_id}"),
         "save": str(tmp_path / "megatron"),
         # Slime's parse always has --load; None loads the startup weights from --hf-checkpoint.

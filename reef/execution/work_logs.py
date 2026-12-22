@@ -6,7 +6,7 @@ work that the attempt starts: ``asyncio.to_thread`` copies it, and ``BackgroundJ
 the context of its submit call. So the lines of a stage's background jobs go to the attempt that submitted them, also
 after the attempt ended.
 
-One flusher thread writes the kept lines of every log to its queue (``WorkQueue.append_log``) every
+One flusher thread writes the kept lines of every log to its queue (``WorkLogs.append``) every
 ``FLUSH_SECONDS``, and an attempt writes its own lines once more when it ends. So a reader sees the lines of a
 running attempt, and no write runs inside a transaction of the thread that logged. One attempt keeps at most
 ``MAX_LOG_LINES`` lines; the line after the last one says that the log was cut.
@@ -21,7 +21,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from reef.storage.coordination.work_queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine, WorkQueue
+from reef.core.work.queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine
+from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ class AttemptLog:
         if not lines:
             return
         try:
-            self.queue.append_log(
+            self.queue.logs.append(
                 self.item.queue,
                 self.item.id,
                 self.item.attempt_count,

@@ -10,73 +10,61 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import (
-    Artifact,
-    ArtifactError,
-    GitLFSRepositoryBackend,
-    InMemoryRepositoryBackend,
-    RepositoryBackendFactory,
-)
+from reef.artifact.artifact import Artifact, ArtifactError
+from reef.artifact.backend import ArtifactBackend, StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
-from reef.artifact.repository import StoredFiles
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.git_lfs_contents import GitLFSContents
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
+from reef.control.training_requests import ScenarioTrainingRequests
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import InternalError
-from reef.core.job_data import JobData, TaskSample
 from reef.core.snapshot import RootSource, SnapshotRef
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.core.weight_layout import ArtifactFormat
-from reef.observability.base import (
-    ExperimentRun,
-    ExperimentTracker,
-    TrainingExperimentContext,
-    TrainingExperimentEvent,
-)
-from reef.storage.coordination.work_queue import NewWork, WorkLeaseLostError
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
+from reef.core.work.queue import NewWork
+from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, STORED_CONTENT_KEY, ExperimentRun, job_kind
+from reef.core.work.training_requests import REQUEST_CANCELLED_ERROR
+from reef.observability.base import ExperimentTracker, TrainingExperimentContext, TrainingExperimentEvent
+from reef.protocol.samples import TaskSample
+from reef.protocol.training.job_data import JobData
+from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
+from reef.storage.sql.coordination import work_queue as sql_work_queue
 from reef.storage.sql.coordination.store import memory_coordination
-from reef.train.component import (
-    JobCheckPendingError,
-    JobStatus,
-    SavedCheckpoint,
-    ScenarioRoot,
-    SnapshotStart,
-    TrainingJob,
-)
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.service.messages import CheckPayload, JobCheckPayload, JobPayload, JobRequestSummary, StoredCheckpoint
-from reef.train.service.worker import (
-    CHECKS_QUEUE,
-    JOB_CANCELLED_ERROR,
-    JOBS_QUEUE,
+from reef.train.service.job_queue import (
     SCENARIO_DELETED_ERROR,
-    STORED_CONTENT_KEY,
     UNASKED_CHECK_ERROR,
     UNASKED_CHECK_SECONDS,
     JobExperimentRecorder,
     JobQueueComponent,
-    TrainingCheckWorker,
-    TrainingJobWorker,
     cancel_request_jobs,
     checkpoint_content,
-    discard_ended_content,
     job_json,
-    job_kind,
     job_records_content,
     resolved_job,
     scenario_jobs,
 )
-from reef.train.training_requests import REQUEST_CANCELLED_ERROR, ScenarioTrainingRequests
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
 
 WAIT_SECONDS = 10.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
@@ -88,21 +76,13 @@ class StepComponent(LocalJobComponent):
     ``{"invalid": true}`` is refused."""
 
     def __init__(self, jobs_root: Path) -> None:
-        super().__init__(jobs_root)
+        super().__init__(StepFacts(), jobs_root)
         self.closed_count = 0
         self.checked: list[str] = []
         #: What ``job_progress`` reports for each job.
         self.progress: dict[str, Mapping[str, Any]] = {}
         self.archived: list[str] = []
         self.start_jobs()
-
-    @property
-    def name(self) -> str:
-        return "steps"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "steps:base"
@@ -162,9 +142,7 @@ def job(job_id: str, **parameters: Any) -> TrainingJob:
 class StepFacts(LocalFacts):
     """The facts of ``StepComponent``; ``check_import_start`` refuses a directory named ``refused``."""
 
-    @property
-    def name(self) -> str:
-        return "steps"
+    name = "steps"
 
     def check_import_start(self, artifact_dir: Path) -> None:
         if artifact_dir.name == "refused":
@@ -184,16 +162,19 @@ def submit(view: JobQueueComponent, submitted: TrainingJob) -> None:
 
 
 def wait_for(status: Callable[[], JobStatus], state: str) -> JobStatus:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while time.monotonic() < deadline:
+    def matching() -> JobStatus | None:
         current = status()
-        if current.state == state:
-            return current
-        time.sleep(0.02)
-    raise AssertionError(f"the job never reached {state}")
+        return current if current.state == state else None
+
+    return wait_for_value(
+        matching,
+        timeout_seconds=WAIT_SECONDS,
+        interval_seconds=0.02,
+        message=f"the job never reached {state}",
+    )
 
 
-def registered_backends(directory: Path) -> RepositoryBackendFactory:
+def registered_backends(directory: Path) -> ArtifactBackend:
     """In-memory artifact stores under ``directory`` in which the jobs' scenario ``s`` exists: the training worker
     runs no job of a scenario that has no registration."""
     backends = InMemoryRepositoryBackend.factory(directory=directory)
@@ -207,7 +188,7 @@ def registered_backends(directory: Path) -> RepositoryBackendFactory:
 def worked(tmp_path):
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     backends = registered_backends(tmp_path / "artifacts")
     worker = TrainingJobWorker(
         component, queue, data_store, backends, checks=ACCEPT_ALL, worker_id="training-1", poll_seconds=0.02
@@ -235,7 +216,7 @@ def test_a_queued_job_keeps_its_component_and_previous_job():
     )
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job).to_json(), serial_key="s"))
     taken = JobPayload.from_json(queue.read(JOBS_QUEUE, "j1").payload).training_job(
-        "j1", "s", MemoryDataStore(LocalTaskFileStore())
+        "j1", "s", SQLiteDataStore(None, LocalTaskFileStore()).job_directories
     )
     assert (taken.component, taken.previous_job_id) == ("harness", "j0")
 
@@ -244,7 +225,7 @@ def test_a_queued_job_keeps_its_component_and_previous_job():
 def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the_queue(worked):
     queue, component, worker = worked
     view = JobQueueComponent(StepFacts(), queue)
-    assert (view.name, view.artifact_format) == ("steps", ArtifactFormat("full"))
+    assert (view.facts.name, view.facts.artifact_format) == ("steps", ArtifactFormat("full"))
 
     submit(view, job("j1"))
     view.submit(job("j1"))  # a second submit of one ID does nothing
@@ -264,7 +245,7 @@ def test_a_queued_job_runs_on_the_worker_and_reports_its_checkpoints_through_the
     assert first.artifact_path is None and second.artifact_path is None
     assert sorted(listed) == ["changed_parts", "content", "metrics", "path", "step"]
     assert listed["content"] == first.content
-    assert (worker.backends("s").materialize_content(second.content) / "weights.txt").read_text() == "step 2"
+    assert (worker.backends("s").contents.materialize(second.content) / "weights.txt").read_text() == "step 2"
     # Control commits by that name, so it needs no directory of the training service.
     shutil.rmtree(component.jobs_root)
     state = JobLoopState("steps:base", (RunningJob("j1", "steps:base"),))
@@ -327,7 +308,11 @@ def test_the_check_worker_drops_a_check_that_control_stopped_asking_for(tmp_path
     component = StepComponent(tmp_path / "jobs")
     view = JobQueueComponent(StepFacts(), queue)
     worker = TrainingCheckWorker(
-        component, queue, MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")), None, worker_id="checks-1"
+        component,
+        queue,
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
+        None,
+        worker_id="checks-1",
     )
     abandoned = job("abandoned")
     payload = CheckPayload(JobCheckPayload.of(abandoned)).to_json()
@@ -455,7 +440,7 @@ def test_a_cancelled_job_fails_and_the_worker_owns_the_component(tmp_path):
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         registered_backends(tmp_path / "artifacts"),
         checks=ACCEPT_ALL,
         worker_id="training-1",
@@ -472,12 +457,12 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
     queue = memory_coordination(lease_seconds=30).work_queue
     backends = registered_backends(tmp_path / "artifacts")
     backend = backends("s")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     work = NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json())
     original = queue.append(work)
     first_stored = threading.Event()
     resume_first = threading.Event()
-    store = backend.store_content
+    store = backend.contents.store
 
     paused_content = None
 
@@ -491,7 +476,7 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
             first_stored.set()
             assert resume_first.wait(WAIT_SECONDS)
 
-    monkeypatch.setattr(backend, "store_content", store_content)
+    monkeypatch.setattr(backend.contents, "store", store_content)
     first = TrainingJobWorker(
         StepComponent(tmp_path / "first"), queue, data_store, backends, checks=ACCEPT_ALL, worker_id="training-1"
     )
@@ -509,10 +494,10 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
         assert first_stored.wait(WAIT_SECONDS)
         if paused == "recreated-checkpoint":
             queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-            queue.delete_final(finished_before=time.time() + 1)
+            queue.maintenance.delete_final(finished_before=time.time() + 1)
             assert queue.append(work).created_sequence != original.created_sequence
         else:
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
         assert replacement.run_once()
         view = JobQueueComponent(StepFacts(), queue)
         assert view.status("j1").state == "finished"
@@ -531,10 +516,10 @@ def test_replacement_outputs_survive_when_the_first_worker_resumes(tmp_path, mon
         expected_parent=backend.current(),
     )
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "step 1"
-    assert (backend.materialize_content(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
+    assert (backend.contents.materialize(job_records_content("j1")) / "weights.txt").read_text() == "step 1"
     if paused != "records":
         with pytest.raises(ArtifactError):
-            backend.materialize_content(paused_content)
+            backend.contents.materialize(paused_content)
 
 
 @pytest.mark.unit
@@ -551,14 +536,14 @@ def test_a_worker_that_continues_a_job_reports_each_checkpoint_step_once(tmp_pat
     legacy = tmp_path / "legacy"
     legacy.mkdir()
     (legacy / "weights.txt").write_text("legacy step 1")
-    backend.store_content("j1:1", legacy)
+    backend.contents.store("j1:1", legacy)
     queue.write_metadata(JOBS_QUEUE, "j1", STORED_CONTENT_KEY, ["j1:1"])
-    queue.requeue_expired(now=time.time() + 60)
+    queue.maintenance.requeue_expired(now=time.time() + 60)
 
     worker = TrainingJobWorker(
         StepComponent(tmp_path / "jobs"),
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training-1",
@@ -569,7 +554,7 @@ def test_a_worker_that_continues_a_job_reports_each_checkpoint_step_once(tmp_pat
     assert item.state == "finished"
     first_entry, second_entry = item.progress
     assert (first_entry["step"], first_entry["content"], second_entry["step"]) == (1, "j1:1", 2)
-    stored = backend.materialize_content(second_entry["content"])
+    stored = backend.contents.materialize(second_entry["content"])
     assert {path.name: path.read_text() for path in stored.iterdir()} == {"weights.txt": "step 2"}
 
     state = JobLoopState("steps:base", (RunningJob("j1", "steps:base"),))
@@ -622,7 +607,7 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training",
@@ -641,12 +626,12 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
             queue.cancel(JOBS_QUEUE, job_id, "cancelled")
         elif takeover in ("cancel-after-takeover", "cancel-after-loss") and not taken:
             # The next attempt shares the run, and control cancels it before its slot starts it.
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
             taken.append(queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope))
             if takeover == "cancel-after-takeover":
                 queue.cancel(JOBS_QUEUE, job_id, "cancelled")
         elif not taken:
-            assert queue.requeue_expired(now=time.time() + 60)
+            assert queue.maintenance.requeue_expired(now=time.time() + 60)
             worker_id = "other" if other is not None else "training"
             scope = other.run_scope if other is not None else component.run_scope
             taken.append(queue.take(JOBS_QUEUE, worker_id, [job_kind("steps")], run_scope=scope))
@@ -673,7 +658,7 @@ def test_only_a_control_cancellation_stops_the_current_local_run(tmp_path, monke
         else:
             worker.run_taken(taken[0])
         assert queue.read(JOBS_QUEUE, "j1").state == "finished"
-        assert (backends("s").materialize_content(job_records_content("j1")) / "weights.txt").is_file()
+        assert (backends("s").contents.materialize(job_records_content("j1")) / "weights.txt").is_file()
     finally:
         component.release.set()
         worker.stop()
@@ -689,13 +674,13 @@ def test_a_remote_takeover_stops_only_the_run_in_the_first_jobs_directory(tmp_pa
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     first = HeldSteps(tmp_path / "first")
     replacement = StepComponent(tmp_path / "replacement")
-    store = MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks"))
+    store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     backends = registered_backends(tmp_path / "artifacts")
     old_worker = TrainingJobWorker(first, queue, store, backends, checks=ACCEPT_ALL, worker_id="first")
     new_worker = TrainingJobWorker(replacement, queue, store, backends, checks=ACCEPT_ALL, worker_id="replacement")
 
     def take_remotely(job_id):
-        assert queue.requeue_expired(now=time.time() + 60)
+        assert queue.maintenance.requeue_expired(now=time.time() + 60)
         if not claim_later:
             assert new_worker.run_once()
         return {"step": 1}
@@ -722,7 +707,7 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     backends = registered_backends(tmp_path / "artifacts")
     backend = backends("s")
-    store = backend.store_content
+    store = backend.contents.store
     component = StepComponent(tmp_path / "jobs")
     # Let the component finish before the worker first polls it, so no checkpoint has been published.
     submit = component.submit
@@ -736,12 +721,12 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
         if name == job_records_content("j1"):
             queue.cancel(JOBS_QUEUE, "j1", "cancelled")
 
-    monkeypatch.setattr(backend, "store_content", store_and_cancel)
+    monkeypatch.setattr(backend.contents, "store", store_and_cancel)
     monkeypatch.setattr(component, "submit", submit_and_finish)
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "tasks")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="first",
@@ -750,7 +735,7 @@ def test_cancel_during_the_first_record_upload_discards_its_files(tmp_path, monk
         assert worker.run_once()
         assert queue.read(JOBS_QUEUE, "j1").error == "cancelled"
         with pytest.raises(ArtifactError):
-            backend.materialize_content(job_records_content("j1"))
+            backend.contents.materialize(job_records_content("j1"))
     finally:
         worker.stop()
 
@@ -771,7 +756,7 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
     worker = TrainingJobWorker(
         component,
         queue,
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=checks,
         worker_id="training-1",
@@ -786,10 +771,10 @@ def test_the_worker_checks_each_checkpoint_before_it_stores_it_and_a_refusal_fai
     assert item.metadata[STORED_CONTENT_KEY] == [entry["content"]]
     assert checks.seen == [("s", "w"), ("s", "w")]
     with pytest.raises(ArtifactError):
-        backends("s").materialize_content(
+        backends("s").contents.materialize(
             checkpoint_content("j1", 2, attempt=item.attempt_count, created_sequence=item.created_sequence)
         )
-    records = backends("s").materialize_content(job_records_content("j1"))
+    records = backends("s").contents.materialize(job_records_content("j1"))
     assert (records / "weights.txt").read_text() == "step 1"
     component.release.set()
     worker.stop()
@@ -802,7 +787,7 @@ def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_a
     queue = memory_coordination(lease_seconds=30).work_queue
     component = HeldSteps(tmp_path / "jobs")
     component.progress["j1"] = {"phase": "proposing"}
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     backends = registered_backends(tmp_path / "artifacts")
     view = JobQueueComponent(StepFacts(), queue)
     seen: list[Mapping[str, Any] | None] = []
@@ -827,7 +812,7 @@ def test_control_reads_a_jobs_progress_and_records_from_the_store_and_asks_for_a
     assert {"phase": "proposing"} in seen
     # The ended job reports no progress, and its record files are stored content.
     assert view.job_progress("j1") is None
-    records = backends("s").materialize_content(job_records_content("j1"))
+    records = backends("s").contents.materialize(job_records_content("j1"))
     assert (records / "weights.txt").read_text() == "step 1"
 
     # A deleted scenario: control only asks, however long the training service was away.
@@ -852,13 +837,13 @@ def test_the_sweep_discards_the_stored_checkpoints_of_an_ended_job_that_no_commi
         contents.extend(checkpoint.content for checkpoint in status.checkpoints)
     ended_at = queue.read(JOBS_QUEUE, "j2").ended_at
     # A commit took and discarded one checkpoint. The trainer got a new start, so nobody commits the others.
-    backend.discard_content(contents[0])
+    backend.contents.discard(contents[0])
     assert discard_ended_content(queue, worker.backends, ended_before=0.0, give_up_before=0.0) == ()
-    assert backend.materialize_content(contents[1]).is_dir()
+    assert backend.contents.materialize(contents[1]).is_dir()
     assert discard_ended_content(queue, worker.backends, ended_before=ended_at + 1, give_up_before=0.0) == ()
     for name in contents:
         with pytest.raises(ArtifactError):
-            backend.materialize_content(name)
+            backend.contents.materialize(name)
 
 
 @pytest.mark.integration
@@ -885,13 +870,18 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
     class DeletedWhileStoring(GitLFSRepositoryBackend):
         """The delete ends while the worker stores the job's first content."""
 
-        def store_content(self, name: str, directory: Path) -> None:
-            super().store_content(name, directory)
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.contents = DeletedWhileStoringContents(self.contents.workspace)
+
+    class DeletedWhileStoringContents(GitLFSContents):
+        def store(self, name: str, directory: Path) -> None:
+            super().store(name, directory)
             if control.has_registration("s"):
                 control.archive_registration("s")
                 if deleted == "while a different scenario reuses the ID":
                     queue.cancel(JOBS_QUEUE, "j1", SCENARIO_DELETED_ERROR)
-                    queue.delete_final(finished_before=time.time() + 1)
+                    queue.maintenance.delete_final(finished_before=time.time() + 1)
                     control("other").register(Artifact.local(root), metadata={})
                     new_job = replace(job("j1"), scenario="other")
                     queue.append(
@@ -902,7 +892,7 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
     backends = backend_type.factory(remote, work_dir=tmp_path / "training", cache_dir=tmp_path / "t-cache")
     queue = memory_coordination(lease_seconds=30).work_queue
     component = StepComponent(tmp_path / "jobs")
-    data_store = MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files"))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     if deleted.startswith("before"):
         control.archive_registration("s")
@@ -966,7 +956,7 @@ def test_content_that_a_worker_stored_and_could_not_record_goes_with_the_jobs_it
     worker = TrainingJobWorker(
         StepComponent(tmp_path / "jobs"),
         LosingQueue(queue),
-        MemoryDataStore(LocalTaskFileStore(tmp_path / "task-files")),
+        SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
         backends,
         checks=ACCEPT_ALL,
         worker_id="training-1",
@@ -978,40 +968,47 @@ def test_content_that_a_worker_stored_and_could_not_record_goes_with_the_jobs_it
     (content,) = item.metadata[STORED_CONTENT_KEY]
     # The worker discarded what it could not record.
     with pytest.raises(ArtifactError):
-        backends("s").materialize_content(content)
+        backends("s").contents.materialize(content)
     # A worker that stopped hard between the store and the record discards nothing: the sweep finds the name.
     files = tmp_path / "files"
     files.mkdir()
-    backends("s").store_content(content, files)
+    backends("s").contents.store(content, files)
     assert discard_ended_content(queue, backends, ended_before=item.ended_at + 1, give_up_before=0.0) == ()
     with pytest.raises(ArtifactError):
-        backends("s").materialize_content(content)
+        backends("s").contents.materialize(content)
     worker.stop()
 
 
-class FailingBackends(RepositoryBackendFactory):
+class FailingBackends(TestArtifactBackend):
     """Opens the artifact stores of ``backends``, and raises for the scenario ``down``, as a plugin's backend can
     raise any error."""
 
-    def __init__(self, backends: RepositoryBackendFactory) -> None:
+    def __init__(self, backends: ArtifactBackend) -> None:
+        super().__init__()
         self.backends = backends
         self.down = True
 
     def __call__(self, scenario: str):
         if scenario == "down" and self.down:
             raise ConnectionError("the artifact store did not answer")
+        return super().__call__(scenario)
+
+    def build_backend(self, scenario: str):
         return self.backends(scenario)
 
 
 @pytest.mark.unit
-def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_sweep_of_the_others(tmp_path):
+def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_sweep_of_the_others(
+    tmp_path, monkeypatch
+):
     queue = memory_coordination(lease_seconds=30).work_queue
     stores = registered_backends(tmp_path / "artifacts")
     backends = FailingBackends(stores)
     files = tmp_path / "files"
     files.mkdir()
+    monkeypatch.setattr(sql_work_queue, "time", SimpleNamespace(time=lambda: 1000.0))
     for scenario, job_id in (("down", "a"), ("up", "b")):
-        stores(scenario).store_content(f"{job_id}:1", files)
+        stores(scenario).contents.store(f"{job_id}:1", files)
         queue.append(
             NewWork(JOBS_QUEUE, job_id, scenario, job_kind("steps"), JobPayload.of(job(job_id)).to_json()), now=0
         )
@@ -1019,23 +1016,28 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
         queue.cancel(JOBS_QUEUE, job_id, "cancelled")
     queue.append(NewWork(CHECKS_QUEUE, "other", "up", "training_check:steps", {"check": "archive"}), now=0)
     queue.cancel(CHECKS_QUEUE, "other", "cancelled")
-    ended_at = queue.read(JOBS_QUEUE, "a").ended_at
+    ended_times = [
+        item.ended_at
+        for item in (queue.read(JOBS_QUEUE, "a"), queue.read(JOBS_QUEUE, "b"), queue.read(CHECKS_QUEUE, "other"))
+    ]
+    assert all(ended is not None for ended in ended_times)
+    ended_at = max(ended for ended in ended_times if ended is not None)
     sweeper = EndedWorkSweeper(queue, backends, retention_seconds=100.0)
 
     def sweep(now: float) -> int:
         kept = discard_ended_content(queue, backends, ended_before=now - 100, give_up_before=now - 200)
-        return queue.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
+        return queue.maintenance.delete_final(finished_before=now - 100, keep={JOBS_QUEUE: kept})
 
     # The store of one scenario is down: its item stays with the names, and every other ended item goes.
     assert sweep(ended_at + 101) == 2
     assert [item.id for item in queue.items(JOBS_QUEUE)] == ["a"] and not queue.items(CHECKS_QUEUE)
     with pytest.raises(ArtifactError):
-        stores("up").materialize_content("b:1")
+        stores("up").contents.materialize("b:1")
     # The next sweep after the store is back discards the content and deletes the item.
     backends.down = False
     assert sweep(ended_at + 102) == 1 and not queue.items(JOBS_QUEUE)
     with pytest.raises(ArtifactError):
-        stores("down").materialize_content("a:1")
+        stores("down").contents.materialize("a:1")
 
     # A store that never comes back: the item goes after one more retention time, so no item lives forever.
     backends.down = True
@@ -1047,17 +1049,22 @@ def test_a_job_item_stays_until_its_content_is_discarded_and_does_not_stop_the_s
     assert sweeper.sweep() == 0
 
 
+class UnansweringMaintenance:
+    """The queue maintenance of a sweep whose store fails when it deletes the ended items."""
+
+    def delete_final(self, *, finished_before, keep):
+        raise ConnectionError("the store did not answer")
+
+
 class UnansweringQueue:
     """The work queue of a sweep whose store fails when it deletes the ended items."""
 
     def __init__(self, queue) -> None:
         self.queue = queue
+        self.maintenance = UnansweringMaintenance()
 
     def __getattr__(self, name: str):
         return getattr(self.queue, name)
-
-    def delete_final(self, *, finished_before, keep):
-        raise ConnectionError("the store did not answer")
 
 
 @pytest.mark.unit
@@ -1102,8 +1109,8 @@ def test_a_job_check_of_a_scenario_waits_for_the_archive_of_the_scenario_before_
 
 @pytest.mark.unit
 def test_the_sweep_opens_no_artifact_store_for_a_job_that_stored_nothing(tmp_path):
-    class NoStore(RepositoryBackendFactory):
-        def __call__(self, scenario: str):
+    class NoStore(TestArtifactBackend):
+        def build_backend(self, scenario: str):
             raise AssertionError("a job with no stored content needs no artifact store")
 
     queue = memory_coordination(lease_seconds=30).work_queue
@@ -1132,8 +1139,8 @@ def test_a_queue_component_serves_the_parameters_schema_of_its_facts(tmp_path):
             return {"title": kind}
 
     queue = memory_coordination().work_queue
-    assert JobQueueComponent(Declaring(), queue).parameters_schema("task") == {"title": "task"}
-    assert JobQueueComponent(StepFacts(), queue).parameters_schema("task") is None
+    assert JobQueueComponent(Declaring(), queue).facts.parameters_schema("task") == {"title": "task"}
+    assert JobQueueComponent(StepFacts(), queue).facts.parameters_schema("task") is None
 
 
 @pytest.mark.unit
@@ -1180,6 +1187,8 @@ def test_a_listed_job_carries_its_parameters_request_data_and_times(tmp_path):
             NewWork(JOBS_QUEUE, value.job_id, "s", job_kind("steps"), JobPayload.of(value).to_json(), serial_key="s")
         )
     listed = {listed_job["id"]: listed_job for listed_job in scenario_jobs(queue, "s")}
+    assert "sources" not in listed["j2"]
+    assert "sources" not in queued
     assert (listed["j2"]["request"], listed["j2"]["sample_kind"], listed["j2"]["parameters"]) == (None, "task", {})
     assert (listed["j3"]["sample_count"], listed["j3"]["sample_kind"]) == (0, None)
 
@@ -1265,7 +1274,7 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     late = request_job("late", "r1")
     assert requests.cancel("r1") is not None and requests.failures() == {"r1": REQUEST_CANCELLED_ERROR}
     submit(view, late)
-    assert (view.status("late").state, view.status("late").error) == ("failed", JOB_CANCELLED_ERROR)
+    assert (view.status("late").state, view.status("late").error) == ("failed", REQUEST_CANCELLED_ERROR)
 
     # A cancel of the jobs of a request leaves the jobs of other requests and the jobs without a request.
     submit(view, request_job("kept", "r2"))
@@ -1273,5 +1282,5 @@ def test_the_job_of_a_request_that_was_cancelled_meanwhile_is_cancelled_when_it_
     assert cancel_request_jobs(queue, "s", "missing") is None
     assert cancel_request_jobs(queue, "s", "r1")["id"] == "late"
     assert [view.status(job_id).state for job_id in ("kept", "automatic")] == ["running", "running"]
-    assert cancel_request_jobs(queue, "s", "r2")["error"] == JOB_CANCELLED_ERROR
+    assert cancel_request_jobs(queue, "s", "r2")["error"] == REQUEST_CANCELLED_ERROR
     assert requests.cancel("missing") is None

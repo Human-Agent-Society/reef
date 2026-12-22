@@ -12,12 +12,12 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import EchoInference, harness_dispatcher
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.stages import PipelineSettings
 from reef.harness.runs.run import TaskResult
-from reef.harness.tree import HarnessTree, TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 #: Each patch strictly raises the marker count, so every evaluated step wins and publishes.
 PATCHES = (TreePatch(changed_rules("marker rules\n")), TreePatch(changed_rules("marker marker rules\n")))
@@ -61,7 +61,7 @@ def channel_dispatcher(
         pipeline_stages=PipelineSettings.from_setting(stages, spec=HarnessEvolutionRecipe.pipeline_spec(), environ={}),
     )
     dispatcher = harness_dispatcher(tmp_path, recipe, live)
-    dispatcher.get_or_create_scenario("delivery")
+    dispatcher.lifecycle.registry.get_or_create("delivery")
     return dispatcher
 
 
@@ -83,6 +83,7 @@ async def served(dispatcher: Dispatcher) -> AsyncIterator[TestClient]:
         yield client
     finally:
         await client.close()
+        dispatcher.close()
 
 
 async def scored_exchange(client: TestClient) -> None:

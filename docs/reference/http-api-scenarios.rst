@@ -2,7 +2,7 @@ HTTP API: scenarios
 ===================
 
 A scenario is one workload: its records, trainers, artifacts and settings. Every scenario uses the deployment's
-components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
+components and runtime, and its settings survive restarts. A scenario runs the recipe that it mounts, or keeps its records and trains nothing when it mounts none (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). Create it before inference, or let a report or a
 record import create it (``reef.allow-implicit-scenario-creation``). ``reef.max-scenarios`` and
 ``reef.max-loaded-scenarios`` limit scenarios (`Server settings <configuration-settings.rst#server>`__).
 
@@ -43,13 +43,15 @@ Creates a scenario, or returns an existing one.
        service token sets it.
 
    ``model`` : string
-       The model that the scenario serves; default the deployment's model. A scenario's model is set when it is
-       created.
+       The model that the scenario serves. Required when the deployment names no model of its own, such as a
+       provider without a model or a training backend without a configured model; else the deployment's model is
+       the default. A scenario's model is set when it is created.
 
        - On a provider, Reef sends each of the scenario's requests under this name.
        - On engines, the model is a Hugging Face repository or a directory that the engine hosts and the training
          host see. The scenario's engines load it, and Slime trains it in the scenario's own save root.
-       - A deployment whose training backend trains only its own model, Tinker or Spindle, takes no other model.
+       - Tinker trains a LoRA of the scenario's model, and Tinker's sampler serves it.
+       - A Spindle deployment trains only the model of its ``training.options.base``, and takes no other model.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
 ``artifact_id`` for one component. With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact. A new scenario's
@@ -64,9 +66,9 @@ then mounts no recipe.
 
    400
        An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
-       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, a ``model`` that the
-       deployment cannot train or serve, or a second scenario of a weight-training deployment that cannot share
-       training.
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when the
+       deployment names none, a ``model`` that the deployment cannot train or serve, or a second scenario of a
+       weight-training deployment that cannot share training.
    403
        ``recipe`` without the service token.
    404
@@ -119,8 +121,9 @@ Reads the settings of a scenario.
 
 **Request:** no body.
 
-**Response:** 200 with ``Cache-Control: no-store``: the stored ``training_mode``, ``artifact_evaluation``,
-``activation``, ``serving_config``, ``samples_config`` and
+**Response:** 200 with ``Cache-Control: no-store``: ``scenario``; ``training_mode``, the mode of the recipe that the
+scenario runs (the same value as in `GET /reef/status <http-api-status.rst#get-reef-status>`__); the stored
+``artifact_evaluation``, ``activation``, ``serving_config``, ``samples_config`` and
 ``recipe`` (null when the scenario mounts none); ``model``, the model that the scenario named when it was created
 (null for the deployment's);
 ``effective_activation``, the rule that applies: the stored ``activation``, else the rule of the scenario's
@@ -165,27 +168,27 @@ Changes one or more settings.
 
    ``recipe`` : object or null
        The recipe that the scenario runs: ``implementation`` and the other keys of a recipe file's ``recipe``
-       section, and ``pipeline`` and ``activation``
-       (`Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
+       section, plus ``pipeline`` and ``activation``
+       (`Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). null unmounts it,
        and the scenario keeps its records and trains nothing. A running job goes on. The trainers reload and replay the
        records that no job consumed; the training start stays. Only the service token sets it.
 
-   ``training_mode`` : string
-       ``auto`` starts jobs on waiting samples and on training requests; ``manual`` on requests only. Running and
-       reserved jobs go on. The scenario keeps the mode across restarts and new recipes. A scenario that has never
-       set one takes its recipe's ``recipe.config.training-mode`` the first time it loads with a recipe that trains.
+       The scenario runs the recipe's training mode, ``recipe.config.training-mode``. To change the mode, mount the
+       recipe with the other mode. Running and reserved jobs go on. In ``manual``, no job starts from the samples that
+       wait.
 
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint with the fields of `POST .../evaluations
-       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id``. Reef checks them
+       <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id`` and ``benchmark``. Reef checks them
        against the active artifact; eval tasks may come later. null turns it off.
 
    ``activation`` : object or null
        Which new artifacts become active: ``{"module": "always", "config": {"review_kinds": [...]}}`` (all but
        changes of the review kinds), ``{"module": "never"}``, or ``{"module": "evaluated", "config":
-       {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score; ``evaluated`` needs
+       {"min_mean_score": <n>}}`` after an automatic evaluation reaches the score, with the optional
+       ``min_scored_share`` (0 to 1) for the least share of its rollouts that have a score; ``evaluated`` needs
        ``artifact_evaluation``. null restores the rule of the scenario's recipe (`The activation section
-       <configuration-recipe.rst#the-activation-section>`__). A change applies to later artifacts and
+       <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). A change applies to later artifacts and
        evaluations.
 
    ``serving_config`` : object
@@ -211,7 +214,7 @@ Changes one or more settings.
        The component of ``served``; needed with several, not allowed with ``{}``.
 
 **Response:** 200 with ``scenario`` and each changed setting (``serving_config`` also with
-``effective_serving_config``). Reef applies ``recipe``, then ``training_mode``, ``artifact_evaluation`` and
+``effective_serving_config``). Reef applies ``recipe``, then ``artifact_evaluation`` and
 ``activation``, ``serving_config``, ``samples_config`` and ``served``; a failed key keeps the keys before it.
 
 **Errors:**
@@ -219,17 +222,17 @@ Changes one or more settings.
 .. container:: errors
 
    400
-       An empty body, an unknown key, an invalid value, a refused ``recipe`` (also a recipe that does not implement the
-       scenario's ``training_mode``), a component without a trainer, a field that the runtime refuses, ``served`` that
-       the runtime cannot hold or whose bytes are missing, or a service without control.
+       An empty body, an unknown key, an invalid value, ``training_mode`` (mount a recipe with
+       ``config.training_mode`` instead), a refused ``recipe`` (also a recipe whose stages do not implement its
+       training mode, or a training recipe with named calls and ``training_mode: auto``), a component without a
+       trainer, a field that the runtime refuses, ``served`` that the runtime cannot hold or whose bytes are missing,
+       or a service without control.
    403
        ``recipe`` without the service token.
    404
        An unknown artifact in ``served``.
    409
        ``served`` while a training commit waits.
-   501
-       A training mode that the pipeline does not support.
 
 Restore a commit
 ----------------
@@ -255,6 +258,67 @@ stay. Reef adds a ``restore`` row and makes no artifact.
        Another body, an unknown commit, or one whose selection the kept history cannot rebuild.
    409
        A training commit waits.
+
+Keep a recipe source
+--------------------
+
+.. container:: endpoint
+
+   ``PUT /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Keeps a recipe source, the ``tar.gz`` of a package whose classes a recipe's ``pipeline.source`` names
+(`Classes from uploaded code <../user-guide/recipes/recipe-file.rst#classes-from-uploaded-code>`__). ``{sha256}`` is
+the SHA-256 of its bytes, as 64 lowercase hex digits. A source never changes, so a second ``PUT`` of the same bytes
+does nothing.
+
+**Request:** the bytes of the source as the body, at most 5 MiB. Only the service token.
+
+**Response:** 200 with ``{sha256, size}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   413
+       A body over 5 MiB.
+   422
+       Bytes whose SHA-256 is not ``{sha256}``.
+   501
+       The deployment keeps no recipe sources: its recipe host has no ``sources``.
+
+Read whether control keeps a recipe source
+------------------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/recipe-sources/{sha256}``
+
+   **Served by:** `control <services.rst#control>`__
+
+Says whether control keeps the recipe source ``{sha256}``.
+
+**Request:** no body. Only the service token.
+
+**Response:** 200 with ``{sha256}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       ``{sha256}`` is not 64 lowercase hex digits.
+   403
+       Another token.
+   404
+       Control does not keep the source.
+   501
+       The deployment keeps no recipe sources.
 
 Redeploy serving
 ----------------

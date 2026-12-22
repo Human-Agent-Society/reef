@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,6 +136,7 @@ class Campaign:
                 "top_p": 1.0,
                 "seed": seed,
                 "max_tokens": self.args.eval_tokens if evaluation else self.args.train_tokens,
+                **({} if evaluation else {"return_token_ids": True}),
             },
         )
         receipt = headers.get("x-reef-agent-record-id")
@@ -319,25 +321,60 @@ class Campaign:
         temporary.replace(self.output / "metrics.jsonl")
         print(json.dumps(metric), flush=True)
 
+    def commits(self) -> Iterator[dict[str, Any]]:
+        """Read the scenario's commits in order, including jobs that span pages."""
+        after: int | None = 0
+        while after is not None:
+            result = self.client.get(
+                f"/reef/scenarios/{quote(self.args.scenario, safe='')}/commits?after_commit_number={after}&limit=100"
+            )
+            yield from result["commits"]
+            after = result.get("next_after_commit_number")
+
     def verify_update(self, step: int, rows: list[dict[str, Any]], history: list[dict[str, Any]]) -> None:
-        result = self.client.get(
-            f"/reef/scenarios/{quote(self.args.scenario, safe='')}/commits?after_commit_number={step - 1}&limit=1"
-        )
-        commits = result["commits"]
-        expected = {
-            identifier
-            for row in rows
-            for identifier in (row["receipt"], report_id(self.args.scenario, row["receipt"]))
-        }
-        if len(commits) != 1 or (
-            commits[0]["commit_number"] != step
-            or commits[0]["operation"] != "training"
-            or not commits[0]["activated"]
-            or commits[0]["components"]["weights"] != history[step]["artifact_id"]
-            or set(commits[0]["consumed_ids"]) != expected
-        ):
-            raise RuntimeError(f"Committed update {step} does not match this campaign's exact batch")
-        write_json(self.output / f"commit-{step:04d}.json", commits[0])
+        """Match the batch to its unique consuming commit and the weights published by the same job."""
+        scenario = self.args.scenario
+        receipts = {row["receipt"] for row in rows}
+        reports = {report_id(scenario, receipt) for receipt in receipts}
+        records = receipts | reports
+        # The OPD recipe makes one sample per report. Older histories list only the source records.
+        samples = {f"sample:{scenario}.{report}:0".replace("/", ".") for report in reports}
+        batch = records | samples
+        mismatch = f"Committed update {step} does not match this campaign's exact batch"
+        if len(receipts) != len(rows):
+            raise RuntimeError(mismatch)
+        consumed = None
+        activated = None
+        for commit in self.commits():
+            ids = set(commit["consumed_ids"])
+            if not ids.isdisjoint(batch):
+                if consumed is not None or commit["operation"] != "training" or ids not in (records, batch):
+                    raise RuntimeError(mismatch)
+                consumed = commit
+            # A single commit may do both. Keep scanning after publication to catch duplicate consumption on resume.
+            if (
+                consumed is not None
+                and activated is None
+                and commit["operation"] == "training"
+                and commit["activated"]
+            ):
+                activated = commit
+
+        if consumed is None or activated is None or activated["components"]["weights"] != history[step]["artifact_id"]:
+            raise RuntimeError(mismatch)
+        if consumed is not activated:
+            submission = (consumed.get("metrics") or {}).get("training_job") or {}
+            checkpoint = (activated.get("metrics") or {}).get("training_job") or {}
+            if (
+                submission.get("event") != "submitted"
+                or checkpoint.get("event") != "checkpoint"
+                or not submission.get("job_id")
+                or submission["job_id"] != checkpoint.get("job_id")
+                or consumed["components"]["weights"] != history[step - 1]["artifact_id"]
+                or activated["consumed_ids"]
+            ):
+                raise RuntimeError(mismatch)
+        write_json(self.output / f"commit-{step:04d}.json", {"consumed": consumed, "activated": activated})
 
     def run(self) -> None:
         with (self.output / ".driver.lock").open("a") as lock:

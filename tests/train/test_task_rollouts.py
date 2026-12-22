@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import socket
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
-from reef.harness.harbor.rollouts import TaskRollout
-from reef.train.task_rollouts import training_rollout
+from reef.protocol.samples.generator import TaskRollout
+from reef.train.task_rollouts import ChatEndpoint, RolloutChat, training_rollout
 
 
 def rollout(statuses: tuple[int, ...], answered: tuple[bool, ...]) -> TaskRollout:
@@ -70,3 +73,33 @@ def test_a_rollout_with_an_aborted_call_has_no_training_reward(aborted_calls: in
 def test_a_rollout_needs_a_count_of_aborted_calls_of_at_least_zero() -> None:
     with pytest.raises(ValueError, match="aborted model calls"):
         replace(rollout((), ()), aborted_calls=-1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "header_lines",
+    [b"Content-Length: abc\r\n", b"Content-Length: -1\r\n"],
+    ids=["non-numeric", "negative"],
+)
+def test_chat_endpoint_rejects_invalid_content_length_with_400(header_lines: bytes) -> None:
+    class EchoChat(RolloutChat):
+        """Stateless RolloutChat test double for header rejection tests.
+
+        Has no fields or mutable state. ``answer`` ignores ``path`` and ``payload`` and always returns
+        ``(200, {"ok": True})``.
+        """
+
+        def answer(self, path: str, payload):
+            return 200, {"ok": True}
+
+    with ChatEndpoint(EchoChat()) as endpoint:
+        parsed = urlsplit(endpoint.url)
+        with socket.create_connection((parsed.hostname or "127.0.0.1", parsed.port or 0), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n" + header_lines + b"\r\n{}")
+            response = b""
+            while chunk := sock.recv(4096):
+                response += chunk
+    status_line = response.split(b"\r\n", 1)[0]
+    assert b" 400 " in status_line, f"unexpected response: {response!r}"
+    assert json.loads(response.split(b"\r\n\r\n", 1)[1])["error"]["message"]

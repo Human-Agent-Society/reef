@@ -12,18 +12,16 @@ added to the manifest. A task that conflicts with a stored item stops the open.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Self
 
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.core.errors import ReefError
-from reef.core.plugins import PluginConfigError
 from reef.core.tasks.split import read_split_manifest
-from reef.storage.data.store import DataStore, NewItem
-from reef.storage.data.tasks import SplitName, TaskFileStore
+from reef.protocol.base import ReefError
+from reef.storage.data.items import NewItem
+from reef.storage.data.store import DataStore
+from reef.storage.data.tasks import SplitName
 from reef.storage.scenario.samples import SampleStore
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
 
@@ -100,12 +98,6 @@ class DataScenarioStorage(ScenarioStorage):
         self.data = data
         self.task_import = task_import
 
-    @classmethod
-    def from_config(
-        cls, config: Mapping[str, Any], *, directory: Path, task_files: TaskFileStore, data: DataStore | None = None
-    ) -> Self:
-        raise PluginConfigError(f"{cls.__name__} wraps another storage; deployment assembly applies it")
-
     @property
     def durable(self) -> bool:
         return self.inner.durable
@@ -115,6 +107,9 @@ class DataScenarioStorage(ScenarioStorage):
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         self.inner.write_settings(scenario, settings)
+
+    def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
+        return self.inner.advance_owner_change(scenario, expected)
 
     def open(self, scenario: str) -> ScenarioStore:
         session = self.inner.open(scenario)

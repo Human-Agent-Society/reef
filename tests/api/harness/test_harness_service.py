@@ -16,10 +16,12 @@ from tests.support.harness_jobs import PI_SEED, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import harness_repository
 
 import reef.control.operations.harness_imports as harness_imports
-from reef.api.app import create_harness_app
+from reef.control.api.app import create_harness_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.scenario.factory import FixedRecipe
+from reef.core.work.harness import HARNESS_SYNC_QUEUE
 from reef.execution.workers import SERVICE_NAMES
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -33,24 +35,24 @@ INFERENCE_URL = "http://inference.example:8902"
 def open_service(tmp_path: Path, repository, components: frozenset[str]) -> Dispatcher:
     """One process's dispatcher over the shared stores and ``repository``; each process builds its own recipe."""
     recipe, live = rebuilt_recipe(*harness_recipe(tmp_path, lambda workspace, services: None))
-    return Dispatcher(
+    return assemble_dispatcher(
         repository,
         live=live,
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None),
         components=components,
         recipes=FixedRecipe(recipe),
-    )
+    ).start()
 
 
 @pytest.mark.unit
-def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(tmp_path: Path) -> None:
+def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dispatcher_stack, tmp_path: Path) -> None:
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.get_or_create_scenario("demo")
+    control.lifecycle.registry.get_or_create("demo")
     # The assembly of a control process without the harness service starts this worker.
-    control.workers.add(HarnessSyncWorker(control.queue, control, worker_id="harness-sync-test"))
-    harness = open_service(tmp_path, repository, frozenset({"harness"}))
+    control.workers.add(HarnessSyncWorker(control.coordination.work_queue, control, worker_id="harness-sync-test"))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 
     async def run() -> None:
         app = create_harness_app(harness, inference_url=INFERENCE_URL)
@@ -105,13 +107,15 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(tmp
 
 
 @pytest.mark.unit
-def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(tmp_path: Path, monkeypatch) -> None:
+def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(
+    dispatcher_stack, tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setattr(harness_imports, "SYNC_WAIT_SECONDS", 0.2)
     repository = harness_repository(tmp_path)
     control = open_service(tmp_path, repository, frozenset(SERVICE_NAMES) - {"harness"})
-    control.get_or_create_scenario("demo")
+    control.lifecycle.registry.get_or_create("demo")
     control.close()
-    harness = open_service(tmp_path, repository, frozenset({"harness"}))
+    harness = dispatcher_stack.enter_context(open_service(tmp_path, repository, frozenset({"harness"})))
 
     async def run() -> None:
         async with TestClient(TestServer(create_harness_app(harness))) as client:
@@ -123,7 +127,7 @@ def test_an_import_that_control_does_not_take_answers_503_and_stays_queued(tmp_p
     asyncio.run(run())
     # The app closed the harness service's dispatcher; the shared queue still holds the import for control.
     with closing(open_coordination("sqlite", agent_record_dir=str(tmp_path), record_database_url=None)) as shared:
-        (item,) = shared.work_queue.read_changes(harness_imports.HARNESS_SYNC_QUEUE, 0)
+        (item,) = shared.work_queue.read_changes(HARNESS_SYNC_QUEUE, 0)
     assert item.state == "queued" and item.scenario == "demo"
 
 

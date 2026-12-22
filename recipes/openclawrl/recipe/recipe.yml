@@ -1,0 +1,56 @@
+# The OpenClaw-RL recipe (arXiv:2603.10165): the served model learns from what follows each of its turns. Each round
+# links each new turn to its next state, the user's next message or a tool's result; a judge model (the PRM) scores
+# the reply by it and writes hindsight hints. Each judged turn is one sample, and a job trains the built-in openclawrl
+# objective on job_samples of them; the next round proposes the trained artifact, and a recipe without tests serves
+# it. See ../README.md.
+schema: reef.recipe/1
+name: openclawrl
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round stops reading new turns after judge_budget_s, and one judgment takes at most prm_timeout_s: keep their
+  # sum below this. A round waits for its job only as long as Reef keeps no other round open; the job runs on after it.
+  timeout_sec: 7200
+  # The hosts that a round reaches beyond Reef: the host of prm_url. A deployment adds its PRM's host here, such as
+  # prm.example.internal or 10.0.0.12.
+  egress: []
+config:
+  # The PRM's SGLang server, such as http://prm.example.internal:23001. Empty: a round links turns and judges none, so
+  # nothing trains.
+  prm_url: ""
+  # The PRM's tokenizer: the image saves Qwen3-4B-Thinking-2507's here (environment/Dockerfile).
+  prm_tokenizer_path: /opt/prm-tokenizer
+  # The votes of each judge for each turn, and the sampling of each vote.
+  prm_m: 3
+  prm_temperature: 0.6
+  prm_max_tokens: 8192
+  # The seconds of one vote. A thinking PRM under load needs minutes; the example waits up to an hour.
+  prm_timeout_s: 3600
+  # The turns judged at the same time.
+  prm_concurrency: 8
+  # The accepted hints that a turn keeps, at most: each is one teacher candidate.
+  prm_max_hint_candidates: 3
+  # A turn waits for its next state this many seconds; a tagged session stays open as long after its newest turn.
+  session_ttl_s: 900
+  # The open x-reef-tag-session sessions, at most; the least recently active go above it.
+  max_open_sessions: 4096
+  # The seconds a round reads and judges new turns. A round that stops with turns left opens the next one at once.
+  judge_budget_s: 1800
+  # The judged turns of one job: one optimizer step when Slime's global-batch-size is the same.
+  job_samples: 16
+  # A turn whose version is more than max_artifact_lag versions older than the serving one does not train: 0 trains
+  # only on the turns of the serving version, as the method does.
+  max_artifact_lag: 0
+  # The parameters of each training job, which the training backend checks: the openclawrl algorithm's options, as the
+  # example trains. A deployment adds its backend's options, such as Slime's, with --config of reef recipe run.
+  job_parameters:
+    algorithm_options:
+      w-rl: "1.0"
+      w-opd: "1.0"
+      adv-diff-clip: "1.0"
+      hint-selection: sequence_optimal
+      subset-mode: student
+permissions:
+  actions: [register_set, train]
+  objectives: [openclawrl]

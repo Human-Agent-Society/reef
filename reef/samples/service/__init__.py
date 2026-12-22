@@ -1,57 +1,10 @@
 """The samples service: it turns a scenario's new records into samples through the ``samples`` work queue.
 
-``worker`` holds the queue protocol (``request_selection``), the ``SampleProducers`` contract and the
-``SamplesWorker``. The service runs the samples classes (``reef.samples``).
+``reef.core.work.samples`` defines the messages and queue. ``worker`` holds
+``request_selection``, the ``SampleProducers`` contract and the
+``SamplesWorker``. ``making`` handles ``make_samples`` items: the samples of record sets that control formed, which
+control queues (``QueuedSampleSets``) and the samples service makes (``SampleMaker``). ``generating`` handles the
+``generate_tasks`` items: the jobs of a generated-task stage's rounds, which control queues (``QueuedGenerations``)
+and the samples service runs (``TaskGeneration``). ``records`` reads a trainer's records again by ID
+(``TrainerRecords``). The service runs the samples classes (``reef.samples``).
 """
-
-from reef.samples.service.worker import (
-    BACKGROUND_POLL_METADATA_KEY,
-    BACKGROUND_POLL_SECONDS,
-    MAX_BACKGROUND_POLL_SECONDS,
-    PROGRESS_METADATA_KEY,
-    RECORD_SELECTION_KIND,
-    RECORD_SELECTION_KIND_CONTRACT,
-    SAMPLES_CONTRACT,
-    SAMPLES_QUEUE,
-    TRIGGER_METADATA_PREFIX,
-    TRIGGERS,
-    ItemSelection,
-    ProducedSamples,
-    RecordSelection,
-    SampleProducers,
-    SamplesWorker,
-    Selection,
-    SelectionProgress,
-    SelectionRequest,
-    background_poll_seconds,
-    request_selection,
-    running_progress,
-    selection_key,
-    selection_triggers,
-)
-
-__all__ = [
-    "BACKGROUND_POLL_METADATA_KEY",
-    "BACKGROUND_POLL_SECONDS",
-    "MAX_BACKGROUND_POLL_SECONDS",
-    "PROGRESS_METADATA_KEY",
-    "RECORD_SELECTION_KIND",
-    "RECORD_SELECTION_KIND_CONTRACT",
-    "SAMPLES_CONTRACT",
-    "SAMPLES_QUEUE",
-    "TRIGGERS",
-    "TRIGGER_METADATA_PREFIX",
-    "ItemSelection",
-    "ProducedSamples",
-    "RecordSelection",
-    "SampleProducers",
-    "SamplesWorker",
-    "Selection",
-    "SelectionProgress",
-    "SelectionRequest",
-    "background_poll_seconds",
-    "request_selection",
-    "running_progress",
-    "selection_key",
-    "selection_triggers",
-]

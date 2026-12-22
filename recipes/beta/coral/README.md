@@ -15,7 +15,37 @@ the model, and later attempts run on the new weights. The recipe is beta
   - A CORAL runtime CLI on `PATH`, `opencode` by default (`npm install -g opencode-ai`). Any runtime that CORAL
     registers works (`--runtime claude_code`, `codex`), if it accepts an OpenAI-compatible endpoint for a local model.
 
+## Run the recipe directory
+
+`recipe/` is the recipe as a recipe directory. The deployment needs Docker on the host of Reef for the rounds, and
+the two keys that run recipe directories (`reef.recipe-sources` and `reef.recipe-api-url`, as in
+[minimal](../../minimal/README.md)). Start it on the scenario of the CORAL run:
+
+```bash
+reef recipe run coral-demo recipes/beta/coral/recipe --model work/model --config @coral-config.json
+```
+
+`coral-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the `options`
+of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-size": 4, "lr": "4e-5", ...}}}`.
+
+Each round:
+
+1. Reads the reports after the last job. A report is one graded attempt, with `metadata.coral`.
+2. Puts the attempts of one parent commit (of no parent: the root) in groups of `group_size`, the first report of a
+   commit counting; a parent's later siblings form a new group. A complete group trains when one artifact served all
+   its calls.
+3. Once complete groups hold `job_samples` attempts, registers them with Reef's built-in `ScoredRolloutSamples` (each
+   attempt's calls one multi-turn sample, the score its reward), each group one comparison set (the record's `group`
+   in `register_set`), and trains `tttd`. The next round proposes the trained artifact, and the recipe, which has no
+   tests, serves it.
+
+A group that is not complete when a job trains is left: its later siblings would run on the new version. Without
+enough complete groups, a round waits for more reports.
+
 ## Run the example
+
+The example still mounts the recipe file `recipe.yaml` with `reef scenario mount`: it names `CoralRecipe`, the
+recipe class of this directory, which makes the same comparison sets. Its move to `reef recipe run` needs a GPU run.
 
 ```bash
 cd recipes/beta/coral/examples/coral_demo
@@ -46,8 +76,9 @@ The served model's weights; the example trains a rank-32 LoRA of Qwen3-8B on Sli
 score of each attempt: a watcher reports each finalized attempt once, with the inference records of its calls.
 
 The scored attempts that start from one parent commit form a group. When `group_size` of them have a score, the group
-trains one step with the `tttd` algorithm (grouped leave-one-out advantages), and later attempts run
-on the new weights. [`samples.py`](samples.py) gives the grouping, and [`recipe.py`](recipe.py) names the training.
+trains one step with the training backend's built-in `tttd` algorithm, TTT-Discover's (grouped leave-one-out
+advantages), and later attempts run on the new weights. [`samples.py`](samples.py) gives the grouping, and
+[`recipe.py`](recipe.py) names the algorithm (`algorithm = "tttd"`).
 
 ## When to use it
 
@@ -63,7 +94,13 @@ Known limitations:
 
 ## Configuration
 
-Recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)):
+Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
+
+- `group_size`: the scored attempts of one parent that make a group, at least 2 (2).
+- `job_samples`: the attempts of one job, in complete groups (4), equal to Slime's `global-batch-size`.
+- `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters.
+
+The example's recipe file (`recipe.yaml`, [mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
 
 - `recipe.samples.group-size`: the scored attempts of one parent that make a group; 4 by default,
   2 in the example ([`CoralSettings`](samples.py)).
@@ -89,8 +126,14 @@ No measured results. The tests and the smoke run check the wiring, not learning.
 
 ```text
 coral/
+  recipe/                the recipe directory that reef recipe run uploads, and nothing else
+    recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    environment/
+      Dockerfile         the image of each round: Python and reef-client
+    src/
+      run.py             one round: propose the finished job's artifact, then train tttd on complete sibling groups
   __init__.py            exports the adapter and CoralRecipe
-  recipe.py              CoralRecipe: the class of each step; the algorithm is TTT-Discover's
+  recipe.py              CoralRecipe: the class of each step; the algorithm is the built-in tttd
   samples.py             samples service: CoralSamples and CoralGrouping, sibling groups of one parent commit
   jobs.py                samples, the data of a job: CoralJobData, complete sibling groups as one job
   middleware.py          ReefGatewayMiddleware: Reef scenario and tag headers on CORAL's gateway calls, and receipts
@@ -108,4 +151,5 @@ coral/
     smoke/               the run without GPUs: a canned Reef service and a scripted runtime
 ```
 
-The tests are in [`tests/recipes/coral/`](../../../tests/recipes/coral/).
+The tests are in [`tests/recipes/coral/`](../../../tests/recipes/coral/). They check that a round trains the
+comparison sets that the example's recipe file trains.

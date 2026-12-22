@@ -1,6 +1,6 @@
 """The one loader of recipes: a flat recipe config in, a recipe value out.
 
-A recipe class declares its configuration and does not load itself.
+A callable recipe may parse its config in ``from_config``. By default
 :func:`load_recipe` reads the declarations of a class and makes its value:
 
 - ``config_field`` fields from the ``data`` section, with their environment
@@ -19,7 +19,7 @@ deployment trains weights. No recipe class decides that for the launcher.
 
 The loader builds no runtime and no training component, and a recipe holds
 none (RFC #1390): the service assembly builds them
-(``reef.api.assembly.server.deployment_objects``).
+(``reef.deploy.server.startup_recipes.deployment_objects``).
 """
 
 from __future__ import annotations
@@ -45,10 +45,10 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.registry import recipe_class_for
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.errors import ConfigError
-from reef.core.plugins import PluginConfigError
-from reef.core.reports import report_class_for
+from reef.core.plugins import PluginConfigError, import_plugin_class
 from reef.core.values import deep_merge
 from reef.evaluation.activation import activation_reference
+from reef.protocol.reports import Report
 
 
 def load_recipe(
@@ -63,7 +63,7 @@ def load_recipe(
     ``config`` is the internal layout that ``reef.control.recipe.config`` produces: the class's fields under ``data``, and
     its sections at the top. ``field_values`` are the ``config_field`` values when the caller resolved them before,
     for example to connect the training component first; else the loader resolves them from ``data`` and
-    ``environ``.
+    ``environ``. ``Recipe.from_config`` calls this function.
 
     The class's own ``__post_init__`` checks the relations between the values. Raise ``RecipeConfigError`` for an
     invalid config.
@@ -91,7 +91,7 @@ def load_recipe(
             if config.get("activation") is not None:
                 arguments["activation"] = activation_reference(config["activation"])
             if config.get("report") is not None:
-                arguments["configured_report"] = report_class_for(config["report"])
+                arguments["configured_report"] = import_plugin_class(config["report"], Report, setting="report")
         except ConfigError as exc:
             raise RecipeConfigError(str(exc)) from exc
         return recipe_class(**arguments, **field_values)
@@ -110,8 +110,8 @@ def load_composite_recipe(
     """The composite of ``recipe_class`` whose ``components`` section names each component's recipe.
 
     Each component is loaded as a file's ``recipe`` section is, with the deployment's model. A component without a ``training_mode`` takes the composite's. ``field_values`` are the composite's
-    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, for a reserved
-    component name, and for components that run different training modes.
+    own ``config_field`` values. Raise ``RecipeConfigError`` for a config without components, a report on the
+    composite itself, a reserved component name, or components that run different training modes.
     """
     raw = config.get("components")
     if not isinstance(raw, Mapping) or not raw:

@@ -1,0 +1,400 @@
+openapi: 3.1.0
+info:
+  title: Data Service business protocol components
+  version: 1.0.0
+  description: Shared authentication, assignment authority, state, and errors for the independent business APIs.
+    All timestamps in resource responses are Unix seconds. Request available_at and lease expires_at use UTC RFC
+    3339. Asynchronous resource mutations require an Idempotency-Key; a retry with the same key and normalized body
+    replays the committed reply. A different body with that key conflicts. Claim replays require the original assignment
+    to remain current and unexpired. HTTP request and response bodies are limited to 64 MiB. For asynchronous resource
+    mutations, response-size rejection rolls back the mutation and receipt. Records use record-ID deduplication
+    and return inserted=false on a duplicate; they do not retain mutation reply receipts.
+security:
+- ServiceToken: []
+  Deployment: []
+paths: {}
+components:
+  securitySchemes:
+    ServiceToken:
+      type: http
+      scheme: bearer
+      description: Dedicated service-role credential.
+    Deployment:
+      type: apiKey
+      in: header
+      name: X-Reef-Deployment
+  schemas:
+    Identifier: {type: string, minLength: 1, maxLength: 1024}
+    Status: {type: string, enum: [queued, assigned, running, finished, failed]}
+    UnixTime:
+      type: number
+      description: Finite Unix seconds; fractional precision is preserved.
+    UtcTime:
+      type: string
+      format: date-time
+      pattern: Z$
+    Claim:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        attempt: {type: integer, minimum: 1}
+        worker_id: {$ref: '#/components/schemas/Identifier'}
+        token: {type: string, minLength: 1}
+      required: [incarnation, attempt, worker_id, token]
+      additionalProperties: false
+      description: Opaque authority for one assignment, resource incarnation, worker and service principal. Never
+        log the token.
+    AssignmentLease:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        attempt: {type: integer, minimum: 1}
+        worker_id: {$ref: '#/components/schemas/Identifier'}
+        token: {type: string, minLength: 1}
+        expires_at: {$ref: '#/components/schemas/UtcTime'}
+      required: [incarnation, attempt, worker_id, token, expires_at]
+      additionalProperties: false
+    FailureBudget:
+      type: object
+      properties:
+        max_attempts: {type: integer, minimum: 1}
+        charged_attempts: {type: integer, minimum: 0}
+      required: [max_attempts, charged_attempts]
+      additionalProperties: false
+    Problem:
+      type: object
+      properties:
+        code: {type: string, minLength: 1, maxLength: 1024}
+        message: {type: string, minLength: 1}
+        retryable: {type: boolean}
+        details: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [code, message, retryable]
+      additionalProperties: false
+    Error:
+      type: object
+      properties:
+        error: {$ref: '#/components/schemas/Problem'}
+        request_id: {type: string, minLength: 1}
+      required: [error, request_id]
+      additionalProperties: false
+      examples:
+      - error:
+          code: lease_lost
+          message: The assignment is no longer current.
+          retryable: false
+        request_id: request-example-1
+    WorkerRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        expected_revision: {type: integer, minimum: 1}
+        attempt: {type: integer, minimum: 1}
+      required: [claim]
+      additionalProperties: false
+    HeartbeatRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        expected_revision: {type: integer, minimum: 1}
+        attempt: {type: integer, minimum: 1}
+        lease_seconds: {type: number, exclusiveMinimum: 0}
+      required: [claim]
+      additionalProperties: false
+    FailRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        expected_revision: {type: integer, minimum: 1}
+        attempt: {type: integer, minimum: 1}
+        error: {$ref: '#/components/schemas/Problem'}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [claim, error]
+      additionalProperties: false
+      description: Fail the current attempt. Metadata holds worker annotations that the failure writes in the same
+        change.
+    ReleaseRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        expected_revision: {type: integer, minimum: 1}
+        attempt: {type: integer, minimum: 1}
+        reason: {type: string, enum: [shutdown, capacity, handed_back]}
+        available_at:
+          anyOf:
+          - {$ref: '#/components/schemas/UtcTime'}
+          - {type: 'null'}
+        error: {type: string, minLength: 1}
+        deferred: {type: boolean}
+        final: {type: boolean}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [claim, reason]
+      additionalProperties: false
+      description: Return an assignment without charging a failed attempt. Capacity releases increment deferrals.
+        final=true ends it as failed.
+    CancelRequest:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        reason: {type: string, minLength: 1}
+      description: The observed revision is required. Progress on the same incarnation does not prevent cancellation.
+      required: [incarnation, expected_revision, reason]
+      additionalProperties: false
+    RetryRequest:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        keep_deferrals: {type: boolean, default: false}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [incarnation, expected_revision]
+      additionalProperties: false
+    MetadataRequest:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        updates:
+          type: object
+          minProperties: 1
+          maxProperties: 1
+          additionalProperties: {$ref: ../messages.schema.json#/$defs/JsonValue}
+      required: [incarnation, expected_revision, updates]
+      additionalProperties: false
+      description: One registered producer annotation. Assignment authority and protected recovery fields cannot
+        be changed here.
+    WorkerMetadataRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        expected_revision: {type: integer, minimum: 1}
+        attempt: {type: integer, minimum: 1}
+        incarnation: {type: string, format: uuid}
+        updates: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [claim, updates]
+      additionalProperties: false
+      description: Only registered worker annotations can change. Recovery, run scope and producer-owned fields
+        remain protected.
+    FailureAnnotationRequest:
+      type: object
+      properties:
+        incarnation: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        error: {type: string, minLength: 1}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
+      required: [incarnation, expected_revision, error]
+      additionalProperties: false
+    LogLine:
+      type: object
+      properties:
+        number: {type: integer, minimum: 0, maximum: 2000}
+        at: {$ref: '#/components/schemas/UtcTime'}
+        level: {type: string, minLength: 1}
+        logger: {type: string, minLength: 1}
+        message: {type: string, maxLength: 4096}
+      required: [number, at, level, logger, message]
+      additionalProperties: false
+    LogRequest:
+      type: object
+      properties:
+        claim: {$ref: '#/components/schemas/Claim'}
+        created_sequence: {type: integer, minimum: 1}
+        lines:
+          type: array
+          items: {$ref: '#/components/schemas/LogLine'}
+          minItems: 1
+          maxItems: 2001
+      required: [claim, lines]
+      additionalProperties: false
+      description: Contiguous attempt-local log numbers. Equal replays are safe. A signed historical attempt may
+        flush logs after expiry without gaining task authority.
+    LogReceipt:
+      type: object
+      properties:
+        next_number: {type: integer, minimum: 0}
+        truncated: {type: boolean}
+      required: [next_number, truncated]
+      additionalProperties: false
+    LogPage:
+      type: object
+      properties:
+        lines:
+          type: array
+          items: {$ref: '#/components/schemas/LogLine'}
+          maxItems: 1000
+        next_number: {type: integer, minimum: -1}
+        has_more: {type: boolean}
+      required: [lines, next_number, has_more]
+      additionalProperties: false
+    CancelBatch:
+      type: object
+      properties:
+        ids:
+          type: array
+          items: {$ref: '#/components/schemas/Identifier'}
+        reason: {type: string, minLength: 1}
+      required: [ids, reason]
+      additionalProperties: false
+    Count:
+      type: object
+      properties:
+        count: {type: integer, minimum: 0}
+      required: [count]
+      additionalProperties: false
+    CountsRequest:
+      type: object
+      properties:
+        scenario: {$ref: '#/components/schemas/Identifier'}
+        operation: {$ref: '#/components/schemas/Identifier'}
+      required: [scenario]
+      additionalProperties: false
+    Counts:
+      type: object
+      properties:
+        counts:
+          type: object
+          properties:
+            queued: {type: integer, minimum: 0}
+            assigned: {type: integer, minimum: 0}
+            running: {type: integer, minimum: 0}
+            finished: {type: integer, minimum: 0}
+            failed: {type: integer, minimum: 0}
+          additionalProperties: false
+      required: [counts]
+      additionalProperties: false
+    PrefixCountsRequest:
+      type: object
+      properties:
+        scenario: {$ref: '#/components/schemas/Identifier'}
+        operation: {$ref: '#/components/schemas/Identifier'}
+        id_prefix: {type: string}
+        marker: {type: string}
+      required: [scenario, operation, id_prefix, marker]
+      additionalProperties: false
+    PrefixCounts:
+      type: object
+      properties:
+        counts:
+          type: object
+          additionalProperties:
+            type: array
+            prefixItems:
+            - {type: integer, minimum: 0}
+            - {type: string}
+            - {type: boolean}
+            items: false
+            minItems: 3
+            maxItems: 3
+      required: [counts]
+      additionalProperties: false
+      description: 'For each matching status: count, greatest ID, and whether the marker ID is present.'
+    PageRequest:
+      type: object
+      properties:
+        scenario: {$ref: '#/components/schemas/Identifier'}
+        state: {$ref: '#/components/schemas/Status'}
+        operation: {$ref: '#/components/schemas/Identifier'}
+        before_sequence: {type: integer, minimum: 1}
+        limit: {type: integer, minimum: 1, maximum: 1000, default: 50}
+      required: [scenario]
+      additionalProperties: false
+    ResourceState:
+      type: object
+      properties:
+        status: {$ref: '#/components/schemas/Status'}
+        scenario: {$ref: '#/components/schemas/Identifier'}
+        incarnation: {type: string, format: uuid}
+        revision: {type: integer, minimum: 1}
+        created_sequence: {type: integer, minimum: 1}
+        changed_sequence: {type: integer, minimum: 1}
+        ordering_key:
+          anyOf:
+          - {$ref: '#/components/schemas/Identifier'}
+          - {type: 'null'}
+        available_at: {$ref: '#/components/schemas/UnixTime'}
+        created_at: {$ref: '#/components/schemas/UnixTime'}
+        started_at:
+          anyOf:
+          - {$ref: '#/components/schemas/UnixTime'}
+          - {type: 'null'}
+        ended_at:
+          anyOf:
+          - {$ref: '#/components/schemas/UnixTime'}
+          - {type: 'null'}
+        lease_expires_at:
+          anyOf:
+          - {$ref: '#/components/schemas/UnixTime'}
+          - {type: 'null'}
+        attempt: {type: integer, minimum: 0}
+        worker_id:
+          anyOf:
+          - {$ref: '#/components/schemas/Identifier'}
+          - {type: 'null'}
+        run_scope:
+          anyOf:
+          - {$ref: '#/components/schemas/Identifier'}
+          - {type: 'null'}
+        failure_budget: {$ref: '#/components/schemas/FailureBudget'}
+        release_count: {type: integer, minimum: 0}
+        deferral_count: {type: integer, minimum: 0}
+        progress_count: {type: integer, minimum: 0}
+        terminal_reason:
+          anyOf:
+          - {type: string, enum: [attempts_exhausted, permanent_error, cancelled]}
+          - {type: 'null'}
+        error: {type: [string, 'null']}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
+        submission_mode: {type: string, enum: [append, coalesce]}
+        lease: {$ref: '#/components/schemas/AssignmentLease'}
+      description: queued → assigned → running → finished or failed. Lease expiry can return work to queued. A release
+        keeps its progress; a new attempt receives a new claim. Lease expiry uses Data service time. Revision is
+        the changed sequence. A heartbeat extends the lease without adding a change event.
+      required: [status, scenario, incarnation, revision, created_sequence, changed_sequence, ordering_key, available_at,
+        created_at, started_at, ended_at, lease_expires_at, attempt, worker_id, run_scope, failure_budget, release_count,
+        deferral_count, progress_count, terminal_reason, error, metadata, submission_mode]
+      allOf:
+      - if:
+          properties:
+            status: {enum: [assigned, running]}
+        then:
+          properties:
+            worker_id: {$ref: '#/components/schemas/Identifier'}
+            lease_expires_at: {$ref: '#/components/schemas/UnixTime'}
+            ended_at: {type: 'null'}
+        else:
+          properties:
+            worker_id: {type: 'null'}
+            lease_expires_at: {type: 'null'}
+      - if:
+          properties:
+            status: {enum: [finished, failed]}
+        then:
+          properties:
+            ended_at: {$ref: '#/components/schemas/UnixTime'}
+        else:
+          properties:
+            ended_at: {type: 'null'}
+      - if:
+          properties:
+            status: {const: finished}
+        then:
+          properties:
+            result: {type: object}
+        else:
+          properties:
+            result: {type: 'null'}
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 256}
+      description: Reuse this key and body when the response is lost. Leading/trailing spaces are invalid.
+  responses:
+    Error:
+      description: 400 malformed request/key; 401 missing service credential; 403 wrong role/deployment; 404 absent
+        resource; 409 lease_lost, revision_conflict, conflicting resource, or idempotency conflict; 413 byte limit;
+        422 invalid business data; 503 unavailable storage. Only 503 is marked retryable.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

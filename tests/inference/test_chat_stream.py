@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from reef.inference.chat import ChatStreamRelay, StreamedToolCall, _AnthropicEventWriter, _OpenAIChunkWriter
+from reef.inference.chat_streaming import ChatStreamRelay, StreamedToolCall, _AnthropicEventWriter, _OpenAIChunkWriter
 
 
 @pytest.mark.unit

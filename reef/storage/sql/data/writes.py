@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -15,41 +15,41 @@ from typing import Any
 from sqlalchemy import bindparam, delete, insert, select, update
 from sqlalchemy.engine import Connection
 
-from reef.core.errors import ReefError
+from reef.core.trajectory.atif_calls import call_shape
 from reef.core.trajectory.index import ParentCandidate, call_key
-from reef.core.trajectory.payloads import call_shape
-from reef.core.values import canonical_json
-from reef.storage.data.item_kinds import TaskFilesReference
-from reef.storage.data.segments import SegmentLine
-from reef.storage.data.store import (
-    SET_KEYS,
-    ItemConflictError,
-    ItemNotFoundError,
-    NewItem,
-    ScenarioArchivedError,
-    StoredItem,
-    check_item_id,
-    check_owner,
-    declared_item_id,
+from reef.core.work.data import check_owner
+from reef.protocol.base import ReefError, canonical_json
+from reef.storage.data.item_kinds import LEGACY_HARNESS_KIND, TaskFilesReference, json_digest
+from reef.storage.data.item_writes import (
     generation_origin,
-    held_sets,
-    patched_metadata,
     prepared_items,
-    record_link_scope,
     replaced_task_digest,
     replaced_trajectory_digest,
 )
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
+from reef.storage.data.metadata import check_item_id, declared_item_id, patched_metadata, record_link_scope
+from reef.storage.data.segments import SegmentLine
+from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json
-from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
+from reef.storage.sql.tables import batches
 
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
 #: The most items that one transaction of a group commit writes.
 GROUP_COMMIT_ITEMS = 200
+
+
+def same_harness_digest(content: object, digest: str) -> bool:
+    """Does the stored digest match this artifact with only the other harness spelling?"""
+    if not isinstance(content, Mapping) or content.get("kind") not in ("harness", LEGACY_HARNESS_KIND):
+        return False
+    other = "harness" if content["kind"] == LEGACY_HARNESS_KIND else LEGACY_HARNESS_KIND
+    return json_digest({**content, "kind": other}) == digest
 
 
 def trajectory_batches[T](values: Iterable[tuple[T, int]]) -> Iterator[list[T]]:
@@ -100,7 +100,7 @@ class ItemWrites:
     def __init__(
         self,
         database: SQLDataDatabase,
-        item_uses: ItemUses,
+        item_uses: SQLItemUses,
         item_sets: ItemSets,
         call_totals: CallTotals,
         item_deletes: ItemDeletes,
@@ -303,7 +303,7 @@ class ItemWrites:
     def commit_creates(self, owner: str, batch: Sequence[PendingCreate]) -> list[tuple[StoredItem, ...]]:
         """Write the rows of the creates ``batch`` of ``owner`` in one transaction, and return the items of each.
 
-        An ID in two creates gets the row of the first; another digest in the later one is an ``ItemConflictError``.
+        An ID in two creates gets the row of the first; different content in the later one is an ``ItemConflictError``.
         """
         return self.write_creates(owner, batch, self.database.transaction())
 
@@ -349,20 +349,19 @@ class ItemWrites:
                 ],
                 {key: list(found.values()) for key, found in parents.items()},
             )
-            # An ID that was stored before, or that a concurrent create stored first, keeps its row; another digest
-            # there is a conflict, and the rollback removes the rows that this call inserted. A row of this call has
-            # the digest of its first item with that ID.
+            # Check every create against the first row for this ID, including concurrent retries. Only the
+            # spelling of the harness kind can differ. A conflict rolls back all inserts of this batch.
             kept = [item_id for item_id in values if item_id not in sequences]
             stored_rows = self.database.rows(connection, owner, kept) if kept else {}
-            for item_id, row in stored_rows.items():
-                if row["digest"] != values[item_id]["digest"]:
-                    raise ItemConflictError(f"item {item_id!r} of {owner!r} is stored with other content")
             stored = {
                 item.item_id: item
                 for item in self.database.stored_items(connection, owner, list(stored_rows.values()), content=False)
             }
-            for item, _, digest in prepared:
-                if item.item_id in sequences and digest != values[item.item_id]["digest"]:
+            for item, metadata, digest in prepared:
+                row = stored_rows[item.item_id] if item.item_id in stored_rows else values[item.item_id]
+                if digest != row["digest"] and not (
+                    metadata["kind"] == row["kind"] == "artifact" and same_harness_digest(item.content, row["digest"])
+                ):
                     raise ItemConflictError(f"item {item.item_id!r} of {owner!r} is stored with other content")
             return [
                 tuple(
@@ -385,6 +384,28 @@ class ItemWrites:
             ]
 
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
+        return self.patch_items(owner, item_ids, patch, lambda metadata: patch)
+
+    def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
+        check_set_key(kind, name, None)
+        key = SET_KEYS[kind]
+        return self.patch_items(
+            owner,
+            item_ids,
+            {key: [name]},
+            lambda metadata: {key: list(dict.fromkeys((*metadata.get(key, ()), name)))},
+        )
+
+    def patch_items(
+        self,
+        owner: str,
+        item_ids: Sequence[str],
+        patch: Mapping[str, Any],
+        patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    ) -> tuple[StoredItem, ...]:
+        """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
+        transaction. ``patch`` names the scenarios and the sets that these patches add, so that the transaction
+        locks the scenarios whose uses can change."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
         with self.database.transaction() as connection:
@@ -416,8 +437,9 @@ class ItemWrites:
             if missing:
                 raise ItemNotFoundError(f"{owner!r} stores no item {missing[0]!r}")
             patched = {
-                item_id: patched_metadata(json.loads(existing[item_id]["metadata_json"]), patch)
+                item_id: patched_metadata(metadata, patch_of(metadata))
                 for item_id in unique_ids
+                for metadata in (json.loads(existing[item_id]["metadata_json"]),)
             }
             items = self.database.items_table
             connection.execute(
@@ -436,9 +458,10 @@ class ItemWrites:
             if holds is not None:
                 # The patch named a key of the sets: the rows of the items' sets follow their new metadata.
                 item_sets = self.database.item_sets_table
-                connection.execute(
-                    delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(unique_ids))
-                )
+                for ids in batches(unique_ids):
+                    connection.execute(
+                        delete(item_sets).where(item_sets.c.owner == owner, item_sets.c.item_id.in_(ids))
+                    )
                 self.item_sets.insert_sets(connection, owner, changed)
             return tuple(
                 StoredItem(existing[item_id]["sequence"], owner, item_id, metadata, existing[item_id]["digest"])
@@ -448,6 +471,12 @@ class ItemWrites:
     def scenario_generation(self, owner: str, scenario: str) -> str:
         check_owner(owner)
         check_owner(scenario)
+        # A scenario that has a generation needs no write transaction. A write that names a generation checks it
+        # again under the scenario's lock, so a generation that an archive ends after this read is refused there.
+        with self.database.transaction(read_only=True) as connection:
+            current = self.current_generation(connection, owner, scenario)
+        if current is not None:
+            return current
         with self.database.transaction() as connection:
             self.database.lock_scenarios(connection, owner, [scenario])
             current = self.current_generation(connection, owner, scenario)

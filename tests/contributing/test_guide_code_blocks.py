@@ -1,13 +1,9 @@
-"""The guides "Production interfaces" and "Connect an agent" show only code of the repository, and the deployment
-files of the first load.
-
-A code block that is a run of lines of a file cannot go out of date without a failure here. The two deployment
-files of this suite, and the recipe file of the weight deployment, name a class of the repository's test doubles at
-each plug point.
-"""
+"""Run the Python protocol examples and check the source and deployment excerpts in the guides."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,17 +14,17 @@ from tests.support.guide_code_blocks import code_blocks, holds, stripped_lines
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 from tests.support.training_deployment import LocalDeployment, LocalServingFactory
 
-from reef.api.assembly.server import DeploymentRecipes
-from reef.api.assembly.serving import serving_mode, serving_runtime_config
-from reef.artifact.repository import ConfigurableRepositoryBackendFactory
+from reef.artifact.backend import ArtifactBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
 from reef.config.training import training_deployment_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.server.serving import serving_mode, serving_runtime_config
+from reef.deploy.server.startup_recipes import DeploymentRecipes
 from reef.execution.sandbox.config import build_executor
 from reef.harness.adapters import get_adapter
-from reef.inference.registry import runtime_factory_for
+from reef.inference.registry import RuntimeFactory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDES = (
@@ -46,6 +42,22 @@ ENVIRONMENT = {
     "REEF_RECORD_DATABASE_URL": "postgresql://reef:secret@database.example/reef",
     "REEF_UPSTREAM_API_KEY": "test-key",
 }
+
+
+@pytest.mark.unit
+def test_python_protocol_examples_run_independently_without_site_packages() -> None:
+    page = (REPO_ROOT / "docs/reference/python-protocols.rst").read_text(encoding="utf-8")
+    examples = code_blocks(page, "python")
+    assert examples
+    for example, output in zip(examples, code_blocks(page, "text"), strict=True):
+        result = subprocess.run(
+            [sys.executable, "-E", "-S", "-c", example],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert result.stdout == output, example
 
 
 def loaded(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ServiceSettings:
@@ -85,7 +97,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
 
     # inference.serving names the factory of the serving runtime, which gets inference.serving-config.
     serving = serving_mode(settings, backend)
-    assert isinstance(runtime_factory_for(serving), LocalServingFactory)
+    assert isinstance(RuntimeFactory.named(serving), LocalServingFactory)
     assert serving_runtime_config(settings, backend, None)["replicas"] == 2
 
     # The activation section of the recipe file names the rule, and its config goes to from_config. The rule is the
@@ -95,9 +107,7 @@ def test_the_weights_deployment_names_a_class_that_reef_accepts_at_each_plug_poi
     assert isinstance(rule, ComponentRule) and rule.component == "weights"
 
     # storage.artifact-backend names the factory of the artifact backend, with its config.
-    backend_reference = ConfigurableRepositoryBackendFactory.reference(
-        settings.artifact_backend, setting="storage.artifact_backend"
-    )
+    backend_reference = ArtifactBackend.reference(settings.artifact_backend, setting="storage.artifact_backend")
     assert backend_reference.plugin_class is MemoryArtifactBackend and backend_reference.config == {"label": "demo"}
     assert settings.record_backend == "postgres"
     assert settings.record_database_url == ENVIRONMENT["REEF_RECORD_DATABASE_URL"]

@@ -7,15 +7,15 @@ the trained weights. The `inference settings <configuration-settings.rst#inferen
 A minimal example
 -----------------
 
-This ``inference`` section of a deployment file (``serve.yaml``) serves a model on one SGLang engine. The same file
-sets ``training.backend``, because engines serve the weights of a weight-training deployment.
+This ``inference`` section of a deployment file (``serve.yaml``) serves each scenario on one SGLang engine. The same
+file sets ``training.backend``, because engines serve the weights of a weight-training deployment. It names no model:
+each engine group runs the model of its scenario's recipe file.
 
 .. code:: yaml
 
    inference:
      serving: engines
      backend: sglang
-     model-path: Qwen/Qwen2.5-1.5B-Instruct
      num-gpus: 1
      tensor-parallel-size: 1
      options:
@@ -52,8 +52,8 @@ Share the GPUs among scenarios
 ------------------------------
 
 An engine group is the engines that serve one set of weights on GPUs of their own. Each group runs the model of
-its scenario: the model that the scenario names, else the deployment's ``inference.model-path``. A recipe file names
-the scenario's model (`The model <configuration-recipe.rst#the-model>`__).
+its scenario: the model that the scenario names. A recipe file names
+the scenario's model (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__).
 
 - With full-weight snapshots, Reef starts a group for each version that a scenario serves: its active version, and
   each version that it serves beside that one. A group starts when its version first serves, and stops when no
@@ -79,7 +79,8 @@ The profile sets the size of each group, and ``inference.num-gpus`` the GPUs tha
 - Without a profile, ``inference.num-gpus``, ``tensor-parallel-size`` and ``options`` describe the one group, and
   the host has room for that group only.
 - On other hosts, each entry of ``inference.remote.components`` has its ``url`` and, optionally, ``num-gpus``. A
-  component without ``num-gpus`` has room for one group. Start each host with the same ``--num-gpus``.
+  component without ``num-gpus`` has room for one group. Start the component on each host with a ``--num-gpus``
+  equal to its entry's ``num-gpus``.
 - When no GPUs are free, a version that needs a new group does not serve: the serving status reports the error,
   and the scenario keeps the version that it served. Stop serving another version to free its group. An adapter
   group frees its GPUs only when Reef stops.
@@ -93,7 +94,7 @@ prefix but keep ``router-``. On the command line:
 
 .. code:: bash
 
-   reef serve --inference.model-path Qwen/Qwen2.5-1.5B-Instruct \
+   reef serve --inference.backend sglang \
      --inference.options.mem-fraction-static 0.8
 
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.

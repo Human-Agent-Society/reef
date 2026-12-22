@@ -28,10 +28,10 @@ from tests.routing.routing_fakes import (
     running_router,
 )
 
-from reef.api.app import CONTROL_APPLICATION, create_app
-from reef.api.lifecycle import LifecycleSettings
-from reef.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
+from reef.inference.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit
 CHAT_PATH = "/v1/chat/completions"
@@ -202,7 +202,7 @@ async def serve_large_response(
             assert response.status == 200
             async with asyncio.timeout(30):
                 while True:
-                    records = list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))
+                    records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                     status = await lifecycle_status()
                     if records and status["active_requests"] == 1 and status["pending_writes"] == 0:
                         break
@@ -230,6 +230,6 @@ async def serve_large_response(
             assert refused.status == 503
             assert client.connection.sock is first_socket
             assert provider.completions == 1
-            assert len(list(dispatcher.get_or_create_scenario("coding").records.replay("coding"))) == 1
+            assert len(list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))) == 1
         finally:
             client.close()

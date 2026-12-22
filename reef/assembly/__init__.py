@@ -1,0 +1,86 @@
+"""The parts that build a Reef service: what a deployment calls to host Reef in a process of its own.
+
+``reef serve`` builds its services from these parts, and a deployment that adds routes, workers or stores of its
+own builds them the same way. A plugin does not need this module: it needs the module of its kind in
+``reef.plugins``.
+
+- The settings: ``load_service_settings`` reads a deployment file into ``ServiceSettings``. ``config_option`` and
+  ``config_metadata`` declare a setting of a plugin, ``PluginSettings`` is the base of a plugin's settings, and
+  ``RESERVED_CONFIG_KEYS`` are the keys that Reef keeps for itself.
+- The stores: ``build_data_store``, ``build_task_files``, ``build_artifact_backend`` and ``open_coordination`` open
+  the stores that the settings name. ``ScenarioReads`` reads the owner and the stored evaluations
+  (``StoredEvaluation``) of the scenarios, for a process that runs no control service. ``postgres_url`` gives the
+  URL of a PostgreSQL database in the form that the stores take.
+- The application: ``build_app`` gives the HTTP application of the services that a process runs, and
+  ``build_dispatcher`` the dispatcher behind it (``Dispatcher`` in ``reef.plugins.data_store``).
+  Use ``assemble_dispatcher`` with open stores to get an idle dispatcher. Call ``start()`` before serving.
+  ``service_application`` is an application with Reef's middleware for routes of the deployment. ``get_dispatcher`` reads the dispatcher of an application.
+  ``own_dispatcher`` makes an application close a dispatcher when the application cleans up, also after a start
+  that failed.
+- The services and their workers: ``SERVICE_NAMES``, ``ServiceSet`` and ``ServiceWorkers`` say which services a
+  process runs and hold their background workers. ``DataExport`` is the export of the data queue, whose worker is
+  ``DataWorker`` in ``reef.plugins.work_queue``.
+- The backends from the settings: ``RuntimeRegistry`` builds the serving runtime, ``training_deployment_for``,
+  ``training_backend_facts`` and ``build_training_component`` the training backend, ``recipe_host`` and
+  ``recipe_sources`` the host and the sources of the recipes.
+"""
+
+from reef.config.settings import ServiceSettings
+from reef.config.training import training_deployment_for
+from reef.control.api.app import get_dispatcher, get_recipe_calls, own_dispatcher
+from reef.control.api.routes.data import download_seconds
+from reef.control.assembly import assemble_dispatcher
+from reef.control.recipe.host import recipe_host
+from reef.control.recipe.sources import recipe_sources
+from reef.core.config import config_metadata, config_option
+from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES
+from reef.core.http.web import service_application
+from reef.core.plugins import PluginSettings
+from reef.core.tasks.harbor import RESERVED_CONFIG_KEYS
+from reef.data.worker import DataExport
+from reef.deploy import build_app
+from reef.deploy.orchestrator import load_service_settings
+from reef.deploy.server.scenario_reads import ScenarioReads
+from reef.deploy.server.startup import build_artifact_backend, build_data_store, build_dispatcher, build_task_files
+from reef.execution.workers import SERVICE_NAMES, ServiceSet, ServiceWorkers
+from reef.inference.registry import RuntimeRegistry
+from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.setup import postgres_url
+from reef.train.component import build_training_component, training_backend_facts
+
+__all__ = [
+    "EVALUATION_ROUTES",
+    "PAGE_ROUTES",
+    "RESERVED_CONFIG_KEYS",
+    "SERVICE_NAMES",
+    "DataExport",
+    "PluginSettings",
+    "RuntimeRegistry",
+    "ScenarioReads",
+    "ServiceSet",
+    "ServiceSettings",
+    "ServiceWorkers",
+    "StoredEvaluation",
+    "assemble_dispatcher",
+    "build_app",
+    "build_artifact_backend",
+    "build_data_store",
+    "build_dispatcher",
+    "build_task_files",
+    "build_training_component",
+    "config_metadata",
+    "config_option",
+    "download_seconds",
+    "get_dispatcher",
+    "get_recipe_calls",
+    "load_service_settings",
+    "open_coordination",
+    "own_dispatcher",
+    "postgres_url",
+    "recipe_host",
+    "recipe_sources",
+    "service_application",
+    "training_backend_facts",
+    "training_deployment_for",
+]

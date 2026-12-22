@@ -14,14 +14,14 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from reef.artifact.sources import REFERENCE_FILE, HuggingFaceRevision, HuggingFaceRevisionFiles, read_reference
-from reef.core.values import JsonValue
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.integration.tinker.sampling import TinkerSampler
+from reef.protocol.base import JsonValue
 from reef.train.spindle_backend.export import CheckpointExporter
 from reef.train.spindle_backend.facts import SpindleFullFacts
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
-from reef.train.tinker_backend.client import TinkerClient
+from reef.train.tinker_backend.client import SingleModelClients, TinkerClient
 from reef.train.tinker_backend.component import TinkerJobComponent
 
 
@@ -43,7 +43,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
 
     So every snapshot refers to its weights on the Hub (``artifact_format`` ``"full"``): Spindle's sampler serves a
     manifest's ``sampler_path``, and any other runtime loads the referenced weights. An import takes exactly these
-    forms: a manifest that ``validated`` takes beside a reference that resolves to full weights, or files that are
+    forms: a manifest that ``facts.validated`` takes beside a reference that resolves to full weights, or files that are
     the base's files (equal content ID), whether Reef keeps them by reference or as a copy. Any other full weights
     are refused, since the engine trains its base only. So every artifact without a manifest has the base's
     weights: ``train-from`` starts it fresh, and Spindle's sampler serves it as the base model.
@@ -53,25 +53,25 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
 
     def __init__(
         self,
-        base_model: str,
+        base_model: str | None,
         config: SpindleFullSettings,
         client: TinkerClient,
         exporter: CheckpointExporter,
         *,
         sampler: TinkerSampler | None = None,
     ) -> None:
-        # The facts refuse a base model that is not the repo of the base.
+        # The facts refuse a base model that is not the repo of the base; an empty one is the base's repo.
         facts = SpindleFullFacts.of(base_model, config)
         self._revision = facts.base
         self._exporter = exporter
         #: The content ID of the base's files, read from the Hub at the first import.
         self.base_checksum: str | None = None
         super().__init__(
-            base_model,
+            facts.model,
             config,
-            client,
+            # A Spindle deployment's engine trains the one model of its base.
+            SingleModelClients(facts.model, client, sampler),
             facts=facts,
-            sampler=sampler,
             score_centering=config.score_centering_settings,
         )
 
@@ -81,7 +81,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
         (directory / REFERENCE_FILE).write_text(json.dumps(revision.to_dict()) + "\n", encoding="utf-8")
 
     def start_at(self, directory: Path) -> TinkerCheckpoint | FreshStart:
-        """A manifest that ``validated`` takes, whatever it refers to; else a reference to the base, which starts
+        """A manifest that ``facts.validated`` takes, whatever it refers to; else a reference to the base, which starts
         fresh; else ``ValueError``."""
         if (directory / MANIFEST).is_file():
             return super().start_at(directory)
@@ -89,7 +89,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
         if revision != self._revision:
             named = "no Tinker checkpoint manifest" if revision is None else f"a reference to {revision.uri}"
             raise ValueError(f"the start {directory} holds {named}, not the base {self._revision.uri}")
-        return FreshStart(self._model)
+        return FreshStart(self.facts.model)
 
     def check_remote_artifact(self, names: Mapping[str, JsonValue]) -> None:
         """What ``SpindleFullFacts.check_artifact`` left of an import: the manifest's state resolves on the service
@@ -102,7 +102,7 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
                 raise ValueError(f"{revision.uri} holds no full weights: config.json and safetensors")
         elif names["files"] != self.base_files_id():
             raise ValueError(
-                f"the {self.name} training component trains only its base {self._revision.uri}: an import of full "
+                f"the {self.facts.name} training component trains only its base {self._revision.uri}: an import of full "
                 "weights holds the base's files, or a manifest of a full-parameter checkpoint of it"
             )
 

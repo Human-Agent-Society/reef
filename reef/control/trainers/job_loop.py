@@ -15,7 +15,7 @@ A job continues the trainer's training start unless its request names another st
 A job that continues the training start begins there and moves it to each checkpoint that it saves, so the next such
 job continues where it ended; the trainer runs one such job at a time. A job with its own start never moves the
 training start, and it runs beside the other jobs when the component allows it
-(``TrainingComponent.concurrent_jobs``).
+(``TrainingBackendFacts.concurrent_jobs``).
 """
 
 from __future__ import annotations
@@ -25,13 +25,17 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.artifact.artifact import Artifact
-from reef.core.job_data import JobData, JobOutcome
+from reef.control.trainers.memory_store import memory_data_store
+from reef.control.trainers.training_slot import TrainingSlot
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.values import deep_merge
+from reef.core.work.jobs import job_id_for
+from reef.protocol.training.job_data import JobData, JobOutcome
 from reef.storage.data.job_data import JobDataRef, job_data_key
-from reef.storage.data.store import DataStore, MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
-from reef.train.component import JobStatus, SavedCheckpoint, TrainingComponent, TrainingJob, job_id_for
-from reef.train.types import TrainingCommit
+from reef.storage.data.store import DataStore
+from reef.storage.data.training_job import TrainingJob
+from reef.train.component import TrainingComponent
+from reef.train.types.results import TrainingCommit
 
 #: The key of a checkpoint commit's metrics that the job loop writes itself.
 TRAINING_JOB_KEY = "training_job"
@@ -50,7 +54,10 @@ class RunningJob:
     Values: ``job_id`` is the job's non-empty ID. ``start`` is the non-empty start that the job trains from, as the
     training component reads it. ``checkpoints_handled`` is the number of its saved checkpoints that the trainer
     committed, a non-negative int. ``train_from`` is the non-empty ID of the artifact that the job's request named as
-    its start, or None for a job that continues the training start.
+    its start, or None for a job that continues the training start. ``isolated`` is true for a candidate job
+    with its own start whose checkpoints never activate automatically. ``cancelled`` is true for a job that continued
+    the training start before the start changed (``JobLoop.started_from``): control cancelled it at the component,
+    publishes none of its checkpoints any more, and commits its end as failed once the component reports it ended.
     Purpose: ``JobLoop`` makes the value; ``JobLoopState`` holds it.
     """
 
@@ -58,6 +65,8 @@ class RunningJob:
     start: str
     checkpoints_handled: int = 0
     train_from: str | None = None
+    isolated: bool = False
+    cancelled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
@@ -67,6 +76,10 @@ class RunningJob:
         require_count(self.checkpoints_handled, "RunningJob.checkpoints_handled")
         if self.train_from is not None and (not isinstance(self.train_from, str) or not self.train_from):
             raise ValueError("RunningJob.train_from must be a non-empty string or None")
+        if not isinstance(self.isolated, bool) or (self.isolated and self.train_from is None):
+            raise ValueError("RunningJob.isolated must be a boolean and requires train_from when true")
+        if not isinstance(self.cancelled, bool) or (self.cancelled and self.train_from is not None):
+            raise ValueError("RunningJob.cancelled must be a boolean, and only a job that continued the start is")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +87,8 @@ class RunningJob:
             "start": self.start,
             "checkpoints_handled": self.checkpoints_handled,
             "train_from": self.train_from,
+            **({"isolated": True} if self.isolated else {}),
+            **({"cancelled": True} if self.cancelled else {}),
         }
 
 
@@ -112,8 +127,8 @@ class JobLoopState:
 
     @property
     def continuing_job(self) -> RunningJob | None:
-        """The running job that continues the training start, or None."""
-        return next((job for job in self.jobs if job.train_from is None), None)
+        """The running job that continues the training start, or None. A cancelled job continues no start."""
+        return next((job for job in self.jobs if job.train_from is None and not job.cancelled), None)
 
     def to_dict(self) -> dict[str, Any]:
         """The value as a JSON object; ``from_dict`` of the result is an equal value."""
@@ -142,7 +157,7 @@ class JobLoopState:
         elif set(value) == keys | {"jobs"}:
             job_keys = {"job_id", "start", "checkpoints_handled", "train_from"}
             if not isinstance(value["jobs"], list) or not all(
-                isinstance(job, Mapping) and set(job) == job_keys for job in value["jobs"]
+                isinstance(job, Mapping) and set(job) - {"isolated", "cancelled"} == job_keys for job in value["jobs"]
             ):
                 raise ValueError(f"a job loop state's jobs each have the keys {sorted(job_keys)}")
             jobs = tuple(RunningJob(**job) for job in value["jobs"])
@@ -179,6 +194,11 @@ class JobLoop:
     them in a new temporary directory, for a process that keeps no state across restarts. ``submit`` and
     ``poll`` return the ``JobCommit`` that the trainer commits next. ``waiting_job`` is the job whose data
     directory ``submit`` wrote and that the component has not taken yet (``JobCheckPendingError``), or None.
+    ``training_slot`` is the process's training, which each submission binds to ``scenario`` (``TrainingSlot.bind``),
+    or None for a loop that binds nothing; ``training_life`` is the scenario's life when the loop was built, for which
+    it binds. The binding comes before the job's data directory is written: a scenario whose job got this far has
+    started to train, and it keeps the training for its life even when the write or the submission then fails, as a
+    scenario that trains on its own keeps it from its load.
     """
 
     def __init__(
@@ -189,6 +209,7 @@ class JobLoop:
         scenario_component: str | None = None,
         scenario_model: str | None = None,
         data_store: DataStore | None = None,
+        training_slot: TrainingSlot | None = None,
     ) -> None:
         if not isinstance(component, TrainingComponent):
             raise TypeError(f"component must be a TrainingComponent, got {type(component).__name__}")
@@ -198,8 +219,34 @@ class JobLoop:
         self.scenario = scenario
         self.scenario_component = scenario_component
         self.scenario_model = scenario_model
-        self.data_store = MemoryDataStore(LocalTaskFileStore()) if data_store is None else data_store
+        #: The store that the loop made, which it closes (``close``); None when the caller gave one.
+        self.own_data_store: DataStore | None = None
+        if data_store is None:
+            data_store = memory_data_store()
+            self.own_data_store = data_store
+        self.data_store = data_store
         self.waiting_job: TrainingJob | None = None
+        #: The process's training, which each submission binds to the scenario; None binds nothing.
+        self.training_slot = training_slot
+        #: The life of the scenario that the loop serves (``TrainingSlot.life``): a delete ends it, and a later bind
+        #: of the loop binds nothing.
+        self.training_life = 0 if training_slot is None else training_slot.life(scenario)
+
+    def bind_training(self) -> None:
+        """Bind the process's training to the loop's scenario for the loop's life (``TrainingSlot.bind``); raise its
+        ``ReefError`` when another scenario holds the training. A loop with no slot binds nothing."""
+        if self.training_slot is not None:
+            self.training_slot.bind(self.scenario, self.component, self.training_life)
+
+    def check_training(self) -> None:
+        """Raise the ``ReefError`` that ``bind_training`` would raise now, and bind nothing."""
+        if self.training_slot is not None:
+            self.training_slot.check(self.scenario, self.component)
+
+    def close(self) -> None:
+        """Close the data store that the loop made. A store that the caller gave stays open."""
+        if self.own_data_store is not None:
+            self.own_data_store.close()
 
     def job_id(
         self,
@@ -213,7 +260,7 @@ class JobLoop:
         (``state.finished_jobs``), the component, the start, the key of the data's rows, its request, and the
         parameters that the recipe and the request give.
 
-        The component's own defaults (``TrainingComponent.job_defaults``) are not in the hash, although ``submit``
+        The backend's own defaults (``TrainingBackendFacts.job_defaults``) are not in the hash, although ``submit``
         sends them with the job: a change of the deployment's defaults must not make a resubmission a second job.
 
         Two jobs of one trainer never share an ID, even with the same data from the same start: their ordinals
@@ -234,15 +281,16 @@ class JobLoop:
             "samples": job_data_key(data) if directory is None else directory.key,
             "request": data.request_to_dict(),
         }
-        return job_id_for(self.component.name, start, identity, parameters)
+        return job_id_for(self.component.facts.name, start, identity, parameters)
 
     def accepts_job(self, state: JobLoopState, *, continues: bool) -> bool:
         """Whether ``submit`` takes one more job now; ``continues`` is whether the job continues the training start.
-        Such jobs run one at a time, since each begins where the one before ended. So does every job of a component
-        without ``TrainingComponent.concurrent_jobs``."""
-        if not self.component.concurrent_jobs:
+        Such jobs run one at a time, since each begins where the one before ended; a cancelled one counts until its
+        end is committed. So does every job of a component without ``TrainingBackendFacts.concurrent_jobs``."""
+        if not self.component.facts.concurrent_jobs:
             return not state.jobs
-        return not continues or state.continuing_job is None
+        # A cancelled job that continued the start before runs until its end is committed: the next such job waits.
+        return not continues or not any(job.train_from is None for job in state.jobs)
 
     def submit(
         self,
@@ -262,35 +310,44 @@ class JobLoop:
         ``job_id``. ``parameters``
         is the mapping that the pipeline's jobs class gives for
         ``data``, which encodes as JSON; the job trains with the component's own defaults of the data's kind under
-        them (``TrainingComponent.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
+        them (``TrainingBackendFacts.job_defaults``), which ``job_id`` does not hash. The loop writes ``data`` as the job's data directory first, or takes
         ``directory``, the one that the pipeline wrote in batches for data that holds no sample. The directory
         holds no request: the job keeps only its ID (``TrainingJob.request_id``). ``train_from_artifact_id`` is the
         artifact of the training start, for the job listing of a job that continues it, or None. Raise ``ValueError``
-        when ``accepts_job`` is false, and when the component refuses the job. Raise ``JobCheckPendingError`` while
-        the component waits for the check of the job: a later call with the same rows, start and parameters names
+        when ``accepts_job`` is false, and when the component refuses the job. Raise ``ReefError`` when another
+        scenario holds the process's training (``bind_training``): the job is not written or submitted. Raise
+        ``JobCheckPendingError`` while the component waits for the check of the job: a later call with the same rows, start and parameters names
         the same job and submits it, and its data directory is written once.
         """
         if (start is None) != (train_from is None):
             raise ValueError("a job names its start and the start's artifact together, or neither")
+        request = data.request
+        if request is not None and request.isolated and (train_from is None or train_from != request.train_from):
+            raise ValueError("an isolated job must start from the artifact its request named")
         if not self.accepts_job(state, continues=train_from is None):
             raise ValueError("the trainer runs one such job at a time")
-        backend = self.component.name
+        # A scenario starts to train, and binds the training, with its first job.
+        self.bind_training()
+        backend = self.component.facts.name
         start = state.start if start is None else start
         job_id = self.job_id(state, start, data, parameters, directory)
+        running = RunningJob(job_id, start, train_from=train_from, isolated=request is not None and request.isolated)
         kind = data.sample_kind
         # The component's own defaults go under the job's parameters here, after the ID. Data with no sample, such
         # as a harness step, has no kind and takes none.
-        job_parameters = parameters if kind is None else deep_merge(self.component.job_defaults(kind), parameters)
+        job_parameters = (
+            parameters if kind is None else deep_merge(self.component.facts.job_defaults(kind), parameters)
+        )
         job = self.waiting_job
         if job is None or job.job_id != job_id:
             job = TrainingJob(
                 job_id,
                 backend,
                 start,
-                self.data_store.write_job_directory(data) if directory is None else directory,
+                self.data_store.job_directories.write(data) if directory is None else directory,
                 job_parameters,
                 scenario=self.scenario,
-                request_id=None if data.request is None else data.request.id,
+                request_id=None if request is None else request.id,
                 component=self.scenario_component,
                 previous_job_id=None if state.last_job is None else state.last_job.job_id,
                 train_from_artifact_id=train_from if train_from is not None else train_from_artifact_id,
@@ -299,7 +356,7 @@ class JobLoop:
         self.waiting_job = job
         self.component.submit(job)
         self.waiting_job = None
-        submitted = replace(state, jobs=(*state.jobs, RunningJob(job_id, start, train_from=train_from)))
+        submitted = replace(state, jobs=(*state.jobs, running))
         event: dict[str, Any] = {"job_id": job_id, "backend": backend, "event": "submitted"}
         return JobCommit(
             TrainingCommit(state=submitted.to_dict(), metrics={"training_job": event}, training_job_id=job_id)
@@ -310,18 +367,21 @@ class JobLoop:
         try:
             return self.component.status(job_id)
         except KeyError:
-            return JobStatus(job_id, "failed", error=f"training component {self.component.name!r} has no such job")
+            return JobStatus(
+                job_id, "failed", error=f"training component {self.component.facts.name!r} has no such job"
+            )
 
     def poll(self, state: JobLoopState) -> JobCommit | None:
         """The next commit about a running job of ``state``, or ``None`` while every job runs with nothing new.
 
         For the first job with news, in the order of submission, the result is the publication of its next
         unpublished checkpoint (``publish``) while one exists, else its end once it ended (``end``). A job the
-        component does not know ends as failed.
+        component does not know ends as failed; a cancelled job publishes no checkpoint and ends as failed.
         """
         for job in state.jobs:
             status = self.job_status(job.job_id)
-            if len(status.checkpoints) > job.checkpoints_handled:
+            # A cancelled job's checkpoints train from a start that the trainer left: they publish nothing.
+            if not job.cancelled and len(status.checkpoints) > job.checkpoints_handled:
                 return self.publish(state, job, status.checkpoints[job.checkpoints_handled])
             if status.state != "running":
                 return self.end(state, job, status)
@@ -355,7 +415,7 @@ class JobLoop:
             **dict(checkpoint.metrics),
             TRAINING_JOB_KEY: {
                 "job_id": job.job_id,
-                "backend": self.component.name,
+                "backend": self.component.facts.name,
                 "event": "checkpoint",
                 "step": checkpoint.step,
             },
@@ -367,6 +427,7 @@ class JobLoop:
                 artifact=Artifact.stored(checkpoint.content),
                 training_job_id=job.job_id,
                 train_from=job.train_from,
+                isolated=job.isolated,
                 changed_kinds=self.component.changed_parts(job.start, checkpoint),
             )
         )
@@ -380,7 +441,12 @@ class JobLoop:
         """
         if status.state == "running":
             raise ValueError("a running job has not ended")
-        outcome = JobOutcome(job.job_id, self.component.name, status.state, status.metrics, status.error)
+        if job.cancelled:
+            # The job trained from a start that the trainer left, so none of its work counts.
+            error = "the training start changed while the job ran: control cancelled it"
+            outcome = JobOutcome(job.job_id, self.component.facts.name, "failed", status.metrics, error)
+        else:
+            outcome = JobOutcome(job.job_id, self.component.facts.name, status.state, status.metrics, status.error)
         ended = JobLoopState(
             state.start,
             tuple(running for running in state.jobs if running is not job),
@@ -404,10 +470,13 @@ class JobLoop:
     def started_from(self, state: JobLoopState, start: str) -> JobLoopState:
         """The state after the training start is set to ``start``, which the component imported of a snapshot.
 
-        The running job that continues the start before is cancelled; the next such job starts from ``start``. The
-        jobs with their own start keep running, and the jobs that ended stay counted.
+        The running job that continues the start before is cancelled at the component and stays, marked
+        ``cancelled``, until ``poll`` commits its end as failed; the next job that continues the start starts from
+        ``start``. The jobs with their own start keep running, and the jobs that ended stay counted.
         """
         continuing = state.continuing_job
         if continuing is not None:
             self.component.cancel(continuing.job_id)
-        return replace(state, start=start, jobs=tuple(job for job in state.jobs if job is not continuing))
+        # The cancelled job stays until the component reports its end, so its end is committed as any job's is.
+        jobs = tuple(replace(job, cancelled=True) if job is continuing else job for job in state.jobs)
+        return replace(state, start=start, jobs=jobs)

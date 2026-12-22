@@ -5,8 +5,8 @@ Writes, each in a light and a dark file:
 
 - reef-overview-*.svg: Reef around the agent, its harness and its model,
   for the introduction;
-- harness-method-step-*.svg: one training job from the method's view, for
-  "Write a recipe";
+- harness-method-step-*.svg: one training job from the method's view. No
+  page shows it at present;
 - harness-adapter-modes-*.svg: the three ways one adapter.yaml runs an agent,
   for "Connect an agent".
 

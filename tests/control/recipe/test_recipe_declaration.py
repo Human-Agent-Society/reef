@@ -10,33 +10,31 @@ from typing import Any
 import pytest
 
 from reef.config.layout import default_activation
-from reef.control.recipe import Recipe, WeightTrainingRecipe, load_recipe
+from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
+from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.core.activation import MadeArtifact
 from reef.core.config import config_option
-from reef.core.evaluation import (
-    Evaluation,
-    PolicyEvaluation,
-    PolicyHarness,
-    PolicyModel,
-    RolloutScore,
-    RolloutScores,
-    VersionScores,
-)
-from reef.core.job_data import JobData, Sample, SampleKind
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.plugins import PluginConfigError, PluginSettings
-from reef.core.reports import Report, TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, EvaluationActivation, NeverActivate
-from reef.samples import GroupDecision, NoSamples, ReportContext, ReportGrouping, ReportSamples, SkippedReport
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.selection import Evaluation, VersionScores
+from reef.protocol.reports import Report
+from reef.protocol.samples import Sample, SampleKind
+from reef.protocol.training.job_data import JobData
+from reef.samples.base import NoSamples
 from reef.samples.context import PipelineContext
+from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples, SkippedReport
 from reef.testing import OfflinePipeline
-from reef.train.jobs import DistillJobData, Jobs, JobsSettings, NoJobData
-from reef.train.objectives import declared_classes, job_objective
+from reef.train.jobs.base import Jobs, JobsSettings, NoJobData
+from reef.train.jobs.distill import DistillJobData
+from reef.train.objectives import TrainingSignal, declared_classes, job_objective
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.signals import TrainingSignal as SlimeSignal
 from reef.train.step_scheduling import StepScheduling
 from reef.train.tinker_backend.objectives.base import TinkerAlgorithm
 
@@ -123,9 +121,9 @@ class MyAlgorithm(SlimeAlgorithm):
     def validate_specific_args(self, args: Any, source: str) -> None:
         return None
 
-    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> SlimeSignal:
+    def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         if len(data.samples) < 2:
-            return SlimeSignal("skip", {})
+            return TrainingSignal("skip", {})
         return super().prepare_job(data, state)
 
 
@@ -202,10 +200,10 @@ def test_the_declared_classes_are_what_each_service_reads() -> None:
 @pytest.mark.unit
 def test_the_report_setting_replaces_the_declared_report_type() -> None:
     settings = {"pipeline": {"jobs": {"config": {"job-samples": 2}}}}
-    reference = "reef.core.reports:TeacherContextReport"
+    reference = "reef.plugins.samples:TeacherContextReport"
     assert load_recipe(DeclaredRecipe, {**settings, "report": reference}, {}).report_type is TeacherContextReport
     with pytest.raises(RecipeConfigError, match="must name a class that inherits Report"):
-        load_recipe(DeclaredRecipe, {**settings, "report": "reef.control.recipe:Recipe"}, {})
+        load_recipe(DeclaredRecipe, {**settings, "report": "reef.control.recipe.base:Recipe"}, {})
     with pytest.raises(RecipeConfigError, match=r"must be 'package\.module:ClassName'"):
         load_recipe(DeclaredRecipe, {**settings, "report": "TeacherContextReport"}, {})
 
@@ -337,8 +335,9 @@ def test_a_stage_reads_its_settings_without_a_constructor_of_its_own() -> None:
         }
     }
     pipeline = OfflinePipeline(load_recipe(DeclaredRecipe, config, {}), backend="slime")
-    assert pipeline.pipeline.samples.settings == KeptRunsSettings(min_score=0.8)
-    assert pipeline.pipeline.jobs.settings == NewestFirstSettings(job_samples=2)
+    classic = pipeline.pipeline.classic_recipe
+    assert classic.samples.settings == KeptRunsSettings(min_score=0.8)
+    assert classic.jobs.settings == NewestFirstSettings(job_samples=2)
     for question, score in (("a", 0.9), ("b", 0.7), ("c", 1.0)):
         receipt = pipeline.call([{"role": "user", "content": question}], "answer")
         pipeline.report([receipt], score=score)
@@ -356,7 +355,7 @@ def test_a_grouping_reads_the_settings_of_a_stage_without_a_constructor_of_its_o
     deployment = {"recipe": {"samples": {"group-size": 3}, "jobs": {"job-samples": 3}}}
     recipe = load_recipe(GroupedRecipe, {"pipeline": stage_config_in_pipeline(deployment)["pipeline"]}, {})
     pipeline = OfflinePipeline(recipe, backend="slime")
-    stage = pipeline.pipeline.samples
+    stage = pipeline.pipeline.classic_recipe.samples
     assert isinstance(stage, GroupedRuns) and stage.settings == GroupedRunsSettings(group_size=3)
     assert isinstance(stage.grouping, RunGroups) and stage.grouping.group_size == 3
 

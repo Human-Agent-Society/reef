@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
+from threading import Event
 
-from reef.core.job_data import JobData, TaskFiles, TaskSample
-from reef.storage.data.job_data import JobDataRef
-from reef.storage.data.store import MemoryDataStore
-from reef.storage.data.tasks import LocalTaskFileStore
+from reef.protocol.samples import Sample, TaskFiles, TaskSample
+from reef.protocol.training.job_data import JobData
+from reef.storage.data.job_data import JobDataRef, SampleBatches
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.sql.data.store import SQLiteDataStore
 
 #: The partition of the task file store that keeps the tasks of a test's job data.
 PARTITION = "test-tasks"
 #: The stores of the references that this module gave: a store deletes its files when it is collected.
-STORES: list[MemoryDataStore] = []
+STORES: list[SQLiteDataStore] = []
 
 
 def job_data_ref(data: JobData) -> JobDataRef:
@@ -27,6 +30,38 @@ def job_data_ref(data: JobData) -> JobDataRef:
         )
         for sample in data.samples
     )
-    store = MemoryDataStore(task_files)
+    store = SQLiteDataStore(None, task_files)
     STORES.append(store)
-    return store.write_job_directory(replace(data, samples=samples))
+    return store.job_directories.write(replace(data, samples=samples))
+
+
+class FixedBatches(SampleBatches):
+    """Fixed batches of samples. Batch ``i`` starts its read only after each batch of ``waits[i]`` ended its read, so
+    a test can make the reads end out of order; the batch ``fails`` raises ``OSError``."""
+
+    def __init__(
+        self,
+        batches: Sequence[Sequence[Sample]],
+        *,
+        waits: dict[int, tuple[int, ...]] | None = None,
+        fails: int | None = None,
+    ) -> None:
+        self.batches = tuple(tuple(batch) for batch in batches)
+        self.waits = dict(waits or {})
+        self.fails = fails
+        self.read = [Event() for _ in self.batches]
+        self.read_order: list[int] = []
+
+    @property
+    def batch_count(self) -> int:
+        return len(self.batches)
+
+    def read_batch(self, index: int) -> tuple[Sample, ...]:
+        for other in self.waits.get(index, ()):
+            if not self.read[other].wait(10):
+                raise TimeoutError(f"batch {other} did not end its read while batch {index} waited")
+        if index == self.fails:
+            raise OSError(f"batch {index} cannot be read")
+        self.read_order.append(index)
+        self.read[index].set()
+        return self.batches[index]

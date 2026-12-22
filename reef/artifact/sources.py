@@ -425,6 +425,10 @@ class ArtifactSourceReader(ConfiguredPlugin, ABC):
     @abstractmethod
     def open(self, uri: str) -> SourceFiles: ...
 
+    def open_harbor_package(self, uri: str, owner: str) -> SourceFiles:
+        """Authorize an isolated application for this workspace and open its bounded source. Disabled by default."""
+        raise ValueError("this source does not authorize isolated Harbor packages")
+
 
 class HuggingFaceReader(ArtifactSourceReader):
     """Opens ``hf://org/model[@revision]``: the files of the commit that the revision names, which is the version.
@@ -512,12 +516,16 @@ class ArtifactSources:
             raise ValueError(f"two artifact source readers read one scheme: {sorted(schemes)}")
 
     def open(self, uri: str) -> SourceFiles:
+        return self.reader(uri).open(uri)
+
+    def reader(self, uri: str) -> ArtifactSourceReader:
+        """Select the configured reader without accessing the source."""
         scheme, separator, _ = uri.partition("://")
         reader = next((reader for reader in self.readers if scheme in reader.schemes), None) if separator else None
         if reader is None:
             known = sorted(scheme for reader in self.readers for scheme in reader.schemes)
             raise ValueError(f"{uri!r} is no URI of a known scheme; the readers read {known}")
-        return reader.open(uri)
+        return reader
 
     @classmethod
     def from_setting(cls, value: Sequence[object]) -> ArtifactSources:

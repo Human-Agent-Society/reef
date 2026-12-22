@@ -1,0 +1,272 @@
+"""Scenario settings, ownership, sync, and contract collaborator for ``Dispatcher``."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any
+
+from reef.control import ingest
+from reef.control.serving import ScenarioServing
+from reef.control.workers.data_sync import ItemSync
+from reef.control.workers.store_changes import ScenarioWork
+from reef.core.serving_config import ServingConfig
+from reef.core.values import deep_merge
+from reef.core.work.data import check_owner
+from reef.evaluation.activation import activation_setting, scenario_activation_reference
+from reef.protocol.samples import SAMPLE_KINDS
+from reef.storage.data.sync import ScenarioUses
+
+
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
+
+
+class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
+    """Read and update settings and item ownership for the scenarios served by this deployment.
+
+    Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
+    Both must use one registry, so ``work.access.registry is serving.registry``.
+    The stored owner_change_step identifies the next unfinished operation across restarts.
+
+    Scenario routes use this service for settings. The data sync worker calls sync_items after a write.
+    """
+
+    def __init__(self, work: ScenarioWork, serving: ScenarioServing) -> None:
+        if work.access.registry is not serving.registry:
+            raise ValueError("settings and serving must use the same scenario registry")
+        self.work = work
+        self.serving = serving
+
+    def scenario_contract(self, scenario: str) -> dict[str, Any]:
+        """What ``scenario`` accepts. ``parameters_schema`` is the JSON Schema of a training job's parameters, by the
+        kind of its samples: only the kinds whose schema the training backend's facts declare
+        (``TrainingBackendFacts.parameters_schema``). ``report_schema`` is the JSON Schema of a report body
+        (``Report.json_schema``) of the scenario's report type, or ``None`` when the recipe declares none."""
+        registry = self.work.access.registry
+        with registry.lock_for(scenario):
+            current = registry.require(scenario)
+            pipeline = current.trainer.pipeline
+            component = current.training_component
+            schemas = {
+                kind: None if component is None else component.facts.parameters_schema(kind) for kind in SAMPLE_KINDS
+            }
+            return {
+                "scenario": scenario,
+                # The class name of the recipe's jobs class, which the recipe reports: it may run in another process.
+                "jobs": pipeline.facts.jobs_class.rpartition(":")[2].rpartition(".")[2],
+                "training_mode": current.trainer.pipeline.context.training_mode,
+                "status": dict(current.trainer.pipeline_status()),
+                "required_request_types": sorted(rt.value for rt in pipeline.facts.request_types),
+                "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
+                "report_schema": None if current.report_type is None else current.report_type.json_schema(),
+            }
+
+    @contextmanager
+    def evaluation_store(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Borrow the loaded store without waiting for unrelated artifact commits."""
+        with self.work.access.locked(scenario, wait_for_newest_commit=False) as current:
+            yield current.store.evaluations
+
+    def scenario_owner(self, scenario: str) -> str | None:
+        """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
+
+        A scenario that the data sync has not opened yet has the owner with its own name.
+        """
+        registry = self.work.access.registry
+        if not registry.directory.has(scenario):
+            return None
+        return registry.storage.read_settings(scenario).owner or scenario
+
+    def set_scenario_owner(self, scenario: str, owner: str) -> None:
+        """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
+
+        Repeating the same owner resumes an interrupted reload or copy request and otherwise does nothing.
+        A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
+        own name) and uses none of its trajectory or task items can take another. A queued or running evaluation of a
+        named benchmark runs task files of the present owner, so it also holds the change back. The data service then copies the
+        scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
+        ``ScenarioNotFoundError`` for a scenario that does not exist.
+        """
+        check_owner(owner)
+        access = self.work.access
+        with access.locked(scenario) as current:
+            settings = access.registry.storage.read_settings(scenario)
+            if settings.owner != owner:
+                samples = access.registry.storage.sample_store(scenario, current.store)
+                if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
+                    raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
+                if any(open_one.request.benchmark is not None for open_one in current.store.evaluations.active()):
+                    raise ValueError(f"scenario {scenario!r} runs an evaluation of a benchmark of {settings.owner!r}")
+                settings = replace(settings, owner=owner, owner_change_step="reload")
+                access.registry.storage.write_settings(scenario, settings)
+            if settings.owner_change_step is not None:
+                self.work.finish_owner_copy(scenario, settings=settings, just_loaded=False)
+
+    def check_use(self, scenario: str, trajectories: bool, train_tasks: bool) -> None:
+        """Raise ``ValueError`` unless ``scenario`` can train on the items that it is to use (``ingest.check_use``).
+
+        A scenario that mounts no recipe may use any train task: the ``src`` script of a recipe run reads, evaluates
+        and trains on them, whatever Reef's own trainer reads (RFC #2370).
+        """
+        access = self.work.access
+        with access.locked(scenario) as current:
+            mounts_recipe = access.registry.storage.read_settings(scenario).recipe is not None
+            ingest.check_use(current, trajectories, train_tasks and mounts_recipe)
+
+    def sync_items(self, owner: str, scenarios: Iterable[str]) -> None:
+        """Sync each loaded scenario of ``owner`` among ``scenarios`` with that owner's items.
+
+        A scenario that is not loaded syncs when it opens. A scenario of another owner does not use the items.
+        """
+        if self.work.data_store is None:
+            return
+        registry = self.work.access.registry
+        for scenario in sorted(set(scenarios)):
+            with registry.lock_for(scenario):
+                current = registry.get_loaded(scenario)
+                if current is None or registry.storage.read_settings(scenario).owner != owner:
+                    continue
+                self.work.request_samples(current, "data")
+                self.work.local_workers.wake(current)
+                for component_trainer in current.trainers:
+                    if not component_trainer.trainer.trains:
+                        component_trainer.trainer.data.read_new_records()
+
+    def set_evaluation_and_activation(
+        self,
+        scenario: str,
+        *,
+        artifact_evaluation: Mapping[str, object] | None,
+        activation: object,
+    ) -> Mapping[str, object] | None:
+        """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
+
+        ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
+        ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
+        deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
+        no built-in rule. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
+        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
+        The loaded instance applies the rule to the artifacts that training makes from now on.
+        """
+        stored_activation = (
+            None if activation is None else activation_setting(scenario_activation_reference(activation))
+        )
+        registry = self.work.access.registry
+        with registry.lock_for(scenario):
+            current = registry.require(scenario)
+            settings = replace(
+                registry.storage.read_settings(scenario),
+                artifact_evaluation=artifact_evaluation,
+                activation=stored_activation,
+            )
+            rule = registry.activation_rule(scenario, settings)
+            if artifact_evaluation is None and rule.reads_scores():
+                raise ValueError(
+                    "the evaluated activation activates an artifact only after its evaluation: "
+                    "set artifact_evaluation, or select another activation"
+                )
+            registry.storage.write_settings(scenario, settings)
+            current.set_activation_rule(rule)
+        return stored_activation
+
+    def set_serving_config(self, scenario: str, update: Mapping[str, object]) -> dict[str, Any]:
+        """Validate and store the serving configuration under the scenario lock.
+
+        Queue a serving request so inference applies it without an activation. Return the stored
+        ``serving_config`` and the ``effective_serving_config``."""
+        registry = self.work.access.registry
+        with registry.lock_for(scenario):
+            current = registry.require(scenario)
+            settings = registry.storage.read_settings(scenario)
+            config = settings.serving_config.updated(update)
+            effective = current.effective_serving_config(config)
+            registry.storage.write_settings(scenario, replace(settings, serving_config=config))
+            current.set_serving_config(config)
+            if self.serving.publisher is not None:
+                self.serving.publisher.publish(current)
+            return {
+                "serving_config": current.serving_config.to_json(),
+                "effective_serving_config": effective,
+            }
+
+    def check_recipe(self, scenario: str, recipe: object) -> None:
+        """Check that ``scenario``, which need not exist, can mount ``recipe`` (``ScenarioRegistry.check_recipe``).
+        None, which unmounts a recipe, passes. Raise ``ValueError`` for a recipe that is not an object or null, or
+        that the registry refuses."""
+        if recipe is None:
+            return
+        if not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        self.work.access.registry.check_recipe(scenario, recipe)
+
+    def set_recipe(self, scenario: str, recipe: object) -> dict[str, Any]:
+        """Mount ``recipe`` on ``scenario``, or unmount its recipe for None, and load the scenario again with it
+        (``ScenarioRegistry.set_recipe``). Return the stored setting under ``recipe``. Raise ``ValueError`` for a
+        recipe that is not an object or null, or that the registry refuses."""
+        if recipe is not None and not isinstance(recipe, Mapping):
+            raise ValueError("recipe must be an object or null")
+        current = self.work.access.registry.set_recipe(scenario, recipe)
+        return {"recipe": current.recipe_setting}
+
+    def set_samples_config(self, scenario: str, config: object) -> dict[str, Any]:
+        """Store ``config`` as the scenario's ``samples_config`` and load the scenario again with it
+        (``ScenarioRegistry.set_samples_config``). Return the stored setting under ``samples_config``. Raise
+        ``ValueError`` for a config that is not an object of objects by component, or that the registry refuses."""
+        if not isinstance(config, Mapping):
+            raise ValueError("samples_config must map component names to objects")
+        current = self.work.access.registry.set_samples_config(scenario, config)
+        return {"samples_config": current.samples_config}
+
+    def scenario_settings(self, scenario: str) -> dict[str, Any]:
+        """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
+
+        ``training_mode`` is the mode of the recipe that the scenario runs (``Scenario.training_mode``), the mode
+        that ``/reef/status`` gives. ``artifact_evaluation`` and
+        ``activation`` are the stored settings, or None. ``effective_activation`` is the rule that applies: the
+        scenario's ``activation``, else the deployment's. ``serving_config`` is the stored serving config, and
+        ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
+        with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
+        after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
+        a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
+        ``samples_config`` is the stored ``ScenarioSettings.samples_config``. ``recipe`` is the stored ``ScenarioSettings.recipe``: the recipe that the
+        scenario mounts, or None for the deployment's. ``model`` is the model that the scenario's root names
+        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
+        kind of its samples: the recipe's (``PipelineContext.job_parameters``) over the training component's own
+        defaults (``TrainingBackendFacts.job_defaults``), which is what a job of the kind trains with and what a
+        request's ``parameters`` merge into. A kind that the recipe gives none is left out. Raise
+        ``ScenarioNotFoundError`` for an unknown scenario.
+        """
+        access = self.work.access
+        with access.locked(scenario) as current:
+            settings = access.registry.storage.read_settings(scenario)
+            try:
+                effective_serving = current.effective_serving_config(settings.serving_config)
+            except ValueError:
+                effective_serving = current.effective_serving_config(ServingConfig())
+            stepping = current.stepping_trainers()[0].trainer
+            job_parameters = stepping.pipeline.context.job_parameters
+            # The job loop reads the component's defaults again when it submits a job, and they are not part of a
+            # job's ID (``reef.control.trainers.job_loop.JobLoop.submit``). Here they tell a client what a job would train with.
+            component = None if stepping.job_loop is None else stepping.job_loop.component
+            return {
+                "scenario": scenario,
+                "training_mode": current.training_mode,
+                "artifact_evaluation": settings.artifact_evaluation,
+                "activation": settings.activation,
+                "effective_activation": access.registry.effective_activation(scenario, settings),
+                "serving_config": settings.serving_config.to_json(),
+                "effective_serving_config": effective_serving,
+                "served": self.serving.served_mapping(current),
+                "samples_config": settings.samples_config,
+                "recipe": settings.recipe,
+                "model": current.model,
+                "job_parameters": {
+                    kind: (
+                        dict(parameters)
+                        if component is None
+                        else deep_merge(component.facts.job_defaults(kind), parameters)
+                    )
+                    for kind, parameters in job_parameters.items()
+                },
+            }

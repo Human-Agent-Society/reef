@@ -11,8 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import harness_recipe
 from tests.support.harness_service import harness_dispatcher
 
-from reef.api.app import create_app
-from reef.core import AgentRecord, RequestType
+from reef.control.api.app import create_app
+from reef.protocol.records import AgentRecord, RequestType
 
 TEXT = "add a skill that runs the tests before it answers"
 
@@ -46,7 +46,7 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method))
 
     async def run() -> None:
-        scenario = dispatcher.get_or_create_scenario("agents")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agents")
         assert scenario is not None
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -64,6 +64,12 @@ def test_the_route_screens_the_text_and_stores_nothing_for_a_refusal(tmp_path: P
                 assert response.status == 400 and rule in reason, reason
                 # The reason names the rule, never the text.
                 assert "sk-" not in reason and "ghp_" not in reason and "<|" not in reason and "ignore" not in reason
+            for reserved in ("recipe:0::round-1", "training:6:agents:recipe:0::round-1"):
+                response = await _post(client, {**_request(), "agent_record_id": reserved})
+                assert response.status == 400 and "recipe:" in await response.text()
+            for isolated in (True, False):
+                response = await _post(client, {**_request(), "isolated": isolated, "train_from": "a1"})
+                assert response.status == 400 and "isolated" in await response.text()
             assert scenario.training_requests.queued() == ()
             assert scenario.pending_requests() == 0
             assert not entered.is_set()
@@ -97,18 +103,18 @@ def test_an_unknown_scenario_is_404_and_creates_nothing(tmp_path: Path) -> None:
         try:
             response = await _post(client, _request(), scenario="unknown")
             assert response.status == 404 and "unknown scenario 'unknown'" in await response.text()
-            assert not dispatcher.has_scenario("unknown")
-            assert dispatcher.list_scenarios() == ()
+            assert not dispatcher.scenarios.has("unknown")
+            assert dispatcher.scenarios.list() == ()
         finally:
             await client.close()
 
     try:
         asyncio.run(run())
         # Inference records keep implicit creation.
-        dispatcher.accept_record(
+        dispatcher.records.accept_record(
             AgentRecord.create(scenario="implicit", request_type=RequestType.INFERENCE, payload={"messages": []})
         )
-        assert dispatcher.has_scenario("implicit")
+        assert dispatcher.scenarios.has("implicit")
     finally:
         dispatcher.close()
 
@@ -118,7 +124,7 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
     dispatcher = harness_dispatcher(tmp_path, *manual_recipe(tmp_path, method, job_samples=3))
 
     async def run() -> None:
-        scenario = dispatcher.get_or_create_scenario("agents")
+        scenario = dispatcher.lifecycle.registry.get_or_create("agents")
         assert scenario is not None
         client = TestClient(TestServer(create_app(dispatcher)))
         await client.start_server()
@@ -130,10 +136,14 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
                 ids.append((await response.json())["agent_record_id"])
             assert await asyncio.to_thread(entered.wait, 5)
             # One runs as a job, whose submission commit consumed it; the queue holds the nine others.
-            for _ in range(200):
-                if scenario.pending_requests() == 9:
-                    break
-                await asyncio.sleep(0.05)
+            from tests.support.polling import async_wait_until
+
+            await async_wait_until(
+                lambda: scenario.pending_requests() == 9,
+                timeout_seconds=10.0,
+                interval_seconds=0.05,
+                message="the scenario did not hold nine pending requests",
+            )
             assert scenario.pending_requests() == 9
             status = await client.get("/reef/status")
             assert status.status == 200, await status.text()
@@ -151,10 +161,12 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
 
             assert scenario.pending_requests() == 9
             release.set()
-            for _ in range(600):
-                if scenario.pending_requests() == 0:
-                    break
-                await asyncio.sleep(0.05)
+            await async_wait_until(
+                lambda: scenario.pending_requests() == 0,
+                timeout_seconds=30.0,
+                interval_seconds=0.05,
+                message="the pending requests did not drain",
+            )
             assert scenario.pending_requests() == 0
             status = await client.get("/reef/status")
             assert status.status == 200, await status.text()

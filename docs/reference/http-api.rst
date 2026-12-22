@@ -1,9 +1,11 @@
 HTTP API
 ========
 
-Reef answers model requests in the OpenAI Chat Completions, OpenAI Responses and Anthropic Messages formats, and its
-own operations under ``/reef/*``. This page gives what all endpoints share and where each one is documented. The
-`quickstart <../user-guide/connect-an-agent.rst>`__ sends a first request.
+Use HTTP to call a model, send feedback or manage a deployment. Reef accepts OpenAI Chat Completions,
+OpenAI Responses and Anthropic Messages. Reef-specific operations use ``/reef/*``.
+
+`Connect an agent <../user-guide/connect-an-agent.rst>`__ walks through a request and its report.
+For Python code that processes feedback inside a recipe, see `Python protocols <python-protocols.rst>`__.
 
 Endpoints
 ---------
@@ -26,7 +28,7 @@ its request, response, errors and an example. ``reef serve`` runs every `service
      - Reports about earlier calls, stored records and the operation history.
      - control, data
    * - `Scenarios <http-api-scenarios.rst>`__
-     - Create and list scenarios; read and update their settings; restore, redeploy and archive them.
+     - Create and list scenarios; read and update their settings; restore, redeploy and archive them; give a recipe a command.
      - control, data
    * - `Artifacts <http-api-artifacts.rst>`__
      - List artifacts, read their files and import new ones.
@@ -46,6 +48,9 @@ its request, response, errors and an example. ``reef serve`` runs every `service
    * - `Data uploads <http-api-data-upload.rst>`__
      - Upload trajectories, tasks, records and artifacts; background imports and exports.
      - data
+   * - `Recipe runs <http-api-recipe-runs.rst>`__
+     - Start, read and stop a scenario's recipe run; what the scripts of its rounds read and write with their round token.
+     - control
    * - `Status <http-api-status.rst>`__
      - Liveness, readiness and the state of the deployment.
      - all
@@ -53,15 +58,21 @@ its request, response, errors and an example. ``reef serve`` runs every `service
 Authentication
 --------------
 
-Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorization`` header. ``reef.tokens`` and
-``reef.token`` set the tokens (`Server settings <configuration-settings.rst#server>`__); without one,
+Send ``Authorization: Bearer <token>``, or ``x-api-key`` without an ``Authorization`` header. Set accepted tokens in
+``reef.tokens`` (`Server settings <configuration-settings.rst#server>`__); without one,
 authentication is off. Each token opens every route; a gateway in front of Reef sets per-user permissions.
 ``/healthz``, ``/readyz`` and CORS preflights need no token. A failed check returns 401 ``invalid service token``.
 
-Three credentials open fewer routes; Reef never reads a token from a query:
+Four credentials open fewer routes; Reef never reads a token from a query:
 
-- **Evaluation token:** a recipe's own evaluation calls get it. It opens
-  ``POST /reef/scenarios/{scenario}/evaluation/v1/*`` only.
+- **Evaluation token:** a recipe's own evaluation calls get it. It opens only the ``POST`` evaluation calls:
+  ``/reef/scenarios/{scenario}/evaluation/v1/*``, and the same path after ``components/{component}`` or
+  ``artifacts/{artifact_id}``
+  (`Inference <http-api-inference.rst#post-reef-scenarios-scenario-evaluation-v1-route>`__).
+- **Round token:** each script of a recipe's round gets one. It opens only the round routes of its scenario while its
+  round runs the script (`Recipe runs <http-api-recipe-runs.rst>`__). The token of ``src`` also opens the ``POST``
+  calls ``/reef/scenarios/{scenario}/evaluation/v1/*`` of its scenario
+  (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
 - **Page key:** the ``key`` of a returned ``page_path``. It opens the two harness pages of one scenario.
 - **Signed URL:** ``?signed=1`` on a download returns a URL that opens it until it expires
   (`archive <http-api-data-items.rst#get-reef-namespaces-owner-data-item-id-archive>`__).
@@ -88,6 +99,12 @@ Headers
    ``x-reef-rollout`` : request
        ``1`` or ``true``: a call of Reef's own rollouts, without a record; a stream returns 400.
 
+   ``x-reef-client-records-cut`` : request
+       ``1`` or ``true``: the client appends the record of a stream that it cuts (``POST /reef/records``), such as
+       a gateway that ends the stream with its own text. Reef then keeps no record of a stream that the client cut.
+       It still records a stream that fails for another reason, and a stream that the client cuts after Reef appended
+       its record, while its receipt goes out.
+
    ``x-reef-agent-record-id`` : response
        The receipt of a model request.
 
@@ -112,7 +129,8 @@ An error body is the message as plain text; JSON bodies are named in their secti
    * - 401
      - A missing or wrong credential.
    * - 403
-     - An origin that ``reef.console-origins`` does not list, or an engine's 403.
+     - An origin that ``reef.console-origins`` does not list, a ``recipe`` change without the service token, or an
+       engine's 403.
    * - 404
      - An unknown scenario, artifact, item, evaluation or route.
    * - 409

@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+SCENARIO_METADATA_KEY = "scenario_commit_record"
+
 #: Revision prefix of a process-local snapshot: staged or unpublished, with no durable bytes.
 LOCAL_SNAPSHOT_PREFIX = "local:"
 #: Revision prefix of a local view composed from an ``ArtifactSelection``, with no durable bytes.
@@ -141,7 +143,7 @@ class ItemIdentity:
     keeps (RFC #1218), or None for a new one. Construction checks these types.
 
     Purpose: ``reef.control.operations.artifact_imports`` makes it from a stored item; a scenario's root (``ItemStart``) and an
-    import (``ScenarioCommitter.import_artifact``) read it.
+    import (``ArtifactChanges.import_artifact``) read it.
     """
 
     item_id: str

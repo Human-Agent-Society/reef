@@ -14,7 +14,7 @@ from typing import Any, Self
 
 from reef.core.errors import DeployConfigError
 from reef.core.plugins import Plugin, PluginConfigError
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.execution.executor.placement import (
     DeploymentResources,
     GpuBundles,
@@ -22,7 +22,7 @@ from reef.execution.executor.placement import (
     ModelGpuReservation,
     reserve_model_gpus,
 )
-from reef.inference.interfaces import InferenceBackend
+from reef.inference.contracts import InferenceBackend
 
 
 class InferenceResources(DeploymentResources):

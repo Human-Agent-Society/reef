@@ -11,7 +11,7 @@ to a scenario, or removes one, follows the same order:
    ``SYNC_WAIT_SECONDS`` for the syncs to end. The response says whether they ended (``synced``); a sync that did
    not end runs when control takes it, or when the scenario opens.
 
-No aiohttp types appear here. ``reef.api.routes.data`` adapts it to HTTP.
+No aiohttp types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 """
 
 from __future__ import annotations
@@ -26,34 +26,18 @@ from typing import Any
 
 from harbor.models.task.task import Task as HarborTaskLoader
 
-from reef.control.dispatcher import Dispatcher
+from reef.control.data_access import DataAccess
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
-from reef.control.scenario.live_objects import refuses_images
-from reef.core.errors import ReefError
-from reef.core.job_data import TrajectorySample
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
-from reef.storage.coordination.work_queue import WorkQueue
+from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
-from reef.storage.data.queue import DATA_SYNC_QUEUE
-from reef.storage.data.store import (
-    DELETED_ITEM_TTL_SECONDS,
-    ITEM_KINDS,
-    MAX_QUERY_LIMIT,
-    DataStore,
-    DeletedItem,
-    ItemKind,
-    ItemNotFoundError,
-    NewItem,
-    StoredItem,
-    check_item_id,
-    check_owner,
-    check_scenarios,
-    created_metadata,
-    held_sets,
-    patched_metadata,
-)
-from reef.storage.data.sync import ScenarioUses, request_data_sync
+from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
+from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
+from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
+from reef.storage.data.sync import request_data_sync
 
 #: The most items in one create call: the most trajectories of one upload before RFC #1028.
 MAX_ITEMS_PER_CREATE = 1000
@@ -63,38 +47,6 @@ KINDS: dict[str, ItemKind] = {kind: kind for kind in ITEM_KINDS}
 SYNC_WAIT_SECONDS = 30.0
 #: The wait between two looks at the sync items.
 SYNC_POLL_SECONDS = 0.05
-
-
-class DataStoreUnavailableError(ReefError):
-    """The deployment has no data store, so it serves no data route."""
-
-
-@dataclass(frozen=True)
-class DataAccess:
-    """What the data writes and reads use of a process.
-
-    Values: ``store`` is the deployment's data store, or None for a deployment without one; ``queue`` is the work
-    queue that carries the data syncs and transfers; ``scenarios`` checks the scenarios that the items name;
-    ``refuses_images`` is whether the deployment refuses image content (``reef.control.scenario.live_objects.refuses_images``).
-
-    Purpose: the data routes and the data service make one from their dispatcher (``of``); the functions of this
-    module and of ``reef.control.operations.data_transfer`` read it, and no other part of the dispatcher.
-    """
-
-    store: DataStore | None
-    queue: WorkQueue
-    scenarios: ScenarioUses
-    refuses_images: bool = False
-
-    @classmethod
-    def of(cls, dispatcher: Dispatcher) -> DataAccess:
-        return cls(dispatcher.data_store, dispatcher.queue, dispatcher, refuses_images(dispatcher.live))
-
-    def require_store(self) -> DataStore:
-        """The data store; ``DataStoreUnavailableError`` for a deployment without one."""
-        if self.store is None:
-            raise DataStoreUnavailableError("this deployment has no data store")
-        return self.store
 
 
 def item_json(item: StoredItem, *, content: bool) -> dict[str, Any]:
@@ -140,7 +92,7 @@ def using_scenarios(store: DataStore, owner: str, metadata: Iterable[Mapping[str
         sets.setdefault(kind, set()).update(names)
     for set_kind, set_names in sorted(sets.items()):
         if set_names:
-            scenarios.update(store.holding_scenarios(owner, set_kind, sorted(set_names)))
+            scenarios.update(store.holds.holders(owner, set_kind, sorted(set_names)))
     return scenarios
 
 
@@ -342,10 +294,7 @@ def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path)
         if len(directories) != 1:
             raise ValueError(f"a task replace holds one task directory, not {len(directories)}")
         (directory,) = directories
-        try:
-            HarborTaskLoader(directory)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+        check_task_directories(directories)
         return replace_task_files(data, owner, item_id, directory)
 
 
@@ -372,6 +321,15 @@ def replace_task_files(data: DataAccess, owner: str, item_id: str, files: Path |
     return {"owner": owner, "item": item_json(item, content=False), "synced": synced}
 
 
+def check_task_directories(directories: Iterable[Path]) -> None:
+    """Raise ``ValueError`` for a directory of ``directories`` that Harbor cannot load, naming it."""
+    for directory in directories:
+        try:
+            HarborTaskLoader(directory)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+
+
 def create_task_directories(
     data: DataAccess,
     owner: str,
@@ -386,11 +344,7 @@ def create_task_directories(
     Raise ``ValueError`` for a directory that Harbor cannot load, and as ``store_task_items``; nothing is stored
     then.
     """
-    for directory in directories:
-        try:
-            HarborTaskLoader(directory)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"{directory.name} is not a Harbor task: {exc}") from exc
+    check_task_directories(directories)
     return store_task_items(
         data, owner, [(directory.name, directory) for directory in directories], metadata, wait=wait
     )
@@ -502,15 +456,30 @@ def group_items(
 
 
 def set_listing(
-    data: DataAccess, owner: str, *, kind: str, scenario: str | None, before: int | None, limit: int
+    data: DataAccess,
+    owner: str,
+    *,
+    kind: str,
+    scenario: str | None,
+    before: int | None,
+    before_name: str | None,
+    limit: int,
 ) -> dict[str, Any]:
     """The sets of ``kind`` that have an item of ``owner`` (``DataStore.sets``), with only the items that
-    ``scenario`` uses when it is given, newest first: ``{owner, sets, next}``. Each set is ``{name, item_count, first_sequence, last_sequence, metadata}``, where ``metadata`` is the
-    metadata of its first item.
+    ``scenario`` uses when it is given, newest first: ``{owner, sets, next, next_name}``. Each set is ``{name, item_count,
+    first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is the
+    metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
+    (``StoredSet``), or null for a set that has none.
 
-    ``next`` is the ``before`` of the next page, or null after the last set.
+    ``next`` and ``next_name`` are the ``before`` and the ``before_name`` of the next page, or null after the last
+    set. A caller that gives both gets each set once. A caller that gives only ``next`` misses each other set that
+    begins with the same item as the last set of the page.
     """
-    found = data.require_store().sets(owner, kind, scenario=scenario, before=before, limit=limit)
+    store = data.require_store()
+    found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
+    names = [group.value for group in found if group.value is not None]
+    stored = {each.name: each for each in store.stored_sets.read(owner, kind, names=names)} if names else {}
+    no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}
     return {
         "owner": owner,
         "sets": [
@@ -520,11 +489,71 @@ def set_listing(
                 "first_sequence": group.first_sequence,
                 "last_sequence": group.last_sequence,
                 "metadata": dict(group.metadata),
+                **(stored_set_fields(stored[group.value]) if group.value in stored else no_object),
             }
             for group in found
         ],
         "next": found[-1].first_sequence if len(found) == limit else None,
+        "next_name": found[-1].value if len(found) == limit else None,
     }
+
+
+def stored_set_fields(stored: StoredSet) -> dict[str, Any]:
+    """The fields of ``stored`` that a set of a listing shows beside its name: ``{source_key, attributes,
+    created_at}``."""
+    return {"source_key": stored.source_key, "attributes": dict(stored.attributes), "created_at": stored.created_at}
+
+
+def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Make a stored set of ``kind`` for ``owner`` from the body ``{name?, source_key?, attributes?}``
+    (``StoredSets.create``). Return ``{owner, kind, name, source_key, attributes, created_at}`` and
+    whether the call made the set: False when the owner had a set with this name or this source key, which the
+    answer then is. ``ValueError`` for another key, or for a value that ``create_set`` refuses."""
+    unknown = sorted(set(body) - {"name", "source_key", "attributes"})
+    if unknown:
+        raise ValueError(f"a set is {{name, source_key, attributes}}, got {', '.join(unknown)}")
+    stored, created = data.require_store().stored_sets.create(
+        owner, kind, name=body.get("name"), source_key=body.get("source_key"), attributes=body.get("attributes")
+    )
+    return {"owner": owner, **stored.to_json()}, created
+
+
+def read_stored_sets(
+    data: DataAccess, owner: str, kind: str, *, source_key: str | None = None, names: Sequence[str] = ()
+) -> dict[str, Any]:
+    """The stored sets of ``kind`` of ``owner`` (``create_stored_set``), as ``{owner, sets}``: the one set with
+    ``source_key``, or the sets among ``names``. A source key or a name without a stored set gives no entry.
+    ``ValueError`` for more than ``MAX_QUERY_LIMIT`` names."""
+    if len(names) > MAX_QUERY_LIMIT:
+        raise ValueError(f"a read of sets names at most {MAX_QUERY_LIMIT} sets")
+    store = data.require_store()
+    found = (
+        store.stored_sets.read(owner, kind, source_key=source_key)
+        if source_key
+        else store.stored_sets.read(owner, kind, names=list(names))
+    )
+    return {"owner": owner, "sets": [stored.to_json() for stored in found]}
+
+
+def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:
+    """The stored set ``name`` of ``kind`` of ``owner`` (``create_stored_set``); ``SetNotFoundError`` when the owner
+    has no stored set of this name, also when items name it."""
+    found = data.require_store().stored_sets.read(owner, kind, names=[name])
+    if not found:
+        raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
+    return {"owner": owner, **found[0].to_json()}
+
+
+def update_stored_set(data: DataAccess, owner: str, kind: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace the attributes of the stored set ``name`` of ``kind`` of ``owner`` with ``attributes`` of the body
+    ``{attributes}`` (``StoredSets.update``), and return the set (``create_stored_set``). ``SetNotFoundError``
+    for an unknown set, and ``ValueError`` for another body."""
+    if set(body) != {"attributes"}:
+        raise ValueError("an update of a set is {attributes}")
+    stored = data.require_store().stored_sets.update(owner, kind, name, body["attributes"])
+    if stored is None:
+        raise SetNotFoundError(f"{owner} has no stored {kind} {name!r}")
+    return {"owner": owner, **stored.to_json()}
 
 
 def read_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
@@ -607,7 +636,7 @@ def deleted_listing(
     page, or null after the last item."""
     if kind is not None and kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    found = data.require_store().deleted_items(
+    found = data.require_store().deleted_items.page(
         owner, kind=None if kind is None else KINDS[kind], before=before, limit=limit
     )
     return {
@@ -636,7 +665,7 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
             raise ValueError("an item ID is a non-empty string")
         item_ids.append(item_id)
     store = data.require_store()
-    found = {deleted.item.item_id: deleted.item for deleted in store.read_deleted(owner, item_ids)}
+    found = {deleted.item.item_id: deleted.item for deleted in store.deleted_items.read(owner, item_ids)}
     missing = [item_id for item_id in item_ids if item_id not in found]
     if missing:
         raise ItemNotFoundError(f"{owner!r} has no deleted item {missing[0]!r}")
@@ -645,14 +674,14 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
         for scenario, split in item.scenarios.items():
             uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
-    restored = store.restore(owner, item_ids)
+    restored = store.deleted_items.restore(owner, item_ids)
     synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
     return {"owner": owner, "items": [item_json(item, content=False) for item in restored], "synced": synced}
 
 
 def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     """Remove the deleted item ``item_id`` of ``owner`` for good; ``ItemNotFoundError`` when there is none."""
-    if not data.require_store().purge(owner, item_id):
+    if not data.require_store().deleted_items.purge(owner, item_id):
         raise ItemNotFoundError(f"{owner!r} has no deleted item {item_id!r}")
     return {"owner": owner, "id": item_id, "purged": True}
 
@@ -688,9 +717,9 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
 __all__ = [
     "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
-    "DataAccess",
-    "DataStoreUnavailableError",
+    "check_task_directories",
     "create_items",
+    "create_stored_set",
     "create_task_directories",
     "create_task_items",
     "create_task_references",
@@ -704,6 +733,8 @@ __all__ = [
     "purge_item",
     "query_items",
     "read_item",
+    "read_stored_set",
+    "read_stored_sets",
     "replace_task_files",
     "replace_task_item",
     "replace_task_reference",
@@ -711,4 +742,5 @@ __all__ = [
     "set_listing",
     "store_items",
     "update_items",
+    "update_stored_set",
 ]

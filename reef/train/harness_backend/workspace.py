@@ -33,15 +33,16 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from reef.core.job_data import TrajectorySample
-from reef.core.requirements import parse_requires
-from reef.core.tasks import task_instruction
+from reef.core.tasks.harbor import task_instruction
 from reef.core.training_request import TrainingRequest
-from reef.core.trajectory.atif import source_record_id
-from reef.evaluation.harness import History, RunRecord
-from reef.evaluation.harness.tasks import client_of, prompt_of
+from reef.core.trajectory.atif import prompt_of, reply_of, source_record_id
+from reef.evaluation.harness.history import History, RunRecord
+from reef.evaluation.harness.tasks import client_of
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
+from reef.protocol.samples import TrajectorySample
+from reef.protocol.training import requests as learning
+from reef.protocol.training.requirements import parse_requires
 
 HARNESS_DIR = "harness"
 MATERIAL_DIR = "material"
@@ -213,7 +214,7 @@ class Workspace:
         task_directories: bool,
         samples: Sequence[TrajectorySample] = (),
         runs: Sequence[RunRecord] = (),
-        request: TrainingRequest | None = None,
+        request: learning.TrainingRequest | None = None,
         state_files: Mapping[str, str] | None = None,
     ) -> Workspace:
         """Write a job's workspace under ``root``, which must be absent or empty.
@@ -236,9 +237,9 @@ class Workspace:
         for index, record in enumerate(runs, start=len(samples)):
             write_run_trace(material / TRACES_DIR / str(index), record, task_directories)
         if request is not None:
-            write_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
-        write_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
-        write_json(material / HOST_FILE, host_facts(descriptor, task_directories))
+            write_indented_json(material / REQUEST_FILE, {"id": request.id, **request.to_json()})
+        write_indented_json(material / EVALUATION_FILE, {"tasks": list(tasks), "repeats": repeats})
+        write_indented_json(material / HOST_FILE, host_facts(descriptor, task_directories))
         return workspace
 
     def tree(self) -> HarnessTree:
@@ -308,9 +309,9 @@ class Workspace:
         if summary.strip():
             (self.output / SUMMARY_FILE).write_text(summary.strip() + "\n", encoding="utf-8")
         if checked.notes:
-            write_json(self.output / NOTES_FILE, dict(checked.notes))
+            write_indented_json(self.output / NOTES_FILE, dict(checked.notes))
         if checked.requires:
-            write_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
+            write_indented_json(self.output / REQUIRES_FILE, [dict(item) for item in checked.requires])
 
     def read_output(self) -> JobOutput:
         """What the method said about its job; a ``notes.json`` or ``requires.json`` that is not valid is refused."""
@@ -353,7 +354,7 @@ def output_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").strip() if path.is_file() else ""
 
 
-def write_json(path: Path, value: Any) -> None:
+def write_indented_json(path: Path, value: Any) -> None:
     """``value`` as indented JSON at ``path``, creating its directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
@@ -378,8 +379,8 @@ def write_traffic_trace(directory: Path, sample: TrajectorySample) -> None:
         record=source_record_id(sample),
         client=client_of(sample),
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
-    write_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
+    write_indented_json(directory / TRAJECTORY_FILE, dict(sample.trajectory))
 
 
 def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) -> None:
@@ -400,38 +401,13 @@ def write_run_trace(directory: Path, record: RunRecord, task_directories: bool) 
         record=record.run_id,
         client="untagged",
     )
-    write_json(directory / TRACE_FILE, trace.to_json())
-
-
-def reply_of(sample: TrajectorySample) -> str | None:
-    """The final assistant text of a trajectory, read from its last agent step that is not copied context.
-
-    ``None`` when there is no such step, or when that step calls a tool: then the trace ends in the middle of a
-    run (one model call of several), and no reply exists yet.
-    """
-    for step in reversed(sample.trajectory["steps"]):
-        if not isinstance(step, Mapping) or step.get("source") != "agent" or step.get("is_copied_context"):
-            continue
-        if step.get("tool_calls"):
-            return None
-        message = step.get("message")
-        if isinstance(message, str):
-            return message
-        if isinstance(message, list):
-            return "".join(str(part.get("text", "")) for part in message if isinstance(part, Mapping))
-        return None
-    return None
+    write_indented_json(directory / TRACE_FILE, trace.to_json())
 
 
 def host_facts(descriptor: AdapterDescriptor, task_directories: bool) -> dict[str, Any]:
     """What a method needs to know about the adapter: the parts of its tree, its config targets, and whether the
     tasks are Harbor task directories."""
-    return {
-        "adapter": descriptor.name,
-        "parts": {name: part.to_json() for name, part in descriptor.layout.parts.items()},
-        "config_targets": sorted(descriptor.config_targets),
-        "tasks_are_directories": task_directories,
-    }
+    return {**descriptor.tree_facts(), "tasks_are_directories": task_directories}
 
 
-__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts", "reply_of"]
+__all__ = ["MAX_STATE_BYTES", "TRACE_SOURCES", "Trace", "Workspace", "host_facts"]

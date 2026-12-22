@@ -1,0 +1,146 @@
+"""File, cancel and settle the requests defined in reef.core.training_request (RFC #1054).
+
+A training request (``POST /reef/train``) is control's work, not an observed record. Each request is one item
+of the ``training_requests`` work queue (``reef.storage.coordination.work_queue``):
+
+- ``id`` is the request ID: the client's ``agent_record_id``, or a new one;
+- ``scenario`` and ``serial_key`` are its scenario, so the requests of one scenario settle in the order they came;
+- ``kind`` is ``training_request_kind(scenario)``, so control takes only the items of the scenario that it settles;
+- ``payload`` is the request without its ID (``TrainingRequest.to_json``);
+- ``result`` is ``{"consumed": true}`` once a commit consumed the request (``RequestConsumed``).
+
+A request is queued until a training commit consumes it; then control finishes its item. A commit records the
+request in its ``metrics["training_request"]``, so the history of a request outlives its queue item, which
+control deletes after the work retention.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+from reef.core.training_request import TrainingRequest
+from reef.core.work.queue import WorkItem
+from reef.core.work.training_requests import (
+    REQUEST_CANCELLED_ERROR,
+    REQUEST_FAILURE_KEY,
+    TRAINING_REQUESTS_QUEUE,
+    RequestConsumed,
+    request_failure,
+    request_of,
+    request_work,
+    training_request_kind,
+)
+from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
+from reef.storage.scenario.records import RecordConflictError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TrainingRequestQueue:
+    """The training request queue of every scenario of one deployment.
+
+    Values: ``queue`` is the work queue store that holds ``TRAINING_REQUESTS_QUEUE``.
+    Purpose: the dispatcher makes it from its coordination store and gives it to the scenario factory, which gives
+    each scenario its own requests (``of``).
+    """
+
+    queue: WorkQueue
+
+    def of(self, scenario: str) -> ScenarioTrainingRequests:
+        """The requests of ``scenario``."""
+        return ScenarioTrainingRequests(self.queue, scenario)
+
+
+@dataclass(frozen=True)
+class ScenarioTrainingRequests:
+    """The training requests of one scenario, as items of the training request queue.
+
+    Values: ``queue`` is the work queue store; ``scenario`` a non-empty scenario name; ``worker_id`` the worker that
+    takes an item to finish it. The items are those of ``TRAINING_REQUESTS_QUEUE`` with this scenario, as the module
+    docstring defines them.
+    Purpose: the dispatcher files requests (``file``) and cancels them (``cancel``); a scenario gives the queued ones
+    to its trainers and finishes those that a commit consumed (``give``); the request page reads one (``get``).
+    """
+
+    queue: WorkQueue
+    scenario: str
+    worker_id: str = "control"
+
+    def file(self, request: TrainingRequest) -> WorkItem:
+        """Queue ``request`` as the item with its ID; return the item.
+
+        The same ID with the same request returns the item that exists; with another request it raises
+        ``RecordConflictError``, as a record with the same ID and other content does.
+        """
+        work = request_work(self.scenario, request)
+        try:
+            return self.queue.append(work)
+        except WorkConflictError as exc:
+            raise RecordConflictError(f"request {request.id!r} already has different content") from exc
+
+    def get(self, request_id: str) -> WorkItem | None:
+        """The item of the request ``request_id`` of this scenario, in any state, or None."""
+        item = self.queue.read(TRAINING_REQUESTS_QUEUE, request_id)
+        return item if item is not None and item.scenario == self.scenario else None
+
+    def queued(self) -> tuple[TrainingRequest, ...]:
+        """The requests that no commit consumed yet, oldest first."""
+        return tuple(
+            request_of(item)
+            for item in self.queue.items(
+                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
+            )
+            if not item.final
+        )
+
+    def mark_failed(self, request_id: str, error: str) -> None:
+        """Store that the step of the request ``request_id`` failed with ``error``, so that a reload or a restart
+        still consumes the request with a skip row."""
+        self.queue.write_metadata(TRAINING_REQUESTS_QUEUE, request_id, REQUEST_FAILURE_KEY, error)
+
+    def cancel(self, request_id: str) -> WorkItem | None:
+        """Cancel the request ``request_id``: a queued request fails with ``REQUEST_CANCELLED_ERROR``
+        (``mark_failed``), unless its step failed before, so a trainer consumes it with a skip row and no job. A
+        request that a commit consumed does not change. Return the item as it was before the call, or None when the
+        scenario has no such request."""
+        item = self.get(request_id)
+        if item is not None and not item.final and request_failure(item) is None:
+            self.mark_failed(request_id, REQUEST_CANCELLED_ERROR)
+        return item
+
+    def failures(self) -> dict[str, str]:
+        """What the failed step of each queued request said, by ID; a request whose step did not fail has none."""
+        return {
+            item.id: failure
+            for item in self.queue.items(
+                TRAINING_REQUESTS_QUEUE, scenario=self.scenario, kind=training_request_kind(self.scenario)
+            )
+            if not item.final and (failure := request_failure(item)) is not None
+        }
+
+    def settle(self, consumed: Iterable[str]) -> None:
+        """Finish the items of the queued requests whose IDs are in ``consumed``, oldest first.
+
+        Requests train in the order they came, so the consumed ones are the oldest queued; settling stops at
+        the first queued request that is not consumed.
+        """
+        consumed_ids = set(consumed)
+        for request in self.queued():
+            if request.id not in consumed_ids:
+                return
+            item = self.queue.take(TRAINING_REQUESTS_QUEUE, self.worker_id, (training_request_kind(self.scenario),))
+            if item is None or item.id != request.id:
+                # Another control holds it; its lease returns it, and the next settle finishes it.
+                logger.warning(
+                    "scenario %r: request %s is held elsewhere; it settles later", self.scenario, request.id
+                )
+                return
+            self.queue.finish(
+                TRAINING_REQUESTS_QUEUE, item.id, self.worker_id, RequestConsumed().to_json(), claim=item
+            )
+
+
+__all__ = ["ScenarioTrainingRequests", "TrainingRequestQueue"]

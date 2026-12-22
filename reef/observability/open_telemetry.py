@@ -32,10 +32,10 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, SpanKind, TraceFlags, set_span_in_context
 from opentelemetry.util.types import AttributeValue
 
-from reef.core.records_types import AgentRecord, RequestType
 from reef.core.trajectory.atif import exchange_messages
 from reef.core.version import __version__
 from reef.observability.tracing import TracingSettings
+from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 

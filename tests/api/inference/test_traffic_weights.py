@@ -13,20 +13,17 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
-from reef.api.inference.service import (
-    ARTIFACT_HEADER,
-    BUCKET_COUNT,
-    RECORD_HEADER,
-    TrafficWeights,
-    build_inference_app,
-    conversation_bucket,
-)
+from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.core.records_types import AgentRecord
-from reef.core.served_models import ACTIVE, ScenarioModel, ServedArtifact
+from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
+from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
+from reef.core.serving import ServedArtifact
+from reef.core.work.inference import ACTIVE, ScenarioModel
+from reef.inference.api.app import build_inference_app
+from reef.inference.api.served_models import conversation_bucket
+from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
-from reef.inference.interfaces import FixedEngineClients, full_weight_name
+from reef.protocol.records import AgentRecord
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -163,7 +160,7 @@ def test_weights_split_requests_and_each_record_names_the_artifact_that_answered
             assert set(handler.artifact_ids) == set(weights)
 
             # Each record names the artifact that answered.
-            scenario = value.get_or_create_scenario("math")
+            scenario = value.lifecycle.registry.get_or_create("math")
             stored = [scenario.records.read("math", record_id) for record_id in answers]
             assert [item.artifact_id for item in stored] == handler.artifact_ids
             assert stored[0].payload["metadata"]["traffic"]["weights"] == weights
@@ -221,7 +218,7 @@ def test_a_separate_inference_service_follows_a_ratio_change_without_a_restart(t
         value, _, _, newest, older = two_artifacts(tmp_path)
         handler = ArtifactEcho()
         storage = SQLiteScenarioStorage(tmp_path / "agent-record")
-        app = build_inference_app(value.coordination.served_models, storage, FixedEngineClients(handler), tokens=None)
+        app = build_inference_app(value.coordination, storage, FixedEngineClients(handler), tokens=None)
         client = TestClient(TestServer(app))
         await client.start_server()
 
@@ -272,7 +269,7 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
         try:
             # The state while an artifact starts: the split names it, and it has no route. No request fails.
             waiting = {newest["artifact_id"]: 0, older["artifact_id"]: 100}
-            value.publisher.write_traffic_weights("math", waiting)
+            value.lifecycle.publisher.write_traffic_weights("math", waiting)
             assert table.read_traffic_weights("math") == waiting
             assert older["artifact_id"] not in table.read_scenario("math")
             assert await answered_by() == {newest["artifact_id"]}
@@ -281,15 +278,17 @@ def test_an_artifact_gets_its_weight_before_its_route_and_the_active_artifact_an
             refused = await client.post("/reef/scenarios/math/update", json={"served": {newest["artifact_id"]: 50}})
             assert refused.status == 400
             assert table.read_traffic_weights("math") == waiting
-            assert not value.get_or_create_scenario("math").served_beside()
+            assert not value.lifecycle.registry.get_or_create("math").artifact_catalog.served_beside()
 
             # A mapping gives an artifact without a route its weight, and starts the artifact.
             weights = {newest["artifact_id"]: 50, older["artifact_id"]: 50}
             accepted = await client.post("/reef/scenarios/math/update", json={"served": weights})
             assert accepted.status == 200, await accepted.text()
             assert table.read_traffic_weights("math") == weights
-            assert value.scenario_settings("math")["served"] == {"weights": weights}
-            assert set(value.get_or_create_scenario("math").served_beside()) == set(weights) - {min(weights)}
+            assert value.settings.scenario_settings("math")["served"] == {"weights": weights}
+            assert set(value.lifecycle.registry.get_or_create("math").artifact_catalog.served_beside()) == set(
+                weights
+            ) - {min(weights)}
             wait_for_serving(value)
             assert await answered_by() == set(weights)
         finally:
@@ -397,7 +396,7 @@ def retried_request(
                 table.write_traffic_weights("math", {"artifact-x": 100}, control_lease_number=lease)
             # No runtime: each row's URL gets its own proxy handler, as for independently configured endpoints.
             engines = DeploymentEngineClients(None, provider_key=None, timeout_seconds=30.0)
-            app = build_inference_app(table, storage, engines, tokens=None)
+            app = build_inference_app(coordination, storage, engines, tokens=None)
             route, model = RETRY_CALLS[selection][:2]
             async with TestClient(TestServer(app)) as client:
                 answer = await client.post(route, json={**chat(), "model": model, "stream": stream}, headers=HEADERS)
@@ -489,8 +488,8 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         wait_for_serving(value)
         table = value.coordination.served_models
         assert table.read_traffic_weights("math") == weights
-        assert value.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
-        value.delete_scenario("math")
+        assert value.settings.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
+        value.lifecycle.delete_scenario("math")
         assert table.read_traffic_weights("math") == {}
     finally:
         value.close()
@@ -501,8 +500,8 @@ def test_the_samples_service_learns_which_artifacts_serve_beside_from_the_commit
     value, _, _, newest, older = two_artifacts(tmp_path)
     try:
         serving_both(value, newest["artifact_id"], older["artifact_id"])
-        scenario = value.get_or_create_scenario("math")
-        assert older["artifact_id"] in scenario.served_beside()
+        scenario = value.lifecycle.registry.get_or_create("math")
+        assert older["artifact_id"] in scenario.artifact_catalog.served_beside()
         served = scenario.served_artifacts()
         assert served.artifact_ids[-1] == scenario.serving_artifact_id()
         assert older["artifact_id"] in served.beside_artifact_ids

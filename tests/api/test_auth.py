@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from reef.api.auth import holds_service_token, page_key_for_digest, page_query
+from reef.core.http.auth import (
+    RoundCredential,
+    holds_service_token,
+    page_key_for_digest,
+    page_query,
+    round_credential,
+    round_token_for,
+)
 
 
 def _make_client(tokens, evaluation_tokens=None) -> TestClient:
-    from reef.api.auth import create_authentication_middleware
+    from reef.core.http.auth import create_authentication_middleware
 
     app = web.Application(middlewares=[create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens)])
 
@@ -43,6 +51,13 @@ def _make_client(tokens, evaluation_tokens=None) -> TestClient:
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route:.+}", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route:.+}", _ok)
     app.router.add_get("/reef/scenarios/{scenario}/evaluation/v1/{route:.+}", _ok)
+
+    async def _round(request: web.Request) -> web.Response:
+        credential = round_credential(request)
+        return web.Response(text="none" if credential is None else f"{credential.phase} {credential.round}")
+
+    app.router.add_get("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", _round)
+    app.router.add_post("/reef/scenarios/{scenario}/rounds/v1/{route:.+}", _round)
     app.router.add_post("/v1/chat/completions", _ok)
     app.router.add_post("/reef/scenarios/{scenario}/update", _ok)
     return TestClient(TestServer(app))
@@ -265,3 +280,99 @@ def test_only_a_service_token_or_a_service_without_tokens_holds_the_service_cred
             assert await (await client.post(path)).text() == "True"
 
     asyncio.run(run())
+
+
+def round_token(scenario: str = "mine", *, expires_at: int | None = None, phase: str = "src") -> str:
+    """The round token of round 3, attempt 1, of ``scenario`` for the service token ``secret``."""
+    credential = RoundCredential(scenario, "run-1", 3, 1, phase, expires_at or int(time.time()) + 600)  # type: ignore[arg-type]
+    token = round_token_for("secret", credential)
+    assert token is not None
+    return token
+
+
+def test_a_round_token_opens_the_round_routes_of_its_scenario_alone() -> None:
+    async def run() -> None:
+        async with _make_client("secret") as client:
+            headers = {"Authorization": f"Bearer {round_token()}"}
+            response = await client.get("/reef/scenarios/mine/rounds/v1/context", headers=headers)
+            assert (response.status, await response.text()) == (200, "src 3")
+            response = await client.post("/reef/scenarios/mine/rounds/v1/state", headers=headers)
+            assert response.status == 200
+            # Another scenario and a route that is no round route stay closed.
+            for method, path in (
+                ("GET", "/reef/scenarios/other/rounds/v1/context"),
+                ("GET", "/protected"),
+                ("POST", "/reef/scenarios/mine/update"),
+            ):
+                response = await client.request(method, path, headers=headers)
+                assert response.status == 401, path
+            # A scenario name with an escaped character is one path segment, and the token of that name opens it.
+            escaped = {"Authorization": f"Bearer {round_token('a/b')}"}
+            response = await client.get("/reef/scenarios/a%2Fb/rounds/v1/context", headers=escaped)
+            assert response.status == 200
+            # The router keeps an invalid escape as it is; the token of a name that decodes it otherwise stays out.
+            invalid = {"Authorization": f"Bearer {round_token('a\ufffdb')}"}
+            response = await client.get("/reef/scenarios/a%FFb/rounds/v1/context", headers=invalid)
+            assert response.status == 401
+            literal = {"Authorization": f"Bearer {round_token('a%FFb')}"}
+            response = await client.get("/reef/scenarios/a%25FFb/rounds/v1/context", headers=literal)
+            assert response.status == 200
+
+    asyncio.run(run())
+
+
+def test_a_src_token_opens_the_unrecorded_calls_to_its_scenarios_model_alone() -> None:
+    async def run() -> None:
+        call = "/reef/scenarios/mine/evaluation/v1/chat/completions"
+        async with _make_client("secret") as client:
+            # An OpenAI client sends the token as a Bearer credential, an Anthropic one in x-api-key.
+            for headers in ({"Authorization": f"Bearer {round_token()}"}, {"x-api-key": round_token()}):
+                response = await client.post(call, headers=headers)
+                assert response.status == 200
+            service_token = "/reef/scenarios/mine/evaluation/v1/service-token"
+            response = await client.post(service_token, headers={"x-api-key": round_token()})
+            assert (response.status, await response.text()) == (200, "False")
+
+            refused = [
+                ("POST", call, round_token(phase="tests")),
+                ("POST", call, round_token("other")),
+                ("POST", call, round_token(expires_at=int(time.time()) - 1)),
+                ("GET", call, round_token()),
+                # Calls that make a record, and evaluation calls that name an artifact or a component.
+                ("POST", "/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/artifacts/r1/evaluation/v1/chat/completions", round_token()),
+                ("POST", "/reef/scenarios/mine/components/harness/evaluation/v1/chat/completions", round_token()),
+            ]
+            for method, path, token in refused:
+                response = await client.request(method, path, headers={"Authorization": f"Bearer {token}"})
+                assert response.status == 401, (method, path)
+
+    asyncio.run(run())
+
+
+def test_an_expired_or_altered_round_token_or_one_of_another_service_is_refused() -> None:
+    async def run() -> None:
+        expired = round_token(expires_at=int(time.time()) - 1)
+        prefix, claims, signature = round_token().split(".")
+        other_claims = round_token("other").split(".")[1]
+        foreign = round_token_for(
+            "another-secret", RoundCredential("mine", "run-1", 3, 1, "src", int(time.time()) + 600)
+        )
+        async with _make_client("secret") as client:
+            for token in (expired, f"{prefix}.{other_claims}.{signature}", f"{prefix}.{claims}.{'0' * 64}", foreign):
+                response = await client.get(
+                    "/reef/scenarios/mine/rounds/v1/context", headers={"Authorization": f"Bearer {token}"}
+                )
+                assert response.status == 401, token
+            # The service token still opens a round route, with no round credential.
+            response = await client.get(
+                "/reef/scenarios/mine/rounds/v1/context", headers={"Authorization": "Bearer secret"}
+            )
+            assert (response.status, await response.text()) == (200, "none")
+
+    asyncio.run(run())
+
+
+def test_a_service_without_tokens_makes_no_round_token() -> None:
+    assert round_token_for(None, RoundCredential("mine", "run-1", 0, 1, "tests", int(time.time()) + 600)) is None

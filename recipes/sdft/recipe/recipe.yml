@@ -1,0 +1,27 @@
+# The SDFT recipe: Self-Distillation Fine-Tuning (arXiv:2601.19897). The served model trains on its own responses;
+# the same model, with the client's demonstration in its prompt, is the teacher. Each round registers the reports that
+# came since the round before, job_samples at a time, as samples whose teacher reads the demonstration, and trains the
+# built-in sdft objective on them; the next round proposes the trained artifact, and a recipe without tests serves it.
+# See ../README.md.
+schema: reef.recipe/1
+name: sdft
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round waits for its training job only as long as Reef keeps no other round open; the job runs on after it.
+  timeout_sec: 600
+config:
+  # A job trains job_samples reports: one optimizer step when Slime's global-batch-size is the same.
+  job_samples: 4
+  # A teacher sequence (the request, the demonstration and the response) longer than this does not train; 0 is no
+  # limit.
+  max_teacher_tokens: 2048
+  # The parameters of each training job, which the training backend checks. SDFT's own loss: KL(teacher || student)
+  # over the whole vocabulary. A deployment adds its backend's options, such as Slime's (examples/quickstart).
+  job_parameters:
+    algorithm_options:
+      divergence: forward
+permissions:
+  actions: [register_set, train]
+  objectives: [sdft]

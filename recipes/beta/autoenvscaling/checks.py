@@ -33,8 +33,9 @@ from typing import Literal
 
 from recipes.beta.autoenvscaling.designer import ModelReplies
 from reef.core.prompts import untrusted_text
-from reef.core.tasks import HarborTask
-from reef.harness.harbor.rollouts import TaskRollout, rewards_of
+from reef.core.tasks.harbor import HarborTask
+from reef.harness.harbor.rollouts import rewards_of
+from reef.protocol.samples.generator import TaskRollout
 from reef.samples.generator.client import Generator, GeneratorError, WrittenTask
 from reef.samples.generator.designer import DesignerError
 
@@ -447,7 +448,7 @@ class CalibrationCheck(TaskCheck):
     ``margin`` in [0, 1] and ``min_std`` in [0, 0.5]. ``band`` is the generator's immutable PassRateBand;
     a null bound is no bound and no edge. The rollouts run on the
     generator ``generator_client`` under ``scenario``, on the arm :data:`CALIBRATION_ARM`, with ``model``: a model
-    name, or None for the generator's default model.
+    name, or None for the scenario's active model.
     Purpose: ``from_config`` builds it from the ``calibration`` keys and puts it last in ``task_checks``.
     ``validate`` runs it once the other refusing checks pass, and ``record_results`` writes :meth:`settings` in
     the generation report.

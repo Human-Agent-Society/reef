@@ -13,20 +13,19 @@ from threading import Lock
 
 from reef.artifact.artifact import Artifact
 from reef.control.scenario.access import ScenarioAccess
-from reef.core.errors import ReefError
-from reef.core.evaluation import EvaluationCall, EvaluationTrajectory
-from reef.core.job_data import TaskSample
-from reef.evaluation.service.artifact_endpoint import CandidateArtifacts
-from reef.inference.interfaces import InferenceRuntime
-from reef.storage.data.store import DataStore, ScenarioArchivedError
+from reef.core.evaluation.calls import EvaluationCall, EvaluationTrajectory
+from reef.evaluation.service.endpoints import CandidateArtifacts
+from reef.inference.contracts import InferenceRuntime
+from reef.protocol.base import ReefError
+from reef.storage.data.items import ScenarioArchivedError
+from reef.storage.data.store import DataStore
 from reef.storage.scenario.record_items import evaluation_call_item, evaluation_trajectory_item
-from reef.storage.scenario.store import ScenarioStorage
 
 
 class ScenarioCandidates(CandidateArtifacts):
     """The evaluation service's reads of the loaded scenarios of a process, and the writes of its evaluation data.
 
-    Values: ``access`` holds each scenario under its lock. ``storage`` is the scenario storage, which keeps each
+    Values: ``access`` holds each scenario under its lock. Its registry stores each
     scenario's settings and samples. ``data_store`` is the deployment's data store, or None in a deployment without
     one, which keeps no evaluation data. ``evaluation_data_known`` maps each scenario whose owner is not its own name
     to the data store, owner and generation of its evaluation data (``evaluation_data``); ``lock`` guards it.
@@ -35,9 +34,8 @@ class ScenarioCandidates(CandidateArtifacts):
     dispatcher calls ``forget`` when it deletes a scenario.
     """
 
-    def __init__(self, access: ScenarioAccess, storage: ScenarioStorage, data_store: DataStore | None) -> None:
+    def __init__(self, access: ScenarioAccess, data_store: DataStore | None) -> None:
         self.access = access
-        self.storage = storage
         self.data_store = data_store
         self.evaluation_data_known: dict[str, tuple[DataStore, str, str]] = {}
         self.lock = Lock()
@@ -66,35 +64,67 @@ class ScenarioCandidates(CandidateArtifacts):
         """The directory of the Harbor task ``task_name`` of ``scenario`` here (``CandidateArtifacts``)."""
         return self.candidate_task_version(scenario, task_name)[0]
 
-    def candidate_task_version(self, scenario: str, task_name: str) -> tuple[Path, str | None]:
-        """The directory and stored digest of the current task used by ``scenario``."""
-        with self.access.locked(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
-            found = () if samples is None else samples.read((task_name,))
-        sample = found[0].sample if found else None
-        if not isinstance(sample, TaskSample):
-            raise ReefError(f"scenario {scenario!r} uses no task {task_name!r}")
-        return sample.task_path, sample.files.digest if sample.files is not None else None
+    def candidate_task_version(
+        self, scenario: str, task_name: str, *, stored: bool = False
+    ) -> tuple[Path, str | None]:
+        """The directory and stored digest of the current task used by ``scenario``; with ``stored``, the directory
+        of the stored files (``TaskFileStore.stored_path``).
 
-    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str) -> Path:
-        """The directory of the version of ``task_name`` with ``digest`` in the scenario owner's task file store."""
+        The scenario's lock covers the read of the task's item, not the read of its directory. The task file store
+        can wait for a long time before it gives a directory, and every lookup of the scenario in this process waits
+        for the lock."""
         with self.access.locked(scenario) as current:
-            samples = self.storage.sample_store(scenario, current.store)
+            samples = self.access.registry.storage.sample_store(scenario, current.store)
+            item = None if samples is None else samples.task_item(task_name)
+        if samples is None or item is None:
+            raise ReefError(f"scenario {scenario!r} uses no task {task_name!r}")
+        if stored:
+            path = samples.data.stored_task_path_for_digest(item.owner, item.digest)
+        else:
+            path = samples.data.task_path(item)
+        return path, item.digest
+
+    def candidate_task_for_digest(self, scenario: str, task_name: str, digest: str, *, stored: bool = False) -> Path:
+        """The directory of the version of ``task_name`` with ``digest`` in the scenario owner's task file store;
+        with ``stored``, the directory of the stored files (``TaskFileStore.stored_path``)."""
+        with self.access.locked(scenario) as current:
+            samples = self.access.registry.storage.sample_store(scenario, current.store)
         if samples is None:
             raise ReefError(f"scenario {scenario!r} has no sample store")
-        path = samples.data.task_path_for_digest(samples.owner, digest)
+        if stored:
+            path = samples.data.stored_task_path_for_digest(samples.owner, digest)
+        else:
+            path = samples.data.task_path_for_digest(samples.owner, digest)
         if path.name != task_name:
             raise ReefError(f"the files with digest {digest} do not belong to task {task_name!r}")
         return path
 
+    def package_uri(self, owner: str, item: str) -> str:
+        current = self.data_store.read(owner, item) if self.data_store is not None else None
+        if (
+            current is None
+            or current.kind != "artifact"
+            or not current.content
+            or current.content.get("kind") != "harness"
+            or "harbor_package" not in current.metadata
+            or current.metadata.get("adapter") not in (None, "harbor")
+        ):
+            raise ValueError("the Harbor package is no longer available to this workspace")
+        uri = current.content.get("source_uri")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("the Harbor package has no source")
+        return uri
+
     def task_owner(self, scenario: str) -> str | None:
         """The owner that the record of ``scenario`` stores, or None (``CandidateArtifacts``). Unlike
         ``scenario_owner``, it does not give the scenario's own name for a record without an owner."""
-        if not self.access.registry.has(scenario):
+        if not self.access.registry.directory.has(scenario):
             return None
-        return self.storage.read_settings(scenario).owner
+        return self.access.registry.storage.read_settings(scenario).owner
 
-    def add_evaluation_call(self, scenario: str, evaluation_id: str, artifact_id: str, call: EvaluationCall) -> None:
+    def add_evaluation_call(
+        self, scenario: str, evaluation_id: str, artifact_id: str | None, call: EvaluationCall
+    ) -> None:
         """Keep ``call`` of evaluation ``evaluation_id`` as a record item of the owner of ``scenario``, for the current
         generation of the scenario (``CandidateArtifacts``). ``ReefError`` without a data store;
         ``ScenarioArchivedError`` when the scenario was archived meanwhile.
@@ -137,7 +167,7 @@ class ScenarioCandidates(CandidateArtifacts):
         if known is not None:
             return known
         with self.access.locked(scenario):
-            owner = self.storage.read_settings(scenario).owner or scenario
+            owner = self.access.registry.storage.read_settings(scenario).owner or scenario
             known = (self.data_store, owner, self.data_store.scenario_generation(owner, scenario))
         if owner != scenario:
             with self.lock:

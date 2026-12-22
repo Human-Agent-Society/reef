@@ -16,8 +16,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from reef.core.job_data import JobData, trajectories
 from reef.core.trajectory.atif import source_record_id
+from reef.protocol.training.job_data import JobData, trajectories
 
 #: The rows one optimizer step keeps together: each sample alone, or the samples of one comparison set.
 RolloutUnit = Literal["sample", "comparison_set"]

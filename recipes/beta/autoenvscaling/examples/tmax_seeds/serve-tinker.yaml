@@ -1,5 +1,5 @@
 # AutoEnvScaling on Tinker from seed tasks: the served model trains on TMax-15K seed tasks, and Claude Code writes a
-# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task recipe trains them.
+# harder or simpler variant of each seed the model solves too often or too rarely. The generated-task method trains them.
 # Supply TINKER_API_KEY, E2B_API_KEY and CLAUDE_CODE_OAUTH_TOKEN (made with `claude setup-token`) through the shell.
 # REEF_AUTOENVSCALING_STATE_DIR is where this deployment keeps its state; REEF_AUTOENVSCALING_SEEDS_PATH is the seed
 # directory that `python -m recipes.beta.autoenvscaling.tmax` wrote. Start it, then mount the recipe file beside it:
@@ -8,12 +8,11 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   run-dir: ${REEF_AUTOENVSCALING_STATE_DIR}/stack
   # The Tinker runtime downloads tokenizer files and saves the initial checkpoint before /healthz answers.
   ready-timeout: 600
 inference:
-  model-path: Qwen/Qwen3.5-9B
   # How long Reef's inference route waits for one reply; a reply may be 16384 tokens.
   timeout-s: 1800
 # The generator: checks the seeds and the variants and runs the calibration rollouts, with the harbor command line.
@@ -24,7 +23,7 @@ generator:
   # The agent of the calibration rollouts: the training rollouts' agent, so both measure the same thing.
   agent:
     # A training rollout whose context fills ends and is scored; terminus-2 gives it no reward, which trains as 0.
-    import_path: reef.samples.generator.terminus:VerifiedTerminus2
+    import_path: reef.plugins.task_generator:VerifiedTerminus2
     model_name: openai/{model}
     kwargs:
       api_base: "{base_url}/v1"

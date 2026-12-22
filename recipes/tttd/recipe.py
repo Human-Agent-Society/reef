@@ -10,10 +10,16 @@ this order to follow one report to one optimizer step:
 1. ``report.py`` — a report is one rollout's score and its place in the grid.
 2. ``samples.py`` — a rollout becomes one sample; the samples of a step wait until the grid is complete.
 3. ``jobs.py`` — one complete step is the data of one job, without its constant-reward groups.
-4. ``advantages.py`` — the adaptive-entropic advantage of each rollout, from the rewards of its group.
-5. ``slime/algorithm.py`` and ``tinker.py`` — ``prepare_job`` computes the advantages once for each job.
-6. ``slime/worker.py`` — the KL penalty to the frozen base model, and the importance-sampling loss. On Tinker,
-   ``tinker.py`` shapes the same advantages for Tinker's built-in loss.
+
+Each job trains the built-in ``tttd`` algorithm of the training backend:
+
+4. ``reef.train.entropic_advantages`` — the adaptive-entropic advantage of each rollout, from the rewards of its
+   group.
+5. ``reef.train.slime_backend.objectives.tttd`` and ``reef.train.tinker_backend.objectives.tttd`` —
+   ``prepare_job`` computes the advantages once for each job.
+6. ``reef.train.slime_backend.objectives.tttd.worker`` — the KL penalty to the frozen base model, and the
+   importance-sampling loss. On Tinker, ``TttdTinkerAlgorithm`` shapes the same advantages for Tinker's built-in
+   loss.
 """
 
 from __future__ import annotations
@@ -23,8 +29,6 @@ from dataclasses import dataclass
 from recipes.tttd.jobs import TTTDJobData
 from recipes.tttd.report import TTTDGroupedRolloutReport
 from recipes.tttd.samples import TTTDSamples
-from recipes.tttd.slime.algorithm import TttdAlgorithm
-from recipes.tttd.tinker import TttdTinkerAlgorithm
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
 
@@ -36,9 +40,9 @@ class TTTDRecipe(WeightTrainingRecipe):
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``tttd``.
     Purpose: a deployment selects it as ``recipes.tttd.recipe:TTTDRecipe``. A client reports each rollout with its
     score and its place in the step's grid. Each complete step becomes the data of one job, and each job trains
-    the ``tttd`` algorithm on it, with Slime or with Tinker. A deployment sets the grid under ``recipe.samples``
-    (``TTTDSettings``) and the size of a job under ``recipe.jobs``. On Slime it sets ``kl-coef`` in
-    ``training.options``.
+    the built-in ``tttd`` algorithm on it, with Slime or with Tinker. A deployment sets the grid under
+    ``recipe.samples`` (``TTTDSettings``) and the size of a job under ``recipe.jobs``. On Slime it sets ``kl-coef``
+    in ``training.options``.
     """
 
     name: str = "tttd"
@@ -52,10 +56,10 @@ class TTTDRecipe(WeightTrainingRecipe):
     # samples, the data of one job: TTTDJobData lays one complete step out as its groups, and leaves out each
     # group whose rollouts all have the same reward. Each group is one comparison set.
     jobs = TTTDJobData
-    # training: one class for each backend. Once for each job, prepare_job computes the adaptive-entropic
-    # advantage of each rollout from its whole comparison set. At each optimizer step, the loss is the
-    # importance-sampling loss on those advantages, with a KL penalty to the frozen base model: TttdAlgorithm's
-    # worker module computes it on Slime's GPU workers, and TttdTinkerAlgorithm shapes it for Tinker's built-in loss.
-    algorithm = (TttdAlgorithm, TttdTinkerAlgorithm)
+    # training: the built-in tttd algorithm of the training backend, which Slime and Tinker both hold. Once for
+    # each job, prepare_job computes the adaptive-entropic advantage of each rollout from its whole comparison set.
+    # At each optimizer step, the loss is the importance-sampling loss on those advantages, with a KL penalty to
+    # the frozen base model: Slime's GPU workers compute it, and Tinker gets it shaped for its built-in loss.
+    algorithm = "tttd"
     # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

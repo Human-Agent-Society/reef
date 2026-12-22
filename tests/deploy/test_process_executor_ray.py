@@ -13,9 +13,10 @@ import pytest
 
 from reef.deploy.execution import validate_processes
 from reef.deploy.inference import free_loopback_port
-from reef.deploy.orchestrator import _Stack
 from reef.deploy.process import RayProcessWorker
-from reef.execution.executor import Executor, ExecutorFailedError, ExecutorLaunch, WorkerSpec
+from reef.deploy.stack import _Stack
+from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
+from reef.execution.executor.failure import ExecutorFailedError
 from reef.execution.executor.ray import RayExecutor
 from reef.execution.executor.uniproc import UniProcExecutor
 

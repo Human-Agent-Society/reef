@@ -14,10 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from harness import benchmark
-from recipes.meta_harness.population import search_population
-from recipes.meta_harness.recipe import MetaHarnessRecipe
-from reef.artifact import GitLFSRepositoryBackend
+from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.config.loading import load_config
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
 from reef.control.recipe.harness import HarnessEvolutionRecipe
@@ -27,13 +26,18 @@ from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.control.trainers.job_loop import JobLoopState
-from reef.evaluation.harness import History
+from reef.evaluation.harness.history import History
 from reef.harness.adapters import get_adapter
-from reef.harness.tree import HarnessTree, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
+from reef.train.harness_backend.methods.meta_harness.population import search_population
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 
 HERE = Path(__file__).resolve().parent
@@ -71,7 +75,7 @@ def campaign_id(sections: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarnessRecipe, LiveObjects]:
+def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[HarnessEvolutionRecipe, LiveObjects]:
     """Load the recipe, and build the runtime and the harness training component that run it, with deployment
     credentials, never candidate credentials; the history lives in ``directory``."""
     config = json.loads(json.dumps(sections))
@@ -89,10 +93,10 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarne
         api_key=os.environ.get("REEF_UPSTREAM_API_KEY") or None,
         inference_timeout_s=config["evolution"]["evaluation"]["task_timeout_s"],
     )
-    # The recipe class fixes the method, the request-started jobs and the selection on mean scores.
+    # The recipe file names the method, the request-started jobs and the selection on mean scores.
     recipe = build_recipe(config["implementation"], config=config)
-    if not isinstance(recipe, MetaHarnessRecipe):
-        raise TypeError("the example runs the Meta-Harness recipe")
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not MetaHarness:
+        raise TypeError("the example runs the harness evolution recipe with the method meta_harness")
     # The deployment's harness section builds the component; the component builds the method and the scorer of
     # each job from the recipe's job settings.
     component = HarnessTrainingComponent.from_settings(
@@ -100,32 +104,38 @@ def load_recipe(sections: Mapping[str, Any], directory: Path) -> tuple[MetaHarne
         harness_models(deployment, LiveObjects(runtime=runtime), os.environ, model_name=None),
         environ=os.environ,
     )
-    return recipe, LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts)
+    return recipe, LiveObjects(runtime=runtime, harness=component)
 
 
 def open_campaign(recipe: HarnessEvolutionRecipe, live: LiveObjects, directory: Path) -> Dispatcher:
-    """Use persistent artifacts and SQLite records so a new process can resume.
+    """Use persistent artifacts, SQLite records and a SQLite data store, so a new process can resume.
 
     The recipe's seed is the root snapshot of a new scenario, as the service makes it, so the search starts there.
 
     ``search`` prepares and commits every step itself, so the dispatcher runs no training cycle of its own: a
     cycle would commit the same step a second time.
     """
-    return Dispatcher(
-        GitLFSRepositoryBackend.factory(
-            directory / "artifacts.git",
-            work_dir=directory / "artifact-work",
-            cache_dir=directory / "artifact-cache",
-        ),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
-        hold_local_cycles=True,
-        # The jobs queue is on disk, so a restarted campaign finds the job of its step.
-        coordination=open_coordination(
-            "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
-        ),
-        recipes=FixedRecipe(recipe),
-    )
+    # The data store keeps the jobs' data directories on disk too, so a restarted campaign reads the job's data.
+    data_store = SQLiteDataStore(directory / "reef-data", LocalTaskFileStore(directory / "task-files"))
+    try:
+        return assemble_dispatcher(
+            GitLFSRepositoryBackend.factory(
+                directory / "artifacts.git",
+                work_dir=directory / "artifact-work",
+                cache_dir=directory / "artifact-cache",
+            ),
+            live=dataclasses.replace(live, data_store=data_store),
+            scenario_storage=SQLiteScenarioStorage(directory / "reef-data"),
+            hold_local_cycles=True,
+            # The jobs queue is on disk, so a restarted campaign finds the job of its step.
+            coordination=open_coordination(
+                "sqlite", agent_record_dir=str(directory / "reef-data"), record_database_url=None
+            ),
+            recipes=FixedRecipe(recipe),
+        ).start()
+    except BaseException:
+        data_store.close()
+        raise
 
 
 def steps_done(scenario: Scenario) -> int:
@@ -154,19 +164,19 @@ def commit_job(scenario: Scenario) -> bool:
             submitted = scenario.next_commit()
         if submitted is None:
             return False
-        scenario.commit(submitted)
+        scenario.training_commits.commit(submitted)
     while trainer.job_running:
         result = scenario.next_commit()
         if result is None:
             time.sleep(1.0)
             continue
-        scenario.commit(result)
+        scenario.training_commits.commit(result)
     return True
 
 
 def served_tree(scenario: Scenario) -> HarnessTree:
     """The head snapshot's source tree: the tree the next step builds on."""
-    artifact = scenario.repository.resolve(scenario.repository.require_current_artifact())
+    artifact = scenario.repository.materialize(scenario.repository.require_current_artifact())
     return HarnessTree(
         component_files(scenario.components, artifact, scenario.components.files_component or "harness")
     )
@@ -214,7 +224,7 @@ def search(dispatcher: Dispatcher, scenario: Scenario, recipe: HarnessEvolutionR
     summary = write_summary(scenario, recipe, directory)
     while steps_done(scenario) < steps:
         step = steps_done(scenario) + 1
-        dispatcher.accept_request(
+        dispatcher.records.accept_request(
             scenario.name, {"text": STEP_REQUEST, "session": "", "artifact_id": ""}, request_id=f"step-{step}"
         )
         if not commit_job(scenario):
@@ -272,9 +282,7 @@ def main() -> None:
     recipe, live = load_recipe(sections, directory)
     dispatcher = open_campaign(recipe, live, directory)
     try:
-        scenario = dispatcher.get_or_create_scenario(SCENARIO)
-        if scenario is None:
-            raise RuntimeError("Reef did not create the campaign scenario")
+        scenario, _ = dispatcher.lifecycle.create_scenario(SCENARIO)
         search(dispatcher, scenario, recipe, directory, args.iterations)
     finally:
         dispatcher.close()

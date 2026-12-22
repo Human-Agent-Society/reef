@@ -1,7 +1,9 @@
-"""Samples, on the stage's worker: one generation of tasks, and the generations that the task store holds.
+"""Samples: one generation of tasks, and the generations that the task store holds.
 
-``GeneratedTaskSamples`` (``samples.py``) submits a ``GenerationJob`` when a round is due. Its private worker runs the
-job with ``GenerationRunner``, off the trainer's thread. A generation job:
+``GeneratedTaskSamples`` (``samples.py``) submits a ``GenerationJob`` when a round is due, through its
+``GenerationRequests``: the samples service runs the job with ``GenerationRunner``
+(``reef.samples.service.generating.QueuedGenerations``), or, without a queue, ``LocalGenerations`` runs it at once. A generation
+job:
 
 1. Asks the generator for tasks, with the round's source sessions when the round has any.
 2. Saves the candidates in the scenario's task store, and validates each task with the generator.
@@ -26,16 +28,20 @@ import asyncio
 import logging
 import queue
 import tempfile
+from abc import ABC, abstractmethod
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
-from reef.core import AgentRecord
-from reef.core.job_data import TaskSample
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
 from reef.core.tasks.split import TaskSplit, TaskSplitConflictError, extend_split_by_source
-from reef.core.values import require_integer
-from reef.execution.jobs import BackgroundJobRunner, SupportsReceipt
+from reef.execution.jobs import Failed, SupportsReceipt
+from reef.protocol.base import require_integer
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples import TaskSample, sample_from_dict, sample_to_dict
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.generated_tasks.generator import GeneratedTaskResult, HeldOutTask, RejectedTask, TaskGenerator
 from reef.samples.generated_tasks.results import (
     TaskRolloutResult,
@@ -45,8 +51,14 @@ from reef.samples.generated_tasks.results import (
     save_rollout_result,
 )
 from reef.samples.generated_tasks.training import published_train_tasks, task_item, train_task_names
-from reef.samples.generator.inputs import TaskGenerationRequest
-from reef.storage.data.tasks import GenerationState, SplitName, TaskConflictError, TaskStore, TaskStoreError
+from reef.storage.data.tasks import (
+    GenerationState,
+    SplitName,
+    TaskConflictError,
+    TaskStore,
+    TaskStoreError,
+    TaskStoreReads,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +103,7 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
 # ---------------------------------------------------------------- store lookups
 
 
-def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
+def newest_incomplete_generation(store: TaskStoreReads) -> GenerationState | None:
     """Return the incomplete generation with the highest number, or None when every generation is complete.
 
     The next round finishes it before a new generation starts, whatever sessions wait. A store holds at most one
@@ -102,14 +114,14 @@ def newest_incomplete_generation(store: TaskStore) -> GenerationState | None:
     return next((state for state in reversed(store.generations()) if not state.is_complete), None)
 
 
-def failed_attempt_errors(store: TaskStore, generation: int) -> tuple[str, ...]:
+def failed_attempt_errors(store: TaskStoreReads, generation: int) -> tuple[str, ...]:
     """The errors of the failed attempts of ``generation``, in attempt order; empty in a store of older Reef."""
     prefix = f"{FAILED_ATTEMPT_KEY_PREFIX}{generation:05d}/"
     documents = store.documents()
     return tuple(documents[key] for key in sorted(documents) if key.startswith(prefix))
 
 
-def ended_generations(store: TaskStore) -> dict[int, str]:
+def ended_generations(store: TaskStoreReads) -> dict[int, str]:
     """Each generation that ended after its failed attempts, with the reason."""
     return {
         int(key.removeprefix(ENDED_KEY_PREFIX)): document
@@ -118,23 +130,23 @@ def ended_generations(store: TaskStore) -> dict[int, str]:
     }
 
 
-def completed_source_record_ids(store: TaskStore) -> frozenset[str]:
+def completed_source_record_ids(store: TaskStoreReads) -> frozenset[str]:
     """The source records of complete generations, which no new generation uses again."""
     return frozenset(
         record_id for state in store.generations() if state.is_complete for record_id in state.source_record_ids
     )
 
 
-def next_generation(store: TaskStore) -> int:
+def next_generation(store: TaskStoreReads) -> int:
     """The number after the highest saved generation, 0 for an empty store."""
     return max((state.generation for state in store.generations()), default=-1) + 1
 
 
-def complete_generation_count(store: TaskStore) -> int:
+def complete_generation_count(store: TaskStoreReads) -> int:
     return sum(state.is_complete for state in store.generations())
 
 
-def deliverable_generations(store: TaskStore) -> tuple[GenerationState, ...]:
+def deliverable_generations(store: TaskStoreReads) -> tuple[GenerationState, ...]:
     """The deliverable generations, oldest first: ``complete(g)``, ``train(g) ⊆ dom rollout`` and ``g ∉ Δ``."""
     saved = rollout_results(store)
     delivered = delivered_generations(store)
@@ -166,7 +178,7 @@ def task_results(store: TaskStore, state: GenerationState) -> tuple[GeneratedTas
     return tuple(results)
 
 
-def task_counts(store: TaskStore, trained: frozenset[str]) -> dict[str, int]:
+def task_counts(store: TaskStoreReads, trained: frozenset[str]) -> dict[str, int]:
     """Count the published tasks of each split, the train tasks by training state, and the other candidates.
 
     ``trained`` holds the names of the train tasks that a committed job trained.
@@ -195,7 +207,7 @@ class GenerationJob(SupportsReceipt):
     generation used, each record once; it is empty for a description-only generation. For a generation that the
     store holds, the records are those of its saved source record IDs that the stage still holds, in the saved
     order, and none when its candidates are saved.
-    Purpose: ``GeneratedTaskStage.start_round`` makes it; its worker runs it in ``run_generation``.
+    Purpose: ``GeneratedTaskStage.start_round`` makes it; ``GenerationRunner.run`` runs it.
     """
 
     generation: int
@@ -215,8 +227,8 @@ class GenerationOutcome(SupportsReceipt):
     ``error`` is empty, names a delivery to the generator that failed, or names why the generation ended after its
     failed attempts. An
     incomplete generation ran out of attempts: it holds no task, and ``error`` names the last failure.
-    Purpose: the worker hands it back from ``run``; ``GeneratedTaskStage.finished_rounds`` turns it into a
-    ``RoundResult``.
+    Purpose: ``GenerationRunner.run`` hands it back, and the stage's ``GenerationRequests`` polls it;
+    ``GeneratedTaskStage.finished_rounds`` turns it into a ``RoundResult``.
     """
 
     generation: int
@@ -234,7 +246,8 @@ class DeliveryJob(SupportsReceipt):
     """A job that sends the generator the results it has not received.
 
     Values: ``receipt`` is ``DELIVERY_RECEIPT``.
-    Purpose: ``GeneratedTaskSamples`` submits it at a start and after each task job's end; its worker runs it.
+    Purpose: ``GeneratedTaskSamples`` submits it at a start and after each task job's end; ``GenerationRunner.run``
+    runs it.
     """
 
 
@@ -244,13 +257,70 @@ class DeliveryOutcome(SupportsReceipt):
 
     Values: ``receipt`` is ``DELIVERY_RECEIPT``. ``error`` is the error of the last generation whose delivery
     failed, or empty when every deliverable generation reached the generator.
-    Purpose: the worker hands it back; ``GeneratedTaskStage.finished_rounds`` reads ``error`` into its status.
+    Purpose: ``GenerationRunner.run`` hands it back; ``GeneratedTaskStage.finished_rounds`` reads ``error`` into its
+    status.
     """
 
     error: str
 
 
-class GenerationRunner(BackgroundJobRunner):
+def generation_receipt(generation: int) -> str:
+    """The receipt of the job of ``generation``: ``generation-<generation>``, with five digits at least."""
+    return f"generation-{generation:05d}"
+
+
+def job_to_json(job: GenerationJob | DeliveryJob) -> dict[str, Any]:
+    """The JSON form of ``job``, which ``job_from_json`` reads back: ``generation``, the job's generation, or null for
+    a delivery; and ``source_records``, the job's source records as ``AgentRecord.to_json`` writes them, empty for a
+    delivery."""
+    if isinstance(job, DeliveryJob):
+        return {"generation": None, "source_records": []}
+    return {"generation": job.generation, "source_records": [record.to_json() for record in job.source_records]}
+
+
+def job_from_json(value: Mapping[str, Any]) -> GenerationJob | DeliveryJob:
+    """The job that ``job_to_json`` wrote as ``value``. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+    value."""
+    generation = value["generation"]
+    if generation is None:
+        return DeliveryJob(receipt=DELIVERY_RECEIPT)
+    records = tuple(AgentRecord.from_json(record) for record in value["source_records"])
+    return GenerationJob(receipt=generation_receipt(generation), generation=generation, source_records=records)
+
+
+def outcome_to_json(outcome: GenerationOutcome | DeliveryOutcome) -> dict[str, Any]:
+    """The JSON form of ``outcome``, which ``outcome_from_json`` reads back: ``error``, and for a generation also
+    ``generation``, ``is_complete`` and ``tasks``, each task as ``sample_to_dict`` writes it."""
+    if isinstance(outcome, DeliveryOutcome):
+        return {"error": outcome.error}
+    return {
+        "generation": outcome.generation,
+        "is_complete": outcome.is_complete,
+        "tasks": [sample_to_dict(task) for task in outcome.tasks],
+        "error": outcome.error,
+    }
+
+
+def outcome_from_json(receipt: str, value: Mapping[str, Any]) -> GenerationOutcome | DeliveryOutcome:
+    """The outcome of the job ``receipt`` that ``outcome_to_json`` wrote as ``value``: a ``DeliveryOutcome`` for
+    ``DELIVERY_RECEIPT``, else a ``GenerationOutcome``. ``KeyError``, ``TypeError`` or ``ValueError`` for a malformed
+    value."""
+    if receipt == DELIVERY_RECEIPT:
+        return DeliveryOutcome(receipt=receipt, error=value["error"])
+    tasks = tuple(sample_from_dict(task) for task in value["tasks"])
+    task_samples = tuple(task for task in tasks if isinstance(task, TaskSample))
+    if len(task_samples) != len(tasks):
+        raise TypeError("a generation's tasks are task samples")
+    return GenerationOutcome(
+        receipt=receipt,
+        generation=value["generation"],
+        tasks=task_samples,
+        is_complete=value["is_complete"],
+        error=value["error"],
+    )
+
+
+class GenerationRunner:
     """Generate and publish tasks, save training results, and deliver completed generations.
 
     Values: ``scenario`` is non-empty text and ``description`` is text. ``task_store`` is a TaskStore or None;
@@ -265,12 +335,12 @@ class GenerationRunner(BackgroundJobRunner):
     ``split_seed`` is a non-bool int. ``unsaved_results`` is a FIFO queue of TaskRolloutResult values whose saves
     failed; it may be empty and contain repeated task names, since the store keeps only each task's first result.
 
-    Purpose: GeneratedTaskSamples submits jobs to this runner on one background worker. The runner writes
-    candidates, validation results, task publications and delivery markers. The stage reads them to schedule
-    rounds and emit samples. The trainer's job-end path also calls save_result. Both paths write the shared task
-    store through its existing operations. The retry queue is the runner's only mutable in-memory state shared
-    between them. The scenario session owns and closes the store
-    after the stage has stopped its worker.
+    Purpose: the samples service runs each job of a ``generate_tasks`` item with a runner that it builds for the item
+    (``reef.samples.service.generating.TaskGeneration``); ``LocalGenerations`` runs them with the stage's own runner. The runner
+    writes candidates, validation results, task publications and delivery markers. The stage reads them to schedule
+    rounds and emit samples. The stage's job-end path calls ``save_result`` on its own runner, and saves the results
+    that failed again before it asks for a delivery (``save_unsaved_results``). The scenario session owns and closes
+    the store.
     """
 
     def __init__(
@@ -321,8 +391,8 @@ class GenerationRunner(BackgroundJobRunner):
         self.validation_concurrency = validation_concurrency
         self.unsaved_results: queue.SimpleQueue[TaskRolloutResult] = queue.SimpleQueue()
 
-    async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        """Run one job on the worker, after sending the generator any results that it has not received."""
+    async def run(self, job: GenerationJob | DeliveryJob) -> GenerationOutcome | DeliveryOutcome:
+        """Run one job, after sending the generator any results that it has not received."""
         if self.task_generator is None or self.task_store is None:
             raise RuntimeError("a job needs a task generator and a task store")
         self.save_unsaved_results()
@@ -334,7 +404,7 @@ class GenerationRunner(BackgroundJobRunner):
             # A generation without train tasks has its complete results now.
             delivery_error = await self.deliver_results() or delivery_error
             return replace(generation, error=generation.error or delivery_error)
-        raise TypeError(f"the round worker takes GenerationJob or DeliveryJob, not {type(job).__name__}")
+        raise TypeError(f"a generation runner takes GenerationJob or DeliveryJob, not {type(job).__name__}")
 
     async def run_generation(self, job: GenerationJob) -> GenerationOutcome:
         """Generate, validate and save one generation; retry a failure to run within the attempts and deadline.
@@ -562,3 +632,100 @@ class GenerationRunner(BackgroundJobRunner):
                 continue
             mark_delivered(self.task_store, state.generation)
         return error
+
+
+class GenerationRequests(ABC):
+    """Runs the generation and delivery jobs of one generated-task stage, and hands back how each ended.
+
+    ``submit`` takes a job; ``poll`` returns how each job that ended since the last poll ended: a
+    ``GenerationOutcome`` or ``DeliveryOutcome`` with the job's receipt, or ``Failed`` for a job that did not finish.
+    Purpose: the stage submits jobs (``GeneratedTaskStage.start_round``, ``deliver_later``) to its
+    ``LaterGenerations`` and polls them (``finished_rounds``). Control runs them: ``LocalGenerations`` runs each job in
+    control's process, and ``reef.samples.service.generating.QueuedGenerations`` sends it to the samples service.
+    """
+
+    @abstractmethod
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
+        """Take ``job``; False when no job runs any more."""
+
+    @abstractmethod
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
+        """How each job that ended since the last poll ended, in the order that they ended."""
+
+    def close(self) -> None:
+        """Stop taking jobs. Calling it more than one time is safe."""
+        return
+
+
+class LaterGenerations(GenerationRequests):
+    """Keeps each job of a stage for control to run, and holds the outcomes that come back.
+
+    Values: ``submitted`` holds the jobs that ``submit`` took and ``take_submitted`` has not given, in order;
+    ``outcomes`` the outcomes that ``deliver`` took and ``poll`` has not given, in order. After ``close``, ``submit``
+    takes no job.
+    Purpose: a generated-task stage with rounds holds one, so the stage runs no job and opens no queue. The recipe
+    asks control to run each job (``reef.control.recipe.interface.decisions.GenerateTasks``), and gives the stage each outcome
+    (``CallFinished``).
+    """
+
+    def __init__(self) -> None:
+        self.submitted: list[GenerationJob | DeliveryJob] = []
+        self.outcomes: list[GenerationOutcome | DeliveryOutcome | Failed] = []
+        self.closed = False
+
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
+        if self.closed:
+            return False
+        self.submitted.append(job)
+        return True
+
+    def take_submitted(self) -> tuple[GenerationJob | DeliveryJob, ...]:
+        """The jobs that ``submit`` took since the last call, in order; they are not given again."""
+        submitted = tuple(self.submitted)
+        self.submitted.clear()
+        return submitted
+
+    def deliver(self, outcomes: tuple[GenerationOutcome | DeliveryOutcome | Failed, ...]) -> None:
+        """Take the outcomes of jobs that ``take_submitted`` gave, for the next ``poll``."""
+        self.outcomes.extend(outcomes)
+
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
+        outcomes, self.outcomes = self.outcomes, []
+        return outcomes
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class LocalGenerations(GenerationRequests):
+    """Runs each job at once, on the caller's thread, with ``runner``.
+
+    Values: ``runner`` is the stage's ``GenerationRunner``. ``outcomes`` holds the outcomes that ``poll`` has not
+    returned. A job that raises ends as ``Failed``. After ``close``, ``submit`` takes no job.
+    Purpose: control runs the jobs of a stage with it when it has no samples queue, as in a test or a pipeline that
+    no dispatcher runs (``reef.control.trainers.pipeline.TrainingPipeline``); the call blocks the trainer for the
+    length of the round.
+    """
+
+    def __init__(self, runner: GenerationRunner) -> None:
+        self.runner = runner
+        self.outcomes: list[GenerationOutcome | DeliveryOutcome | Failed] = []
+        self.closed = False
+
+    def submit(self, job: GenerationJob | DeliveryJob) -> bool:
+        if self.closed:
+            return False
+        try:
+            self.outcomes.append(asyncio.run(self.runner.run(job)))
+        except Exception:
+            # The generator is a deployment's plugin: whatever it raises fails the job.
+            logger.exception("generated-task job %s failed on scenario %r", job.receipt, self.runner.scenario)
+            self.outcomes.append(Failed(job.receipt))
+        return True
+
+    def poll(self) -> list[GenerationOutcome | DeliveryOutcome | Failed]:
+        outcomes, self.outcomes = self.outcomes, []
+        return outcomes
+
+    def close(self) -> None:
+        self.closed = True

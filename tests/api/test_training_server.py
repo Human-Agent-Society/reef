@@ -20,36 +20,45 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import written_pid
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
-from reef import deploy
-from reef.api.app import create_app
-from reef.api.assembly.server import recipe_of
-from reef.artifact import Artifact, GitLFSRepositoryBackendFactory, InMemoryRepositoryBackend, RepositoryBackendContext
-from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping
-from reef.config.settings import RecipeSettings, ServiceSettings
+from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackendContext
+from reef.artifact.git_lfs import GitLFSArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.config.loading import PROJECT_ROOT
+from reef.config.parsing import mounted_recipe_settings, recipe_settings_from_mapping, service_config_from_mapping
+from reef.config.recipe_settings import RecipeSettings
+from reef.config.settings import ServiceSettings
+from reef.config.training import training_recipe_config
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.core.errors import DeployConfigError
 from reef.core.plugins import PluginConfigError
+from reef.core.training_jobs import JobStatus
+from reef.deploy.server.startup import build_dispatcher
+from reef.deploy.server.startup_recipes import recipe_of
 from reef.evaluation.activation import NeverActivate
 from reef.samples.context import PipelineContext
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
-from reef.train.component import JobStatus, TrainingJob
 from reef.train.harness_backend.component import HarnessTrainingComponent
-from reef.train.service.worker import JobQueueComponent
+from reef.train.service.job_queue import JobQueueComponent
 
 OPENCLAWRL_RECIPE = "recipes.openclawrl.recipe:OpenClawRLRecipe"
-SAO_RECIPE = "recipes.sao.recipe:SAORecipe"
-WEIGHT_TRAINING_RECIPE = "reef.control.recipe:WeightTrainingRecipe"
+WEIGHT_TRAINING_RECIPE = "reef.plugins.samples:WeightTrainingRecipe"
 
 
 def test_configured_handler_rejects_a_function() -> None:
-    from reef.api.assembly.serving import inference_handler_factory_for
+    from reef.deploy.server.serving import inference_handler_factory_for
 
     with pytest.raises(ValueError, match="must name a class that inherits InferenceHandler"):
-        inference_handler_factory_for("reef.inference.http:provider_request_headers")
+        inference_handler_factory_for("reef.inference.http:artifact_identity_headers")
     with pytest.raises(ValueError, match=r"must be 'package\.module:ClassName'"):
         inference_handler_factory_for("reef.inference.engines.sglang.chat.SGLangInferenceHandler")
 
@@ -84,7 +93,7 @@ def example_owned(relative_path: str):
     return pytest.param(
         relative_path,
         marks=pytest.mark.skipif(
-            not (deploy.PROJECT_ROOT / relative_path).exists(),
+            not (PROJECT_ROOT / relative_path).exists(),
             reason="example-owned stack: shipped with the repo, not with the package",
         ),
     )
@@ -125,15 +134,13 @@ def service_settings(**overrides) -> ServiceSettings:
 def stub_repository(monkeypatch):
     """Build no Git LFS repository: every scenario's backend is a placeholder."""
     monkeypatch.setattr(
-        GitLFSRepositoryBackendFactory, "from_config", lambda *args, **kwargs: lambda scenario: object()
+        GitLFSArtifactBackend, "from_config", lambda *args, **kwargs: InMemoryRepositoryBackend.factory()
     )
 
 
 def build(tmp_path: Path, **overrides) -> Dispatcher:
-    """``deploy.build_dispatcher`` of ``service_settings(**overrides)``, with its records under ``tmp_path``."""
-    return deploy.build_dispatcher(
-        service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={}
-    )
+    """``build_dispatcher`` of ``service_settings(**overrides)``, with its records under ``tmp_path``."""
+    return build_dispatcher(service_settings(agent_record_dir=str(tmp_path / "agent-record"), **overrides), environ={})
 
 
 def load(**overrides):
@@ -157,14 +164,14 @@ def test_recipe_settings_expose_shared_batch_controls() -> None:
     assert not hasattr(recipe, "groups_per_step")
     assert recipe.recipe_config["batch_size"] == 4
     assert "groups_per_step" not in recipe.recipe_config
-    args = deploy.service_config_from_mapping({"reef": {}})
+    args = service_config_from_mapping({"reef": {}})
     assert args.inference_handler_factory is None
     assert args.inference_handler_config == {}
 
 
 @pytest.mark.unit
 def test_service_config_preserves_inference_handler_config() -> None:
-    args = deploy.service_config_from_mapping(
+    args = service_config_from_mapping(
         {
             "reef": {
                 "inference_handler_factory": "example:Factory",
@@ -180,27 +187,27 @@ def test_service_config_preserves_inference_handler_config() -> None:
 def test_a_recipe_file_preserves_the_activation_section() -> None:
     activation = {"module": "evaluated", "config": {"min_mean_score": 0.8}}
 
-    recipe = recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": activation})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": activation})
 
     assert recipe.activation_settings == activation
     with pytest.raises(ValueError, match="activation must be an object"):
-        recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "activation": "never"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "activation": "never"})
 
 
 @pytest.mark.unit
 def test_a_recipe_file_reads_the_pipeline_section() -> None:
-    section = {"samples": {"module": "reef.samples.generated_tasks:GeneratedTaskSamples", "config": {"rounds": 1}}}
+    section = {"samples": {"module": "reef.plugins.samples:GeneratedTaskSamples", "config": {"rounds": 1}}}
 
-    recipe = recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": section})
+    recipe = recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": section})
 
     assert recipe.pipeline_settings == section
     with pytest.raises(ValueError, match="pipeline must be an object"):
-        recipe_settings_from_mapping({"reef": {"recipe": SAO_RECIPE}, "pipeline": "generated"})
+        recipe_settings_from_mapping({"reef": {"recipe": WEIGHT_TRAINING_RECIPE}, "pipeline": "generated"})
 
 
 @pytest.mark.unit
 def test_service_config_interpolates_settings() -> None:
-    args = deploy.service_config_from_mapping(
+    args = service_config_from_mapping(
         {
             "reef": {
                 "port": 9000,
@@ -233,20 +240,20 @@ def test_cookbook_configs_launch_internal_service_from_reef_settings(
     config_name: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config_path = deploy.PROJECT_ROOT / config_name
+    config_path = PROJECT_ROOT / config_name
     if not config_path.exists():
         pytest.skip("repo-owned stack: shipped with the repo, not with the package")
     from tests.support.config_helpers import load_deployment
 
     # The stacks bind every address, so they refuse to start without a token.
     monkeypatch.delenv("REEF_TOKEN", raising=False)
-    with pytest.raises(deploy.DeployConfigError, match=r"reef\.tokens is empty"):
+    with pytest.raises(DeployConfigError, match=r"reef\.tokens is empty"):
         load_deployment(config_path)
 
     monkeypatch.setenv("REEF_TOKEN", "test-token")
     config = load_deployment(config_path)
     service = next(item for item in config["processes"] if item["name"] == "reef")
-    args = deploy.service_config_from_mapping(config)
+    args = service_config_from_mapping(config)
 
     assert service["command"] == [sys.executable, "-m", "reef.deploy.service_process"]
     assert "REEF_TOKEN" not in service.get("env", {})
@@ -267,7 +274,7 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
     from reef.execution.executor.arguments import native_arguments
 
-    config = load_deployment(deploy.PROJECT_ROOT / relative_path)
+    config = load_deployment(PROJECT_ROOT / relative_path)
     retention = config["training"]["checkpoint_retention"]
     command = " ".join(native_arguments(config["reef"]["training_backend_options"]))
 
@@ -279,18 +286,20 @@ def test_training_configs_make_checkpoint_budget_mandatory(relative_path, monkey
 
 
 @pytest.mark.unit
-def test_build_dispatcher_builds_the_training_component(monkeypatch, tmp_path) -> None:
+def test_build_dispatcher_builds_the_training_component(dispatcher_stack, monkeypatch, tmp_path) -> None:
     backend = {}
 
     def factory(config, *, context):
         backend.update(config=config, context=context)
-        return lambda scenario: object()
+        return InMemoryRepositoryBackend.factory()
 
-    monkeypatch.setattr(GitLFSRepositoryBackendFactory, "from_config", factory)
+    monkeypatch.setattr(GitLFSArtifactBackend, "from_config", factory)
 
-    dispatcher = deploy.build_dispatcher(
-        service_settings(agent_record_dir=str(tmp_path / "agent-record")),
-        environ={},
+    dispatcher = dispatcher_stack.enter_context(
+        build_dispatcher(
+            service_settings(agent_record_dir=str(tmp_path / "agent-record")),
+            environ={},
+        )
     )
 
     # A mounted recipe's trainers add their jobs to the jobs queue; the training worker runs them on the component.
@@ -323,25 +332,24 @@ def test_build_dispatcher_passes_recipe_settings_to_a_dotted_reference(stub_repo
         # A harness deployment trains no weights.
         "training_backend": None,
     }
-    dispatcher = build(tmp_path, **settings)
-
-    recipe = load(
-        recipe="reef.control.recipe.harness:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
-    )
-    assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
-    # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
-    # service built.
-    assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
-    (harness,) = dispatcher.job_components
-    assert isinstance(harness, HarnessTrainingComponent)
-    assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
-    assert recipe.configured_tasks() == ("t",)
+    with build(tmp_path, **settings) as dispatcher:
+        recipe = load(
+            recipe="reef.plugins.recipe_host:HarnessEvolutionRecipe", recipe_config=evolution_config(), **settings
+        )
+        assert isinstance(recipe, HarnessEvolutionRecipe) and recipe.adapter == "pi"
+        # The dispatcher's live objects hold the jobs queue's view; the training workers hold the component that the
+        # service built.
+        assert isinstance(dispatcher.live.harness_component, JobQueueComponent)
+        (harness,) = dispatcher.job_components
+        assert isinstance(harness, HarnessTrainingComponent)
+        assert isinstance(harness.job_objects(recipe.job_settings()).method, IdleMethod)
+        assert recipe.configured_tasks() == ("t",)
 
 
 @pytest.mark.unit
 def test_a_recipe_applies_common_recipe_controls() -> None:
     recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings={"jobs": {"config": {"buffer_size": 4}}})
-    assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).buffer_size == 4
+    assert TrainingPipeline.of(recipe.stages(), PipelineContext("s")).facts.buffer_size == 4
 
 
 @pytest.mark.unit
@@ -375,10 +383,10 @@ def test_the_pipeline_section_reaches_the_recipe() -> None:
     generator = {"module": "tests.control.recipe.test_generated_tasks:ScriptedGenerator", "config": {"count": 1}}
     pipeline = {
         "samples": {
-            "module": "reef.samples.generated_tasks:GeneratedTaskSamples",
+            "module": "reef.plugins.samples:GeneratedTaskSamples",
             "config": {"generator": generator},
         },
-        "jobs": {"module": "reef.train.jobs.generated_tasks:GeneratedTaskJobData"},
+        "jobs": {"module": "reef.plugins.samples:GeneratedTaskJobData"},
     }
 
     # The recipe trains task jobs, so its jobs carry the training component's rollout settings.
@@ -421,9 +429,9 @@ def test_a_recipe_rejects_recipe_settings_nothing_consumes(key) -> None:
 
 @pytest.mark.unit
 def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured_inference_handler() -> None:
-    from reef.api.assembly.serving import serving_runtime_config
     from reef.config.training import training_deployment_for
     from reef.core.weight_layout import ArtifactFormat
+    from reef.deploy.server.serving import serving_runtime_config
     from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
     settings = service_settings(
@@ -432,7 +440,7 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
         inference_num_gpus=1,
         tensor_parallel_size=1,
         inference_remote={"url": "http://inference:8000"},
-        inference_handler_factory="reef.inference.engines.sglang.chat:SGLangInferenceHandler",
+        inference_handler_factory="reef.plugins.inference_runtime:SGLangInferenceHandler",
         inference_handler_config={"tool_call_parser": "qwen25"},
     )
     backend = training_deployment_for("slime")
@@ -446,12 +454,15 @@ def test_slime_runtime_config_carries_the_ray_cluster_and_serving_the_configured
 
 
 @pytest.mark.unit
-def test_sao_loads_as_a_training_recipe_and_the_deployment_builds_its_component(stub_repository, tmp_path) -> None:
-    # A training recipe loads through the weight-recipe branch: SAORecipe reads the deployment's model path.
-    assert load(recipe=SAO_RECIPE).name == "sao"
+def test_a_weight_recipe_loads_as_a_training_recipe_and_the_deployment_builds_its_component(
+    stub_repository, tmp_path
+) -> None:
+    # A training recipe loads through the weight-recipe branch.
+    assert isinstance(load(recipe=WEIGHT_TRAINING_RECIPE), WeightTrainingRecipe)
     # The deployment's training backend built the component.
-    (component,) = build(tmp_path).job_components
-    assert component.received_model_path == "/models/demo"
+    with build(tmp_path) as dispatcher:
+        (component,) = dispatcher.job_components
+        assert component.received_model_path == "/models/demo"
 
 
 @pytest.mark.unit
@@ -460,17 +471,17 @@ def test_a_stage_key_reaches_the_record_to_sample_stage_only(stub_repository, tm
     recipe = load(recipe=OPENCLAWRL_RECIPE, pipeline_settings=pipeline)
 
     # The key belongs to the samples class; the training component never receives it.
-    assert "prm_m" not in build(tmp_path).job_components[0].config
+    with build(tmp_path) as dispatcher:
+        assert "prm_m" not in dispatcher.job_components[0].config
     assert recipe.stages().samples.config == {"prm_m": 2}
     TrainingPipeline.of(recipe.stages(), PipelineContext("s")).close()
 
 
 @pytest.mark.unit
-def test_build_dispatcher_and_a_weight_recipe_require_the_model_path(stub_repository, tmp_path) -> None:
-    with pytest.raises(ValueError, match=r"inference\.model_path is required"):
-        build(tmp_path, model_path="")
-    with pytest.raises(ValueError, match=r"reef\.model_path is required"):
-        load(recipe=SAO_RECIPE, model_path="")
+def test_a_weight_recipe_of_a_deployment_that_names_no_model_loads_without_one(stub_repository, tmp_path) -> None:
+    # Each scenario names its model (RFC #1972): the deployment's recipes load with no model of their own.
+    assert load(recipe=WEIGHT_TRAINING_RECIPE, model_path="") is not None
+    assert training_recipe_config(WeightTrainingRecipe, {}, model_path=None) == {"data": {}}
 
 
 class HeldJobComponent(StubTrainingComponent):
@@ -516,14 +527,14 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
     monkeypatch.setattr("reef.control.workers.training.POLL_SECONDS", 0.01)
     component = HeldJobComponent(tmp_path / "checkpoints")
     runtime = AdapterInference(per_scenario_adapters=per_scenario_adapters)
-    dispatcher = Dispatcher(
+    dispatcher = assemble_dispatcher(
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, runtime),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
 
     async def math_status(client: TestClient) -> dict:
         response = await client.get("/reef/status")
@@ -538,7 +549,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
                 block["finished_jobs"] == finished_jobs
                 and bool(block["training_jobs"]) == running
                 and block["served_artifact_id"]
-                == dispatcher.get_or_create_scenario("math").artifact_status()["weights"]["active"]
+                == dispatcher.lifecycle.registry.get_or_create("math").artifact_status()["weights"]["active"]
             ):
                 return block
             await asyncio.sleep(0.01)
@@ -546,14 +557,14 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher))) as client:
-            dispatcher.get_or_create_scenario("math")
+            dispatcher.lifecycle.registry.get_or_create("math")
             idle = await wait_for(client, finished_jobs=0, running=False)
             assert (idle["training_jobs"], idle["finished_jobs"]) == ([], 0)
             assert "last_drain_at" not in idle and "checkpoint_storage" not in idle
             assert ("adapter_runtime_load_id" in idle) is per_scenario_adapters
 
-            dispatcher.accept_record(inference(1, idle["served_artifact_id"]))
-            dispatcher.accept_record(report(1))
+            dispatcher.records.accept_record(inference(1, idle["served_artifact_id"]))
+            dispatcher.records.accept_record(report(1))
             running = await wait_for(client, finished_jobs=0, running=True)
             # The training service hands the queued job to the component on its own thread.
             deadline = time.monotonic() + synchronization_timeout_seconds
@@ -574,7 +585,7 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
             component.finish_jobs()
             finished = await wait_for(client, finished_jobs=1, running=False)
             # The status names the artifact that serves the scenario: the job's checkpoint, once it is active.
-            (active,) = [row["artifact_id"] for row in dispatcher.list_artifacts("math") if row["active"]]
+            (active,) = [row["artifact_id"] for row in dispatcher.artifacts.list_artifacts("math") if row["active"]]
             assert finished["served_artifact_id"] == active != idle["served_artifact_id"]
             if per_scenario_adapters:
                 assert finished["adapter_runtime_load_id"] == "adapter:math:w1"
@@ -587,18 +598,22 @@ def test_status_reports_the_running_job_the_finished_jobs_and_the_served_adapter
         dispatcher.close()
 
 
-def test_service_tokens_merge_token_and_tokens_and_drop_empties() -> None:
-    config = {"reef": {"token": "alice", "tokens": ["bob", "", "alice", "  carol  "]}}
-    assert deploy.service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
+def test_service_tokens_keep_rotation_order_and_drop_empties() -> None:
+    config = {"reef": {"tokens": ["alice", "bob", "", "alice", "  carol  "]}}
+    assert service_config_from_mapping(config).tokens == ("alice", "bob", "carol")
     with pytest.raises(ValueError, match=r"reef\.tokens must be a list"):
-        deploy.service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
+        service_config_from_mapping({"reef": {"tokens": "alice,bob"}})
 
 
-def test_reef_token_is_service_owned_and_never_reaches_the_recipe() -> None:
-    """``reef.token`` feeds ``ServiceSettings.tokens`` under another name; the
-    recipe-owned remainder of the section must still exclude it, or every
-    training recipe would reject the cookbook configs as unconsumed settings."""
-    config = {"reef": {"recipe": "openclawrl", "token": "secret", "tokens": ["next"], "batch_size": 2}}
+@pytest.mark.parametrize("parse", [service_config_from_mapping, recipe_settings_from_mapping])
+def test_retired_service_token_is_never_ignored_or_passed_to_a_recipe(parse) -> None:
+    with pytest.raises(ValueError, match=r"reef\.tokens") as error:
+        parse({"reef": {"token": "secret", "tokens": ["next"]}})
+    assert "secret" not in str(error.value)
+
+
+def test_service_tokens_never_reach_the_recipe() -> None:
+    config = {"reef": {"recipe": "openclawrl", "tokens": ["next"], "batch_size": 2}}
     owned = recipe_settings_from_mapping(config).recipe_config
     assert set(owned) == {"batch_size"}
 
@@ -795,7 +810,7 @@ def test_stack_shutdown_refuses_a_reused_process_group_id(tmp_path: Path, monkey
 def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
     tmp_path: Path, returncode: int, signal_during_poll: bool, exit_code: int
 ) -> None:
-    from reef.deploy.orchestrator import _Stack
+    from reef.deploy.stack import _Stack
     from reef.execution.executor.uniproc import UniProcExecutor
 
     stack = _Stack({}, [{"name": "service"}], tmp_path, 60, tmp_path / "serve.yaml")
@@ -811,20 +826,22 @@ def test_the_watchdog_fails_on_an_unexpected_child_exit_only(
 
     stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
 
-    stack._watchdog()
-
-    assert stack.exit_code == exit_code
+    try:
+        stack._watchdog()
+        assert stack.exit_code == exit_code
+    finally:
+        stack._executors["service"].shutdown()
 
 
 @pytest.mark.unit
 def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy import orchestrator
+    from reef.deploy import stack
 
-    stack = orchestrator._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    stack_instance = stack._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
     handlers = {}
     started = []
 
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
+    monkeypatch.setattr(stack.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
 
     class Watcher:
         def join(self, timeout):
@@ -833,11 +850,11 @@ def test_stack_installs_signal_handlers_before_starting_watchdog(tmp_path: Path,
         def start(self):
             assert signal.SIGINT in handlers and signal.SIGTERM in handlers
             started.append(True)
-            stack._stopping.set()
+            stack_instance._stopping.set()
 
-    monkeypatch.setattr(orchestrator.threading, "Thread", lambda **kwargs: Watcher())
+    monkeypatch.setattr(stack.threading, "Thread", lambda **kwargs: Watcher())
 
-    stack.block()
+    stack_instance.block()
 
     assert started == [True]
 
@@ -851,7 +868,7 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
         import signal
         import threading
         from pathlib import Path
-        from reef.deploy import orchestrator
+        from reef.deploy import stack as orchestrator
 
         class InterruptDuringWait(threading.Event):
             def wait(self, timeout=None):
@@ -883,13 +900,13 @@ def test_stack_signal_during_event_wait_does_not_deadlock(tmp_path: Path) -> Non
 
 @pytest.mark.unit
 def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -> None:
-    from reef.deploy import orchestrator
+    from reef.deploy import stack as stack_module
     from reef.execution.executor.uniproc import UniProcExecutor
 
-    stack = orchestrator._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
+    stack = stack_module._Stack({}, [], tmp_path, 60, tmp_path / "serve.yaml")
     handlers = {}
     stopped = []
-    monkeypatch.setattr(orchestrator.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
+    monkeypatch.setattr(stack_module.signal, "signal", lambda signum, handler: handlers.setdefault(signum, handler))
 
     class Watcher:
         def start(self):
@@ -915,11 +932,11 @@ def test_second_stack_signal_skips_shutdown_grace(tmp_path: Path, monkeypatch) -
     def unexpected_wait(seconds):
         pytest.fail("the second signal should skip the remaining grace period")
 
-    monkeypatch.setattr(orchestrator.threading, "Thread", lambda **kwargs: Watcher())
+    monkeypatch.setattr(stack_module.threading, "Thread", lambda **kwargs: Watcher())
     stack.block()
     # Restore real threads before the executor creates its RPC worker.
     monkeypatch.undo()
-    monkeypatch.setattr(orchestrator.time, "sleep", unexpected_wait)
+    monkeypatch.setattr(stack_module.time, "sleep", unexpected_wait)
     stack._executors["service"] = UniProcExecutor.from_workers([Worker()])
     stack.shutdown(grace=30)
 
@@ -938,16 +955,18 @@ def test_opd_example_trains_an_adapter_against_the_teacher_engine(monkeypatch, c
     monkeypatch.setenv("OPD_TEACHER_PATH", "/models/qwen3-32b")
     monkeypatch.setenv("OPD_RUN_DIR", "/tmp/opd-test")
     monkeypatch.delenv("REEF_TOKEN", raising=False)
-    config = load_deployment(deploy.PROJECT_ROOT / config_path)
-    args = deploy.service_config_from_mapping(config)
+    config = load_deployment(PROJECT_ROOT / config_path)
+    args = service_config_from_mapping(config)
     assert args.teacher_model_path == "/models/qwen3-32b"
     assert args.teacher_num_gpus == 2
     flags = native_arguments(config["reef"]["training_backend_options"])
     # The campaign's scenario mounts the recipe file beside the deployment file.
-    recipe = recipe_object((deploy.PROJECT_ROOT / config_path).with_name("recipe.yaml"))
+    recipe = recipe_object((PROJECT_ROOT / config_path).with_name("recipe.yaml"))
     mounted = mounted_recipe_settings(recipe)
-    assert mounted.recipe == "recipes.opd.recipe:OPDRecipe"
-    objective = mounted.algorithm_options
+    assert mounted.recipe == "reef.plugins.samples:WeightTrainingRecipe"
+    parameters = recipe["config"]["job-parameters"]
+    assert parameters["objective"] == "opd"
+    objective = parameters["algorithm_options"]
     assert (objective["teacher"], objective["top-k"]) == ("separate", "1")
     assert "teacher-checkpoint" not in objective
     # Each job carries the training hyperparameters; the deployment sets the adapter.

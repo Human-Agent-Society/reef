@@ -11,12 +11,12 @@
 # checkpoints and the Reef server reads them, so both must see that directory.
 #
 # Started by run.sh with SAO_SERVE_YAML=serve-30b.yaml SAO_DRIVER=stream.py; run.sh then mounts recipe-30b.yaml,
-# the SAO recipe, on the drivers' scenario.
+# the recipe file of the sao algorithm, on the drivers' scenario.
 
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: work/stack
   ready-timeout: 3600
 
@@ -37,7 +37,6 @@ inference:
     mem-fraction-static: "0.7"
     chunked-prefill-size: "4096"
     max-running-requests: "16"
-  model-path: ~/models/Qwen3-30B-A3B-Thinking-2507
 training:
   backend: slime
   ready-timeout: 1800

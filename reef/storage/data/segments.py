@@ -12,6 +12,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,8 +20,8 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import unquote, urlparse
 
-from reef.core.errors import ReefError
 from reef.core.plugins import NoSettings, Plugin
+from reef.protocol.base import ReefError
 from reef.storage.durable_files import fsync_dir, mkdir_durable
 
 
@@ -68,22 +69,13 @@ def segment_lines(segment_id: str, lines: Sequence[str]) -> tuple[bytes, tuple[S
     return bytes(data), tuple(places)
 
 
-class SegmentStore(Plugin, ABC):
-    """Keeps segments, each an immutable byte string in one partition.
+class DirectoryStore(ABC):
+    """Keeps directories of files, such as the data directories of training jobs (``reef.storage.data.job_data``).
 
-    Values: the state of a store is a finite map from ``(partition, segment_id)`` to bytes. Both keys are non-empty
-    strings.
+    Values: the state of a store is a finite map from keys to directories of files. A key is ``/``-separated words,
+    with no ``.`` or ``..`` (``directory_key``).
 
     Operations:
-
-    * ``write(partition, segment_id, data)`` stores ``data``. The segment is durable when the method returns. The data
-      store gives each segment a new ID, so it never writes one ID twice.
-    * ``read(partition, lines)`` returns the bytes of each ``SegmentLine`` of ``lines``, in order, without the
-      newline. A missing segment or a line past its end is a ``SegmentNotFoundError``.
-    * ``delete(partition, segment_id)`` removes the segment. A missing segment is not an error.
-
-    The store also keeps directories of files, such as the data directories of training jobs
-    (``reef.storage.data.job_data``). A key names each directory; it is ``/``-separated words, with no ``.`` or ``..``:
 
     * ``read_directory_uri(key)`` is the URI of the directory ``key``, or None when the store does not hold all of it.
     * ``write_directory(key, source)`` keeps a copy of the files under ``source`` as the directory ``key`` and returns
@@ -92,9 +84,49 @@ class SegmentStore(Plugin, ABC):
       copies them into its local cache.
     * ``delete_directory(key)`` removes the directory. A missing directory is not an error.
 
-    Purpose: a deployment names a subclass in ``storage.segment_backend``. The service builds it at startup, gives it
-    to the data store, and closes it at shutdown.
+    Purpose: ``JobDirectories`` keeps the data directories of training jobs in one. Each ``SegmentStore`` has one,
+    ``directories``, in the same place as its segments.
     """
+
+    @abstractmethod
+    def read_directory_uri(self, key: str) -> str | None: ...
+
+    @abstractmethod
+    def write_directory(self, key: str, source: Path) -> str: ...
+
+    @abstractmethod
+    def open_directory(self, uri: str) -> Path: ...
+
+    @abstractmethod
+    def delete_directory(self, key: str) -> None: ...
+
+
+class SegmentStore(Plugin, ABC):
+    """Keeps segments, each an immutable byte string in one partition, beside a store of directories of files.
+
+    Values: the segments of a store are a finite map from ``(partition, segment_id)`` to bytes. Both keys are
+    non-empty strings. ``directories`` is the ``DirectoryStore`` in the same place, which a subclass gives to
+    ``__init__``.
+
+    Operations:
+
+    * ``write(partition, segment_id, data)`` stores ``data``. The segment is durable when the method returns. The data
+      store gives each segment a new ID, so it never writes one ID twice.
+    * ``read(partition, lines)`` returns the bytes of each ``SegmentLine`` of ``lines``, in order, without the
+      newline. A missing segment or a line past its end is a ``SegmentNotFoundError``.
+    * ``delete(partition, segment_id)`` removes the segment. A missing segment is not an error.
+    * ``check_readable(partition, segment_ids)`` returns only when the place that keeps the segments has the first
+      byte of each segment of ``segment_ids``. A segment without one is a ``SegmentNotFoundError``. The data store
+      calls it before it publishes a reference to a segment. The default reads the byte with ``read``. A store whose
+      ``read`` can answer from a cache overrides it, so that a cached byte of a deleted segment does not pass.
+
+    Purpose: a deployment names a subclass in ``storage.segment_backend``. The service builds it at startup, gives it
+    to the data store, and closes it at shutdown. The data store keeps the content of trajectory items in its
+    segments, and the data directories of training jobs in its ``directories``.
+    """
+
+    def __init__(self, directories: DirectoryStore) -> None:
+        self.directories = directories
 
     @classmethod
     @abstractmethod
@@ -114,24 +146,19 @@ class SegmentStore(Plugin, ABC):
     @abstractmethod
     def delete(self, partition: str, segment_id: str) -> None: ...
 
-    @abstractmethod
-    def read_directory_uri(self, key: str) -> str | None: ...
-
-    @abstractmethod
-    def write_directory(self, key: str, source: Path) -> str: ...
-
-    @abstractmethod
-    def open_directory(self, uri: str) -> Path: ...
-
-    @abstractmethod
-    def delete_directory(self, key: str) -> None: ...
+    def check_readable(self, partition: str, segment_ids: Sequence[str]) -> None:
+        """Raise ``SegmentNotFoundError`` unless each segment of ``segment_ids`` has a readable first byte."""
+        first_bytes = self.read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
+        if len(first_bytes) != len(segment_ids) or not all(len(data) == 1 for data in first_bytes):
+            raise SegmentNotFoundError(f"a segment of {partition!r} has no readable first byte")
 
     def close(self) -> None:
         """Release the resources of the store. The default holds none."""
+        return
 
 
 def directory_key(key: str) -> str:
-    """``key`` when it names a directory of a segment store: ``/``-separated words, none ``.``, ``..`` or empty."""
+    """``key`` when it names a directory of a ``DirectoryStore``: ``/``-separated words, none ``.``, ``..`` or empty."""
     parts = key.split("/") if isinstance(key, str) else [""]
     if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
         raise ValueError(f"a directory key is /-separated names, got {key!r}")
@@ -161,14 +188,15 @@ class SegmentPartition:
 
 class LocalSegmentStore(SegmentStore):
     """Keeps the segments in a local directory, as ``<directory>/<sha256 of partition>/<segment_id>.jsonl``, and
-    each directory ``key`` as ``<directory>/directories/<key>``, with the URI ``file://<absolute path>``.
+    its ``directories`` in ``<directory>/directories`` (``LocalDirectoryStore``).
 
-    The store writes a file or a directory under a temporary name and renames it into place. Only the processes of
-    one host, or of one shared volume, can share it.
+    The store writes a file under a temporary name and renames it into place. Only the processes of one host, or of
+    one shared volume, can share it.
     """
 
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
+        super().__init__(LocalDirectoryStore(self.directory / "directories"))
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, directory: Path) -> Self:
@@ -214,8 +242,22 @@ class LocalSegmentStore(SegmentStore):
         target.unlink(missing_ok=True)
         target.with_name(f".{segment_id}.partial").unlink(missing_ok=True)
 
+
+class LocalDirectoryStore(DirectoryStore):
+    """Keeps each directory ``key`` in a local directory, as ``<root>/<key>``, with the URI ``file://<absolute path>``.
+
+    The store writes a directory under a temporary name and renames it into place. Only the processes of one host, or
+    of one shared volume, can share it.
+
+    Purpose: the ``directories`` of a ``LocalSegmentStore``, and the job data directories of a data store without a
+    segment store.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+
     def directory_path(self, key: str) -> Path:
-        return (self.directory / "directories" / directory_key(key)).resolve()
+        return (self.root / directory_key(key)).resolve()
 
     def read_directory_uri(self, key: str) -> str | None:
         path = self.directory_path(key)
@@ -244,10 +286,32 @@ class LocalSegmentStore(SegmentStore):
         return path
 
     def delete_directory(self, key: str) -> None:
-        shutil.rmtree(self.directory_path(key), ignore_errors=True)
+        """Move the directory out of its key in one rename, then remove it.
+
+        After the rename, no reader or writer of ``key`` finds a part of the directory. A missing directory is not
+        an error. A failed rename raises, so a caller that deletes the directory's record in the same transaction
+        keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
+        until the next delete removes them.
+        """
+        deleted = self.root / ".deleted"
+        for leftover in deleted.iterdir() if deleted.is_dir() else ():
+            shutil.rmtree(leftover, ignore_errors=True)
+        source = self.directory_path(key)
+        if not source.exists():
+            return
+        deleted.mkdir(parents=True, exist_ok=True)
+        # A unique name that no other delete knows: its sweep finds the entry only after the rename made it.
+        moved = deleted / uuid.uuid4().hex
+        try:
+            os.replace(source, moved)
+        except FileNotFoundError:
+            return
+        shutil.rmtree(moved, ignore_errors=True)
 
 
 __all__ = [
+    "DirectoryStore",
+    "LocalDirectoryStore",
     "LocalSegmentStore",
     "SegmentLine",
     "SegmentNotFoundError",

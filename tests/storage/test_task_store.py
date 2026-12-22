@@ -11,31 +11,33 @@ from typing import Any, Self
 
 import pytest
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
 from reef.core.config import config_option
 from reef.core.errors import ScenarioDeletedError
 from reef.core.plugins import PluginSettings
-from reef.core.tasks import HarborTask, read_harbor_task, write_harbor_task
-from reef.storage.data.tasks import (
-    MAX_TASK_DIRECTORY_ENTRIES,
-    MAX_TASK_FILE_BYTES,
-    MAX_TASK_FILES,
+from reef.core.tasks.harbor import HarborTask, read_harbor_task, write_harbor_task
+from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import local_tasks
+from reef.storage.data.local_tasks import (
     FilesDigest,
-    GenerationState,
     LocalTaskFileStore,
-    StoredTask,
-    TaskCandidate,
-    TaskConflictError,
     TaskDirectoryDigest,
     TaskLimitError,
-    TaskStoreError,
     files_digest,
     task_file_order,
     task_limit_errors,
 )
+from reef.storage.data.tasks import (
+    MAX_TASK_DIRECTORY_ENTRIES,
+    MAX_TASK_FILE_BYTES,
+    MAX_TASK_FILES,
+    GenerationState,
+    StoredTask,
+    TaskCandidate,
+    TaskConflictError,
+    TaskStoreError,
+)
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
 def generated(name: str, *, instruction: str = "", sources: tuple[str, ...] = ("record-1",)) -> HarborTask:
@@ -60,17 +62,6 @@ def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
     """Write each task in a directory of its own, as the samples class does."""
     staging = Path(tempfile.mkdtemp(dir=root))
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
-
-
-@pytest.fixture(params=["memory", "sqlite", "postgres"])
-def storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        opened = PostgresScenarioStorage(url, tmp_path, schema=schema)
-    else:
-        opened = SQLiteScenarioStorage(None if request.param == "memory" else tmp_path)
-    with closing(opened):
-        yield opened
 
 
 @pytest.fixture
@@ -261,14 +252,6 @@ def test_a_closed_session_opens_no_task_store(storage):
         session.tasks.open("tasks")
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def open_durable_storage(request, tmp_path):
-    if request.param == "postgres":
-        url, schema = request.getfixturevalue("postgres_config")
-        return lambda: PostgresScenarioStorage(url, tmp_path, schema=schema)
-    return lambda: SQLiteScenarioStorage(tmp_path)
-
-
 def test_tasks_survive_a_restart_and_archive_retires_them(open_durable_storage, tmp_path):
     sources = tmp_path / "source"
     sources.mkdir()
@@ -310,6 +293,26 @@ def test_an_archived_postgres_session_writes_no_task(postgres_config, tmp_path):
         storage.archive("math")
         with pytest.raises(RuntimeError, match="archived"):
             store.begin_generation(generation=0, source_record_ids=("record-1",))
+
+
+def test_a_write_that_finds_the_same_files_in_place_keeps_them(tmp_path, monkeypatch):
+    source = tmp_path / "source" / "task-a"
+    source.mkdir(parents=True)
+    (source / "instruction.md").write_text("Do the task.")
+    with closing(LocalTaskFileStore(tmp_path / "files")) as files:
+        sync, others = local_tasks.sync_tree, []
+
+        def write_first(staging):
+            # Another write of the files ends between this write's copy and its rename.
+            sync(staging)
+            if not others:
+                others.append(None)
+                files.write("math", source)
+
+        monkeypatch.setattr(local_tasks, "sync_tree", write_first)
+        digest = files.write("math", source)
+        assert others and (files.path("math", digest) / "instruction.md").read_text() == "Do the task."
+        assert list((tmp_path / "files" / ".staging").iterdir()) == []
 
 
 def test_the_local_file_store_keeps_binary_files_by_digest(tmp_path):
@@ -365,7 +368,7 @@ def test_files_digest_includes_executable_flags_in_file_order(tmp_path, monkeypa
     expected = "d0be57194fac620ae1c4f405668251a2e8bd410ee3a7aa02a27f05e28af7fcd3"
     legacy = "3ddb08ecfba184b01aaa63d827e7f315bcac4236af0eabc84774ef597b1b099a"
     assert files_digest(source) == expected
-    monkeypatch.setattr("reef.storage.data.tasks.DIGEST_CHUNK_BYTES", 5)
+    monkeypatch.setattr("reef.storage.data.local_tasks.DIGEST_CHUNK_BYTES", 5)
     assert files_digest(source) == expected
     # The order of rglob is the order of the path parts: "a/b" comes before "a-b".
     files = sorted(
@@ -486,7 +489,7 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
     )
     dispatcher = build_dispatcher(settings)
     try:
-        store = dispatcher.get_or_create_scenario("math").store.tasks.open("tasks")
+        store = dispatcher.lifecycle.registry.get_or_create("math").store.tasks.open("tasks")
         store.begin_generation(generation=0, source_record_ids=("record-1",))
         store.write_candidates(generation=0, directories=candidates(tmp_path, generated("alpha")))
         directory = store.path(store.publish_task(generation=0, index=0, split="train").files_digest)
@@ -506,3 +509,19 @@ def test_the_deployment_selects_the_task_file_store(tmp_path, backend, files_roo
 def test_the_deployment_rejects_an_invalid_task_file_backend(backend):
     with pytest.raises(ValueError, match="task_file_backend"):
         ServiceSettings(task_file_backend=backend)
+
+
+def test_the_values_of_a_store_read_back_from_their_json() -> None:
+    candidates = (
+        TaskCandidate("task-a", "a" * 64, "train"),
+        TaskCandidate("task-b", "b" * 64, error="the checks failed"),
+        TaskCandidate("task-c", "c" * 64),
+    )
+    for state in (
+        GenerationState(0, ("r1", "r2"), candidates),
+        GenerationState(1, ()),
+        GenerationState(2, ("r3",), candidates[:2], is_complete=True),
+    ):
+        assert GenerationState.from_json(state.to_json()) == state
+    task = StoredTask("task-a", "eval", "a" * 64)
+    assert StoredTask.from_json(task.to_json()) == task

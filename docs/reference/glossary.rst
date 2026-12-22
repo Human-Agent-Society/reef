@@ -7,8 +7,9 @@ The terms of the Reef docs, in alphabetical order. Each term links to the page t
 Activation rule
 ---------------
 
-The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. See `The
-activation section <configuration-recipe.rst#the-activation-section>`__.
+The rule that decides when a new version serves: at once, after an evaluation, or when you choose it. It does not
+apply to a version that a recipe directory trained: the round decides. See
+`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
 
 Agent
 -----
@@ -19,9 +20,11 @@ See `Introduction <../getting-started/intro.rst>`__.
 Algorithm
 ---------
 
-The class of a recipe that the training service runs for each job: a ``WeightAlgorithm`` gives the loss of each
-optimizer step, and a ``HarnessAlgorithm`` edits the harness tree. See `Write an algorithm
-<../developer-guide/write-an-algorithm.rst>`__.
+The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
+optimizer step, and a harness evolution method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that
+Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``gepa``. A recipe file names
+it in ``job-parameters.objective`` or ``evolution.method``, and a recipe class can name it. See `Recipes
+<../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 
 Artifact
 --------
@@ -41,12 +44,12 @@ Component
 ---------
 
 A part of a scenario that Reef trains and versions, ``weights`` or ``harness``, with its own artifact selection. See
-`The trained component <configuration-recipe.rst#the-trained-component>`__.
+`The trained component <../user-guide/recipes/recipe-file.rst#the-trained-component>`__.
 
 Deployment
 ----------
 
-One running Reef server: the model it serves, the backend that trains, and where it keeps its data. See `How Reef
+One running Reef server: where it serves models, the backend that trains, and where it keeps its data. See `How Reef
 works <../getting-started/concepts.rst>`__.
 
 Deployment file
@@ -70,19 +73,25 @@ See `The harness section <configuration-harness.rst>`__.
 Job
 ---
 
-One training run, with starting weights or harness files, job data and recipe parameters. See `Write a recipe
+One training run, with starting weights or harness files, job data and job parameters. See `Write a recipe
 <../developer-guide/write-a-recipe.rst>`__.
 
 Mount
 -----
 
 To attach a recipe file to a scenario while Reef runs, with ``reef scenario mount`` or the ``recipe`` key of a
-scenario request. See `Mount a recipe on a scenario <configuration-recipe.rst#mount-a-recipe-on-a-scenario>`__.
+scenario request. See `Mount a recipe on a scenario <../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__.
 
 OpenClaw-RL
 -----------
 
 A `recipe <../../recipes/openclawrl/README.md>`__ that learns from later conversation turns.
+
+Python protocols
+----------------
+
+The types that recipe and algorithm authors use to describe feedback, training examples, jobs,
+scores and program actions. See `reef.protocol <python-protocols.rst>`__ for examples.
 
 Receipt
 -------
@@ -101,19 +110,20 @@ Recipe
 
 How a scenario learns: which feedback to use, how to turn it into training data, which algorithm trains, and when a
 new version serves. A scenario that mounts no recipe keeps its records and trains nothing. See `The recipe file
-<configuration-recipe.rst>`__.
+<../user-guide/recipes/recipe-file.rst>`__.
 
 Recipe file
 -----------
 
-The YAML file, such as ``recipe.yaml``, with a ``recipe`` section and optional ``activation`` and ``pipeline``
-sections. A scenario mounts it. See `The recipe file <configuration-recipe.rst>`__.
+The YAML file, such as ``recipe.yaml``, with a ``recipe`` section, optional ``activation`` and ``pipeline``
+sections, and the ``model`` of the scenario. A scenario mounts it. See `The recipe file
+<../user-guide/recipes/recipe-file.rst>`__.
 
 Recipe reference
 ----------------
 
-The value of ``recipe.implementation``, such as ``reef.control.recipe:WeightTrainingRecipe``. See `Choose the implementation
-<configuration-recipe.rst#choose-the-implementation>`__.
+The value of ``recipe.implementation``, such as ``reef.plugins.samples:WeightTrainingRecipe``. See `Choose the implementation
+<../user-guide/recipes/recipe-file.rst#choose-the-implementation>`__.
 
 Report
 ------
@@ -140,8 +150,8 @@ One training input: a recorded trajectory or a task to run. ``recipe.jobs.job-sa
 SAO
 ---
 
-`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a recipe that trains on one graded
-rollout at a time.
+`Single-Rollout Asynchronous Optimization <../../recipes/sao/README.md>`__: a built-in algorithm of Slime, ``sao``,
+that trains on one graded rollout at a time.
 
 Scenario
 --------

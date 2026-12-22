@@ -10,21 +10,15 @@ from contextlib import AbstractContextManager
 from sqlalchemy import Float, bindparam, delete, exists, insert, literal, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.values import canonical_json
-from reef.storage.data.store import (
-    MAX_QUERY_LIMIT,
-    DeletedItem,
-    ItemConflictError,
-    ItemKind,
-    ItemNotFoundError,
-    StoredItem,
-    check_deleted_listing,
-    check_owner,
-)
+from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.base import canonical_json
+from reef.storage.data.deleted_items import DeletedItems
+from reef.storage.data.items import DeletedItem, ItemConflictError, ItemNotFoundError, StoredItem
+from reef.storage.data.queries import check_deleted_listing
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.data.uses import ItemUses, scenarios_of
+from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
 
@@ -36,20 +30,20 @@ def deleted_item(row: RowMapping) -> DeletedItem:
     )
 
 
-class ItemDeletes:
+class ItemDeletes(DeletedItems):
     """The deletes, restores and purges of the items of a data store, and the delete of a scenario.
 
     Values: ``database`` is the data store's database; ``item_uses``, ``item_sets`` and ``call_totals`` are the uses,
     sets and call totals that a delete or a restore changes in its transaction. ``data_deleted_item`` has one row for
     each deleted item: the row that it had in ``data_item`` and the time of the delete.
 
-    Purpose: ``SQLDataStore`` delegates ``delete``, ``deleted_items``, ``read_deleted``, ``restore``, ``purge``,
-    ``purge_deleted`` and ``delete_scenario`` of ``DataStore`` to it. ``ItemWrites.replace_trajectories`` deletes the
+    Purpose: ``SQLDataStore`` delegates ``delete`` and ``delete_scenario`` of ``DataStore`` to it, and gives it as
+    ``DataStore.deleted_items``. ``ItemWrites.replace_trajectories`` deletes the
     previous items with ``delete_item`` in its own transaction.
     """
 
     def __init__(
-        self, database: SQLDataDatabase, item_uses: ItemUses, item_sets: ItemSets, call_totals: CallTotals
+        self, database: SQLDataDatabase, item_uses: SQLItemUses, item_sets: ItemSets, call_totals: CallTotals
     ) -> None:
         self.database = database
         self.item_uses = item_uses
@@ -178,7 +172,7 @@ class ItemDeletes:
             connection, [int(row["sequence"]) for row in rows if row["message_field"] is not None]
         )
 
-    def deleted_items(
+    def page(
         self, owner: str, *, kind: ItemKind | None = None, before: int | None = None, limit: int = MAX_QUERY_LIMIT
     ) -> tuple[DeletedItem, ...]:
         check_deleted_listing(owner, kind, before, limit)
@@ -199,7 +193,7 @@ class ItemDeletes:
             rows = connection.execute(statement.order_by(deleted.c.sequence.desc()).limit(limit)).mappings().all()
         return tuple(deleted_item(row) for row in rows)
 
-    def read_deleted(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
+    def read(self, owner: str, item_ids: Sequence[str]) -> tuple[DeletedItem, ...]:
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
             rows = self.deleted_rows(connection, owner, item_ids)
@@ -224,7 +218,11 @@ class ItemDeletes:
                 for item_id, row in self.deleted_rows(connection, owner, wanted).items()
             } != metadata:
                 raise ItemConflictError("a deleted item changed while it was being restored; try again")
-            taken = [item_id for batch in batches(wanted) for item_id in self.database.rows(connection, owner, batch)]
+            taken = [
+                item_id
+                for batch in batches(wanted)
+                for item_id in self.database.rows(connection, owner, batch, content=False)
+            ]
             if taken:
                 raise ItemConflictError(f"{owner!r} stores an item {taken[0]!r}, so its deleted item cannot come back")
             names = [column.name for column in items.columns]
@@ -255,7 +253,7 @@ class ItemDeletes:
             self.purge_rows(connection, owner, [row])
         return True
 
-    def purge_deleted(self, time: float) -> int:
+    def purge_before(self, time: float) -> int:
         deleted = self.database.deleted_table
         with self.database.transaction(read_only=True) as connection:
             found = connection.execute(

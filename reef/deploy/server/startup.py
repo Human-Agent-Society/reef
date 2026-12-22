@@ -1,0 +1,659 @@
+"""Assemble the Reef server's app from settings: the stores, the dispatcher, the app.
+
+This is the service's composition logic — a :class:`ServiceSettings` in, a
+running aiohttp application out. It knows nothing about the deployment config
+format; ``reef.deploy`` translates YAML into these settings and
+orchestrates processes around the result. ``reef.deploy.server.startup_recipes`` builds the recipes and the live
+objects. ``build_dispatcher`` lists the order in which a process builds its parts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import os
+import signal
+from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
+from dataclasses import replace
+from pathlib import Path
+
+from aiohttp import web
+
+from reef.artifact.backend import ArtifactBackend, RepositoryBackendContext
+from reef.artifact.sources import ArtifactSources
+from reef.config.settings import ServiceSettings
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.assembly import assemble_dispatcher
+from reef.control.dispatcher import Dispatcher
+from reef.control.operations.artifact_imports import ArtifactImports
+from reef.control.operations.automatic_evaluations import NewArtifacts
+from reef.control.operations.data_transfer import ArchiveWriters
+from reef.control.operations.harness_imports import HarnessSyncWorker
+from reef.control.operations.recipe_calls import RecipeCallRunner
+from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
+from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
+from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.sources import RecipeSources, recipe_sources
+from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
+from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
+from reef.control.trainers.recipe_calls import RecipeCalls
+from reef.core.http.auth import evaluation_token_for
+from reef.data.client import RemoteWorkQueue
+from reef.data.record_client import RemoteRecords
+from reef.data.transport import configure_queue_transport
+from reef.data.worker import ArtifactCopy, DataExport, DataImport, DataJob, DataWorker
+from reef.deploy.server.startup_recipes import (
+    DeploymentRecipes,
+    composes_components,
+    deployment_objects,
+    harness_components,
+)
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
+from reef.evaluation.service.template_worker import TaskTemplateWorker
+from reef.evaluation.service.trials import TrialObserver
+from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.execution.workers import SERVICE_NAMES, ServiceSet
+from reef.inference.api.routed_inference import InferenceRetryPolicy
+from reef.inference.contracts import InferenceHandler
+from reef.observability.factory import build_experiment_tracker, build_record_observer
+from reef.routing.adapter import RoutingAdapter
+from reef.routing.lifecycle import LifecycleSettings
+from reef.routing.preview import PreviewSettings
+from reef.storage.coordination.store import Coordination, instance_id
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.segments import LocalDirectoryStore, LocalSegmentStore, SegmentStore
+from reef.storage.data.store import DataStore
+from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads, StaticDataServiceCredentials
+from reef.storage.scenario.observer import ObservedScenarioStorage
+from reef.storage.scenario.records import RecordRetention
+from reef.storage.scenario.store import ScenarioStorage
+from reef.storage.scenario.task_import import DataScenarioStorage, TaskImport
+from reef.storage.sql.coordination.store import open_coordination
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.scenario.postgres import PostgresScenarioStorage
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from reef.train.manager import TrainingManager
+
+#: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
+GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
+#: The template items that one evaluation process builds at a time (``TaskTemplateWorker``).
+TEMPLATE_BUILD_SLOTS = 16
+
+
+def require_non_empty(value: str | None, setting: str) -> str:
+    """``value`` without surrounding white space; raise ``ValueError`` naming ``setting`` when nothing is left."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{setting} is required")
+    return value.strip()
+
+
+def default_served_url(host: str, port: int) -> str:
+    """Where this service reaches itself: loopback for a wildcard bind, an IPv6 literal in brackets.
+
+    A ``::`` bind is IPv6 only (asyncio sets IPV6_V6ONLY on it), so its loopback is ``::1``.
+    """
+    bound = host.strip()
+    if bound in ("", "0.0.0.0"):
+        return f"http://127.0.0.1:{port}"
+    if bound == "::":
+        return f"http://[::1]:{port}"
+    try:
+        literal = ipaddress.ip_address(bound)
+    except ValueError:
+        return f"http://{bound}:{port}"
+    return f"http://[{bound}]:{port}" if literal.version == 6 else f"http://{bound}:{port}"
+
+
+def build_segment_store(settings: ServiceSettings) -> SegmentStore | None:
+    """The segment store that ``storage.segment_backend`` names, in ``<agent_record_dir>/segments``, or None."""
+    directory = Path(settings.agent_record_dir) / "segments"
+    if settings.segment_backend is None:
+        return None
+    if settings.segment_backend == "local":
+        return LocalSegmentStore(directory)
+    reference = SegmentStore.reference(settings.segment_backend, setting="storage.segment_backend")
+    return SegmentStore.referenced_class(reference).from_config(reference.config, directory=directory)
+
+
+def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> DataStore:
+    """The data store that ``storage.data_store`` names, sharing ``task_files`` without owning it, and owning the
+    segment store of ``storage.segment_backend``.
+
+    Unset follows ``storage.record_backend``. ``postgres`` uses ``storage.data_database_url``, or
+    ``storage.record_database_url`` when that is unset, with ``storage.data_database_schema``. ``sqlite`` keeps the
+    items in ``<agent_record_dir>/data``.
+    """
+    directory = Path(settings.agent_record_dir)
+    choice = settings.data_store
+    if choice is None:
+        choice = "postgres" if settings.record_backend == "postgres" else "sqlite"
+    segments = build_segment_store(settings)
+    # Without a segment store, the job data directories stay in a directory that the services share.
+    job_directories = (
+        segments.directories
+        if segments is not None
+        else LocalDirectoryStore(directory / "job-directories" / "directories")
+    )
+    ttl_seconds = settings.job_directory_ttl_s
+    writers = settings.job_data_writers
+    try:
+        if choice == "postgres":
+            return PostgresDataStore(
+                require_non_empty(
+                    settings.data_database_url or settings.record_database_url, "storage.data_database_url"
+                ),
+                task_files,
+                schema=settings.data_database_schema,
+                segments=segments,
+                job_directories=job_directories,
+                job_directory_ttl_seconds=ttl_seconds,
+                job_data_writers=writers,
+            )
+        return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
+    except BaseException:
+        # The data store owns the segment store after it exists. Until then, this code closes it.
+        if segments is not None:
+            segments.close()
+        raise
+
+
+def open_service_coordination(settings: ServiceSettings) -> Coordination:
+    """The deployment's coordination store: on ``storage.coordination_backend``, which defaults to the built-in
+    record backend, with the record database and schema of ``settings``."""
+    return open_coordination(
+        settings.coordination_backend or settings.record_backend,
+        agent_record_dir=settings.agent_record_dir,
+        record_database_url=settings.record_database_url,
+        record_database_schema=settings.record_database_schema,
+        default_attempts=settings.work_max_attempts,
+    )
+
+
+def data_credentials(settings: ServiceSettings, environ: Mapping[str, str]) -> DataServiceCredentials:
+    """The source of the bearer tokens of the data service reads: the plugin that ``data.credentials`` names, else
+    the deployment's first service token (``StaticDataServiceCredentials``)."""
+    if settings.data_credentials is None:
+        return StaticDataServiceCredentials(settings.tokens[0] if settings.tokens else None)
+    reference = DataServiceCredentials.reference(settings.data_credentials, setting="data.credentials")
+    return DataServiceCredentials.referenced_class(reference).from_config(reference.config, environ=environ)
+
+
+def build_task_files(settings: ServiceSettings) -> TaskFileStore:
+    """The task file store that ``storage.task_file_backend`` names, in ``storage.task_file_dir``."""
+    task_file_directory = Path(settings.task_file_dir)
+    if settings.task_file_backend == "local":
+        return LocalTaskFileStore(task_file_directory)
+    reference = TaskFileStore.reference(settings.task_file_backend, setting="storage.task_file_backend")
+    return TaskFileStore.referenced_class(reference).from_config(reference.config, directory=task_file_directory)
+
+
+def open_scenario_storage(settings: ServiceSettings) -> tuple[ScenarioStorage, DataStore]:
+    """The deployment's scenario storage (``storage.record_backend``), which owns the task file store, and the data
+    store (``build_data_store``), which keeps the scenarios' records. The caller closes the data store before the
+    storage, because the data store shares the task file store."""
+    record_directory = Path(settings.agent_record_dir)
+    task_files = build_task_files(settings)
+    data: DataStore | None = None
+    try:
+        data = build_data_store(settings, task_files)
+        if settings.record_backend == "postgres":
+            storage: ScenarioStorage = PostgresScenarioStorage(
+                require_non_empty(settings.record_database_url, "reef.record_database_url"),
+                record_directory,
+                schema=settings.record_database_schema,
+                task_files=task_files,
+                data=data,
+            )
+        else:
+            storage = SQLiteScenarioStorage(record_directory, task_files=task_files, data=data)
+    except BaseException:
+        # The storage owns the task file store after it exists. Until then, this code closes it.
+        if data is not None:
+            data.close()
+        task_files.close()
+        raise
+    return storage, data
+
+
+def build_artifact_backend(settings: ServiceSettings) -> ArtifactBackend:
+    """Build the artifact backend that every service of the deployment uses."""
+    artifact_backend = (
+        {"module": GIT_LFS_ARTIFACT_BACKEND, "config": {"repository": settings.artifact_repository}}
+        if settings.artifact_backend == "git_lfs"
+        else settings.artifact_backend
+    )
+    reference = ArtifactBackend.reference(artifact_backend, setting="storage.artifact_backend")
+    factory_class = ArtifactBackend.referenced_class(reference)
+    context = RepositoryBackendContext(
+        work_dir=Path(settings.artifact_work_dir), cache_dir=Path(settings.artifact_cache_dir)
+    )
+    try:
+        backend_factory = factory_class.from_config(reference.config, context=context)
+    except Exception as error:
+        error.add_note(f"while building storage.artifact_backend {factory_class.__name__}")
+        raise
+    return backend_factory
+
+
+def with_service_connections(
+    live: LiveObjects,
+    settings: ServiceSettings,
+    env: Mapping[str, str],
+    *,
+    evaluation_token: str | None,
+    recipe_host: RecipeHost,
+    recipe_calls: RecipeCalls | None,
+    recipe_sources: RecipeSources | None,
+) -> LiveObjects:
+    """``live`` with the connections of this process to other services, as ``build_dispatcher`` describes them.
+
+    The result holds the served endpoint of a deployment of several components (``composes_components``): this
+    service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
+    ``recipe_calls`` and ``recipe_sources``. With ``data.url``, it holds the reads of the data service, with the
+    tokens of ``data_credentials``. Raise what ``data_credentials`` raises for a bad setting.
+    """
+    if composes_components(settings):
+        # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
+        served_url = settings.served_url or default_served_url(settings.host, settings.port)
+        live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
+    live = replace(live, recipe_host=recipe_host, recipe_calls=recipe_calls, recipe_sources=recipe_sources)
+    if settings.data_url is not None:
+        # Recipe code reads the scenarios' stores through the data service, not in this process.
+        live = replace(
+            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
+        )
+    return live
+
+
+def data_jobs(dispatcher: Dispatcher, sources: ArtifactSources, writers: ArchiveWriters) -> tuple[DataJob, ...]:
+    """Bind the deployment's store, scenario access and archive handlers before workers start."""
+    return (
+        ArtifactCopy(dispatcher.lifecycle.access, dispatcher.data, harness_adapter(dispatcher.live)),
+        DataImport(dispatcher.data, sources),
+        DataExport(dispatcher.data, writers),
+    )
+
+
+def build_dispatcher(
+    settings: ServiceSettings,
+    *,
+    environ: Mapping[str, str] | None = None,
+    hold_local_cycles: bool = False,
+    evaluation_token: str | None = None,
+    new_artifacts: NewArtifacts | None = None,
+    recipe_calls: RecipeCalls | None = None,
+    components: frozenset[str] = frozenset(SERVICE_NAMES),
+) -> Dispatcher:
+    """Build the dispatcher of a service, and start it.
+
+    ``new_artifacts`` observes the scenario storage's commits, so the service
+    evaluates each new artifact with its scenario's settings. ``recipe_calls`` is where the trainers keep the
+    calls that control makes for a recipe outside the trainer's lock; None is a process that makes none.
+
+    The evaluation calls of a deployment of several components (``composes_components``) come back to this
+    service, so a candidate of one component is evaluated against the snapshot the others serve;
+    ``evaluation_token`` is the token they present, one the app accepts on the evaluation routes alone, since
+    those calls run candidate code, and ``hold_local_cycles`` holds its local cycles until the service answers. A
+    deployment of one component calls its runtime's endpoint directly, and neither applies to it.
+
+    ``components`` names the services that this process runs (``SERVICE_NAMES``); the default is all of them,
+    the one-process layout.
+
+    The steps run in this order:
+
+    1. Open the coordination store, and build the deployment's runtime and training objects
+       (``deployment_objects``).
+    2. Add the connections to other services (``with_service_connections``) and the harness objects
+       (``harness_components``).
+    3. Open the scenario storage and the data store (``open_scenario_storage``), and wrap the storage in its
+       observers and in the data store's sample reads.
+    4. Build the artifact backend and the experiment tracker.
+    5. Build the ``Dispatcher``, unstarted. A control process waits here for the control lease, as a standby.
+    6. Add the server's own workers (``add_server_workers``), and start the dispatcher.
+
+    When a step fails, everything that the earlier steps opened is closed, and the error is raised.
+    """
+    env = os.environ if environ is None else environ
+    # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
+    # (``reef.recipe_sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
+    # leaves nothing to close.
+    host = recipe_host(settings.recipe_host)
+    sources = recipe_sources(settings.recipe_sources, "reef.recipe_sources")
+    if sources is None and isinstance(host, ProcessHost):
+        sources = host.sources
+    services = ServiceSet.of(components)
+    coordination = open_service_coordination(settings)
+    try:
+        configure_queue_transport(coordination, env, components=components)
+        # Only a process that runs the training service builds a training component.
+        live = deployment_objects(settings, env, runs_training=services.runs_training)
+    except BaseException:
+        coordination.close()
+        raise
+    experiment_tracker = None
+    scenario_storage: ScenarioStorage | None = None
+    data_store: DataStore | None = None
+    dispatcher: Dispatcher | None = None
+    try:
+        live = with_service_connections(
+            live,
+            settings,
+            env,
+            evaluation_token=evaluation_token,
+            recipe_host=host,
+            recipe_calls=recipe_calls,
+            recipe_sources=sources,
+        )
+        # The harness training component reads the served endpoint, so it is built after ``live`` has it.
+        live = harness_components(live, settings, env, runs_training=services.runs_training)
+        scenario_storage, data_store = open_scenario_storage(settings)
+        live = replace(live, data_store=data_store)
+        task_import = (
+            TaskImport(Path(settings.task_import_manifest), Path(settings.task_import_tasks_root))
+            if settings.task_import_manifest is not None and settings.task_import_tasks_root is not None
+            else None
+        )
+        # Record tracing observes storage events; the storage closes the observer with itself.
+        record_observer = build_record_observer(settings.tracing_config, environ=env)
+        observers = tuple(observer for observer in (record_observer, new_artifacts) if observer is not None)
+        if observers:
+            scenario_storage = ObservedScenarioStorage(scenario_storage, *observers)
+        # The inference path and the data service append and read records without opening a scenario.
+        record_storage = scenario_storage
+        # Each scenario's session reads its training samples from the data store.
+        scenario_storage = DataScenarioStorage(scenario_storage, data_store, task_import)
+        backend_factory = build_artifact_backend(settings)
+        if not isinstance(settings.training_settings, Mapping):
+            raise ValueError("training must be an object")
+        experiment_tracker = build_experiment_tracker(
+            settings.wandb_config,
+            model=settings.model_path,
+            training_config=settings.training_settings,
+        )
+        record_access = (
+            RemoteRecords(coordination.work_queue.http)
+            if services.runs_control and isinstance(coordination.work_queue, RemoteWorkQueue)
+            else None
+        )
+        scenario_admission = (
+            ScenarioLimits(max_loaded_scenarios=settings.max_loaded_scenarios, max_scenarios=settings.max_scenarios)
+            if settings.scenario_admission is None
+            else ScenarioAdmission.from_setting(settings.scenario_admission, setting="reef.scenario_admission")
+        )
+        training_manager = (
+            None
+            if settings.training_manager is None
+            else TrainingManager.from_setting(settings.training_manager, setting="training.manager")
+        )
+        dispatcher = assemble_dispatcher(
+            backend_factory,
+            live=live,
+            local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+            scenario_storage=scenario_storage,
+            record_storage=record_storage,
+            record_access=record_access,
+            allow_implicit_creation=settings.allow_implicit_scenario_creation,
+            experiment_tracker=experiment_tracker,
+            hold_local_cycles=hold_local_cycles and composes_components(settings),
+            scenario_idle_unload_seconds=settings.scenario_idle_unload_s,
+            scenario_admission=scenario_admission,
+            coordination=coordination,
+            wait_for_control=True,
+            components=components,
+            work_retention_seconds=settings.work_retention_s,
+            training_max_jobs=settings.training_max_jobs,
+            training_manager=training_manager,
+            recipes=DeploymentRecipes(settings, env),
+        )
+        add_server_workers(dispatcher, settings, live, env)
+        return dispatcher.start()
+    except BaseException:
+        if dispatcher is not None:
+            # The dispatcher owns these resources now; its workers must stop before their stores close.
+            with suppress(Exception):
+                dispatcher.close()
+        else:
+            # The data store first: the scenario storage closes the task file store that it shares.
+            if data_store is not None:
+                with suppress(Exception):
+                    data_store.close()
+            if scenario_storage is not None:
+                with suppress(Exception):
+                    scenario_storage.close()
+            close_runtimes(live.job_components(), live.runtime_lifecycle)
+            if experiment_tracker is not None:
+                with suppress(Exception):
+                    experiment_tracker.close()
+            coordination.close()
+        raise
+
+
+def add_server_workers(
+    dispatcher: Dispatcher, settings: ServiceSettings, live: LiveObjects, environ: Mapping[str, str]
+) -> None:
+    """Add to ``dispatcher.workers`` the workers that the server builds itself, for the services that it runs.
+
+    ``live`` is the live objects that the dispatcher was built with, and ``environ`` the environment that it read: the
+    round worker reads the recipes' secrets from it. The workers are these:
+
+    - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
+      scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe_harbor`` in the sandbox
+      provider of the task sandboxes.
+    - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
+      commits the imports that the harness service sends.
+    - With ``data`` and a data store: a ``DataWorker``.
+
+    Raise what ``from_setting`` raises for a bad ``evaluation.trial_observer`` or
+    ``evaluation.task_template_builder``.
+    """
+    if dispatcher.services.runs_evaluation:
+        dispatcher.workers.add(
+            EvaluationRolloutWorker(
+                dispatcher.coordination.work_queue,
+                LocalCandidateEndpoints(
+                    dispatcher.lifecycle.candidates, sources=ArtifactSources.from_setting(settings.artifact_sources)
+                ),
+                worker_id=instance_id("evaluation"),
+                trial_observer=(
+                    None
+                    if settings.evaluation_trial_observer is None
+                    else TrialObserver.from_setting(
+                        settings.evaluation_trial_observer, setting="evaluation.trial_observer"
+                    )
+                ),
+                agent_host=settings.evaluation_agent_host,
+                slots=settings.evaluation_max_sandboxes,
+                on_stop=settings.evaluation_on_stop,
+                finish_timeout_s=settings.evaluation_finish_timeout_s,
+            )
+        )
+        # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
+        dispatcher.workers.add(
+            TaskTemplateWorker(
+                dispatcher.coordination.work_queue,
+                LocalCandidateEndpoints(dispatcher.lifecycle.candidates),
+                (
+                    DockerfileTemplateBuilder()
+                    if settings.evaluation_task_template_builder is None
+                    else TaskTemplateBuilder.from_setting(
+                        settings.evaluation_task_template_builder, setting="evaluation.task_template_builder"
+                    )
+                ),
+                worker_id=instance_id("evaluation-templates"),
+                slots=TEMPLATE_BUILD_SLOTS,
+            )
+        )
+        dispatcher.workers.add(
+            RoundTrialWorker(
+                dispatcher.coordination.work_queue,
+                sources=live.recipe_sources,
+                tokens=settings.tokens,
+                recipe_api_url=settings.recipe_api_url,
+                served_url=settings.served_url,
+                serving=dispatcher.coordination.serving_requests,
+                harbor=settings.recipe_harbor,
+                environment=settings.task_sandbox_provider,
+                work_directory=Path(settings.artifact_work_dir) / "recipe-rounds",
+                worker_id=instance_id("recipe-rounds"),
+                environ=environ,
+            )
+        )
+    if dispatcher.services.runs_control and not dispatcher.services.runs_harness and harness_adapter(live) is not None:
+        # The harness service runs in another process: it sends each import here to commit.
+        dispatcher.workers.add(
+            HarnessSyncWorker(dispatcher.coordination.work_queue, dispatcher, worker_id=instance_id("harness-sync"))
+        )
+    if dispatcher.services.runs_data and dispatcher.data.store is not None:
+        dispatcher.workers.add(
+            DataWorker(
+                dispatcher.coordination.work_queue,
+                data_jobs(dispatcher, ArtifactSources.from_setting(settings.artifact_sources), ArchiveWriters()),
+                worker_id=instance_id("data"),
+            )
+        )
+
+
+def build_app(
+    settings: ServiceSettings,
+    *,
+    environ: Mapping[str, str] | None = None,
+    inference_handler: InferenceHandler | None = None,
+    lifecycle: LifecycleSettings | None = None,
+    components: frozenset[str] = frozenset(SERVICE_NAMES),
+) -> web.Application:
+    """Build the complete Reef server app from settings: dispatcher, retention, retries, tokens and cleanup.
+
+    The app owns the dispatcher it builds and closes it on cleanup.
+    ``inference_handler`` replaces the recipe runtime's handler for every
+    inference request; the caller owns it and releases it after the app stops.
+    An embedding application adds its middleware and routes to the returned
+    app before startup and reaches the dispatcher with ``get_dispatcher(app)``.
+    The service tokens protect the added routes too.
+
+    With ``reef.routing_manifest``, ``lifecycle`` is required: ``reef serve`` starts this service as the
+    closed child of a managed routing deployment and hands it the router's selection credential.
+
+    ``components`` names the services that this process runs besides ``control``. With ``evaluation``, this
+    process runs the evaluation rollouts; without it, the evaluation service runs in another process. Either way, a
+    rollout asks inference to serve its candidate (``serve_artifact`` items of the ``serving`` queue).
+    """
+    routing = None
+    preview = None
+    retry_policy = None
+    if settings.routing_manifest is not None:
+        if lifecycle is None or not lifecycle.selection_token or not lifecycle.control_socket:
+            raise ValueError(
+                "reef.routing_manifest runs only as a managed routing deployment started by reef serve, which "
+                "supplies the Semantic Router selection credential and control socket"
+            )
+        policy = settings.routing_deployment
+        if settings.port == policy.sr_management_port:
+            raise ValueError("reef.port must differ from routing sr_management_port")
+        routing = RoutingAdapter.from_manifest(
+            settings.routing_manifest,
+            router_config_hash=lifecycle.router_config_hash or None,
+            environ=environ,
+            timeout_s=settings.inference_timeout_s,
+        )
+        preview = PreviewSettings(
+            f"http://127.0.0.1:{policy.sr_management_port}",
+            lifecycle.selection_token,
+            policy.selection_timeout_seconds,
+        )
+        retry_policy = InferenceRetryPolicy(
+            initial_s=settings.inference_retry_initial_s,
+            max_s=settings.inference_retry_max_s,
+            timeout_s=settings.inference_retry_timeout_s,
+        )
+    record_retention = RecordRetention(max_bytes=settings.agent_record_retention_max_bytes)
+    # A composite's model calls come back to this service, which answers only once the app listens: its local
+    # cycles wait for that, so a harness job started by the preload never fails its calls into a skip.
+    # Evaluation calls run candidate code, so they get a token of their own that opens the evaluation routes alone,
+    # never a service token. Every process derives the same one from the service tokens.
+    evaluation_token = evaluation_token_for(settings.tokens)
+    new_artifacts = NewArtifacts()
+    recipe_calls = RecipeCalls()
+    dispatcher = build_dispatcher(
+        settings,
+        environ=environ,
+        hold_local_cycles=True,
+        evaluation_token=evaluation_token,
+        new_artifacts=new_artifacts,
+        recipe_calls=recipe_calls,
+        components=components,
+    )
+    try:
+        evaluations = assemble_evaluations(
+            dispatcher,
+            task_sandbox_provider=settings.task_sandbox_provider,
+            new_artifacts=new_artifacts,
+            sources=ArtifactSources.from_setting(settings.artifact_sources),
+            requires_prepared_templates=settings.evaluation_require_prepared_templates,
+            pin_task_files=settings.evaluation_pin_task_files,
+        )
+        # Reef's own trajectory processor; a deployment can give the runner another one before the app starts.
+        recipe_call_runner = RecipeCallRunner(dispatcher, recipe_calls, evaluations)
+        recipe_call_runner.use_processor(ScoredRolloutProcessor(dispatcher.data.store, evaluations.reads))
+        # No tokens (e.g. REEF_TOKEN="" in the environment) means no auth,
+        # not auth with the empty string.
+        app = create_app(
+            dispatcher,
+            tokens=settings.tokens,
+            evaluation_tokens=evaluation_token,
+            console_origins=settings.console_origins,
+            inference_handler=inference_handler,
+            close_dispatcher=True,
+            record_retention=record_retention,
+            open_local_cycles_at=default_served_url(settings.host, settings.port),
+            routing=routing,
+            lifecycle=lifecycle,
+            preview=preview,
+            inference_retry_policy=retry_policy,
+            evaluations=evaluations,
+            recipe_calls=recipe_call_runner,
+            artifact_imports=ArtifactImports(
+                ArtifactSources.from_setting(settings.artifact_sources),
+                Path(settings.artifact_cache_dir) / "imports",
+            ),
+            harness_inference_url=settings.harness_inference_url,
+            max_task_archive_bytes=settings.max_task_archive_bytes,
+            upstream_api_key=settings.upstream_api_key,
+            inference_timeout_s=settings.inference_timeout_s,
+            inference_connection_limit=settings.inference_connection_limit,
+        )
+        app.cleanup_ctx.append(EndOnLeaseLoss(dispatcher).run)
+        return app
+    except BaseException:
+        with suppress(Exception):
+            dispatcher.close()
+        raise
+
+
+class EndOnLeaseLoss:
+    """Ends the process of a control instance that lost the control lease, with SIGTERM, so that its supervisor
+    starts it again as a standby.
+
+    Values: ``dispatcher`` sets ``lease_lost``; ``poll_seconds`` is the time between two looks at it. Purpose: the
+    app that ``build_app`` returns runs ``run`` for its life (``cleanup_ctx``); an embedded dispatcher, which no
+    process owns, never ends a process.
+    """
+
+    def __init__(self, dispatcher: Dispatcher, *, poll_seconds: float = 1.0) -> None:
+        self.dispatcher = dispatcher
+        self.poll_seconds = poll_seconds
+
+    async def run(self, app: web.Application) -> AsyncIterator[None]:
+        task = asyncio.create_task(self.watch())
+        yield
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    async def watch(self) -> None:
+        while not self.dispatcher.lifecycle.lease_lost.is_set():
+            await asyncio.sleep(self.poll_seconds)
+        signal.raise_signal(signal.SIGTERM)

@@ -2,7 +2,7 @@
 
 ``HarnessDeploymentSettings`` is the deployment's ``harness`` section: the adapter, the models, the sandbox and the
 agent that every harness job of the process runs with. ``EvolutionSettings`` is a harness recipe's ``evolution``
-section without its ``evaluation`` section (``reef.evaluation.harness.EvaluationSettings``). ``HarnessJobSettings``
+section without its ``evaluation`` section (``reef.evaluation.harness.settings.EvaluationSettings``). ``HarnessJobSettings``
 is what the recipe gives each job: the method, the evaluation and the limits.
 """
 
@@ -17,8 +17,8 @@ from typing import Any
 
 from reef.core.config import Settings, config_option
 from reef.core.errors import ConfigError
-from reef.core.tasks import TaskSplitError, manifest_task_paths
-from reef.evaluation.harness import EvaluationSettings
+from reef.core.tasks.split import TaskSplitError, manifest_task_paths
+from reef.evaluation.harness.settings import EvaluationSettings
 from reef.harness.adapters.descriptor import AdapterDescriptor
 
 #: The directory of the harness training component's jobs and starts under ``harness.state_dir``.
@@ -44,7 +44,7 @@ class HarnessDeploymentSettings(Settings):
     ``sandbox.harness-runs`` (``reef.execution.sandbox.config.build_executor``) and ``sandbox.harness-agent``
     (``None`` for its default), which the server sets after it parses the section. ``inference_url`` is the server's
     own setting (``ServiceSettings.harness_inference_url``), which the server reads before this section.
-    Purpose: the server parses it from the deployment (``reef.api.assembly.server``); the harness training
+    Purpose: the server parses it from the deployment (``reef.deploy.server.startup``); the harness training
     component builds itself from it, and a harness recipe checks its seed tree against ``adapter``.
     """
 
@@ -114,8 +114,9 @@ class HarnessDeploymentSettings(Settings):
 class EvolutionSettings(Settings):
     """The parsed ``evolution`` section of a harness recipe, without its ``evaluation`` section.
 
-    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm``, ``None`` when the recipe class names
-    none and the section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
+    Values: ``method`` is a plugin setting that names a ``HarnessAlgorithm`` by its built-in name or its reference
+    (``reef.train.harness_backend.methods.method_reference``), ``None`` when the recipe class names none and the
+    section sets none. ``seed`` is the directory of the first tree, ``None`` for the empty tree. Every
     count is ≥ 0, where 0 turns its limit off (``JobLimits``). The section refuses the keys of the deployment's
     ``harness`` section (``DEPLOYMENT_KEYS``), and the retired ``publish`` and ``review_kinds``: the top-level
     ``activation`` section decides whether a kept tree serves.
@@ -126,8 +127,9 @@ class EvolutionSettings(Settings):
     method: str | Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The HarnessAlgorithm that evolves the tree, a package.module:ClassName with its config. Required: a "
-            "harness recipe without one refuses to load."
+            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, "
+            "meta_harness, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe "
+            "without one refuses to load."
         ),
     )
     seed: str | None = config_option(
@@ -270,10 +272,15 @@ class HarnessJobSettings:
             raise ValueError("harness.offline must be true or false")
 
     def to_json(self) -> dict[str, Any]:
-        """The settings as the JSON object of a job's ``harness`` parameter."""
+        """The settings as the JSON object of a job's ``harness`` parameter. ``evaluation`` has
+        ``min_scored_share`` only when it is above 0."""
+        evaluation = json.loads(json.dumps(dataclasses.asdict(self.evaluation), default=list))
+        # A share of 0 is the default, so the JSON leaves it out, and a Reef without the setting reads the job.
+        if not self.evaluation.min_scored_share:
+            evaluation.pop("min_scored_share")
         return {
             "method": self.method if isinstance(self.method, str) else dict(self.method),
-            "evaluation": json.loads(json.dumps(dataclasses.asdict(self.evaluation), default=list)),
+            "evaluation": evaluation,
             "limits": dataclasses.asdict(self.limits),
             "evaluation_class": self.evaluation_class,
             "offline": self.offline,
@@ -307,6 +314,48 @@ class HarnessJobSettings:
             )
         except TypeError as exc:
             raise ValueError(f"parameters.harness: {exc}") from exc
+
+    @classmethod
+    def of_parameters(cls, parameters: Mapping[str, Any]) -> HarnessJobSettings:
+        """The settings of a harness job whose parameters are ``parameters``.
+
+        - ``harness`` is the JSON of a recipe's settings (``to_json``), or missing.
+        - ``objective`` names the job's method, as a training request names a job's algorithm: a name of
+          ``BUILTIN_METHODS`` or a ``package.module:Name`` reference. ``algorithm_options`` is the method's config.
+          Both can be missing.
+
+        An ``objective`` gives the method, over the method of ``harness``. The parameters choose the method alone:
+        the evaluation comes only from ``harness``, since control resolves its task source (such as the imported eval
+        split) for the recipe that gives it. A job without ``harness`` runs with no evaluation of its own (the
+        ``none`` policy) and no limits: the scenario's activation rule decides whether its tree serves. A method that
+        evaluates its candidates, such as GEPA, refuses that job when the component checks it
+        (``HarnessAlgorithm.check_recipe``). Raise ``ValueError`` for a job that names no method, for an
+        ``objective`` that is not a non-empty text, for ``algorithm_options`` without an ``objective``, for an
+        ``evaluation`` key, and for a ``harness`` that ``from_json`` refuses.
+        """
+        recipe = None if parameters.get("harness") is None else cls.from_json(parameters["harness"])
+        objective = parameters.get("objective")
+        options = parameters.get("algorithm_options")
+        if "evaluation" in parameters:
+            raise ValueError(
+                "a harness job's parameters choose its method, not its evaluation: the evaluation and its tasks come "
+                "from a harness recipe"
+            )
+        if objective is None:
+            if options is not None:
+                raise ValueError("parameters.algorithm_options of a harness job is the config of its objective")
+            if recipe is None:
+                raise ValueError(
+                    "a harness job names its method: parameters.objective, such as gepa, or a harness recipe's "
+                    "parameters.harness"
+                )
+            return recipe
+        if not isinstance(objective, str) or not objective:
+            raise ValueError("parameters.objective of a harness job must name its method")
+        method: str | Mapping[str, Any] = objective if options is None else {"module": objective, "config": options}
+        if recipe is not None:
+            return dataclasses.replace(recipe, method=method)
+        return cls(method=method, evaluation=EvaluationSettings(policy="none"))
 
     def key(self) -> str:
         """The settings as one text, equal for equal settings: the JSON of ``to_json`` with sorted keys."""

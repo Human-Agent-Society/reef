@@ -94,12 +94,12 @@ from recipes.beta.autoenvscaling.designer import (
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.sources import SessionSource, load_sources
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
-from reef.core.tasks.harbor import TASK_NAME_PATTERN
-from reef.core.values import require_integer
+from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, read_harbor_task, write_harbor_task
 from reef.execution.sandbox.config import remote_executor
 from reef.execution.sandbox.process import SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor
+from reef.protocol.base import require_integer
+from reef.protocol.samples.generator import OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks.generator import (
     FailedTask,
     GeneratedTaskResult,
@@ -117,8 +117,7 @@ from reef.samples.generator.client import (
     TaskNameConflictError,
 )
 from reef.samples.generator.designer import parse_harbor_reply
-from reef.samples.generator.harbor import GeneratedHarborTask, OracleResult, dockerfile_logical_lines, harbor_task
-from reef.samples.generator.inputs import TaskGenerationRequest
+from reef.samples.generator.harbor import GeneratedHarborTask, dockerfile_logical_lines, harbor_task
 
 logger = logging.getLogger(__name__)
 
@@ -997,7 +996,7 @@ class AutoEnvScalingGenerator(TaskGenerator):
     among the given checks: the checks a seed runs. ``temporary`` is the generator's temporary directory: it holds the
     directory of each run until the run ends, and the repository snapshots of a Designer that ``from_config`` built.
     Nothing in it is read after a restart.
-    Purpose: the generated-task recipe builds it with ``from_config`` and calls ``generate``, ``validate`` and
+    Purpose: a recipe that trains on generated tasks builds it with ``from_config`` and calls ``generate``, ``validate`` and
     ``record_results`` in each round.
     """
 

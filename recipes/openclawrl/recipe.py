@@ -12,9 +12,11 @@ order to follow one recorded turn to one optimizer step:
 1. ``samples.py`` — the turns of a session, the judge's score and hints for each turn, and the sample of a judged
    turn. ``sessions.py``, ``turns.py`` and ``prm.py`` hold the parts that it calls.
 2. ``jobs.py`` — a job holds the judged turns as they come, and the PRM record file gets one line for each job.
-3. ``slime/algorithm.py`` — every job trains with the judge's score as the advantage; the options of the loss,
-   and the row that a sample becomes.
-4. ``slime/worker.py`` — the frozen teacher's passes before each step, and the loss of each step.
+3. ``reef.train.slime_backend.objectives.openclawrl.algorithm`` — the built-in ``openclawrl`` algorithm of the
+   Slime backend: every job trains with the judge's score as the advantage; the options of the loss, and the row
+   that a sample becomes.
+4. ``reef.train.slime_backend.objectives.openclawrl.worker`` — the frozen teacher's passes before each step, and
+   the loss of each step.
 """
 
 from __future__ import annotations
@@ -23,7 +25,6 @@ from dataclasses import dataclass
 
 from recipes.openclawrl.jobs import OpenClawRLJobData
 from recipes.openclawrl.samples import OpenClawRLSamples
-from recipes.openclawrl.slime.algorithm import OpenclawrlAlgorithm
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.evaluation.activation import AlwaysActivate
 
@@ -34,9 +35,9 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
 
     Values: the fields of ``WeightTrainingRecipe``; ``name`` is ``openclawrl``.
     Purpose: a deployment selects it as ``recipes.openclawrl.recipe:OpenClawRLRecipe``. Each judged turn becomes
-    one sample, and each job trains the ``openclawrl`` algorithm on its samples with Slime. A deployment sets the
-    sessions and the PRM judge under ``recipe.samples`` (``OpenClawRLJudgingSettings``), the job size and the PRM
-    record file under ``recipe.jobs`` (``OpenClawRLJobSettings``), and the options of the loss under
+    one sample, and each job trains the built-in ``openclawrl`` algorithm on its samples with Slime. A deployment
+    sets the sessions and the PRM judge under ``recipe.samples`` (``OpenClawRLJudgingSettings``), the job size and
+    the PRM record file under ``recipe.jobs`` (``OpenClawRLJobSettings``), and the options of the loss under
     ``recipe.algorithm`` (``OpenclawrlSettings``, the ``--openclawrl-*`` flags of Slime). Without ``prm_url`` the
     recipe is correlate-only: sessions resolve, nothing trains, and records stay compactable. A job holds Slime's
     ``--global-batch-size`` of judged turns (each turn-sample is its own rollout). Teacher scoring is on the
@@ -55,9 +56,9 @@ class OpenClawRLRecipe(WeightTrainingRecipe):
     # samples, the data of one job: OpenClawRLJobData holds the judged turns as they come, each as its own
     # sample, and adds one line for each job to the PRM record file.
     jobs = OpenClawRLJobData
-    # training: OpenclawrlAlgorithm trains every job, with the judge's score as the advantage of each sample. Its
-    # worker module holds the frozen teacher's passes over the hint candidates before each step, and the loss of
-    # the step: the reward term plus the distillation term toward the teacher.
-    algorithm = OpenclawrlAlgorithm
+    # training: the built-in openclawrl algorithm of the Slime backend trains every job, with the judge's score as
+    # the advantage of each sample. Its worker module holds the frozen teacher's passes over the hint candidates
+    # before each step, and the loss of the step: the reward term plus the distillation term toward the teacher.
+    algorithm = "openclawrl"
     # evaluation: every new version serves at once. The recipe file's activation section can name another rule.
     evaluation = AlwaysActivate

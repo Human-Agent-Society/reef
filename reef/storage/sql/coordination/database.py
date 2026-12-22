@@ -1,0 +1,321 @@
+"""The database that holds the coordination tables, and its transactions, for SQLite and PostgreSQL.
+
+``coordination_sequence`` holds two counters: ``WORK_SEQUENCE`` numbers the changes of the work queues, and
+``SERVED_SEQUENCE`` the changes of ``served_models`` and its stops.
+
+A write that numbers its change takes its counter's row first. So the writes of one counter are serialized, and
+the sequence order of their changes is the order in which they commit: a reader that reads the changes after a
+sequence never misses a later commit. A write that numbers nothing (a lease extension) takes no counter, so
+the counter does not delay it. It can still wait for the write of another transaction: for the writer lock
+of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from abc import abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from threading import RLock
+
+import sqlalchemy
+from sqlalchemy import URL, ColumnElement, MetaData, create_engine, func, insert, select, update
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import CreateSchema
+
+from reef.protocol.base import ReefError
+from reef.storage.coordination.store import CoordinationResource
+from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
+from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
+
+
+#: The counter row that numbers the changes of the work queues.
+WORK_SEQUENCE = 1
+
+
+#: The counter row that numbers the changes of ``served_models`` and its scheduled stops.
+SERVED_SEQUENCE = 2
+
+
+class CoordinationDatabase(CoordinationResource):
+    """One database that holds the coordination tables, and its transactions.
+
+    Values: ``tables`` are the coordination tables in this database; the one row of the ``coordination_sequence``
+    table holds the last change number. A subclass gives transactions (``connection``) and whether a read must
+    lock rows to serialize writers (``locks_rows``).
+
+    Purpose: ``SQLServedModels``, ``SQLWorkQueue`` and ``SQLControlLease`` share one database object, so a
+    deployment opens one engine for all three.
+    """
+
+    def __init__(self, tables: CoordinationTables) -> None:
+        self.tables = tables
+
+    @abstractmethod
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+        """One transaction: commit when the block ends, roll back when it raises. ``write`` says that the
+        transaction writes, so a database without row locks takes its write lock at the start."""
+
+    @property
+    @abstractmethod
+    def locks_rows(self) -> bool:
+        """Whether ``SELECT ... FOR UPDATE`` is needed to serialize transactions (it is for PostgreSQL)."""
+
+    @contextmanager
+    def write(self, sequence: int) -> Iterator[tuple[Connection, SequenceCounter]]:
+        """A write transaction that holds the counter ``sequence`` (``WORK_SEQUENCE`` or ``SERVED_SEQUENCE``) until
+        it ends."""
+        with self.connection(write=True) as connection, self.counter(connection, sequence) as counter:
+            yield connection, counter
+
+    @contextmanager
+    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
+        """Hold one change counter in ``connection``. Transactions using both counters take work before serving."""
+        query = select(self.tables.sequence.c.value).where(self.tables.sequence.c.id == sequence)
+        if self.locks_rows:
+            query = query.with_for_update()
+        value = connection.execute(query).scalar_one()
+        counter = SequenceCounter(int(value))
+        yield counter
+        if counter.value != value:
+            connection.execute(
+                update(self.tables.sequence).where(self.tables.sequence.c.id == sequence).values(value=counter.value)
+            )
+
+    @contextmanager
+    def read(self) -> Iterator[Connection]:
+        with self.connection() as connection:
+            yield connection
+
+    def create(self, connection: Connection, metadata: MetaData) -> None:
+        metadata.create_all(connection)
+        columns = sqlalchemy.inspect(connection).get_columns("work_item", schema=self.tables.work_item.schema)
+        table_name = connection.dialect.identifier_preparer.format_table(self.tables.work_item)
+        if not any(column["name"] == "cancelled" for column in columns):
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN cancelled BOOLEAN NOT NULL DEFAULT FALSE")
+        if not any(column["name"] == "submission_mode" for column in columns):
+            # Old rows have no reliable admission origin; do not make append work coalescible.
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN submission_mode VARCHAR(8) NOT NULL DEFAULT 'append'"
+            )
+        if not any(column["name"] == "queue_sequence" for column in columns):
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN queue_sequence BIGINT")
+        # Create the expression index with IF NOT EXISTS because SQLAlchemy skips expression-based indexes during
+        # SQLite reflection.
+        connection.exec_driver_sql(
+            f"CREATE INDEX IF NOT EXISTS work_item_by_queue_order ON {table_name} "
+            "(queue, state, coalesce(queue_sequence, created_sequence))"
+        )
+        # ``create_all`` makes the missing tables only: a work_item table that an earlier Reef made gets the later
+        # indexes here.
+        for index in self.tables.work_item.indexes:
+            if index.name in ADDED_INDEXES:
+                index.create(connection, checkfirst=True)
+        present = set(connection.execute(select(self.tables.sequence.c.id)).scalars())
+        for sequence in (WORK_SEQUENCE, SERVED_SEQUENCE):
+            if sequence not in present:
+                connection.execute(insert(self.tables.sequence).values(id=sequence, value=0))
+
+    @abstractmethod
+    def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
+        """``column`` in code point order, the order of the indexes that find a range of its values
+        (``prefix_range``)."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release the connections."""
+
+
+class SequenceCounter:
+    """The change counter during one write transaction.
+
+    Values: ``value`` is a non-negative integer, the last change number that the transaction has given out; it
+    starts at the stored counter and increases by one at each ``next``.
+
+    Purpose: ``CoordinationDatabase.write`` makes one per transaction and stores ``value`` when the transaction
+    ends; the stores number each change with ``next``, so the change order is the commit order.
+    """
+
+    def __init__(self, value: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("a change counter is a non-negative integer")
+        self.value = value
+
+    def next(self) -> int:
+        self.value += 1
+        return self.value
+
+
+class TransactionCoordinationDatabase(CoordinationDatabase):
+    """A queue's view of one open transaction, with its already-locked work counter.
+
+    ``opened`` is the parent's active connection and ``work_counter`` is its WORK_SEQUENCE counter.
+    ``active`` is true only inside SQLWorkQueue.transaction; every operation then reuses that connection.
+    ``served_counter`` is None outside a serving-counter context, or that context's shared counter inside it.
+    Serving writes acquire their counter after the work counter and reuse it for nested operations.
+    An exception in a nested operation sets ``failed`` and prevents a caller from committing partial work.
+    This view never begins, commits, closes or borrows another connection.
+    """
+
+    def __init__(self, parent: CoordinationDatabase, opened: Connection, work_counter: SequenceCounter) -> None:
+        super().__init__(parent.tables)
+        if not opened.in_transaction():
+            raise ValueError("a queue transaction requires an open database transaction")
+        self.parent = parent
+        self.opened = opened
+        self.work_counter = work_counter
+        self.served_counter: SequenceCounter | None = None
+        self.active = True
+        self.failed = False
+
+    @property
+    def locks_rows(self) -> bool:
+        return self.parent.locks_rows
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+        if not self.active:
+            raise ReefError("the queue transaction has ended")
+        try:
+            yield self.opened
+        except BaseException:
+            self.failed = True
+            raise
+
+    @contextmanager
+    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
+        if connection is not self.opened or not self.active:
+            raise ValueError("the counter requires the active transaction's connection")
+        if sequence == WORK_SEQUENCE:
+            yield self.work_counter
+        elif sequence != SERVED_SEQUENCE:
+            raise ValueError("unknown coordination counter")
+        elif self.served_counter is not None:
+            yield self.served_counter
+        else:
+            # The transaction already holds the work counter. Acquire the serving counter
+            # second and reuse it across nested domain operations on this connection.
+            with self.parent.counter(connection, sequence) as counter:
+                self.served_counter = counter
+                try:
+                    yield counter
+                finally:
+                    self.served_counter = None
+
+    def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
+        return self.parent.code_point_order(column)
+
+    def close(self) -> None:
+        self.active = False
+
+
+class SQLiteCoordinationDatabase(CoordinationDatabase):
+    """The coordination tables in a SQLite file, ``<directory>/coordination.sqlite3``, or in memory without a
+    directory. It holds one connection and serializes its use with a lock, as the SQLite data store does."""
+
+    def __init__(self, directory: Path | None) -> None:
+        metadata = MetaData()
+        super().__init__(coordination_tables(metadata, sqlite=True))
+        if directory is None:
+            database = ":memory:"
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            database = str(directory / "coordination.sqlite3")
+        self.engine = create_engine(
+            URL.create("sqlite+pysqlite", database=database),
+            connect_args={"timeout": 30, "check_same_thread": False},
+            poolclass=NullPool,
+            hide_parameters=True,
+        )
+        self.lock = RLock()
+        self.open: Connection | None = self.engine.connect()
+        try:
+            if database != ":memory:":
+                # Several processes of one host open the same file at once; the first switches it to WAL.
+                enable_wal(self.open, database, timeout_seconds=30.0, retry_seconds=0.01)
+                self.open.commit()
+            with self.open.begin():
+                # Serialize the table creation of concurrent openers.
+                self.open.exec_driver_sql("BEGIN IMMEDIATE")
+                self.create(self.open, metadata)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def locks_rows(self) -> bool:
+        return False
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+        with self.lock:
+            if self.open is None:
+                raise ReefError("the coordination database is closed")
+            with self.open.begin():
+                if write:
+                    # Another process can hold the file: take the write lock now, within the busy timeout, so a
+                    # read never has to upgrade to a write, which SQLite refuses at once under contention.
+                    self.open.exec_driver_sql("BEGIN IMMEDIATE")
+                yield self.open
+
+    def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
+        return column
+
+    def close(self) -> None:
+        with self.lock:
+            if self.open is not None:
+                self.open.close()
+                self.open = None
+                self.engine.dispose()
+
+
+class PostgresCoordinationDatabase(CoordinationDatabase):
+    """The coordination tables in a PostgreSQL schema. All services of a deployment name the same schema."""
+
+    def __init__(self, database_url: str, *, schema: str = "reef_coordination") -> None:
+        validate_postgres_schema(schema)
+        metadata = MetaData(schema=schema)
+        super().__init__(coordination_tables(metadata, sqlite=False))
+        try:
+            self.engine: Engine | None = create_engine(
+                postgres_url(database_url), pool_pre_ping=True, hide_parameters=True
+            )
+        except ModuleNotFoundError:
+            raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
+        key = int.from_bytes(
+            hashlib.sha256(f"reef-coordination-schema:{schema}".encode()).digest()[:8], "big", signed=True
+        )
+        try:
+            with self.engine.begin() as connection:
+                # Serialize the check-then-create of the schema across services that start together.
+                connection.execute(select(func.pg_advisory_xact_lock(key)))
+                connection.execute(CreateSchema(schema, if_not_exists=True))
+                self.create(connection, metadata)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def locks_rows(self) -> bool:
+        return True
+
+    @contextmanager
+    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+        if self.engine is None:
+            raise ReefError("the coordination database is closed")
+        with self.engine.begin() as connection:
+            yield connection
+
+    def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
+        return column.collate("C")
+
+    def close(self) -> None:
+        if self.engine is not None:
+            self.engine.dispose()
+            self.engine = None
+
+
+__all__ = ["CoordinationDatabase", "PostgresCoordinationDatabase", "SQLiteCoordinationDatabase"]

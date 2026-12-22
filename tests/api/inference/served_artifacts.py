@@ -6,10 +6,12 @@ from tests.support.artifact_versions import ImportingComponent, ImportingInferen
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 
-from reef.artifact import InMemoryRepositoryBackend, RepositoryBackendFactory
+from reef.artifact.backend import ArtifactBackend
+from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.factory import FixedRecipe
-from reef.inference.interfaces import InferenceHandler
+from reef.inference.contracts import InferenceHandler
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
@@ -54,18 +56,18 @@ class NamedComponent(ImportingComponent):
 
 def serving_dispatcher(
     tmp_path, inference_type: type[NamedInference] = NamedInference
-) -> tuple[Dispatcher, NamedComponent, RepositoryBackendFactory]:
+) -> tuple[Dispatcher, NamedComponent, ArtifactBackend]:
     """The dispatcher of ``tests.support.artifact_versions.dispatcher`` whose runtime serves under a model name."""
     component = NamedComponent(tmp_path / "exported", inference_type)
     backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
-    value = Dispatcher(
+    value = assemble_dispatcher(
         backend_factory,
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
         scenario_storage=SQLiteScenarioStorage(tmp_path / "agent-record"),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
-    )
+    ).start()
     return value, component, backend_factory
 
 
@@ -87,7 +89,7 @@ def two_artifacts(tmp_path, *, checkpoint_slots: bool = False):
         answering_each_artifact(runtime)
     train(value, 1)
     train(value, 2)
-    artifacts = value.get_or_create_scenario("math").artifacts()
+    artifacts = value.lifecycle.registry.get_or_create("math").artifact_catalog.artifacts()
     # The two trained artifacts, newest first, then the scenario's root artifact.
     assert len(artifacts) == 3
     newest, older = artifacts[:2]

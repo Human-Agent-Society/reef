@@ -30,16 +30,16 @@ from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemote
 
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
-from reef.execution.sandbox.e2b import E2BExecutor
-from reef.execution.sandbox.modal import ModalExecutor
+from reef.execution.sandbox.e2b.executor import E2BExecutor
+from reef.execution.sandbox.modal.executor import ModalExecutor
 from reef.execution.sandbox.process import LocalExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import deployment_owner
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.harness.runs.model_binding import ModelBinding
-from reef.train.harness_backend import AgentMethod
+from reef.protocol.training.job_data import JobData
+from reef.train.harness_backend.agent.method import AgentMethod
 from reef.train.harness_backend.agent.settings import AgentSettings, agent_settings
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData
 
 FAKE_AGENT = textwrap.dedent(
     """\
@@ -198,7 +198,7 @@ def test_a_method_that_runs_an_agent_needs_harness_agent(tmp_path: Path) -> None
     settings = replace(
         recipe.job_settings(),
         method={
-            "module": "reef.train.harness_backend:AgentMethod",
+            "module": "reef.plugins.training_backend:AgentMethod",
             "config": {"prompts": str(method_folder(tmp_path))},
         },
     )

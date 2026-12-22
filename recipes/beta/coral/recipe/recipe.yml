@@ -1,0 +1,27 @@
+# The CORAL recipe: test-time training of the served model on a CORAL task. CORAL's coding agents work on one
+# problem, and a watcher reports each graded attempt with metadata.coral (commit_hash, parent_hash). The scored
+# attempts that start from one parent commit are siblings: each round collects complete sibling groups of one
+# artifact and, once they hold job_samples attempts, trains the built-in tttd objective on them, each group one
+# comparison set; the next round proposes the trained artifact, and a recipe without tests serves it.
+# See ../README.md.
+schema: reef.recipe/1
+name: coral
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round reads each report, and the calls of each complete group, one call each, and waits for its job only as
+  # long as Reef keeps no other round open; the job runs on after it.
+  timeout_sec: 1200
+config:
+  # The scored siblings of one parent commit that complete its group, at least two: relative rewards need contrast.
+  # A parent's later siblings form a new group.
+  group_size: 2
+  # The attempts of one job, in complete groups: one optimizer step when Slime's global-batch-size is the same.
+  job_samples: 4
+  # The parameters of each training job, which the training backend checks. A deployment adds its backend's options,
+  # such as Slime's (lr, kl-coef), with --config of reef recipe run.
+  job_parameters: {}
+permissions:
+  actions: [register_set, train]
+  objectives: [tttd]

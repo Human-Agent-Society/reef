@@ -15,12 +15,11 @@ from tests.support.task_service_stubs import generator_state, task_for
 from recipes.beta.continual_envs import TrafficGeneratorSettings, TrafficTaskGenerator
 from recipes.beta.continual_envs import generator as generator_module
 from recipes.beta.continual_envs.sessions import record_files, traffic_sessions
-from reef.core import AgentRecord
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import read_harbor_task, write_harbor_task
+from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
+from reef.protocol.records import AgentRecord
+from reef.protocol.samples.generator import OracleResult, TaskGenerationRequest
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
-from reef.samples.generator.harbor import OracleResult
-from reef.samples.generator.inputs import TaskGenerationRequest
 
 SETTINGS = {"service_url": "https://console.example", "spec": "terminal-failures", "generator": "tw-ours"}
 
@@ -133,17 +132,20 @@ def test_a_restart_collects_from_the_run_of_its_generation(tmp_path: Path) -> No
     assert len(service.started) == 1 and len(tasks) == 1
 
 
+class LostReply(MemoryGenerationService):
+    """A generation service whose first start makes its run and then loses the answer."""
+
+    lost = False
+
+    async def start(self, **body):
+        run = await super().start(**body)
+        if not self.lost:
+            self.lost = True
+            raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
+        return run
+
+
 def test_a_start_whose_answer_was_lost_gets_its_run_again_and_another_window_gets_its_own(tmp_path: Path) -> None:
-    class LostReply(MemoryGenerationService):
-        lost = False
-
-        async def start(self, **body):
-            run = await super().start(**body)
-            if not self.lost:
-                self.lost = True
-                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
-            return run
-
     service = LostReply()
     first = request(*session("a", 0.0), generation=2)
     with pytest.raises(generator_module.GenerationServiceError):
@@ -197,16 +199,6 @@ def test_an_older_start_record_without_a_run_needs_its_verified_run_id(tmp_path:
 
 
 def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_starts_a_run(tmp_path: Path) -> None:
-    class LostReply(MemoryGenerationService):
-        lost = False
-
-        async def start(self, **body):
-            run = await super().start(**body)
-            if not self.lost:
-                self.lost = True
-                raise generator_module.GenerationServiceError("POST /runs did not reach the generation service")
-            return run
-
     service = LostReply()
     window = request(*session("a", 0.0), generation=2)
     with pytest.raises(generator_module.GenerationServiceError):
@@ -221,16 +213,37 @@ def test_a_conflict_after_a_config_change_ends_the_attempt_and_the_next_one_star
     assert len(service.started) == 2 and service.started[-1]["spec"] == "terminal-failures@2"
 
 
+def test_a_plain_failure_whose_text_names_a_refusal_does_not_end_the_attempt(tmp_path: Path) -> None:
+    class RefusedInTextOnly(MemoryGenerationService):
+        async def start(self, **body):
+            raise generator_module.GenerationServiceError("POST /runs was refused (409): the proxy refused it")
+
+    generator = traffic_generator(tmp_path, RefusedInTextOnly())
+    with pytest.raises(generator_module.GenerationServiceError, match="was refused"):
+        asyncio.run(generator.generate(request(*session("a", 0.0), generation=2)))
+    # Only a typed refusal ends the attempt: the text of a plain failure does not.
+    assert generator.state.read("attempt/00002") is None
+
+
 @pytest.mark.parametrize(
-    ("failure", "kept"), [("answered 503: the Cell restarts", True), ("was refused (400)", False)]
+    ("failure", "kept"),
+    [
+        (generator_module.GenerationServiceError("POST /runs answered 503: the Cell restarts"), True),
+        # The text of a failure that can pass does not make it a refusal or a full workspace.
+        (
+            generator_module.GenerationServiceError("POST /runs answered 503: the proxy says it was refused (400)"),
+            True,
+        ),
+        (generator_module.GenerationRefusedError("POST", "/runs", 400, "no such spec"), False),
+    ],
 )
 def test_a_pending_start_of_an_earlier_generation_neither_stops_nor_holds_a_later_one(
-    tmp_path: Path, failure: str, kept: bool
+    tmp_path: Path, failure: Exception, kept: bool
 ) -> None:
     class FailingStart(MemoryGenerationService):
         async def start(self, **body):
             if body["sources"][0]["id"] == "generation-00002":
-                raise generator_module.GenerationServiceError(f"POST /runs {failure}")
+                raise failure
             return await super().start(**body)
 
     service = FailingStart(polls_to_end=3)
@@ -436,7 +449,7 @@ def test_a_start_waits_while_the_workspace_has_its_most_runs(tmp_path: Path) -> 
 
     async def start(**request):
         if next(refusals):
-            raise generator_module.GenerationServiceError("POST /runs was refused (429): too many runs")
+            raise generator_module.GenerationRefusedError("POST", "/runs", 429, "too many runs")
         return await started(**request)
 
     service.start = start

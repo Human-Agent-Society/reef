@@ -39,10 +39,11 @@ from reef.harness.runs.vendor_install import (
     resolve_binary,
     version_probe_env,
 )
-from reef.harness.tree import TreePatch
+from reef.harness.tree.tree import TreePatch
+from reef.protocol.training.job_data import JobData
 from reef.train.harness_backend.backend import HarnessBackend
 from reef.train.harness_backend.state import HarnessState
-from reef.train.types import JobData, TrainingCommit
+from reef.train.types.results import TrainingCommit
 
 PI_PIN = "@earendil-works/pi-coding-agent@0.84.2"
 
@@ -308,7 +309,7 @@ def test_an_explicit_binary_never_reaches_the_vendor_resolution(monkeypatch, tmp
 
 
 def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path) -> None:
-    from reef.execution.sandbox.e2b import E2BExecutor
+    from reef.execution.sandbox.e2b.executor import E2BExecutor
 
     calls = _counting_resolver(monkeypatch, VendorInstallError("must not install locally"))
     monkeypatch.setattr(E2BExecutor, "preflight", lambda self: None)

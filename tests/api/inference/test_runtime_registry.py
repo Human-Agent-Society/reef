@@ -1,24 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.inference import wait_for_inference
 
-from reef.api.app import create_app
-from reef.api.assembly.server import deployment_objects
-from reef.artifact import Artifact, InMemoryRepositoryBackend
+from reef.artifact.artifact import Artifact
+from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
-from reef.control.dispatcher import Dispatcher
-from reef.control.recipe import Recipe
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
+from reef.control.recipe.base import Recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
+from reef.control.scenario.registration import ModelStart
 from reef.core.errors import DeployConfigError, RuntimeConfigError
-from reef.core.served_models import ServedArtifact
+from reef.core.serving import ServedArtifact
 from reef.deploy.orchestrator import resolve_deployment_config
+from reef.deploy.server.startup_recipes import deployment_objects
+from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceRuntime
 from reef.inference.http import InferenceProxyRuntime
-from reef.inference.interfaces import InferenceArtifact, InferenceHandler, InferenceRuntime
+from reef.inference.local_engine import LocalEngineRuntime
 from reef.inference.registry import RuntimeFactory, RuntimeRegistry
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -32,8 +36,18 @@ def test_runtime_repository_builds_all_available_runtime_types() -> None:
         model_path="Qwen/Qwen3.5-27B",
     )
 
+    local = repository.build(
+        {
+            "type": "local_engine",
+            "command": ["engine", "{model_path}", "{served_model_name}"],
+            "base_url": "http://127.0.0.1:30000",
+        },
+        model_path="",
+    )
+
     assert isinstance(proxy, InferenceProxyRuntime)
-    assert repository.names == ("inference_proxy", "none", "remote_serving", "tinker")
+    assert isinstance(local, LocalEngineRuntime) and local.serving_model is None
+    assert repository.names == ("inference_proxy", "local_engine", "none", "remote_serving", "tinker")
 
 
 @pytest.mark.unit
@@ -64,7 +78,7 @@ def test_runtime_repository_preserves_optional_recipe_context() -> None:
 
 def deployment_settings(tmp_path, runtime):
     """The settings of a deployment whose ``inference.runtime`` section is ``runtime``."""
-    raw = {"inference": {"upstream-model": "Qwen/Qwen3.5-27B", "runtime": runtime}}
+    raw = {"inference": {"runtime": runtime}}
     config, _ = resolve_deployment_config(raw, None, tmp_path / "serve.yaml")
     return service_config_from_mapping(config)
 
@@ -90,21 +104,23 @@ def test_runtime_resolution_does_not_probe_runtime(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setattr("urllib.request.urlopen", unexpected_probe)
     live = deployment_objects(settings, {}, runs_training=False)
-    dispatcher = Dispatcher(
-        InMemoryRepositoryBackend.factory(),
-        live=live,
-        scenario_storage=SQLiteScenarioStorage(),
-        coordination=memory_coordination(),
-    )
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(),
+            live=live,
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    ) as dispatcher:
+        scenario = dispatcher.lifecycle.registry.get_or_create("math", ModelStart("Qwen/Qwen3.5-27B"))
 
-    scenario = dispatcher.get_or_create_scenario("math")
-
-    assert scenario.runtime is not None
-    assert live.runtime.model_path == "Qwen/Qwen3.5-27B"
+        assert scenario.runtime is not None
+        # The deployment names no model: each scenario names its own.
+        assert live.runtime.model_path == ""
 
 
 @pytest.mark.unit
-def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_path) -> None:
+def test_http_app_routes_scenarios_to_runtime_specific_inference_services(dispatcher_stack, tmp_path) -> None:
     async def run() -> None:
         class RoutingRuntime(InferenceRuntime):
             """The runtime of the recipe ``recipe``: its handler answers each call with the recipe's name.
@@ -144,32 +160,38 @@ def test_http_app_routes_scenarios_to_runtime_specific_inference_services(tmp_pa
 
         backend_factory = InMemoryRepositoryBackend.factory()
         dispatchers = {
-            recipe: Dispatcher(
-                backend_factory,
-                live=LiveObjects(runtime=RoutingRuntime(recipe)),
-                scenario_storage=SQLiteScenarioStorage(),
-                coordination=memory_coordination(),
-                recipes=FixedRecipe(Recipe(name=recipe)),
+            recipe: dispatcher_stack.enter_context(
+                assemble_dispatcher(
+                    backend_factory,
+                    live=LiveObjects(runtime=RoutingRuntime(recipe)),
+                    scenario_storage=SQLiteScenarioStorage(),
+                    coordination=memory_coordination(),
+                    recipes=FixedRecipe(Recipe(name=recipe)),
+                ).start()
             )
             for recipe in ("qwen", "gemma")
         }
 
-        for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
-            dispatcher = dispatchers[recipe]
-            dispatcher.get_or_create_scenario(scenario)
-            client = TestClient(TestServer(create_app(dispatcher)))
-            await client.start_server()
-            try:
-                await wait_for_inference(client, scenario)
-                response = await client.post(
-                    "/v1/chat/completions",
-                    headers={"x-reef-scenario": scenario},
-                    json={"messages": []},
-                )
-                assert response.status == 200
-                assert await response.json() == {"runtime": recipe}
-            finally:
-                await client.close()
+        try:
+            for scenario, recipe in (("math", "qwen"), ("code", "gemma")):
+                dispatcher = dispatchers[recipe]
+                dispatcher.lifecycle.registry.get_or_create(scenario)
+                client = TestClient(TestServer(create_app(dispatcher)))
+                await client.start_server()
+                try:
+                    await wait_for_inference(client, scenario)
+                    response = await client.post(
+                        "/v1/chat/completions",
+                        headers={"x-reef-scenario": scenario},
+                        json={"messages": []},
+                    )
+                    assert response.status == 200
+                    assert await response.json() == {"runtime": recipe}
+                finally:
+                    await client.close()
+        finally:
+            for dispatcher in dispatchers.values():
+                dispatcher.close()
 
     asyncio.run(run())
 
@@ -181,23 +203,25 @@ def test_a_deployment_without_an_inference_engine_serves_no_model(tmp_path, path
 
     async def run() -> None:
         runtime = RuntimeRegistry().build({"type": "none"}, model_path="model")
-        dispatcher = Dispatcher(
-            InMemoryRepositoryBackend.factory(),
-            live=LiveObjects(runtime=runtime),
-            scenario_storage=SQLiteScenarioStorage(),
-            coordination=memory_coordination(),
-            recipes=FixedRecipe(Recipe(name="sft")),
-        )
-        dispatcher.get_or_create_scenario("roleplay")
-        client = TestClient(TestServer(create_app(dispatcher)))
-        await client.start_server()
-        try:
-            assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
-            response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
-            assert response.status == 404, await response.text()
-            assert "has no inference startup request" in await response.text()
-        finally:
-            await client.close()
+        with closing(
+            assemble_dispatcher(
+                InMemoryRepositoryBackend.factory(),
+                live=LiveObjects(runtime=runtime),
+                scenario_storage=SQLiteScenarioStorage(),
+                coordination=memory_coordination(),
+                recipes=FixedRecipe(Recipe(name="sft")),
+            ).start()
+        ) as dispatcher:
+            dispatcher.lifecycle.registry.get_or_create("roleplay")
+            client = TestClient(TestServer(create_app(dispatcher)))
+            await client.start_server()
+            try:
+                assert (await client.get("/reef/scenarios/roleplay/inference/status")).status == 404
+                response = await client.post(path, headers={"x-reef-scenario": "roleplay"}, json={"messages": []})
+                assert response.status == 404, await response.text()
+                assert "has no inference startup request" in await response.text()
+            finally:
+                await client.close()
 
     asyncio.run(run())
 
@@ -317,13 +341,14 @@ def test_inference_proxy_runtime_inherits_runtime_base() -> None:
             base_url="",
             api_key="secret",
         )
-    with pytest.raises(ValueError, match="inference_timeout_s must be positive"):
-        InferenceProxyRuntime(
-            model_path="Qwen/Qwen3.5-27B",
-            base_url="http://provider",
-            api_key="secret",
-            inference_timeout_s=0,
-        )
+    for timeout in (0, float("nan")):
+        with pytest.raises(ValueError, match="inference_timeout_s must be positive"):
+            InferenceProxyRuntime(
+                model_path="Qwen/Qwen3.5-27B",
+                base_url="http://provider",
+                api_key="secret",
+                inference_timeout_s=timeout,
+            )
 
 
 @pytest.mark.unit

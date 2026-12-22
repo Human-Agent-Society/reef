@@ -31,20 +31,20 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from reef_client.client import ReefClient, ReefClientError
-from reef_client.provider_protocol import ANTHROPIC_CLIENT_HEADERS, response_events
-from reef_client.serve import RECEIPT_HEADER
+from reef_client.provider_protocol import ANTHROPIC_CLIENT_HEADERS
+from reef_client.serve import Exchange
 
 from recipes.beta.autoenvscaling.sources import SESSION_BUDGET_CHARS, SessionSource, render_session
-from recipes.beta.reefine.agent import launch_pi, rendered_files
 from reef.core.prompts import untrusted_text
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
+from reef.harness import gateway
 from reef.harness.adapters import get_adapter
-from reef.harness.gateway import AgentGateway, AgentTool, refuse, relay
+from reef.harness.gateway import AgentGateway, AgentTool, refuse
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.vendor_install import AdapterProgram
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 from reef.samples.generator.designer import (
     HARBOR_OUTPUT_TEXT,
     SYSTEM_PROMPT,
@@ -52,7 +52,7 @@ from reef.samples.generator.designer import (
     DesignerError,
     ReefDesigner,
 )
-from reef.train import harness_backend
+from reef.train.harness_backend.methods.reefine.agent import launch_pi, rendered_files
 
 logger = logging.getLogger(__name__)
 
@@ -449,7 +449,7 @@ class SeedVariantDesigner(VariantDesigner):
         """Write a variant of a seeded parent from variant alone, returning its reply and model receipts."""
 
 
-class ModelCalls(harness_backend.ModelCalls):
+class ModelCalls(gateway.ModelCalls):
     """One agent run's model-call budget, and the receipts of the calls Reef recorded.
 
     ``is_spent`` says the budget refused a call: the agent's model error that follows is its own limit, not an outage.
@@ -517,18 +517,6 @@ def workspace_reply(task_dir: Path) -> str:
     return "```json\n" + json.dumps(document, ensure_ascii=False) + "\n```"
 
 
-def call_receipt(headers: Mapping[str, str], body: bytes) -> str | None:
-    """The record id Reef gave a relayed model call: its receipt header, or, for a streamed reply, the ``reef``
-    object of the terminal event. ``None`` when neither is there (a reply longer than the relay keeps loses it)."""
-    for name, value in headers.items():
-        if name.lower() == RECEIPT_HEADER and value:
-            return value
-    for event in reversed(response_events(body.decode("utf-8", errors="replace"))):
-        if "reef" in event:
-            return str(event["reef"]["agent_record_id"])
-    return None
-
-
 class RecordingGateway(AgentGateway):
     """The agent gateway, with each model call recorded on Reef and its receipt kept.
 
@@ -557,14 +545,19 @@ class RecordingGateway(AgentGateway):
             value = client.headers.get(name)
             if value:
                 headers[name] = value
-        status, body, upstream_headers = relay(
+
+        def record(exchange: Exchange) -> None:
+            # The receipt is the header of a buffered answer, or the ``reef`` object of a stream's terminal event.
+            self.calls.record({"status": exchange.status, "receipt": exchange.receipt})
+
+        self.forward(
             client,
             f"{self.binding.base_url.rstrip('/')}{route}",
             headers,
             {**payload, "model": self.binding.model},
             timeout_s=self.binding.timeout_s,
+            answered=record,
         )
-        self.calls.record({"status": status, "receipt": call_receipt(upstream_headers, body)})
 
 
 class AgentTools(AgentTool):

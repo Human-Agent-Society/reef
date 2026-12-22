@@ -26,9 +26,9 @@ from tests.support.harness_jobs import PI_SEED
 from tests.support.harness_service import EchoInference
 from tests.support.serving import wait_for_serving
 
-from reef.api.app import create_app
+from reef.control.api.app import create_app
 from reef.harness.sync import TOKEN_PLACEHOLDER
-from reef.harness.tree import HarnessTree
+from reef.harness.tree.tree import HarnessTree
 
 SKILL = "---\nname: fix\ndescription: Fix the failing test first.\n---\n\nRun the tests, then fix.\n"
 MINE = {"plugin/rules.md": "Mine.\n", "plugin/skills/fix/SKILL.md": SKILL, "pi-agent/auth.json": "{}\n"}
@@ -179,7 +179,8 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         monkeypatch.setenv(name, str(value))
     monkeypatch.delenv("ZDOTDIR", raising=False)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    with served(channel_dispatcher(tmp_path, PATCHES[:1], seed=PI_SEED)) as url:
+    dispatcher = channel_dispatcher(tmp_path, PATCHES[:1], seed=PI_SEED)
+    with served(dispatcher) as url:
         # One harness on this Reef and a token-free deployment: connect asks nothing and says one line.
         assert connect("delivery", url, install_dir) == "Done. Open a new terminal and run pi."
         assert str(commands_root()) in (home / ".zshrc").read_text()
@@ -217,9 +218,19 @@ def test_a_person_connects_and_each_run_syncs_with_reef_client(tmp_path, monkeyp
         client = ReefClient(url)
         _, headers = client.post("/v1/chat/completions", "delivery", {"messages": [{"role": "user", "content": "hi"}]})
         client.report("delivery", {"score": 0.0}, references=[headers["x-reef-agent-record-id"]])
+        # Wait for both the new artifact (commit 2) and the step to settle (commit 3 clears pending/running state).
         deadline = time.monotonic() + 10
-        while install.head()["artifact_id"] == install.record["artifact_id"] and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            scenario = dispatcher.lifecycle.registry.require("delivery")
+            step_busy = any(part.trainer.has_pending_commit or part.trainer.job_running for part in scenario.trainers)
+            if install.head()["artifact_id"] != install.record["artifact_id"] and not step_busy:
+                break
             time.sleep(0.05)
+        assert install.head()["artifact_id"] != install.record["artifact_id"]
+        assert not any(
+            part.trainer.has_pending_commit or part.trainer.job_running
+            for part in dispatcher.lifecycle.registry.require("delivery").trainers
+        )
         with pytest.raises(HarnessSyncError, match=r"both changed plugin/rules\.md"):
             install.sync()
         assert agents.read_text() == "Answer briefly, always.\n"

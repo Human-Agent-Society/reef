@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.execution.executor import Executor
+from reef.execution.executor.base import Executor
 from reef.inference.engines.control import EngineSettings
 from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
 

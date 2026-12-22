@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 from tests.support.objectives import SLIME_ALGORITHMS
 
-from recipes.sao.slime.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm, module_level_names
 from reef.train.slime_backend.objectives.loss_families import (
     BUILTIN_LOSS_FAMILIES,
@@ -24,6 +23,7 @@ from reef.train.slime_backend.objectives.loss_families import (
     resolve_loss_family,
     resolve_objective_paths,
 )
+from reef.train.slime_backend.objectives.sao.algorithm import CRITIC_ATTENTION_PARAM_PATTERN, SaoSchedule
 
 
 class _Group:
@@ -34,12 +34,6 @@ class _Group:
     def async_train(self, rollout_id, rollout_data, external_data=None):
         self.calls.append((rollout_id, rollout_data, external_data))
         return self.result
-
-
-class _Teacher:
-    def score(self, tokens, response_lengths):
-        del tokens, response_lengths
-        return [[-0.5, -0.6]]
 
 
 def _resolve(value):
@@ -111,7 +105,6 @@ NOT_A_SPEC = object()
 AN_INSTANCE = ToyAlgorithm()
 
 TOY = f"{__name__}:ToyAlgorithm"
-TTTD_REFERENCE = "recipes.tttd.slime.algorithm:TttdAlgorithm"
 
 
 def cookbook_family(name: str) -> SlimeAlgorithm:
@@ -124,19 +117,36 @@ def test_a_cookbook_family_resolves_by_the_reference_of_its_class() -> None:
     for family in ("tttd", "openclawrl", "sdft", "sdpo"):
         assert cookbook_family(family).loss_type == "custom_loss"
     assert cookbook_family("sao").loss_type == "policy_loss"
-    # A reference resolves to one instance in a process.
-    assert cookbook_family("tttd") is resolve_loss_family(TTTD_REFERENCE)
-    assert loss_family_reference(cookbook_family("tttd")) == TTTD_REFERENCE
+    # A built-in algorithm keeps its name; a class reference, such as the test family pg's, resolves to one
+    # instance in a process.
+    assert loss_family_reference(cookbook_family("sao")) == "sao"
+    assert cookbook_family("pg") is resolve_loss_family(SLIME_ALGORITHMS["pg"])
+    assert loss_family_reference(cookbook_family("pg")) == SLIME_ALGORITHMS["pg"]
 
 
 @pytest.mark.unit
 def test_a_built_in_family_resolves_by_its_name() -> None:
-    assert set(BUILTIN_LOSS_FAMILIES) == {"importance_sampling", "sft", "slime"}
+    assert set(BUILTIN_LOSS_FAMILIES) == {
+        "importance_sampling",
+        "sft",
+        "slime",
+        "sao",
+        "sdft",
+        "opd",
+        "opsd",
+        "sdpo",
+        "tttd",
+        "openclawrl",
+    }
     assert resolve_loss_family("sft").loss_type == "sft_loss"
     assert resolve_loss_family("importance_sampling").loss_type == "custom_loss"
     assert resolve_loss_family("slime").loss_type == "policy_loss"
     assert loss_family_reference(resolve_loss_family("sft")) == "sft"
+    assert loss_family_reference(resolve_loss_family("sdpo")) == "sdpo"
     assert resolve_loss_family(BUILTIN_LOSS_FAMILIES["sft"]) is resolve_loss_family("sft")
+    for name in ("tttd", "openclawrl"):
+        assert loss_family_reference(resolve_loss_family(name)) == name
+        assert resolve_loss_family(BUILTIN_LOSS_FAMILIES[name]) is resolve_loss_family(name)
 
 
 @pytest.mark.unit
@@ -168,18 +178,16 @@ def test_an_unknown_family_lists_the_built_in_names() -> None:
     with pytest.raises(
         UnknownLossFamilyError,
         match=(
-            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, sft, slime; "
-            r"or name a 'package\.module:SPEC' class"
+            r"unsupported Slime loss family 'missing': the built-in ones are importance_sampling, opd, openclawrl, "
+            r"opsd, sao, sdft, sdpo, sft, slime, tttd; or name a 'package\.module:SPEC' class"
         ),
     ):
         resolve_loss_family("missing")
-    with pytest.raises(UnknownLossFamilyError, match="unsupported Slime loss family 'tttd'"):
-        resolve_loss_family("tttd")
 
 
 @pytest.mark.unit
 def test_sft_spec_refuses_advantages_instead_of_silently_dropping_them() -> None:
-    from reef.train.slime_backend.data_builder import to_slime_rollout_data
+    from reef.train.slime_backend.preparation import to_slime_rollout_data
 
     sample = ["a", [10, 11, 12], [1, 1], [], 0.5]
     payload = {
@@ -232,7 +240,7 @@ def test_openclawrl_validation_refuses_a_diverged_old_actor() -> None:
 def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
     # The objective reads its knobs off args by name, so the parse -> stamp
     # path is what keeps a Megatron actor from silently running a default.
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     topk = cookbook_family("openclawrl")
     settings, remaining = topk.parse_driver_options(
@@ -282,7 +290,7 @@ def test_openclawrl_knobs_travel_from_argv_onto_args() -> None:
 @pytest.mark.parametrize("name", ["w_rl", "w_opd", "adv_diff_clip"])
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1.0", None])
 def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -302,7 +310,7 @@ def test_openclawrl_rejects_non_finite_numeric_settings(name, value) -> None:
     ],
 )
 def test_openclawrl_rejects_unknown_choices_and_a_bad_topk(name, value) -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     with pytest.raises(ValueError, match=name):
         OpenclawrlSettings(**{name: value})
@@ -321,7 +329,7 @@ def test_openclawrl_settings_validate_on_the_cli_path_too() -> None:
 
 @pytest.mark.unit
 def test_openclawrl_keeps_valid_configurations() -> None:
-    from recipes.openclawrl.slime.algorithm import OpenclawrlSettings
+    from reef.train.slime_backend.objectives.openclawrl.algorithm import OpenclawrlSettings
 
     assert OpenclawrlSettings() == OpenclawrlSettings(
         w_rl=1.0,
@@ -419,7 +427,7 @@ def test_sao_config_freezes_critic_attention_only_for_moe() -> None:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTERS_ROOT = _REPO_ROOT / "reef" / "train" / "slime_backend" / "reef_adapters"
-_BUNDLED_FAMILIES = ("opd", "openclawrl", "sao", "sdft", "sdpo", "tttd")
+_BUNDLED_FAMILIES = ("opd", "openclawrl", "opsd", "sao", "sdft", "sdpo", "tttd")
 #: Argument of a worker function -> required function name for package <pkg>.
 _OBJECTIVE_ENTRY_NAMES = {
     "custom_loss_function_path": "{pkg}_loss",
@@ -438,6 +446,7 @@ _EXPECTED_OBJECTIVE_CHANNELS = {
             "reef_actor_pre_train_hook_path",
         }
     ),
+    "opsd": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sao": frozenset({"custom_advantage_function_path", "custom_pg_loss_function_path"}),
     "sdft": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),
     "sdpo": frozenset({"custom_loss_function_path", "reef_actor_pre_train_hook_path"}),

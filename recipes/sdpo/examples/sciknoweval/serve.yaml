@@ -1,4 +1,4 @@
-# SciKnowEval Chemistry through Reef with the sdpo recipe, for run.py
+# SciKnowEval Chemistry through Reef with the sdpo algorithm, for run.py
 # (recipes/sdpo/examples/sciknoweval).
 #
 # Qwen3-8B fully fine-tuned with the settings of the reference implementation's
@@ -6,8 +6,8 @@
 # 32 questions per step with 8 on-policy samples each, one optimizer step per
 # grid, learning rate 1e-5 after 10 warmup steps, a 2048-token prompt window and
 # an 8192-token response window inside an 18944-token model window, the teacher
-# reprompt capped at 10240 tokens, an EMA teacher moving 5% toward the policy
-# per step, the generalized JSD over the student's top 100 ids plus the rest of
+# reprompt capped at 10240 tokens, an EMA teacher (rate 5%) seeded from the
+# weights that each job starts with, the generalized JSD over the student's top 100 ids plus the rest of
 # the vocabulary as one bucket, and detached per-token importance weights capped
 # at 2.
 #
@@ -16,16 +16,16 @@
 # student's top-K selection, the teacher, and the training forward), so
 # max-tokens-per-gpu and mem-fraction-static are the knobs to tune first if a
 # step runs out of memory. run.sh mints REEF_TOKEN per run directory, starts this
-# file, and then mounts recipe.yaml, the sdpo recipe, on the rollout's scenario.
+# file, and then mounts recipe.yaml, the recipe file of the sdpo algorithm, on
+# the rollout's scenario.
 
 reef:
   host: 0.0.0.0                        # the task container reaches Reef as host.docker.internal
   port: 28902                          # run.sh's REEF_PORT
-  token: ${REEF_TOKEN}
+  tokens: ["${REEF_TOKEN}"]
   ready-timeout: 3600
   run-dir: ${SDPO_RUN_DIR}/run
 inference:
-  model-path: ${SDPO_MODEL_PATH}
   timeout-s: 3600
   # Four single-GPU engines on their own four GPUs.
   num-gpus: "4"
@@ -34,7 +34,7 @@ inference:
     router-port: "23002"
     context-length: "18944"
     mem-fraction-static: "0.55"
-  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.plugins.inference_runtime:SGLangInferenceHandler
   handler-config:
     # The reference samples through vLLM with no nucleus, top-k or repetition
     # penalty; each request sets its own temperature and window.
@@ -61,7 +61,6 @@ training:
     reef-checkpoint-min-free-space-fraction: "${training.config.checkpoint_retention.min_free_space_fraction}"
     reef-checkpoint-policy: "${training.config.checkpoint_retention.policy}"
     megatron-to-hf-mode: bridge
-    hf-checkpoint: "${inference.model-path}"
     # The chat template's arguments, as the serving engine renders: the component renders each sample with them.
     apply-chat-template-kwargs: '{"enable_thinking": false}'
     load: "${training.config.checkpoint_dir}/megatron"

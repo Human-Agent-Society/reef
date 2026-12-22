@@ -1,14 +1,16 @@
 # Qwen3-8B TTT-Discover LoRA stack for harbor/erdos_min_overlap on four GPUs:
 # two for the actor (tensor parallel 2) and two for two single-GPU engines.
-# Every value is literal except the two run.sh computes: TTTD_STATE_DIR, the
-# absolute root all durable state hangs off, and REEF_INFERENCE_HOST, this
-# machine's IP. run.sh then mounts recipe.yaml, the tttd recipe, on the task's scenario
+# Every value is literal except the ones run.sh exports: TTTD_STATE_DIR, the
+# absolute root all durable state hangs off; REEF_INFERENCE_HOST, this
+# machine's IP, which the engines bind to; and the task's TTTD_SEQ_LENGTH,
+# TTTD_MAX_TOKENS_PER_GPU and TTTD_LOG_PROBS_CHUNK_SIZE. run.sh then mounts
+# recipe.yaml, the TTT-Discover recipe file, on the task's scenario
 # (reef scenario mount tttd-<task> recipe.yaml).
 
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: ${TTTD_STATE_DIR}/stack
   ready-timeout: 120
 
@@ -21,9 +23,8 @@ inference:
     mem-fraction-static: "0.5"
     disable-prefill-cuda-graph: true
     cuda-graph-max-bs-decode: "128"
-  model-path: work/model
   timeout-s: 7200
-  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.plugins.inference_runtime:SGLangInferenceHandler
 training:
   backend: slime
   ready-timeout: 3600
@@ -42,9 +43,7 @@ training:
       policy: latest
 
   options:
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
-    ref-load: "${inference.model-path}"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"

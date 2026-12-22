@@ -11,7 +11,8 @@ from reef.config.parsing import service_config_from_mapping
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import INFERENCE_COMPONENT_PROCESS
 from reef.execution.executor.config import role_executor_settings, select_executor
-from reef.train.slime_backend.launch import SlimeDeployment, slime_arguments
+from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.launch import SlimeDeployment
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE_CONFIGS = (

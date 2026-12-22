@@ -7,22 +7,23 @@ from typing import Any
 
 import pytest
 
-from reef.core.messages import MessageError
-from reef.storage.coordination.work_queue import WorkItem
-from reef.storage.data.queue import (
+from reef.core.work.data import (
     ARTIFACT_COPY_KIND,
     DATA_CONTRACT,
     DATA_EXPORT_KIND,
     DATA_IMPORT_KIND,
     DATA_SYNC_CONTRACT,
     DATA_SYNC_KIND,
+    ITEM_KINDS,
+    MAX_QUERY_LIMIT,
     DataExportRequest,
     DataImportRequest,
     DataSyncRequest,
     ExportResult,
     ItemCount,
 )
-from reef.storage.data.store import ITEM_KINDS, MAX_QUERY_LIMIT
+from reef.core.work.queue import WorkItem
+from reef.protocol.base import MessageError
 
 URI = "s3://bucket/prefix"
 
@@ -172,3 +173,19 @@ def test_a_data_sync_request_keeps_its_owner() -> None:
     for malformed in ({}, {"owner": ""}, {"owner": 5}):
         with pytest.raises(MessageError, match="owner must be a non-empty string"):
             DataSyncRequest.from_json(malformed)
+
+
+@pytest.mark.unit
+def test_direct_exports_refuse_values_that_cannot_be_read_back() -> None:
+    with pytest.raises(MessageError, match="item IDs"):
+        DataExportRequest("owner", URI, ids=(1,))
+    with pytest.raises(MessageError, match="scenario is a string"):
+        DataExportRequest("owner", URI, scenario=5)
+
+
+@pytest.mark.parametrize("owner", ["", "a/b", ".", "..", 7])
+def test_an_export_request_refuses_an_owner_that_is_no_owner_name(owner: object) -> None:
+    # Code outside the data routes can make the item through the contract, so the message checks the owner itself.
+    with pytest.raises(MessageError, match="owner") as raised:
+        DataExportRequest(owner, URI)  # type: ignore[arg-type]
+    assert raised.value.key == "owner"

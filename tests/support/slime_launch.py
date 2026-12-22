@@ -11,13 +11,14 @@ from reef.config.parsing import service_config_from_mapping
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES
 
+#: The model of a scenario, which the tests hand the Slime component factory.
 MODEL = "/models/demo"
 
 
 def deployment_config(tmp_path: Path, *, inference: dict | None = None, training: dict | None = None) -> dict:
-    """The resolved configuration of a Slime deployment."""
+    """The resolved configuration of a Slime deployment, which names no model: each scenario names its own."""
     raw = {
-        "inference": {"model-path": MODEL, "num-gpus": 2, **(inference or {})},
+        "inference": {"num-gpus": 2, **(inference or {})},
         "training": {
             "backend": "slime",
             "ray-address": "ray://head:10001",

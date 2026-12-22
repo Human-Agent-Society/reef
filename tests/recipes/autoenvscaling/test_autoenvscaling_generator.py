@@ -59,18 +59,19 @@ from recipes.beta.autoenvscaling.designer import AgentTools, TaskVariant
 from recipes.beta.autoenvscaling.designer_credentials import CredentialHeldError
 from recipes.beta.autoenvscaling.tinker import AutoEnvScalingAlgorithm
 from reef.config.parsing import recipe_settings_from_mapping
-from reef.core import AgentRecord, RequestType
 from reef.core.plugins import PluginConfigError
-from reef.core.tasks import HarborTask, read_harbor_task
+from reef.core.tasks.harbor import HarborTask, read_harbor_task
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.samples.context import PipelineContext
-from reef.samples.generated_tasks import GeneratedTaskSamples, GeneratedTaskSettings
 from reef.samples.generated_tasks.generation import GenerationJob, complete_generation_count
 from reef.samples.generated_tasks.generator import FailedTask, HeldOutTask, RejectedTask, RolledOutTask
 from reef.samples.generated_tasks.results import TaskRolloutResult, rollout_results
-from reef.samples.generated_tasks.samples import DEFAULT_GENERATION_DEADLINE_SECONDS
-from reef.samples.generator import DuplicateTaskError, GeneratorError, WrittenTask
+from reef.samples.generated_tasks.samples import GeneratedTaskSamples
+from reef.samples.generated_tasks.settings import DEFAULT_GENERATION_DEADLINE_SECONDS, GeneratedTaskSettings
+from reef.samples.generated_tasks.training import TASK_STORE_NAME
+from reef.samples.generator.client import DuplicateTaskError, GeneratorError, WrittenTask
 from reef.samples.generator.harbor import ORACLE_TIMEOUT_S
-from reef.samples.generator.inputs import TaskGenerationRequest
 from reef.train.slime_backend import objectives as slime_objectives
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.tinker_backend.objectives import resolve_objective
@@ -864,20 +865,19 @@ def test_a_round_of_the_generated_task_recipe_runs_autoenvscaling_end_to_end(tmp
     service = StandInGenerator(tmp_path / "tasks", rewards={"plain": 0.5})
     generator = autoenvscaling(tmp_path, StandInDesigner(), service, count=2)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         # The end of the task job saves each task's training rewards, from the training component's rollout.
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
     delivery_error = asyncio.run(generation.deliver_results())
     results = list(rollout_results(generation.task_store).values())
-    generation.close()
     assert len(generated.tasks) == 2 and delivery_error == ""
     assert [result.rollout_rewards for result in results] == [(0.5, 0.5)] * 2
     assert service.rollout_requests == [], "the training component runs the training rollouts"
@@ -891,15 +891,14 @@ def test_an_outage_that_makes_no_task_leaves_the_round_incomplete_so_a_restart_g
     stand_in = StandInDesigner(unreachable=("session-1", "session-2"))
     generator = autoenvscaling(tmp_path, stand_in, service, count=2)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION, generation_attempts=2),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     outcome = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
-    generation.close()
     assert not outcome.is_complete and "the sandbox did not start" in outcome.error
     assert [call["source"] for call in stand_in.calls] == ["session-1", "session-2"], "one session for each attempt"
     assert generation.task_store is not None and complete_generation_count(generation.task_store) == 0
@@ -920,18 +919,17 @@ def test_a_task_whose_calibration_rollouts_cannot_run_leaves_the_generation_comp
     )
     generator = autoenvscaling(tmp_path, StandInDesigner(), service, count=2, calibration=check)
     session, samples = open_sample_store(tmp_path / "records", "autoenvscaling")
-    context = PipelineContext("autoenvscaling", task_storage=session.tasks, samples=samples.for_trainer(""))
+    context = PipelineContext("autoenvscaling", task_reads=session.tasks, sample_listing=samples.for_trainer("").store)
     generation = GeneratedTaskSamples(
         context,
         GeneratedTaskSettings(rounds=1, description=DESCRIPTION),
         task_generator=generator,
         generator_client=service,
-    ).make_stage(context)
+    ).generation_runner(context.scenario, session.tasks.open(TASK_STORE_NAME))
     generated = asyncio.run(generation.run(GenerationJob(receipt="generation-00000", generation=0)))
     for task in generated.tasks:
         generation.save_result(TaskRolloutResult(task.metadata["task"]["name"], (0.5, 0.5)))
     asyncio.run(generation.deliver_results())
-    generation.close()
     assert generated.is_complete and [task.metadata["task"]["name"] for task in generated.tasks] == [NAMES[0]]
     assert service.requested_counts == [4, 4, 4]
     assert [proposal["stage"] for proposal in report(tmp_path)["proposals"]] == ["", "unchecked"]
@@ -953,7 +951,7 @@ def test_the_example_selects_the_generated_task_recipe_and_builds_the_generator(
         monkeypatch.setenv(name, value)
     # The deployment with its recipe file mounted, as reef scenario mount mounts it.
     recipe = recipe_settings_from_mapping(mounted_deployment(EXAMPLES / "recorded_sessions/serve-tinker.yaml"))
-    assert recipe.recipe == "reef.control.recipe:WeightTrainingRecipe"
+    assert recipe.recipe == "reef.plugins.samples:WeightTrainingRecipe"
     section = recipe.pipeline_settings["samples"]["config"]["generator"]
     assert section["module"] == "recipes.beta.autoenvscaling:AutoEnvScalingGenerator"
     # The generator process of the deployment's generator section, at its default host and port.
@@ -974,7 +972,7 @@ def test_an_examples_calibration_and_training_agents_match_and_cap_each_reply(na
     assert config["generator"]["agent"] == rollout_agent
     kwargs = rollout_agent["kwargs"]
     # A training rollout that fills the context ends and is scored.
-    assert rollout_agent["import_path"] == "reef.samples.generator.terminus:VerifiedTerminus2"
+    assert rollout_agent["import_path"] == "reef.plugins.task_generator:VerifiedTerminus2"
     # Each rollout's advantage is its reward minus its task's mean reward.
     algorithm = resolve_objective(config["recipe"]["config"]["job_parameters"]["objective"])
     assert isinstance(algorithm, AutoEnvScalingAlgorithm)

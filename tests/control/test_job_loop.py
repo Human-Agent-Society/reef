@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import tracemalloc
+from contextlib import closing
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -15,48 +17,51 @@ from tests.support.samples import open_sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples, threshold_pipeline
+from tests.support.training_deployment import LocalFacts
 from tests.support.trajectories import policy_trajectory
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.control.trainers.job_loop import JobLoop, JobLoopState, RunningJob
 from reef.control.trainers.pipeline import TrainingPipeline
+from reef.control.trainers.pipeline_job_data import PipelineStores
 from reef.control.trainers.trainer import Trainer
-from reef.core import AgentRecord, RequestType
 from reef.core.errors import CommitPendingError, TrainingStartRefusedError
-from reef.core.job_data import JobOutcome
-from reef.core.tasks import write_harbor_task
+from reef.core.tasks.harbor import write_harbor_task
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import TrainingRequest
-from reef.core.weight_layout import ArtifactFormat
-from reef.samples import ReportStage, SampleStage
+from reef.protocol.base import ReefError
+from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import JobData, JobOutcome
+from reef.samples.base import SampleStage
 from reef.samples.context import PipelineContext
-from reef.storage.data.store import NewItem
+from reef.samples.reports import ReportStage
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.train.component import JobStatus, SavedCheckpoint, ScenarioRoot, TrainingComponent, TrainingJob
-from reef.train.jobs import Jobs
-from reef.train.types import JobData
+from reef.storage.sql.data.store import SQLiteDataStore
+from reef.train.component import ScenarioRoot, TrainingComponent
+from reef.train.jobs.base import Jobs
+
+
+class FakeFacts(LocalFacts):
+    """The facts of ``FakeComponent``: ``concurrent_jobs`` is ``concurrent``."""
+
+    name = "fake"
+
+    def __init__(self, concurrent: bool) -> None:
+        self.concurrent_jobs = concurrent
 
 
 class FakeComponent(TrainingComponent):
     """Records each job; a test sets what ``status`` reports."""
 
     def __init__(self, *, runs_concurrent_jobs: bool = False) -> None:
-        self.runs_concurrent_jobs = runs_concurrent_jobs
+        super().__init__(FakeFacts(runs_concurrent_jobs))
         self.jobs: list[TrainingJob] = []
         self.statuses: dict[str, JobStatus] = {}
         self.cancelled: list[str] = []
         self.imported: list[Path] = []
-
-    @property
-    def name(self) -> str:
-        return "fake"
-
-    @property
-    def artifact_format(self) -> ArtifactFormat:
-        return ArtifactFormat("full")
-
-    @property
-    def concurrent_jobs(self) -> bool:
-        return self.runs_concurrent_jobs
 
     def root_start(self, root: ScenarioRoot) -> str:
         return "fake:base"
@@ -239,6 +244,33 @@ def test_jobs_with_their_own_start_run_beside_the_one_job_that_continues_the_tra
 
 
 @pytest.mark.unit
+def test_a_candidate_keeps_its_isolation_across_restarts_and_every_checkpoint(component, tmp_path):
+    loop = loop_with(component)
+    request = TrainingRequest("trial", "", "", id="trial", train_from="a1", isolated=True)
+    data = JobData("trial", batch().samples, request=request)
+    state = JobLoopState("fake:base")
+    with pytest.raises(ValueError, match="isolated"):
+        loop.submit(state, data, PARAMETERS)
+    with pytest.raises(ValueError, match="isolated"):
+        loop.submit(state, data, PARAMETERS, start="fake:a2", train_from="a2")
+    assert not component.jobs
+
+    submitted = loop.submit(state, data, PARAMETERS, start="fake:a1", train_from="a1")
+    state = JobLoopState.from_dict(submitted.result.state)
+    for step in (1, 2):
+        [running] = state.jobs
+        assert running.isolated
+        saved = SavedCheckpoint(step, str(tmp_path / str(step)), None, content=f"trial:{step}")
+        checkpoint = loop.publish(state, running, saved).result
+        assert checkpoint.train_from == "a1" and checkpoint.isolated
+        state = JobLoopState.from_dict(checkpoint.state)
+    ended = loop.end(state, state.jobs[0], JobStatus(state.jobs[0].job_id, "finished"))
+    state = JobLoopState.from_dict(ended.result.state)
+    loop.submit(state, batch("next"), PARAMETERS)
+    assert [job.start for job in component.jobs] == ["fake:a1", "fake:base"]
+
+
+@pytest.mark.unit
 def test_a_checkpoint_moves_the_training_start_only_for_the_job_that_continues_it(tmp_path):
     component = FakeComponent(runs_concurrent_jobs=True)
     loop = loop_with(component)
@@ -284,10 +316,36 @@ def test_a_new_start_cancels_only_the_job_that_continues_the_start_and_cancel_ca
     loop = loop_with(component)
     named, continuing = RunningJob("named", "fake:a1", train_from="a1"), RunningJob("continuing", "fake:base")
     state = JobLoopState("fake:base", (named, continuing), 1, FINISHED)
-    assert loop.started_from(state, "fake:new") == JobLoopState("fake:new", (named,), 1, FINISHED)
+    moved = loop.started_from(state, "fake:new")
+    cancelled = replace(continuing, cancelled=True)
+    assert moved == JobLoopState("fake:new", (named, cancelled), 1, FINISHED)
+    assert moved.continuing_job is None and JobLoopState.from_dict(moved.to_dict()) == moved
     assert component.cancelled == ["continuing"]
     loop.cancel(state)
     assert component.cancelled == ["continuing", "named", "continuing"]
+
+
+@pytest.mark.unit
+def test_a_job_that_continues_the_start_waits_for_the_end_of_a_cancelled_one():
+    loop = loop_with(FakeComponent(runs_concurrent_jobs=True))
+    state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
+    # The cancelled job still runs: a job with its own start goes, one that continues the start waits.
+    assert loop.accepts_job(state, continues=False) and not loop.accepts_job(state, continues=True)
+    assert loop.accepts_job(JobLoopState("fake:new"), continues=True)
+
+
+@pytest.mark.unit
+def test_a_cancelled_job_publishes_no_checkpoint_and_its_end_is_committed_as_failed(component, tmp_path):
+    loop = loop_with(component)
+    state = loop.started_from(JobLoopState("fake:base", (RunningJob("old", "fake:base"),)), "fake:new")
+    saved = SavedCheckpoint(1, str(tmp_path / "1"), None, content="old:1")
+    component.statuses["old"] = JobStatus("old", "running", (saved,))
+    assert loop.poll(state) is None
+    component.statuses["old"] = JobStatus("old", "finished", (saved,))
+    ended = loop.poll(state).result
+    event = ended.metrics["training_job"]
+    assert ended.training_job_id == "old" and event["event"] == "failed" and "start changed" in event["error"]
+    assert JobLoopState.from_dict(ended.state).jobs == ()
 
 
 @pytest.mark.unit
@@ -421,11 +479,13 @@ def job_trainer(state: JobLoopState, component: TrainingComponent) -> Trainer:
 def test_start_from_an_imported_artifact_cancels_the_continuing_job_and_keeps_a_job_with_its_own_start(component):
     named = RunningJob("job-2", "fake:a1", train_from="a1")
     trainer = job_trainer(JobLoopState("/start", (RunningJob("job-1", "/start"), named), 1, FINISHED), component)
-    trainer.start_from(trainer.import_start(Artifact.local(Path("/snapshots/old"))))
+    trainer.data.start_from(trainer.data.import_start(Artifact.local(Path("/snapshots/old"))))
     assert component.imported == [Path("/snapshots/old")]
     assert component.cancelled == ["job-1"]
-    # The job with its own start runs on, and the jobs that ended stay counted.
-    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old", (named,), 1, FINISHED)
+    # The job with its own start runs on, and the jobs that ended stay counted. The cancelled job stays until its
+    # end is committed.
+    cancelled = RunningJob("job-1", "/start", cancelled=True)
+    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old", (cancelled, named), 1, FINISHED)
     assert trainer.job_running
 
 
@@ -439,13 +499,13 @@ def test_an_import_is_refused_without_a_change_when_the_trainer_cannot_start(com
 
     monkeypatch.setattr(component, "import_start", refuse)
     with pytest.raises(TrainingStartRefusedError, match="these weights cannot train"):
-        trainer.start_from(trainer.import_start(Artifact.local(Path("/snapshots/old"))))
+        trainer.data.start_from(trainer.data.import_start(Artifact.local(Path("/snapshots/old"))))
     assert component.cancelled == []
     assert JobLoopState.from_dict(trainer.state) == running
     # A trainer that trains nothing has no start to set.
     observer = Trainer.build("math", memory_records("math"), pipeline_factory=threshold_pipeline)
     with pytest.raises(TrainingStartRefusedError, match="trains nothing"):
-        observer.import_start(Artifact.local(Path("/snapshots/old")))
+        observer.data.import_start(Artifact.local(Path("/snapshots/old")))
 
 
 @pytest.mark.unit
@@ -454,10 +514,10 @@ def test_start_from_is_refused_while_a_commit_is_pending(component):
     pending = job_trainer(running, component)
     component.statuses["job-2"] = JobStatus("job-2", "finished")
     assert not pending.has_pending_commit
-    assert pending.advance_job() is not None
+    assert pending.jobs.advance_job() is not None
     assert pending.has_pending_commit
     with pytest.raises(CommitPendingError, match="waits for its commit"):
-        pending.start_from("fake:old")
+        pending.data.start_from("fake:old")
     assert component.cancelled == [] and JobLoopState.from_dict(pending.state) == running
 
 
@@ -470,15 +530,17 @@ def test_a_poll_result_is_dropped_when_a_new_start_was_set_while_the_poll_ran(tm
 
         def status(self, job_id: str) -> JobStatus:
             # A new training start lands while the trainer waits on the component.
-            self.trainer.start_from("fake:old")
+            self.trainer.data.start_from("fake:old")
             return JobStatus(job_id, "running", (saved,))
 
     component = StartDuringStatus()
     trainer = job_trainer(JobLoopState("/start", (RunningJob("job-1", "/start"),)), component)
     component.trainer = trainer
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert not trainer.has_pending_commit and component.cancelled == ["job-1"]
-    assert JobLoopState.from_dict(trainer.state) == JobLoopState("fake:old")
+    assert JobLoopState.from_dict(trainer.state) == JobLoopState(
+        "fake:old", (RunningJob("job-1", "/start", cancelled=True),)
+    )
 
 
 @pytest.mark.unit
@@ -486,28 +548,28 @@ def test_a_restarted_trainer_polls_its_running_job_before_it_reserves_a_batch(co
     trainer = job_trainer(JobLoopState("fake:base", (RunningJob("job-1", "fake:base"),)), component)
     component.statuses["job-1"] = JobStatus("job-1", "running")
     assert trainer.job_running
-    assert trainer.advance_job() is None
+    assert trainer.jobs.advance_job() is None
     assert trainer.pending_job_data is None and component.jobs == []
     saved = SavedCheckpoint(0, str(tmp_path / "0"), None, content="stored:0")
     component.statuses["job-1"] = JobStatus("job-1", "running", (saved,))
-    published = trainer.advance_job()
+    published = trainer.jobs.advance_job()
     assert published is not None and published.metrics["training_job"]["event"] == "checkpoint"
     assert trainer.pending_job_data is None
-    trainer.settle_commit(trainer.prepare_commit(published))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(published))
     assert JobLoopState.from_dict(trainer.state) == JobLoopState(saved.path, (RunningJob("job-1", "fake:base", 1),))
 
 
 @pytest.mark.unit
 def test_a_running_job_the_component_does_not_know_ends_failed_and_keeps_the_start(component):
     trainer = job_trainer(JobLoopState("/start", (RunningJob("lost", "/start"),)), component)
-    ended = trainer.advance_job()
+    ended = trainer.jobs.advance_job()
     assert ended is not None and ended.metrics["training_job"]["event"] == "failed"
-    trainer.settle_commit(trainer.prepare_commit(ended))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(ended))
     state = JobLoopState.from_dict(trainer.state)
     assert (state.jobs, state.start, state.finished_jobs) == ((), "/start", 1)
     # With the job ended, the ready batch becomes the next job, from the kept start.
     make_samples(trainer)
-    assert trainer.advance_job() is not None
+    assert trainer.jobs.advance_job() is not None
     [job] = component.jobs
     assert job.start == "/start"
 
@@ -534,10 +596,11 @@ class EndedJobsStage(ReportStage):
 def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_settles(component, tmp_path):
     stages: list[EndedJobs] = []
 
-    def pipeline(context: PipelineContext) -> TrainingPipeline:
+    def pipeline(context: PipelineContext, stores: PipelineStores) -> TrainingPipeline:
         stages.append(EndedJobs(context))
         return TrainingPipeline(
             context,
+            stores=stores,
             samples=stages[-1],
             jobs=ThresholdJobData(context, None, 1),
         )
@@ -547,25 +610,25 @@ def test_the_pipeline_learns_a_jobs_outcome_exactly_when_the_commit_of_its_end_s
     )
     [ended] = stages
     make_samples(trainer)
-    submitted = trainer.advance_job()
-    trainer.settle_commit(trainer.prepare_commit(submitted))
+    submitted = trainer.jobs.advance_job()
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(submitted))
     [job] = component.jobs
     saved = SavedCheckpoint(0, str(tmp_path / "0"), None, content="stored:0")
     component.statuses[job.job_id] = JobStatus(job.job_id, "running", (saved,))
-    published = trainer.advance_job()
-    trainer.settle_commit(trainer.prepare_commit(published))
+    published = trainer.jobs.advance_job()
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(published))
     assert ended.outcomes == [], "neither the submission nor a checkpoint publication ends the job"
 
     metrics = {"rollout_rewards": {"task-a": [1.0, 0.0]}}
     component.statuses[job.job_id] = JobStatus(job.job_id, "finished", (saved,), metrics)
-    finished = trainer.advance_job()
-    prepared = trainer.prepare_commit(finished)
+    finished = trainer.jobs.advance_job()
+    prepared = trainer.jobs.prepare_commit(finished)
     assert ended.outcomes == [], "the end is not durable before its commit settles"
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     assert ended.outcomes == [], "the samples service reads the end, not the commit"
     make_samples(trainer)
     assert ended.outcomes == [JobOutcome(job.job_id, "fake", "finished", metrics)]
-    trainer.settle_commit(prepared)
+    trainer.jobs.settle_commit(prepared)
     make_samples(trainer)
     assert len(ended.outcomes) == 1, "a settled commit is not applied again"
 
@@ -618,7 +681,9 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
+        pipeline_factory=lambda context, stores: TrainingPipeline(
+            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
+        ),
         # The job's tasks are in the task file store of the samples' data store, so the job loop reads them there.
         job_loop=JobLoop(component, scenario="math", data_store=samples.data),
         training_mode="manual",
@@ -631,16 +696,16 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
 
     def train(record: TrainingRequest) -> dict:
         pipeline.queue_requests([record])
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
         job = component.jobs[-1]
         component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
-        trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+        trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
         return dict(job.parameters)
 
     assert train(train_record("sft", {"learning_rate": 2e-5}, "t1")) == {"objective": "sft", "learning_rate": 2e-5}
     rl = {"objective": "provided:Objective", "rollout": {"rollouts_per_task": 4}}
     assert train(train_record("rl", rl, "task-a")) == rl
-    assert [type(sample).__name__ for job in component.jobs for sample in job.read_data().samples] == [
+    assert [type(sample).__name__ for job in component.jobs for sample in job.data.read().samples] == [
         "TrajectorySample",
         "TaskSample",
     ]
@@ -653,24 +718,37 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     data.create(owner, [NewItem("task-a", task, {"kind": "task", "benchmarks": ["suite", "more", "held"]})])
     # The scenario uses the task three times: twice to train, and then once to evaluate.
     for benchmark, split in (("suite", "train"), ("more", "train"), ("held", "eval")):
-        data.hold(owner, "math", "benchmark", benchmark, split)
+        data.holds.hold(owner, "math", "benchmark", benchmark, split)
     trainer = Trainer.build(
         "math",
         session.records,
-        pipeline_factory=lambda context: TrainingPipeline(context, jobs=TrajectoryAndTaskJobData(context, None, 1)),
+        pipeline_factory=lambda context, stores: TrainingPipeline(
+            context, stores=stores, jobs=TrajectoryAndTaskJobData(context, None, 1)
+        ),
         job_loop=JobLoop(component, scenario="math", data_store=data),
         samples=samples.for_trainer(""),
         job_parameters={"task": {"objective": "provided:Objective"}},
         root=STUB_ROOT,
     )
-    trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
     (job,) = component.jobs
     # The later eval use does not take the task from the trainer, and the job holds the task once.
-    assert [sample.metadata["task"]["name"] for sample in job.read_data().samples] == ["task-a"]
+    assert [sample.metadata["task"]["name"] for sample in job.data.read().samples] == ["task-a"]
     component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
-    trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
     # A new train use of the trained task starts no second job.
     data.update(owner, ["task-a"], {"benchmarks": ["suite", "more", "held", "again"]})
-    data.hold(owner, "math", "benchmark", "again", "train")
-    trainer.settle_commit(trainer.prepare_commit(trainer.advance_job()))
+    data.holds.hold(owner, "math", "benchmark", "again", "train")
+    trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
     assert len(component.jobs) == 1
+
+
+@pytest.mark.unit
+def test_a_job_loop_closes_only_the_data_store_that_it_made(component):
+    made = loop_with(component)
+    made.close()
+    with pytest.raises(ReefError, match="closed"):
+        made.data_store.read("acme", "item")
+    with closing(SQLiteDataStore(None, LocalTaskFileStore())) as given:
+        JobLoop(component, scenario="math", data_store=given).close()
+        assert given.read("acme", "item") is None

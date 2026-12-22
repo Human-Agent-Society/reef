@@ -48,34 +48,36 @@ from aiohttp import web
 import harness
 from harness import aime
 from harness.heldout import CheckpointedEvaluator
-from recipes.gepa import GEPA
-from recipes.gepa.algorithm import ARCHIVE_FILE, archive_for_job
-from recipes.gepa.archive import Archive
-from recipes.gepa.components import texts_of
-from recipes.gepa.recipe import GEPARecipe
-from reef.api.app import create_app
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.loading import load_config
-from reef.control.dispatcher import Dispatcher
+from reef.control.api.app import create_app
+from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.config import recipe_config_from_file_layout
+from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects, harness_models
 from reef.control.trainers.job_loop import JobLoopState
-from reef.core.records_types import SCENARIO_HEADER, RequestType
-from reef.evaluation.harness import History, evaluation_selection
+from reef.core.http.wire import SCENARIO_HEADER
+from reef.evaluation.harness.history import History
+from reef.evaluation.harness.runner import evaluation_selection
 from reef.execution.executor.config import role_executor_settings
-from reef.harness import run_task
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.run import run_task
 from reef.harness.sync import HARNESS_COMPONENT
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
-from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, provider_request_headers
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.inference.http import HttpInferenceHandler, InferenceProxyRuntime, ProviderRequestHeaders
+from reef.protocol.records import RequestType
 from reef.storage.scenario.records import RecordStore
 from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.component import HISTORY_DIR, HarnessTrainingComponent
+from reef.train.harness_backend.methods.gepa.algorithm import ARCHIVE_FILE, GEPA, archive_for_job
+from reef.train.harness_backend.methods.gepa.archive import Archive
+from reef.train.harness_backend.methods.gepa.components import texts_of
 from reef.train.harness_backend.settings import HarnessDeploymentSettings
 from reef.train.harness_backend.state import HarnessState
 
@@ -110,7 +112,7 @@ RESULTS = HERE / "results" / "quickstart-seed-0-2026-09-01" / "manifest.json"
 
 def load_recipe(
     tasks: list[str], *, api_key: str, seed: int = 0, trainset_size: int
-) -> tuple[str, GEPARecipe, LiveObjects]:
+) -> tuple[str, HarnessEvolutionRecipe, LiveObjects]:
     """The name of the recipe recipe.yaml declares, the recipe with the validation split filled in, and the
     live objects that run it: the runtime and the harness training component, from serve.yaml's harness section.
 
@@ -145,10 +147,13 @@ def load_recipe(
     # The deployment's harness section: the recipe checks its seed tree against the adapter.
     sections["harness"] = dict(config["harness"])
     recipe = build_recipe(str(sections["implementation"]), config=sections)
-    if not isinstance(recipe, GEPARecipe):
-        raise SystemExit("recipe.yaml must name the GEPA recipe, recipes.gepa.recipe:GEPARecipe")
+    if not isinstance(recipe, HarnessEvolutionRecipe) or recipe.method_reference().plugin_class is not GEPA:
+        raise SystemExit(
+            "recipe.yaml must name the harness evolution recipe, reef.plugins.recipe_host:HarnessEvolutionRecipe, "
+            "with evolution.method gepa"
+        )
     # The deployment's harness section builds the component; the component builds the method and the scorer of
-    # each job from the recipe's job settings. The method is GEPA: the recipe class names it.
+    # each job from the recipe's job settings. The method is GEPA, which the recipe file names.
     deployment = HarnessDeploymentSettings.from_config(config["harness"], setting="harness")
     component = HarnessTrainingComponent.from_settings(
         deployment,
@@ -166,7 +171,7 @@ def load_recipe(
     return (
         recipe.name,
         recipe,
-        LiveObjects(runtime=runtime, harness_component=component, harness_facts=component.facts),
+        LiveObjects(runtime=runtime, harness=component),
     )
 
 
@@ -179,7 +184,7 @@ def harness_component(live: LiveObjects) -> HarnessTrainingComponent:
 
 
 @contextmanager
-def worker_runtime(recipe: GEPARecipe, live: LiveObjects):
+def worker_runtime(recipe: HarnessEvolutionRecipe, live: LiveObjects):
     """Ship only the example's harness package; nodes provide Reef and Pi.
 
     Ray reads RAY_ADDRESS when set; without it, start a local Ray runtime.
@@ -234,7 +239,7 @@ class RunService:
         *,
         scenario: str,
         recipe_name: str,
-        recipe: GEPARecipe,
+        recipe: HarnessEvolutionRecipe,
         live: LiveObjects,
         run_dir: Path,
         upstream_url: str,
@@ -248,20 +253,20 @@ class RunService:
         self.live = live
         self.port = port
         self.base_url = f"http://127.0.0.1:{port}"
-        self.dispatcher = Dispatcher(
+        self.dispatcher = assemble_dispatcher(
             InMemoryRepositoryBackend.factory(directory=run_dir / "artifacts"),
             live=live,
             local_artifact_dir=run_dir / "staged",
             scenario_storage=SQLiteScenarioStorage(run_dir / "reef-data"),
             coordination=memory_coordination(),
             recipes=FixedRecipe(recipe),
-        )
+        ).start()
         self.app = create_app(
             self.dispatcher,
             inference_handler=inference_handler
             or HttpInferenceHandler(
                 upstream_url,
-                request_headers=provider_request_headers(upstream_key),
+                request_headers=ProviderRequestHeaders(upstream_key),
                 timeout_s=RUN_TIMEOUT_S,
             ),
         )
@@ -273,7 +278,7 @@ class RunService:
     def start(self) -> None:
         # Scenario creation (or durable recovery from the commit history) happens
         # before any request lands.
-        self.dispatcher.get_or_create_scenario(self.scenario)
+        self.dispatcher.lifecycle.create_scenario(self.scenario)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="reef-embedded", daemon=True)
         self.thread.start()
@@ -305,10 +310,9 @@ class RunService:
     def committed_state(self) -> HarnessState:
         """The harness state after the latest step that ended, which the harness training component keeps; the
         initial state before any."""
-        scenario = self.dispatcher.get_or_create_scenario(self.scenario)
-        assert scenario is not None
         component = harness_component(self.live)
-        last = JobLoopState.from_dict(scenario.trainer.state).last_job
+        with self.dispatcher.lifecycle.access.locked(self.scenario) as scenario:
+            last = JobLoopState.from_dict(scenario.trainer.state).last_job
         return component.state_after(None if last is None else last.job_id)[1]
 
     def history(self) -> History:
@@ -317,22 +321,19 @@ class RunService:
         return History(state_dir / HISTORY_DIR)
 
     def records(self) -> RecordStore:
-        scenario = self.dispatcher.get_or_create_scenario(self.scenario)
-        assert scenario is not None
-        return scenario.records
+        return self.dispatcher.lifecycle.registry.require(self.scenario).records
 
     def training_step(self) -> int:
         """The steps that ended: each step is one training job of the scenario's trainer."""
-        current = self.dispatcher.get_or_create_scenario(self.scenario)
-        assert current is not None
-        return JobLoopState.from_dict(current.trainer.state).finished_jobs
+        with self.dispatcher.lifecycle.access.locked(self.scenario) as current:
+            return JobLoopState.from_dict(current.trainer.state).finished_jobs
 
     def wait_for_training_step(self, after: int) -> None:
         deadline = time.monotonic() + STEP_TIMEOUT_S
         while time.monotonic() < deadline:
             if self.training_step() > after:
                 return
-            if error := self.dispatcher.build_training_status()["error"]:
+            if error := self.dispatcher.training_status.build()["error"]:
                 raise RuntimeError(f"the training step failed: {error}")
             time.sleep(1.0)
         raise TimeoutError(f"training did not advance past step {after}")
@@ -491,7 +492,9 @@ def search(
     print(f"stopped after {budget} rounds without reaching the metric-call budget")
 
 
-def test_passes(service: RunService, recipe: GEPARecipe, client: Any, binary: str, testset: list) -> dict[str, float]:
+def test_passes(
+    service: RunService, recipe: HarnessEvolutionRecipe, client: Any, binary: str, testset: list
+) -> dict[str, float]:
     """The sealed split, once on the seed tree and once on the served one."""
     evaluator = CheckpointedEvaluator(WORK / "heldout", workers=WORKERS)
     tasks = [str(example["input"]) for example in testset]

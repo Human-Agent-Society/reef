@@ -44,8 +44,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from reef.core.tasks import HarborTask, HarborTaskError, write_harbor_task
-from reef.core.tasks.harbor import TASK_NAME_PATTERN
+from reef.core.tasks.harbor import TASK_NAME_PATTERN, HarborTask, HarborTaskError, write_harbor_task
 from reef.samples.generator.designer import checked_harbor_files
 
 #: The verifier of a converted task: the fraction of its tests that pass.

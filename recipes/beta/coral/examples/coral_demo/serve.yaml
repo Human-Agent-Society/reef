@@ -8,16 +8,15 @@
 reef:
   host: 127.0.0.1
   port: 8900
-  token: reef-local
+  tokens: ["reef-local"]
   run-dir: ${CORAL_TTT_STATE_DIR}/stack
   ready-timeout: 120
 
 inference:
   num-gpus: "2"
   tensor-parallel-size: "1"
-  model-path: work/model
   timeout-s: 7200
-  handler-factory: reef.inference.engines.sglang.chat:SGLangInferenceHandler
+  handler-factory: reef.plugins.inference_runtime:SGLangInferenceHandler
 training:
   backend: slime
   ready-timeout: 3600
@@ -33,9 +32,7 @@ training:
       policy: latest
 
   options:
-    hf-checkpoint: "${inference.model-path}"
     load: "${training.config.checkpoint_dir}/megatron"
-    ref-load: "${inference.model-path}"
     save: "${training.config.checkpoint_dir}/megatron"
     save-interval: "1"
     save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"

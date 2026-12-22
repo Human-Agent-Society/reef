@@ -15,12 +15,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from reef.core.config import config_option
-from reef.core.job_data import TrajectorySample
 from reef.core.plugins import PluginSettings
-from reef.core.reports import TeacherContextReport
+from reef.core.reports.teacher_context import TeacherContextReport
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
-from reef.samples import ReportContext, ReportSamples
+from reef.protocol.samples import TrajectorySample
+from reef.samples.reports import ReportContext, ReportSamples
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.
 SFT_TARGETS = ("demonstration", "response")
@@ -88,7 +88,8 @@ class SFTSamples(ReportSamples):
         return sample.with_metadata(max_tokens=self.max_tokens) if self.max_tokens else sample
 
     def uploaded_sample(self, trajectory: TrajectorySample) -> TrajectorySample:
-        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context.
+        """An uploaded ATIF conversation, which trains with every agent turn that is not copied context and whose
+        call did not end abnormally (``trained_turns``).
 
         ``ValueError``: the trajectory has no turn that trains (``trained_turns``).
         """

@@ -9,12 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from reef.execution.sandbox.prepared_images import (
-    PreparedImage,
-    TaskImages,
-    prepared_images_from_json,
-    select_prepared_image,
-)
+from reef.core.work.images import PreparedImage, prepared_images_from_json
+from reef.execution.sandbox.prepared_images import TaskImages, select_prepared_image
 from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE, task_images_from_environ
 
 #: A synthetic image of a task's environment, by digest.
@@ -152,14 +148,14 @@ def test_a_training_process_reads_the_images_of_its_tasks_by_their_absolute_path
     images_file.parent.mkdir()
     job = tmp_path / "job" / "tasks"
     images_file.write_text(json.dumps({f"{job}/./add": [ENTRY], f"{job}/sort/": []}))
-    # Deployments set the variable by this name.
-    assert TASK_IMAGES_VARIABLE == "REEF_AGENTENV_TASK_IMAGES"
+    assert TASK_IMAGES_VARIABLE == "REEF_TASK_IMAGES"
     images = task_images_from_environ("e2b", {TASK_IMAGES_VARIABLE: str(images_file)})
     assert images is not None
     # The lookup normalizes both paths lexically, and keeps a link of the job's mount as it is.
     assert images.for_task(job / "add") == prepared_images_from_json([ENTRY])
     assert images.for_task(job / "sort") == ()
     assert (images.has_images(job / "add"), images.has_images(job / "sort")) == (True, False)
+    assert task_images_from_environ("e2b", {TASK_IMAGES_VARIABLE: ""}) is None
     # A task is never found by its name alone: a relative path, or the same name in another directory, has no entry.
     monkeypatch.chdir(tmp_path)
     for path in (Path("add"), tmp_path / "other" / "add"):

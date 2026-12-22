@@ -9,11 +9,13 @@ decides whether it serves. ``evolution.evaluation.policy`` names one policy:
     the candidate when wins minus losses exceed ``min_margin``.
     ``statistic: mean`` keeps it when its mean exceeds the head's mean by
     more than ``min_margin`` over the remaining pairs. The head's scores
-    usually come from the score cache.
+    usually come from the score cache. With ``min_scored_share``, the
+    remaining pairs must be at least that share of all pairs.
 ``floor``
     Score the candidate alone; keep it when every task meets ``floor_score``,
     by ``check_floor``: a failed run does not fail its task, but a task
-    whose runs all failed does not pass.
+    whose runs all failed does not pass. With ``min_scored_share``, a task
+    also needs that share of its runs to have a score.
 ``none``
     Run no task; keep every candidate that passed validation.
 
@@ -26,25 +28,100 @@ from __future__ import annotations
 import math
 from abc import ABC
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar
 
-from reef.core.evaluation import (
+from reef.core.evaluation.selection import (
     CandidateEvaluationPlugin,
-    Evaluation,
     EvaluationResult,
-    PairedMeans,
-    RolloutScores,
     SelectionDecision,
     UpdateCandidate,
-    VersionScores,
 )
-from reef.evaluation.evaluators import check_floor, compare_scores
-from reef.evaluation.harness.evaluator import EVALUATION_SIDES, HarnessCandidateEvaluator
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.protocol.evaluation.scores import PairedMeans, RolloutScores, pair_rollouts
+from reef.protocol.evaluation.selection import EVALUATION_SIDES, Evaluation, VersionScores
 
 #: The ``evolution.evaluation.policy`` names, and the ``statistic`` names of ``compare``.
 POLICIES = ("compare", "floor", "none")
 STATISTICS = ("wins", "mean")
+
+
+@dataclass(frozen=True)
+class ScoreComparison:
+    """How a candidate's rollouts compare with the current snapshot's, pair by pair.
+
+    Values: ``wins``, ``losses``, ``ties`` and ``dropped`` are non-negative ints, and their sum is the number of
+    pairs. Purpose: ``compare_scores`` makes it; the ``compare`` policy reads it.
+    """
+
+    wins: int
+    losses: int
+    ties: int
+    dropped: int
+
+    def __post_init__(self) -> None:
+        if any(isinstance(count, bool) or not isinstance(count, int) or count < 0 for count in self.counts()):
+            raise ValueError("ScoreComparison counts are non-negative ints")
+
+    def counts(self) -> tuple[int, int, int, int]:
+        return self.wins, self.losses, self.ties, self.dropped
+
+
+def compare_scores(candidate: RolloutScores, current: RolloutScores) -> ScoreComparison:
+    """Compare two snapshots' rollouts pair by pair: the same task and the same run on each side.
+
+    The rollouts of a pair rank by their values. A pair with a failed side is dropped: the environment, not
+    either policy, decided it. ``ValueError`` when the two did not run the same tasks the same number of times.
+    """
+    wins = losses = ties = dropped = 0
+    for mine, theirs in pair_rollouts(candidate, current):
+        if mine.value is None or theirs.value is None:
+            dropped += 1
+        elif mine.value > theirs.value:
+            wins += 1
+        elif mine.value < theirs.value:
+            losses += 1
+        else:
+            ties += 1
+    return ScoreComparison(wins, losses, ties, dropped)
+
+
+@dataclass(frozen=True)
+class FloorCheck:
+    """Which tasks of a candidate met a floor score.
+
+    Values: ``passed`` and ``failed`` are non-negative ints whose sum is the number of tasks, and
+    ``failed_rollouts`` is the non-negative number of rollouts that failed. Purpose: ``check_floor`` makes it;
+    the ``floor`` policy reads it.
+    """
+
+    passed: int
+    failed: int
+    failed_rollouts: int
+
+    def __post_init__(self) -> None:
+        if any(isinstance(count, bool) or not isinstance(count, int) or count < 0 for count in self.counts()):
+            raise ValueError("FloorCheck counts are non-negative ints")
+
+    def counts(self) -> tuple[int, int, int]:
+        return self.passed, self.failed, self.failed_rollouts
+
+
+def check_floor(candidate: RolloutScores, floor_score: float, min_scored_share: float = 0.0) -> FloorCheck:
+    """Check each task of ``candidate`` against ``floor_score``.
+
+    A task passes when at least one of its rollouts did not fail, at least the share ``min_scored_share`` of its
+    rollouts did not fail, and every such rollout is at least ``floor_score``. With the default share of 0, a failed
+    rollout does not fail its task, but a task whose rollouts all failed does not pass.
+    """
+    passed = 0
+    for _, scores in candidate.tasks:
+        values = [score.value for score in scores if score.value is not None]
+        enough = len(values) / len(scores) >= min_scored_share
+        if values and enough and all(value >= floor_score for value in values):
+            passed += 1
+    return FloorCheck(passed, len(candidate.tasks) - passed, candidate.failed_count())
 
 
 def scores_of(evaluation: EvaluationResult) -> VersionScores:
@@ -114,24 +191,50 @@ class ComparePolicy(TaskScorePolicy):
 
     Values: ``statistic`` is one of ``STATISTICS``; ``min_margin`` ≥ 0 is
     the margin the candidate must exceed: in wins minus losses for ``wins``,
-    in mean score for ``mean``.
+    in mean score for ``mean``. ``min_scored_share`` is a number from 0 to
+    1: the least share of the pairs that must be complete; 0, the default,
+    sets no limit.
     Operations: ``decide`` selects exactly when the evaluation has at least
-    one complete pair and the statistic exceeds ``min_margin``. ``wins``
-    uses wins minus losses. ``mean`` uses the difference between the means
-    of the two sides on the complete pairs and reports the paired and dropped
-    counts.
+    one complete pair, the complete pairs are at least the share
+    ``min_scored_share`` of all pairs, and the statistic exceeds
+    ``min_margin``. ``wins`` uses wins minus losses. ``mean`` uses the
+    difference between the means of the two sides on the complete pairs and
+    reports the paired and dropped counts.
+    Contract: Reef applies ``min_scored_share`` only in this ``decide``. A
+    subclass that overrides ``decide`` must apply it too.
     """
 
     policy_name = "compare"
 
-    def __init__(self, evaluator: HarnessCandidateEvaluator, *, statistic: str = "wins", min_margin: float = 0.0):
+    def __init__(
+        self,
+        evaluator: HarnessCandidateEvaluator,
+        *,
+        statistic: str = "wins",
+        min_margin: float = 0.0,
+        min_scored_share: float = 0.0,
+    ):
         if statistic not in STATISTICS:
             raise ValueError(f"the compare statistic must be one of {', '.join(STATISTICS)}")
         if isinstance(min_margin, bool) or not math.isfinite(min_margin) or min_margin < 0:
             raise ValueError("min_margin must be a finite number of at least 0")
+        if isinstance(min_scored_share, bool) or not 0 <= min_scored_share <= 1:
+            raise ValueError("min_scored_share must be a number from 0 to 1")
         super().__init__(evaluator)
         self.statistic = statistic
         self.min_margin = float(min_margin)
+        self.min_scored_share = float(min_scored_share)
+
+    def too_few_pairs(self, complete: int, dropped: int) -> str | None:
+        """The reason that ``complete`` of ``complete + dropped`` pairs are below ``min_scored_share``, else None.
+        With no pair, there is no share to check: None."""
+        pairs = complete + dropped
+        if pairs == 0 or complete / pairs >= self.min_scored_share:
+            return None
+        return (
+            f"Only {complete} of {pairs} rollout pairs have two scores, "
+            f"below the required share of {self.min_scored_share:g}."
+        )
 
     def decide(self, candidate: UpdateCandidate, evaluation: EvaluationResult) -> SelectionDecision:
         if not evaluation.metrics.get("candidate_scores"):
@@ -144,6 +247,9 @@ class ComparePolicy(TaskScorePolicy):
             comparison = compare_scores(candidate_scores, current_scores)
             wins, losses = comparison.wins, comparison.losses
             metrics.update({"wins": wins, "losses": losses, "ties": comparison.ties, "dropped": comparison.dropped})
+            too_few = self.too_few_pairs(wins + losses + comparison.ties, comparison.dropped)
+            if too_few is not None:
+                return SelectionDecision(False, "compare", too_few, evaluation, metrics)
             selected = wins - losses > self.min_margin
             reason = (
                 f"candidate won {wins} task pairings and lost {losses}"
@@ -165,6 +271,9 @@ class ComparePolicy(TaskScorePolicy):
                 evaluation,
                 metrics,
             )
+        too_few = self.too_few_pairs(means.paired, dropped)
+        if too_few is not None:
+            return SelectionDecision(False, "compare", too_few, evaluation, metrics)
         candidate_mean, current_mean = means.candidate_mean, means.current_mean
         metrics.update({"candidate_mean": candidate_mean, "current_mean": current_mean})
         selected = difference > self.min_margin
@@ -177,27 +286,39 @@ class ComparePolicy(TaskScorePolicy):
 class FloorPolicy(TaskScorePolicy):
     """Keep a candidate whose every task meets ``floor_score``; the head tree does not run.
 
-    Values: ``floor_score`` is a positive finite number.
+    Values: ``floor_score`` is a positive finite number. ``min_scored_share``
+    is a number from 0 to 1: the least share of a task's runs that must have
+    a score; 0, the default, sets no limit.
     Operations: ``decide`` selects exactly when the evaluation scored at least
     one task and ``check_floor`` fails none: each task has a run that did
-    not fail, and every such run scores at least ``floor_score``.
+    not fail, at least the share ``min_scored_share`` of its runs did not
+    fail, and every such run scores at least ``floor_score``.
+    Contract: Reef applies ``min_scored_share`` only in this ``decide``. A
+    subclass that overrides ``decide`` must apply it too.
     """
 
     policy_name = "floor"
     sides = ("candidate",)
 
-    def __init__(self, evaluator: HarnessCandidateEvaluator, *, floor_score: float = 1.0) -> None:
+    def __init__(
+        self, evaluator: HarnessCandidateEvaluator, *, floor_score: float = 1.0, min_scored_share: float = 0.0
+    ) -> None:
         if isinstance(floor_score, bool) or not math.isfinite(floor_score) or floor_score <= 0:
             raise ValueError("floor_score must be a positive number")
+        if isinstance(min_scored_share, bool) or not 0 <= min_scored_share <= 1:
+            raise ValueError("min_scored_share must be a number from 0 to 1")
         super().__init__(evaluator)
         self.floor_score = float(floor_score)
+        self.min_scored_share = float(min_scored_share)
 
     def decide(self, candidate: UpdateCandidate, evaluation: EvaluationResult) -> SelectionDecision:
         if not evaluation.metrics.get("candidate_scores"):
             return SelectionDecision(
                 False, "floor", "no evaluation task was scored", evaluation, {"floor_score": self.floor_score}
             )
-        floor = check_floor(RolloutScores.from_json(evaluation.metrics["candidate_scores"]), self.floor_score)
+        floor = check_floor(
+            RolloutScores.from_json(evaluation.metrics["candidate_scores"]), self.floor_score, self.min_scored_share
+        )
         tasks = floor.passed + floor.failed
         if floor.failed:
             reason = f"candidate missed the floor on {floor.failed} of {tasks} tasks"
@@ -299,8 +420,12 @@ __all__ = [
     "STATISTICS",
     "ComparePolicy",
     "EvaluationPolicy",
+    "FloorCheck",
     "FloorPolicy",
     "NoEvaluationPolicy",
     "PublicationPolicy",
+    "ScoreComparison",
     "TaskScorePolicy",
+    "check_floor",
+    "compare_scores",
 ]

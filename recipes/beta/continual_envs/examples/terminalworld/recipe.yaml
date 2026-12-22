@@ -1,10 +1,13 @@
-# The generated-task recipe of serve.yaml beside this file, with the traffic task generator. Once Reef serves, mount
-# it on the scenario of the traffic (REEF_PLATFORM_URL, REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR come from
-# the shell):
+# The recipe file of serve.yaml beside this file: generated tasks, with the traffic task generator. Once Reef serves,
+# mount it on the scenario of the traffic (REEF_PLATFORM_URL, REEF_GENERATION_SPEC and REEF_GENERATION_GENERATOR come
+# from the shell):
 #   reef scenario mount traffic recipes/beta/continual_envs/examples/terminalworld/recipe.yaml
+# The model that the scenario serves and Slime trains: a Hugging Face repository, or a directory of the
+# training host.
+model: ${REEF_CONTINUAL_ENVS_MODEL_PATH:?}
 recipe:
-  implementation: reef.control.recipe:WeightTrainingRecipe
-  report: reef.core.reports:ScoredRolloutReport
+  implementation: reef.plugins.samples:WeightTrainingRecipe
+  report: reef.plugins.samples:ScoredRolloutReport
   config:
     job_parameters:
       # Slime's own loop trains the rollouts: each task is one prompt group of n-samples-per-prompt rollouts.
@@ -19,7 +22,7 @@ recipe:
         # The agent of the training rollouts: the agent that serves the traffic, so both measure the same thing.
         agent:
           # A rollout whose context fills ends and is scored; terminus-2 gives it no reward, which trains as 0.
-          import_path: reef.samples.generator.terminus:VerifiedTerminus2
+          import_path: reef.plugins.task_generator:VerifiedTerminus2
           model_name: openai/{model}
           kwargs:
             api_base: "{base_url}/v1"
@@ -122,6 +125,6 @@ recipe:
 # of generated tasks a task job.
 pipeline:
   samples:
-    module: reef.samples.generated_tasks:GeneratedTaskSamples
+    module: reef.plugins.samples:GeneratedTaskSamples
   jobs:
-    module: reef.train.jobs.generated_tasks:GeneratedTaskJobData
+    module: reef.plugins.samples:GeneratedTaskJobData

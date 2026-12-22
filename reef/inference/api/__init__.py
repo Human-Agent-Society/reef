@@ -1,0 +1,16 @@
+"""The REST routes and streaming responses of the inference service.
+
+The Reef route templates live in ``reef.core.http.public``.
+
+- ``app`` builds the inference HTTP app and registers its routes (``add_inference_routes``, ``deployment_replica``,
+  ``build_inference_app``).
+- ``service`` answers model requests from the served artifacts and reports artifact startup (``InferenceReplica``).
+- ``routed`` answers routed chat completions in the inference service, beside a Semantic Router that another system
+  runs.
+- ``routed_chat`` is the chat completions route of a deployment that selects external models with Semantic Router;
+  ``routed`` and control's app both serve it.
+- ``routed_inference`` runs selected provider calls and records their attempts through its records interface.
+- ``streaming`` handles provider stream records and Reef receipts.
+
+Import each module directly; this package exports nothing.
+"""

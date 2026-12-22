@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from reef.artifact import Artifact
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ENTRIES_FILE, AcceptAnyArtifact, ComponentSpec, ScenarioComponents, TextFileTree
 from reef.control.scenario.live_objects import LiveObjects, scenario_components
 
@@ -23,7 +23,7 @@ def test_a_weight_kind_marks_the_component_the_runtime_loads() -> None:
     assert components.loaded_component == "weights"
     assert components.files_component == "notes"
     assert ComponentSpec(kind="model_adapter").loaded
-    assert not ComponentSpec(kind="harness_plugin").loaded
+    assert not ComponentSpec(kind="harness").loaded
     assert not ComponentSpec().loaded
 
 

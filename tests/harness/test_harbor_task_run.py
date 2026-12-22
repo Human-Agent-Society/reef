@@ -11,7 +11,9 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,11 @@ from harbor.models.task.config import MCPServerConfig
 
 from reef.evaluation.harness.evaluator import container_binding
 from reef.evaluation.harness.scoring import verifier_reward
+from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
+from reef.harness.adapters.descriptor import RenderError
+from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
+from reef.harness.harbor import uv_runtime
 from reef.harness.harbor.agent import (
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
@@ -32,14 +38,11 @@ from reef.harness.harbor.agent import (
     RELAY_PYTHON_CHECK,
     AdapterAgent,
     TreeAgent,
-    adapter_agent_kwargs,
     can_run_in_task_container,
-    run_harbor_task,
-    task_agent_tools,
     task_mcp_overlays,
-    tree_agent,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle
+from reef.harness.harbor.deps import DEP_DIR, DEP_PATH, dependency_binary, install_deps
 from reef.harness.harbor.node_runtime import (
     NODE_BUILDS,
     PLATFORM_COMMAND,
@@ -51,11 +54,13 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.harbor.runner import adapter_agent_kwargs, run_harbor_task, task_agent_tools, tree_agent
 from reef.harness.harbor.uv_runtime import UV_BUILDS, UV_VERSION, UvBuild, UvRuntimeError, uv_archive, uv_build_name
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskRunError
 from reef.harness.runs.trajectory import failed_trial_error
-from reef.harness.tree import HarnessTree, RenderError, render_tree
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree
 
 SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
 
@@ -169,8 +174,6 @@ class RecordingEnvironment:
             return SimpleNamespace(return_code=0, stdout=self.manager, stderr="")
         if command == PLATFORM_COMMAND:
             return SimpleNamespace(return_code=0, stdout=self.platform, stderr="")
-        if "python find" in command:
-            return SimpleNamespace(return_code=0, stdout="/home/agent/uv/cpython-3.12/bin/python3.12\n", stderr="")
         if command == "uname -m":
             return SimpleNamespace(return_code=0, stdout=self.platform.splitlines()[0] + "\n", stderr="")
         absent = any(command.startswith(f"command -v {name} >/dev/null") for name in self.missing)
@@ -225,20 +228,31 @@ def test_the_python_adapter_uploads_uv_and_runs_its_program_with_the_instruction
     assert f"REEF_PROGRAM_SESSION_DIR={CONTAINER_ROOT}/program/sessions" in run
 
 
-def test_the_relay_runs_on_the_python_of_the_image_or_on_a_python_from_an_uploaded_uv(
-    tmp_path: Path, uv_builds: list[str]
+@pytest.mark.parametrize(("machine", "musl"), [("x86_64", False), ("aarch64", True)])
+def test_the_relay_runs_without_downloading_python_in_the_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, musl: bool
 ) -> None:
     pi = get_adapter("pi")
     agent = AdapterAgent(tmp_path, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
-    assert asyncio.run(agent.relay_python(RecordingEnvironment())) == "python3" and uv_builds == []
+    builds = []
 
-    # An image with no python3, or with one before 3.7, cannot run the relay: Reef uploads uv for a Python.
-    old = RecordingEnvironment(missing=("python3", "curl"))
-    assert asyncio.run(agent.relay_python(old)) == "/home/agent/uv/cpython-3.12/bin/python3.12"
-    assert uv_builds == ["x86_64"] and "/tmp/reef-uv.tar.gz" in old.uploads
-    # uv installs the Python once, without a certificate directory that does not exist.
-    install = old.commands[-1]
-    assert '{ [ -d "${SSL_CERT_DIR:-/}" ] || unset SSL_CERT_DIR; }; "$HOME/.local/bin/uv" python install' in install
+    def archive(machine: str, musl: bool, cache: Path) -> Path:
+        builds.append((machine, musl))
+        packed = tmp_path / "python.tar.gz"
+        packed.write_text("standalone Python")
+        return packed
+
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", archive)
+    image = RecordingEnvironment()
+    assert asyncio.run(agent.relay_python(image)) == "python3 -I"
+    assert not builds and not image.uploads
+
+    old = RecordingEnvironment(missing=("python3", "curl"), musl=musl, platform=machine)
+    assert asyncio.run(agent.relay_python(old)) == "/tmp/reef-relay/python/bin/python3 -I"
+    assert builds == [(machine, musl)]
+    assert old.uploads == {"/tmp/reef-relay/python.tar.gz": "standalone Python"}
+    assert "tar -xzf /tmp/reef-relay/python.tar.gz -C /tmp/reef-relay" in old.commands[-1]
+    assert not any("uv" in command or "curl" in command for command in old.commands)
 
 
 def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_of_its_options(
@@ -256,6 +270,18 @@ def test_an_instruction_that_starts_with_a_dash_reaches_the_agent_after_the_end_
     assert " -- '- You are given a state dictionary.' </dev/null" in environment.commands[-2]
 
 
+def test_dependency_directory_precedes_the_adapters_own_path(tmp_path: Path) -> None:
+    descriptor = get_adapter("opencode")
+    options = adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0)
+    options["env"] = {"PATH": "/custom bin:/usr/bin"}
+    agent = AdapterAgent(tmp_path, **options)
+    environment = RecordingEnvironment()
+    asyncio.run(agent.run("Play.", environment, AgentContext()))
+    command = next(command for command in environment.commands if '"$agent" run' in command)
+    assert f"env 'PATH={DEP_DIR}:/custom bin:/usr/bin'" in command
+    assert agent.env == options["env"]
+
+
 def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than_an_argument_may_be(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -271,11 +297,13 @@ def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than
     instruction = "- Decompile this.\n" + "PUSH1 0x80\n" * 15000
     asyncio.run(agent.run(instruction, environment, AgentContext()))
     command = next(command for command in environment.commands if '"$agent" run' in command)
+    assert DEP_PATH in command
     assert environment.uploads[CONTAINER_INSTRUCTION] == instruction
     assert command.endswith(f'"$agent" run --format json --auto -- <{CONTAINER_INSTRUCTION}') and len(command) < 4096
     position = environment.commands.index(command)
-    assert environment.commands.index(f"set -o pipefail; chmod a+r {CONTAINER_INSTRUCTION}") < position
-    assert environment.commands[position + 1] == f"set -o pipefail; rm -f {CONTAINER_INSTRUCTION}"
+    # Harbor may probe the shell for pipefail support before running the requested command.
+    assert any(cmd.endswith(f"chmod a+r {CONTAINER_INSTRUCTION}") for cmd in environment.commands[:position])
+    assert environment.commands[position + 1].endswith(f"rm -f {CONTAINER_INSTRUCTION}")
 
 
 def test_the_hermes_adapter_installs_its_pinned_checkout_editable_and_runs_its_binary(
@@ -342,14 +370,18 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
     # npm install.
     glibc = RecordingEnvironment(missing=("curl",), platform="x86_64\nglibc 2.27\n")
     install, run = installed("glibc", glibc)
-    assert builds == ["x64-glibc-217"] and agent_bundles == [(pi.install.package, pi.install.version, "x64", "glibc")]
+    assert builds == ["x64-glibc-217"] and agent_bundles == [
+        (pi.install.package, pi.install.version, "x64", "glibc", pi.install.packages, {}),
+    ]
     assert glibc.uploads == {
         "/tmp/reef-node.tar.gz": "the x64-glibc-217 build",
         "/tmp/reef-agent.tar.gz": "the x64 glibc bundle",
     }
     assert "tar -xzf /tmp/reef-node.tar.gz -C /opt/reef/node --strip-components=1" in install
     assert "tar -xzf /tmp/reef-agent.tar.gz -C /opt/reef && " in install
-    assert "npm rebuild --global --prefix=/opt/reef/npm --no-audit --no-fund && rm -f /tmp/reef-node" in install
+    # A task can set NPM_CONFIG_IGNORE_SCRIPTS and point npm at its own cache and configuration.
+    assert 'env -i HOME=/opt/reef PATH="$PATH" npm rebuild --global --prefix=/opt/reef/npm' in install
+    assert "--ignore-scripts=false" in install and "env -i" not in run
     assert not any("curl" in command or "apt-get" in command or "npm install" in command for command in glibc.commands)
     assert f"{NPM_AGENT_PATH} && " in install and f"{NPM_AGENT_PATH} && " in run
 
@@ -363,24 +395,106 @@ def test_an_npm_agent_is_a_bundle_from_the_host_with_an_uploaded_node_on_glibc_a
         pi.install.version,
         "arm64",
         "musl",
+        pi.install.packages,
+        {},
     )
     assert musl.uploads == {"/tmp/reef-agent.tar.gz": "the arm64 musl bundle"}
     assert "reef-node.tar.gz -C" not in install and "npm rebuild --global --prefix=/opt/reef/npm" in install
 
 
-def test_opencodes_bundle_adds_its_packages_and_commands_and_pis_adds_none(
+@pytest.mark.parametrize(
+    "value",
+    [
+        b'{"deps":"rg"}',
+        '{"deps":["rg"]}'.encode("utf-16"),
+        '{"deps":["rg"]}'.encode("utf-16-le"),
+        '{"deps":["rg"]}'.encode("utf-16-be"),
+        '{"deps":["rg"]}'.encode("utf-32-le"),
+        '{"deps":["rg"]}'.encode("utf-32-be"),
+        b'{"deps":[{}]}',
+        b'{"deps":["rg","rg"]}',
+        b'{"deps":["/tmp/rg"]}',
+        b'{"deps":["rg"],"install":"anything"}',
+        b'{"deps":[],"deps":["rg"]}',
+        b" " * 4097,
+    ],
+)
+def test_artifact_deps_refuse_untrusted_install_instructions(value: bytes) -> None:
+    with pytest.raises(ValueError):
+        artifact_deps(value)
+
+
+def test_dependency_upload_uses_the_sandbox_cpu_and_checks_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        member = tarfile.TarInfo("bin/rg")
+        member.size = 5
+        tar.addfile(member, io.BytesIO(b"linux"))
+    data = archive.getvalue()
+    calls = []
+
+    def download(url, timeout):
+        calls.append(url)
+        return io.BytesIO(data)
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    monkeypatch.setitem(
+        DEP_BUILDS["rg"],
+        "arm64",
+        DependencyBuild("arm", hashlib.sha256(data).hexdigest(), "bin/rg", hashlib.sha256(b"linux").hexdigest()),
+    )
+    sandbox = RecordingEnvironment(platform="aarch64")
+    asyncio.run(install_deps(sandbox, []))
+    assert not sandbox.commands
+    asyncio.run(install_deps(sandbox, ["rg"]))
+    assert sandbox.uploads == {f"{DEP_DIR}/rg": "linux"}
+    assert f"chmod 755 {DEP_DIR}/rg" in sandbox.commands
+    assert dependency_binary("rg", "arm64").read_bytes() == b"linux"
+    dependency_binary("rg", "arm64").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="cached rg"):
+        asyncio.run(install_deps(sandbox, ["rg"]))
+    assert calls == ["arm"]
+    recovered = RecordingEnvironment(platform="aarch64")
+    asyncio.run(install_deps(recovered, ["rg"]))
+    assert recovered.uploads == {f"{DEP_DIR}/rg": "linux"}
+    assert calls == ["arm", "arm"]
+    with pytest.raises(ValueError, match="SHA-256"):
+        asyncio.run(install_deps(RecordingEnvironment(), ["rg"]))
+    with pytest.raises(ValueError, match="architecture"):
+        asyncio.run(install_deps(RecordingEnvironment(platform="unknown"), ["rg"]))
+    with pytest.raises(ValueError, match="supported commands"):
+        asyncio.run(install_deps(sandbox, ["rg; exit"]))
+
+
+def test_the_agent_bundle_keeps_pis_mcp_sdk_and_leaves_rg_to_harbor_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bundles: list[tuple[object, ...]]
 ) -> None:
     monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
     (tmp_path / "node.tar.gz").write_text("node")
+
+    def binary(name: str, cpu: str) -> Path:
+        assert (name, cpu) == ("rg", "x64")
+        path = tmp_path / "rg"
+        path.write_text("linux")
+        return path
+
+    monkeypatch.setattr("reef.harness.harbor.deps.dependency_binary", binary)
     for name in ("opencode", "pi"):
         adapter = get_adapter(name)
-        agent = AdapterAgent(tmp_path / name, **adapter_agent_kwargs(adapter, adapter.install, tmp_path / "f", 60.0))
-        asyncio.run(agent.install(RecordingEnvironment()))
+        deps = ("rg",) if name == "opencode" else ()
+        options = adapter_agent_kwargs(adapter, adapter.install, tmp_path / "f", 60.0, deps=deps)
+        assert options["deps"] == list(deps)
+        agent = AdapterAgent(tmp_path / name, **options)
+        sandbox = RecordingEnvironment()
+        asyncio.run(agent.setup(sandbox))
+        assert (f"{DEP_DIR}/rg" in sandbox.uploads) == (name == "opencode")
     opencode, pi = get_adapter("opencode").install, get_adapter("pi").install
     assert agent_bundles == [
-        (opencode.package, opencode.version, "x64", "glibc", opencode.packages, opencode.commands),
-        (pi.package, pi.version, "x64", "glibc"),
+        (opencode.package, opencode.version, "x64", "glibc"),
+        (pi.package, pi.version, "x64", "glibc", ("@modelcontextprotocol/sdk@1.32.3",), {}),
     ]
 
 
@@ -544,6 +658,54 @@ def test_a_node_archive_is_the_checked_download_as_gzip_and_is_downloaded_once(
         node_archive("arm64", tmp_path / "cache")
 
 
+def test_relay_python_checks_the_cached_build_for_the_container_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "python.tar.gz"
+    archive.write_bytes(b"CPython")
+    monkeypatch.setitem(uv_runtime.PYTHON_DIGESTS, ("aarch64", "musl"), hashlib.sha256(b"CPython").hexdigest())
+    urls = []
+
+    def download(url: str, timeout: float):
+        urls.append(url)
+        return archive.open("rb")
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    cached = uv_runtime.relay_python_archive("arm64", True, tmp_path / "cache")
+    assert cached.read_bytes() == b"CPython"
+    assert len(urls) == 1 and urls[0].endswith("aarch64-unknown-linux-musl-install_only_stripped.tar.gz")
+    cached.write_bytes(b"damaged")
+    assert uv_runtime.relay_python_archive("arm64", True, tmp_path / "cache").read_bytes() == b"CPython"
+    with pytest.raises(UvRuntimeError, match="does not have the SHA-256"):
+        uv_runtime.relay_python_archive("amd64", False, tmp_path / "cache")
+    with pytest.raises(UvRuntimeError, match="riscv64"):
+        uv_runtime.relay_python_archive("riscv64", False, tmp_path / "cache")
+
+
+def test_a_relay_download_does_not_block_a_cached_uv_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, resume = threading.Event(), threading.Event()
+    published = tmp_path / "uv.tar.gz"
+    published.write_bytes(b"uv")
+    monkeypatch.setitem(UV_BUILDS, "x86_64", UvBuild(published.as_uri(), hashlib.sha256(b"uv").hexdigest()))
+    cached = uv_archive("x86_64", tmp_path)
+    monkeypatch.setitem(uv_runtime.PYTHON_DIGESTS, ("x86_64", "gnu"), hashlib.sha256(b"python").hexdigest())
+
+    def download(url: str, timeout: float) -> io.BytesIO:
+        started.set()
+        assert resume.wait(10)
+        return io.BytesIO(b"python")
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        relay = pool.submit(uv_runtime.relay_python_archive, "x86_64", False, tmp_path)
+        try:
+            assert started.wait(5)
+            assert pool.submit(uv_archive, "x86_64", tmp_path).result(timeout=3) == cached
+        finally:
+            resume.set()
+        assert relay.result().read_bytes() == b"python"
+
+
 def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downloaded_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -621,6 +783,15 @@ class BridgedContainer(RecordingEnvironment):
         return SimpleNamespace(return_code=0, stdout=self.calls.pop() if self.calls else "", stderr="")
 
 
+def bridge_agent(tmp_path: Path, port: int = 8901) -> AdapterAgent:
+    """Create a Python agent that forwards model calls to the test port."""
+    (tmp_path / "logs").mkdir()
+    python = get_adapter("python")
+    assert python.install is not None
+    kwargs = adapter_agent_kwargs(python, python.install, tmp_path / "files", 60.0)
+    return AdapterAgent(tmp_path / "logs", bridge_port=port, **kwargs)
+
+
 def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its_command_runs(tmp_path: Path) -> None:
     async def model(request: web.Request) -> web.Response:
         return web.json_response({"answer": (await request.json())["question"]}, headers={"X-Model": "m"})
@@ -637,15 +808,12 @@ def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its
         body = base64.b64encode(json.dumps({"question": "42?"}).encode()).decode()
         call = {"id": "c1", "method": "POST", "path": "/v1/chat/completions", "headers": {}, "body": body}
         container = BridgedContainer(call)
-        python = get_adapter("python")
-        kwargs = adapter_agent_kwargs(python, python.install, tmp_path / "files", 60.0)
-        agent = AdapterAgent(tmp_path / "logs", bridge_port=port, **kwargs)
+        agent = bridge_agent(tmp_path, port)
         async with agent.bridged(container):
             await asyncio.wait_for(container.answered.wait(), 10)
         await runner.cleanup()
         return container
 
-    (tmp_path / "logs").mkdir()
     container = asyncio.run(run())
     relay = next(command for command in container.commands if "relay.py" in command)
     assert "--tunnel-port 47811 --tunnel-host 127.0.0.1" in relay
@@ -677,9 +845,7 @@ def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_
 
     async def run() -> None:
         container = IdleBridge()
-        python = get_adapter("python")
-        kwargs = adapter_agent_kwargs(python, python.install, tmp_path / "files", 60.0)
-        agent = AdapterAgent(tmp_path / "logs", bridge_port=8901, **kwargs)
+        agent = bridge_agent(tmp_path)
         concurrent = asyncio.Event()
         requests: list[str] = []
 
@@ -699,20 +865,19 @@ def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_
             await asyncio.wait_for(concurrent.wait(), 5)
             assert len(set(requests)) == 4
 
-    (tmp_path / "logs").mkdir()
     asyncio.run(run())
+
+
+RELAYED_CALL = json.dumps({"id": "c1", "method": "POST", "path": "/v1/chat/completions", "headers": {}, "body": ""})
 
 
 def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_again_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The sandbox service fails one exchange and one upload; the relay then gives the same call out twice.
-    call = json.dumps({"id": "c1", "method": "POST", "path": "/v1/chat/completions", "headers": {}, "body": ""})
-
     class FlakyBridge(RecordingEnvironment):
         def __init__(self) -> None:
             super().__init__()
-            self.outputs: list[str | Exception] = [RuntimeError("Request timed out"), call, call]
+            self.outputs: list[str | Exception] = [RuntimeError("Request timed out"), RELAYED_CALL, RELAYED_CALL]
             self.failed_uploads = 0
             self.delivered = asyncio.Event()
 
@@ -736,9 +901,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
 
     async def run() -> tuple[FlakyBridge, list[str]]:
         container = FlakyBridge()
-        python = get_adapter("python")
-        kwargs = adapter_agent_kwargs(python, python.install, tmp_path / "files", 60.0)
-        agent = AdapterAgent(tmp_path / "logs", bridge_port=8901, **kwargs)
+        agent = bridge_agent(tmp_path)
         answered: list[str] = []
 
         async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
@@ -752,11 +915,208 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
             await asyncio.sleep(0.1)
         return container, answered
 
-    (tmp_path / "logs").mkdir()
     container, answered = asyncio.run(run())
     assert answered == ["c1"]
     assert container.failed_uploads == 1
     assert json.loads(container.uploads["/tmp/reef-relay/replies/c1.json"])["status"] == 200
+
+
+class ScriptedBridge(RecordingEnvironment):
+    """Replay each output, exit code or exception in ``outcomes``, then repeat ``then``."""
+
+    def __init__(self, outcomes: list[str | int | Exception], then: str | int | Exception = "") -> None:
+        super().__init__()
+        self.outcomes = outcomes
+        self.then = then
+        self.exchanges: list[str] = []
+        self.drained = asyncio.Event()
+
+    async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+        result = await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
+        if "client.py" not in command or command.endswith(" ready"):
+            return result
+        self.exchanges.append(command)
+        await asyncio.sleep(0.01)
+        outcome = self.outcomes.pop(0) if self.outcomes else self.then
+        if not self.outcomes:
+            self.drained.set()
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, int):
+            return SimpleNamespace(return_code=outcome, stdout="", stderr="")
+        return SimpleNamespace(return_code=0, stdout=outcome, stderr="")
+
+
+class SandboxTimeoutError(TimeoutError):
+    """A timeout raised by the sandbox while the agent still has time left."""
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected", "message"),
+    [
+        (RuntimeError("Request timed out"), RuntimeError, "Request timed out"),
+        (SandboxTimeoutError("no answer in 60 s"), ProgramLaunchError, "no answer in 60 s"),
+        (7, ProgramLaunchError, "exited with code 7"),
+        ('{"call": 1}', ProgramLaunchError, "not a call"),
+        ('{"id": "../bad"}', ProgramLaunchError, "not a call"),
+        ("{", ProgramLaunchError, "invalid JSON"),
+    ],
+    ids=["raised", "timed-out", "exit-code", "missing-id", "invalid-id", "invalid-json"],
+)
+def test_a_persistent_bridge_failure_cancels_the_command_and_reports_the_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | int | Exception,
+    expected: type[Exception],
+    message: str,
+) -> None:
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_FAILURE_SECONDS", 0.05)
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_RETRY_SECONDS", 0.01)
+
+    async def run() -> Exception:
+        agent = bridge_agent(tmp_path)
+        with pytest.raises(expected, match=message) as raised:
+            async with agent.bridged(ScriptedBridge([], then=failure)):
+                await asyncio.sleep(3)
+        command = asyncio.current_task()
+        assert command is not None and command.cancelling() == 0
+        assert asyncio.all_tasks() == {command}
+        return raised.value
+
+    # The error is never a TimeoutError, which Harbor would read as the agent's own timeout.
+    error = asyncio.run(run())
+    if isinstance(failure, TimeoutError):
+        assert error.__cause__ is failure
+    elif isinstance(failure, Exception):
+        assert error is failure
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answered_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+) -> None:
+    # The first upload or its retry stalls while the relay offers the same call again.
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_FAILURE_SECONDS", 0.1)
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_RETRY_SECONDS", 0.01)
+    reset = ConnectionResetError("the upload was reset")
+
+    class StalledUpload(ScriptedBridge):
+        def __init__(self) -> None:
+            super().__init__([RELAYED_CALL, RELAYED_CALL])
+            self.upload_tries = 0
+
+        async def upload_file(self, source, target) -> None:
+            if target.endswith("c1.json"):
+                self.upload_tries += 1
+                if fail_first and self.upload_tries == 1:
+                    raise reset
+                await asyncio.Event().wait()
+            await super().upload_file(source, target)
+
+    async def run() -> tuple[StalledUpload, list[str], Exception]:
+        container = StalledUpload()
+        agent = bridge_agent(tmp_path)
+        answered: list[str] = []
+
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+            answered.append(request["id"])
+            return {"status": 200, "end": True, "sequence": 0}
+
+        monkeypatch.setattr(agent, "answer", answer)
+        with pytest.raises(ConnectionResetError if fail_first else ProgramLaunchError) as raised:
+            async with agent.bridged(container):
+                await asyncio.sleep(3)
+        return container, answered, raised.value
+
+    container, answered, error = asyncio.run(run())
+    if fail_first:
+        assert error is reset
+    else:
+        assert isinstance(error.__cause__, TimeoutError)
+    assert answered == ["c1"] and container.upload_tries == (2 if fail_first else 1)
+
+
+def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each failure passes on its next try, within the limit. The failures and the model call together last longer
+    # than the limit. One loop takes the exchanges in order.
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_POLLERS", 1)
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_FAILURE_SECONDS", 0.3)
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_RETRY_SECONDS", 0.1)
+    failed = RuntimeError("Request timed out")
+
+    async def run() -> tuple[ScriptedBridge, list[str]]:
+        container = ScriptedBridge([failed, "", failed, "", failed, RELAYED_CALL, failed, ""])
+        agent = bridge_agent(tmp_path)
+        answered: list[str] = []
+
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+            answered.append(request["id"])
+            await asyncio.sleep(0.4)
+            return {"status": 200, "end": True, "sequence": 0}
+
+        monkeypatch.setattr(agent, "answer", answer)
+        async with agent.bridged(container):
+            await asyncio.wait_for(container.drained.wait(), 10)
+        return container, answered
+
+    container, answered = asyncio.run(run())
+    assert answered == ["c1"]
+    # The exchange after the answer gives it back, and so does the next try of that exchange after it failed.
+    reply = "c1 /tmp/reef-relay/replies/c1.json"
+    assert [command.endswith(reply) for command in container.exchanges[5:8]] == [False, True, True]
+
+
+def test_a_cancelled_command_ends_its_bridge_loops_while_they_try_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_RETRY_SECONDS", 0.01)
+    failed = RuntimeError("Request timed out")
+
+    async def run() -> None:
+        container = ScriptedBridge([failed] * 3, then=failed)
+        agent = bridge_agent(tmp_path)
+
+        async def command() -> None:
+            async with agent.bridged(container):
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(command())
+        await asyncio.wait_for(container.drained.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+
+
+def test_the_command_error_wins_over_a_bridge_loop_that_fails_at_the_same_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SandboxLostError(Exception):
+        """The error of the agent's command when its sandbox stops answering."""
+
+    lost = SandboxLostError("the sandbox stopped answering")
+
+    async def run() -> SandboxLostError:
+        agent = bridge_agent(tmp_path)
+        loop_failing = asyncio.Event()
+
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+            loop_failing.set()
+            raise RuntimeError("the loop failed")
+
+        monkeypatch.setattr(agent, "answer", answer)
+        with pytest.raises(SandboxLostError) as raised:
+            async with agent.bridged(ScriptedBridge([RELAYED_CALL])):
+                await loop_failing.wait()
+                raise lost
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+        return raised.value
+
+    assert asyncio.run(run()) is lost
 
 
 def test_a_bridged_agent_refuses_a_relayed_target_that_is_not_a_path_of_the_proxy_port(tmp_path: Path) -> None:
@@ -820,8 +1180,8 @@ def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path:
     config = (task / "task.toml").read_text()
     server = '[[environment.mcp_servers]]\nname = "search"\ntransport = "sse"\nurl = "http://search:8000/sse"\n'
     (task / "task.toml").write_text(f'{config}\n[environment]\nskills_dir = "/skills"\n\n{server}')
-    # pi names the directory where it reads a task's skills; the python adapter names none.
-    assert task_agent_tools(pi, task) == ("mcp_servers",)
+    # pi reads the skills and the SSE server. The python adapter reads neither.
+    assert task_agent_tools(pi, task) == ()
     assert task_agent_tools(python, task) == ("mcp_servers", "skills_dir")
     # opencode reads a task's MCP servers, but no adapter gives its agent a server's HTTP headers; Codex reads no
     # SSE server.
@@ -829,6 +1189,7 @@ def test_the_tools_that_a_task_gives_its_agent_are_found_in_its_config(tmp_path:
     assert task_agent_tools(get_adapter("codex"), task) == ("mcp_servers",)
     (task / "task.toml").write_text(f'{config}\n{server}headers = {{ Authorization = "Bearer ${{TOKEN}}" }}\n')
     assert task_agent_tools(get_adapter("opencode"), task) == ("mcp_servers headers",)
+    assert task_agent_tools(pi, task) == ("mcp_servers headers",)
 
 
 MCP_SERVERS = [
@@ -876,8 +1237,9 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()
-    with pytest.raises(ValueError, match="'pi' does not give its agent the MCP servers"):
-        task_mcp_overlays(get_adapter("pi"), MCP_SERVERS)
+    assert overlay("pi") == overlay("claude")
+    with pytest.raises(ValueError, match="'python' does not give its agent the MCP servers"):
+        task_mcp_overlays(get_adapter("python"), MCP_SERVERS)
     sse = [MCPServerConfig(name="events", transport="sse", url="http://events:8000/sse")]
     with pytest.raises(ValueError, match="'codex' cannot use the sse MCP server 'events'"):
         task_mcp_overlays(get_adapter("codex"), sse)
@@ -900,10 +1262,19 @@ def test_a_tree_agent_renders_the_mcp_servers_of_its_task_and_a_tree_cannot_writ
     # A run without MCP servers leaves Claude Code's state file to Claude Code.
     assert not (rendered("claude", "anthropic") / "claude" / ".claude.json").exists()
 
+    pi = rendered("pi", "openai", mcp_servers=MCP_SERVERS) / "pi-agent"
+    extension = "extensions/reef-mcp/index.ts"
+    assert (pi / extension).is_file()
+    assert json.loads((pi / "mcp.json").read_text())["mcpServers"]["files"]["args"] == ["--root", "/app"]
+    plain = rendered("pi", "openai") / "pi-agent"
+    assert not (plain / "mcp.json").exists() and not (plain / extension).exists()
+
     # The checks of a config target hold on the tree: only Reef writes these keys, for a task.
     servers = json.dumps({"mcpServers": {"own": {"type": "http", "url": "http://own"}}})
     with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
         render_tree(HarnessTree({"config/mcp.json": servers}), get_adapter("claude"))
+    with pytest.raises(RenderError, match="Reef writes the MCP servers of a task"):
+        render_tree(HarnessTree({"config/mcp.json": servers}), get_adapter("pi"))
     with pytest.raises(RenderError, match="a Codex plugin carries no config keys"):
         render_tree(HarnessTree({"config/primary.json": '{"mcp_servers": {}}'}), get_adapter("codex"))
 
@@ -928,3 +1299,25 @@ def test_the_agent_copies_the_skills_of_the_task_into_its_skills_directory_befor
     copied = next(index for index, event in enumerate(events) if copy in event)
     assert copied < events.index(f"upload {CONTAINER_ROOT}")
     assert not any("cp -R" in event for event in run_events(tmp_path / "without"))
+
+
+def test_merge_mcp_servers_keeps_task_order_and_refuses_shadowing() -> None:
+    from reef.plugins.harness import merge_mcp_servers
+
+    task = [{"name": "catalog", "transport": "stdio", "command": "catalog"}]
+    extra = {"name": "notes", "transport": "http", "url": "https://example.org/mcp"}
+    merged = merge_mcp_servers(task, [[extra], [{"name": "agenda", "url": "https://example.org/sse"}]])
+    assert [row["name"] for row in merged] == ["catalog", "notes", "agenda"]
+    assert [row["transport"] for row in merged] == ["stdio", "streamable-http", "sse"]
+    assert len(task) == 1 and extra["transport"] == "http"
+    for bundles in (
+        [task],
+        [[extra], [extra]],
+        [[]],
+        [[{"name": "bad", "transport": "stdio"}]],
+        [[{**extra, "name": " "}]],
+        [[{**extra, "headers": {"X-Client": "example"}}]],
+        [[{**extra, "unknown": True}]],
+    ):
+        with pytest.raises(ValueError):
+            merge_mcp_servers(task, bundles)

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from reef_client import ReefClient
 
-from reef.deploy.scenario_cli import recipe_object
+from reef.deploy.scenario_cli import read_recipe_file
 
 #: The recipe file that the smoke's scenario mounts.
 RECIPE_FILE = Path(__file__).resolve().parent / "recipe.yaml"
@@ -26,8 +26,12 @@ def main() -> None:
     args = parser.parse_args()
     client = ReefClient(args.url, token=os.environ["REEF_TOKEN"], timeout_s=args.timeout)
     scenario = f"tinker-smoke-{uuid.uuid4().hex[:8]}"
-    # The inference routes serve only a scenario that exists: create it first, with the recipe mounted.
-    client.post("/reef/scenarios", scenario, {"name": scenario, "recipe": recipe_object(RECIPE_FILE)})
+    # The inference routes serve only a scenario that exists: create it first, with the recipe mounted and the
+    # recipe file's model.
+    recipe_file = read_recipe_file(RECIPE_FILE)
+    client.post(
+        "/reef/scenarios", scenario, {"name": scenario, "recipe": recipe_file.recipe, "model": recipe_file.model}
+    )
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         startup = client.get(f"/reef/scenarios/{scenario}/inference/status")
@@ -44,7 +48,7 @@ def main() -> None:
             scenario,
             "/v1/chat/completions",
             {
-                "model": "Qwen/Qwen3-8B",
+                "model": recipe_file.model,
                 "messages": [{"role": "user", "content": "Say hello in one sentence."}],
                 "max_tokens": 32,
                 "temperature": 1,

@@ -9,17 +9,19 @@ import pytest
 from sqlalchemy import event, func, select
 from tests.support.conversations import conversation
 
-from reef.api.assembly.server import build_dispatcher
 from reef.config.settings import ServiceSettings
+from reef.deploy.server.startup import build_dispatcher
+from reef.storage.data import segments as segments_module
+from reef.storage.data.items import NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.segments import (
     LocalSegmentStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
+    SegmentStore,
     segment_lines,
 )
-from reef.storage.data.store import NewItem
-from reef.storage.data.tasks import LocalTaskFileStore
 from reef.storage.scenario.record_items import record_item
 from reef.storage.sql.data import compaction
 from reef.storage.sql.data import store as sql_data
@@ -42,8 +44,9 @@ def open_store(request, tmp_path):
     """Open the durable data store of the test; ``segments=False`` opens it without a segment store."""
     task_files = LocalTaskFileStore(tmp_path / "task-files")
 
-    def opened(*, segments: bool = True):
-        segment_store = LocalSegmentStore(tmp_path / "segments") if segments else None
+    def opened(*, segments: bool = True, segment_store: SegmentStore | None = None):
+        if segment_store is None and segments:
+            segment_store = LocalSegmentStore(tmp_path / "segments")
         if request.param == "postgres":
             url, schema = request.getfixturevalue("postgres_config")
             return PostgresDataStore(url, task_files, schema=schema, segments=segment_store)
@@ -253,7 +256,7 @@ def test_maintain_deletes_only_segments_that_no_row_uses(open_store, monkeypatch
         store.maintain()
         # A deleted item keeps its segment until the purge.
         assert len(segment_files(tmp_path)) == 2
-        assert store.purge("acme", "t1")
+        assert store.deleted_items.purge("acme", "t1")
         store.maintain()
         assert len(segment_files(tmp_path)) == 1
         assert [item.item_id for item in store.query("acme")] == ["t3"]
@@ -268,7 +271,7 @@ def test_a_restored_item_reads_its_content_from_the_segment_that_its_delete_kept
         store.delete("acme", "t1")
         store.maintain()
         assert len(segment_files(tmp_path)) == 1
-        store.restore("acme", ["t1"])
+        store.deleted_items.restore("acme", ["t1"])
         assert store.read("acme", "t1").content == {**ATIF, "steps": [{"step_id": 1, "message": "one"}]}
         assert store.read("acme", "t1").digest == created.digest
 
@@ -293,7 +296,7 @@ def test_the_deployment_gives_its_segment_store_to_the_data_store(tmp_path):
     )
     dispatcher = build_dispatcher(settings)
     try:
-        dispatcher.data_store.create("acme", [trajectory("t1", "one")])
+        dispatcher.data.store.create("acme", [trajectory("t1", "one")])
     finally:
         dispatcher.close()
     assert len(list((tmp_path / "records" / "segments").glob("*/*.jsonl"))) == 1
@@ -402,6 +405,70 @@ def test_create_refuses_a_staged_segment_that_cleanup_reclaimed(open_store, monk
         assert store.read("acme", "t") is None
 
 
+class FirstByteCacheStore(LocalSegmentStore):
+    """A local store behind a cache of first bytes: ``read`` gives the first byte of a segment that it gave before,
+    also after the segment is gone. ``check_readable`` reads the files."""
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.first_bytes = {}
+
+    def read(self, partition, lines):
+        first = [line for line in lines if (line.offset, line.length) == (0, 1)]
+        if len(first) == len(lines) and all((partition, line.segment_id) in self.first_bytes for line in lines):
+            return tuple(self.first_bytes[partition, line.segment_id] for line in lines)
+        found = super().read(partition, lines)
+        if len(first) == len(lines):
+            self.first_bytes.update(
+                {(partition, line.segment_id): data for line, data in zip(lines, found, strict=True)}
+            )
+        return found
+
+    def check_readable(self, partition, segment_ids):
+        super().read(partition, [SegmentLine(segment_id, 0, 1) for segment_id in segment_ids])
+
+
+def test_publication_refuses_a_reclaimed_segment_that_a_cache_still_serves(open_store, tmp_path):
+    segments = FirstByteCacheStore(tmp_path / "segments")
+    with closing(open_store(segment_store=segments)) as store:
+        (kept,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        (reclaimed,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        first_byte = [SegmentLine(reclaimed.segment_id, 0, 1)]
+        # A reader fills the cache. Cleanup then removes the file and loses its transaction, so the row stays.
+        assert segments.read("acme", first_byte) == (b"{",)
+        segments.delete("acme", reclaimed.segment_id)
+        assert segments.read("acme", first_byte) == (b"{",)
+
+        with store.transaction() as connection:
+            store.check_segments(connection, "acme", [kept.segment_id])
+            with pytest.raises(SegmentNotFoundError):
+                store.check_segments(connection, "acme", [kept.segment_id, reclaimed.segment_id])
+
+
+class FixedReplyStore(LocalSegmentStore):
+    """A store whose ``read`` gives ``replies`` for each call, as a store outside this repository can."""
+
+    def __init__(self, directory, replies):
+        super().__init__(directory)
+        self.replies = replies
+
+    def read(self, partition, lines):
+        return self.replies
+
+
+def test_the_default_check_refuses_a_missing_segment_and_a_short_reply(tmp_path):
+    store = LocalSegmentStore(tmp_path)
+    store.write("acme", "kept", b"{}\n")
+    store.check_readable("acme", ["kept"])
+    store.check_readable("acme", [])
+    with pytest.raises(SegmentNotFoundError):
+        store.check_readable("acme", ["kept", "gone"])
+    # Fewer replies than segments, and an empty reply.
+    for replies, segment_ids in (((), ["kept"]), ((b"",), ["kept"]), ((b"{", b""), ["kept", "other"])):
+        with pytest.raises(SegmentNotFoundError):
+            FixedReplyStore(tmp_path, replies).check_readable("acme", segment_ids)
+
+
 def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_config, tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor, TimeoutError
     from threading import Event
@@ -438,3 +505,26 @@ def test_cleanup_waits_for_a_postgres_reader_of_a_replaced_segment(postgres_conf
         assert reader.result(timeout=10).content == a.content
         assert cleanup.result(timeout=10) == 1
         assert store.read("acme", "t").content == b.content
+
+
+def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_raises(tmp_path, monkeypatch):
+    """A failed delete keeps the directory and the use record of a job directory; a delete never leaves a part."""
+    store = LocalSegmentStore(tmp_path)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "job.json").write_text("{}")
+    store.directories.write_directory("job-data/kept", source)
+    store.directories.write_directory("job-data/gone", source)
+    store.directories.delete_directory("job-data/missing")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("cannot move the directory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(segments_module.os, "replace", fail)
+        with pytest.raises(PermissionError):
+            store.directories.delete_directory("job-data/kept")
+    assert store.directories.read_directory_uri("job-data/kept") is not None
+    store.directories.delete_directory("job-data/gone")
+    assert store.directories.read_directory_uri("job-data/gone") is None
+    assert list((tmp_path / "directories" / ".deleted").iterdir()) == []

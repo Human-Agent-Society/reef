@@ -11,13 +11,13 @@ asks for the hour again before it ends (:class:`SandboxKeeper`).
 A service can keep a sandbox's ports private and return a traffic access token for them. An :class:`E2BSession`
 then sends that token with each request to the sandbox's relays (:meth:`E2BSession.tunnel_headers`).
 
-This module loads without the optional E2B SDK; opening a sandbox requires it (``reef-infra[e2b]``). The package
-``reef.execution.sandbox.e2b`` exports its names.
+This module loads without the optional E2B SDK; opening a sandbox requires it (``reef-infra[e2b]``).
 """
 
 from __future__ import annotations
 
 import logging
+import random
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -57,6 +57,24 @@ SANDBOX_RENEW_MARGIN_S = 300
 TRAFFIC_ACCESS_TOKEN_HEADER = "e2b-traffic-access-token"
 #: The arguments of ``Sandbox.create`` that ``E2BExecutor.open`` sets; ``sandbox_options`` must not name them.
 SANDBOX_CREATE_ARGUMENTS = frozenset({"template", "timeout", "api_key", "metadata"})
+#: Retry parameters when ``Sandbox.create`` is refused for capacity (HTTP 429 or 503).
+CREATE_CAPACITY_FIRST_PAUSE_S = 1.0
+CREATE_CAPACITY_MAX_PAUSE_S = 16.0
+CREATE_CAPACITY_WAIT_S = 60.0
+CREATE_CAPACITY_RETRY_STATUSES = frozenset({429, 503})
+
+
+def _is_capacity_refusal(exc: BaseException, e2b_module: Any) -> bool:
+    """Return True when ``exc`` indicates a transient E2B capacity refusal."""
+    for name in ("RateLimitException", "ServiceBusyException"):
+        cls = getattr(e2b_module, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException) and isinstance(exc, cls):
+            return True
+    for attr in ("status_code", "status"):
+        status = getattr(exc, attr, None)
+        if status in CREATE_CAPACITY_RETRY_STATUSES:
+            return True
+    return False
 
 
 def template_alias(adapter: str, version: str) -> str:
@@ -184,26 +202,77 @@ class E2BExecutor(RemoteExecutor):
     def open(self) -> E2BSession:
         if not self.template:
             raise ProgramLaunchError("an E2B sandbox needs a template")
-        from e2b import Sandbox
+        import e2b
 
         options = self.sandbox_options()
         reserved = sorted(options.keys() & SANDBOX_CREATE_ARGUMENTS)
         if reserved:
             raise ProgramLaunchError(f"sandbox_options must not set {', '.join(reserved)}: E2BExecutor sets them")
         self.reap_once()
-        try:
-            if self.npm_package:
+        if self.npm_package:
+            try:
                 ensure_template(self.template, self.npm_package, self.api_key)
-            sandbox = Sandbox.create(
-                template=self.template,
-                # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
-                timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
-                api_key=self.api_key,
-                metadata=self.labels(),
-                **options,
+            except Exception as exc:
+                raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+        deadline = time.monotonic() + CREATE_CAPACITY_WAIT_S
+        pause_s = CREATE_CAPACITY_FIRST_PAUSE_S
+        last_capacity_error: Exception | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = last_capacity_error if last_capacity_error is not None else "retry budget exhausted"
+                raise ProgramLaunchError(
+                    f"the E2B sandbox did not start after waiting for capacity: {detail}"
+                ) from last_capacity_error
+            request_timeout = options.get("request_timeout")
+            # A request timeout that the executor sets is the time that one create may take, such as the start of a
+            # large image: the capacity window bounds only the retries. Without one, a create gets the rest of the
+            # window.
+            if (
+                isinstance(request_timeout, (int, float))
+                and not isinstance(request_timeout, bool)
+                and request_timeout > 0
+            ):
+                call_request_timeout = float(request_timeout)
+            else:
+                call_request_timeout = remaining
+            call_options = {**options, "request_timeout": call_request_timeout}
+            try:
+                sandbox = e2b.Sandbox.create(
+                    template=self.template,
+                    # E2B refuses a longer life than its ceiling; the session extends it while the run still needs it.
+                    timeout=min(int(self.timeout_s + SANDBOX_MARGIN_S), SANDBOX_MAX_TIMEOUT_S),
+                    api_key=self.api_key,
+                    metadata=self.labels(),
+                    **call_options,
+                )
+                break
+            except Exception as exc:
+                if not _is_capacity_refusal(exc, e2b):
+                    raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+                last_capacity_error = exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProgramLaunchError(
+                        f"the E2B sandbox did not start after waiting for capacity: {exc}"
+                    ) from exc
+                wait_s = min(pause_s, remaining) * random.uniform(0.5, 1.0)
+                logger.info("E2B sandbox create waits %.2f s for capacity: %s", wait_s, exc)
+                time.sleep(wait_s)
+                pause_s = min(pause_s * 2, CREATE_CAPACITY_MAX_PAUSE_S)
+        # Sandbox.create keeps request_timeout on connection_config; restore the session timeout before use.
+        connection_config = getattr(sandbox, "connection_config", None)
+        if connection_config is not None and hasattr(connection_config, "request_timeout"):
+            default_timeout = getattr(
+                getattr(e2b, "connection_config", None), "REQUEST_TIMEOUT", CREATE_CAPACITY_WAIT_S
             )
-        except Exception as exc:
-            raise ProgramLaunchError(f"the E2B sandbox did not start: {exc}") from exc
+            configured_timeout = options.get("request_timeout")
+            if configured_timeout is None:
+                connection_config.request_timeout = default_timeout
+            elif configured_timeout == 0 and not isinstance(configured_timeout, bool):
+                connection_config.request_timeout = None
+            else:
+                connection_config.request_timeout = configured_timeout
         try:
             self.check_sandbox(sandbox)
         except BaseException:

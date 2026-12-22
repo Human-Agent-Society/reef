@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytest.importorskip("ray", reason="requires the optional Ray runtime")
+
 from reef.inference import deployment as registry
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.control import VLLMExecutor
@@ -91,7 +93,7 @@ from reef.inference.engines.vllm.service import VLLMInferenceService
 service = VLLMInferenceService.from_config(dict(model_path='model', num_gpus=1, gpus_per_engine=1, gpus_per_node=1))
 assert service.config.options['logprobs_mode'] == 'processed_logprobs'
 from reef.inference.engines.vllm import backend, control, engine, launch, service as service_module, worker
-from reef.inference.interfaces import InferenceEngine
+from reef.inference.contracts import InferenceEngine
 assert engine.ReefVLLMEngine.__bases__ == (InferenceEngine,)
 assert not any(name.startswith(('slime.', 'reef.train.slime_backend.', 'reef.inference.engines.sglang')) for name in sys.modules)
 service.close()
@@ -120,7 +122,7 @@ def test_engine_group_probes_ports_from_the_configured_base_per_host(monkeypatch
 
     hosts = iter(["node-a", "node-a", "node-b"])
     monkeypatch.setattr(launch_module.ray, "get", lambda value: value)
-    monkeypatch.setattr(launch_module.VLLMEngineGroup, "_launch_actor", lambda self, index: Actor(next(hosts)))
+    monkeypatch.setattr(launch_module.VLLMEngineGroup, "launch_actor", lambda self, index: Actor(next(hosts)))
     config = VLLMSettings("model", 3, 1, 3, router_url="http://router", engine_port_base=20000)
     group = launch_module.VLLMEngineGroup(config, placement=None)
     group.start_engines({})

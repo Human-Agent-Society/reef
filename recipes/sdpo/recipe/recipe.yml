@@ -1,0 +1,38 @@
+# The SDPO recipe: Self-Distillation Policy Optimization (arXiv:2601.20802). The served model answers each question
+# of a step several times; a correct attempt's response becomes the teacher's demonstration for its siblings. Each
+# round finds the first complete step, writes each attempt's teacher request with a correct sibling's response, and
+# trains the built-in sdpo objective on them; the next round proposes the trained artifact, and a recipe without
+# tests serves it. See ../README.md.
+schema: reef.recipe/1
+name: sdpo
+version: "1"
+target: weights
+src:
+  entry: src/run.py
+  # A round reads each report and its call, one call each, and waits for its job only as long as Reef keeps no other
+  # round open; the job runs on after it.
+  timeout_sec: 1200
+config:
+  # The grid of one step: groups_per_step questions, each answered rollouts_per_group times. Each report gives its
+  # step, group and rollout in its metadata. One step is one job: one optimizer step when Slime's global-batch-size
+  # is groups_per_step times rollouts_per_group, at most 1000, the records of one register_set.
+  groups_per_step: 32
+  rollouts_per_group: 8
+  # The teacher's windows: the longest reprompt, and the longest teacher sequence that trains.
+  max_teacher_prompt_tokens: 10240
+  max_teacher_tokens: 18944
+  # Which attempt is correct, and what the teacher reads: a correct sibling's response, without its <think> blocks
+  # and never the attempt's own; the environment's feedback (the report's teacher_context) when enabled, by default
+  # only for an attempt without a correct sibling.
+  success_reward_threshold: 0.5
+  allow_own_success_as_demonstration: false
+  remove_thinking_from_demonstration: true
+  include_environment_feedback: false
+  environment_feedback_only_without_solution: true
+  # The parameters of each training job, which the training backend checks. Without algorithm_options, the sdpo
+  # algorithm's defaults apply: an EMA teacher of the student, the Jensen-Shannon divergence over the student's top
+  # 100 tokens. A deployment adds its backend's options, such as Slime's, with --config of reef recipe run.
+  job_parameters: {}
+permissions:
+  actions: [register_set, train]
+  objectives: [sdpo]

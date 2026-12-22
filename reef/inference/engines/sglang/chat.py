@@ -15,20 +15,23 @@ from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
     CapturedGeneration,
     ChatCall,
-    ChatStreamRelay,
+    EngineAnswerError,
     NativeGenerateClient,
-    StreamedToolCall,
-    StreamingToolParser,
     TokenNativeChatHandler,
-    argument_text,
     finite_log_prob,
     normalize_finish_reason,
     positive_max_tokens,
-    sse_json_events,
     stream_ids,
 )
-from reef.inference.http import HttpInferenceHandler, RequestHeadersFactory
-from reef.inference.interfaces import InferenceArtifact, InferenceStream
+from reef.inference.chat_streaming import (
+    ChatStreamRelay,
+    StreamedToolCall,
+    StreamingToolParser,
+    argument_text,
+    sse_json_events,
+)
+from reef.inference.contracts import InferenceArtifact, InferenceStream
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.
@@ -118,19 +121,22 @@ class SGLangGenerateClient(NativeGenerateClient):
         return native_payload
 
     def parse(self, response: Mapping[str, Any]) -> CapturedGeneration:
-        normalized = normalize_native_response(dict(response))
-        meta = normalized["meta_info"]
-        text = normalized.get("text")
-        if not isinstance(text, str):
-            raise ValueError("SGLang response is missing generated text")
-        output_ids, rollout_log_probs = output_tensors(meta)
-        return CapturedGeneration(
-            output_ids=output_ids,
-            rollout_log_probs=rollout_log_probs,
-            finish_reason=normalize_finish_reason(meta.get("finish_reason")),
-            text=text,
-            public_meta={key: value for key, value in meta.items() if key not in PRIVATE_META_KEYS},
-        )
+        try:
+            normalized = normalize_native_response(dict(response))
+            meta = normalized["meta_info"]
+            text = normalized.get("text")
+            if not isinstance(text, str):
+                raise ValueError("SGLang response is missing generated text")
+            output_ids, rollout_log_probs = output_tensors(meta)
+            return CapturedGeneration(
+                output_ids=output_ids,
+                rollout_log_probs=rollout_log_probs,
+                finish_reason=normalize_finish_reason(meta.get("finish_reason")),
+                text=text,
+                public_meta={key: value for key, value in meta.items() if key not in PRIVATE_META_KEYS},
+            )
+        except ValueError as error:
+            raise EngineAnswerError(str(error)) from error
 
     def tool_parser(self, tools: list[dict[str, Any]], parser_name: str, tokenizer: Any) -> Any:
         """Load the parser shipped with the selected SGLang runtime."""
@@ -309,7 +315,7 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         force_reasoning: bool | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
         client: NativeGenerateClient | None = None,
-        request_headers: RequestHeadersFactory | None = None,
+        request_headers: UpstreamRequestHeaders | None = None,
     ) -> None:
         super().__init__(
             upstream_url,

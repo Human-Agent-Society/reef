@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from reef.evaluation import (
+from reef.core.evaluation.selection import (
     CandidateEvaluationPlugin,
     CandidateEvaluator,
     CandidateSelector,
@@ -17,14 +17,9 @@ from reef.evaluation import (
     SelectionDecision,
     UpdateCandidate,
 )
-from reef.evaluation.harness import (
-    EVALUATION_SIDES,
-    ComparePolicy,
-    FloorPolicy,
-    HarnessCandidateEvaluator,
-    NoEvaluationPolicy,
-    TaskScorePolicy,
-)
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy, TaskScorePolicy
+from reef.protocol.evaluation.selection import EVALUATION_SIDES
 
 
 class DecideOnlyBackend(CandidateEvaluator):
@@ -251,6 +246,39 @@ def test_the_floor_policy_scores_the_candidate_alone_and_selects_when_every_task
     for bad in (0, -1.0, True, float("nan")):
         with pytest.raises(ValueError, match="floor_score must be a positive number"):
             FloorPolicy(PairedScores([], []), floor_score=bad)
+
+    # With a share, a task needs that share of its runs to have a score: 1 of 4 is not enough, 2 of 4 is.
+    one_of_four = PairedScores(task_scores((1.0, None, None, None), (1.0, 1.0, None, None)), [])
+    shared = FloorPolicy(one_of_four, min_scored_share=0.5)
+    decision = shared.decide(candidate, shared.evaluate(candidate))
+    assert not decision.selected and (decision.metrics["passed"], decision.metrics["failed"]) == (1, 1)
+    unshared = FloorPolicy(one_of_four)
+    assert unshared.decide(candidate, unshared.evaluate(candidate)).selected
+    with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
+        FloorPolicy(one_of_four, min_scored_share=1.5)
+    # A share at the limit is enough: 7 of 50 is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(tuple([1.0] * 7 + [None] * 43)), [])
+    at_limit = FloorPolicy(seven_of_fifty, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
+
+
+@pytest.mark.parametrize("statistic", ["wins", "mean"])
+def test_the_compare_policy_needs_its_share_of_complete_pairs(statistic: str) -> None:
+    candidate = UpdateCandidate("job-7")
+    # The candidate wins the one pair that both sides scored; the other three pairs have a failed side.
+    evaluator = PairedScores(task_scores(1.0, None, None, 1.0), task_scores(0.0, 1.0, 1.0, None))
+    unshared = ComparePolicy(evaluator, statistic=statistic)
+    assert unshared.decide(candidate, unshared.evaluate(candidate)).selected
+    shared = ComparePolicy(evaluator, statistic=statistic, min_scored_share=0.5)
+    decision = shared.decide(candidate, shared.evaluate(candidate))
+    assert not decision.selected and decision.metrics["dropped"] == 3
+    assert decision.reason == "Only 1 of 4 rollout pairs have two scores, below the required share of 0.5."
+    with pytest.raises(ValueError, match="min_scored_share must be a number from 0 to 1"):
+        ComparePolicy(evaluator, min_scored_share=-0.5)
+    # A share at the limit is enough: 7 of 50 pairs is 0.14, although 0.14 * 50 is more than 7 in floating point.
+    seven_of_fifty = PairedScores(task_scores(*[1.0] * 7, *[None] * 43), task_scores(*[0.0] * 50))
+    at_limit = ComparePolicy(seven_of_fifty, statistic=statistic, min_scored_share=0.14)
+    assert at_limit.decide(candidate, at_limit.evaluate(candidate)).selected
 
 
 def test_rejected_decision_is_not_selected() -> None:

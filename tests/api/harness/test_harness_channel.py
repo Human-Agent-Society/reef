@@ -26,10 +26,12 @@ from tests.support.harness_jobs import changed_rules
 from tests.support.harness_render import descriptor_data, write_descriptor
 from tests.support.harness_service import job_backend
 
-from reef.core.evaluation import EvaluationResult, UpdateCandidate
+from reef.core.evaluation.selection import EvaluationResult, UpdateCandidate
 from reef.harness.adapters import get_adapter
-from reef.harness.adapters.descriptor import DescriptorError, load_descriptor
-from reef.harness.tree import HarnessTree, TreePatch, render_tree
+from reef.harness.adapters.descriptor import DescriptorError
+from reef.harness.adapters.descriptor_parser import load_descriptor
+from reef.harness.tree.render import render_tree
+from reef.harness.tree.tree import HarnessTree, TreePatch
 
 TREE_V1 = HarnessTree(changed_rules("marker rules\n"))
 TREE_V2 = HarnessTree(changed_rules("marker marker rules\n"))
@@ -193,7 +195,7 @@ def test_artifact_reads_stay_responsive_during_evaluation(tmp_path, monkeypatch)
 
     async def run() -> None:
         dispatcher = channel_dispatcher(tmp_path, PATCHES)
-        backend = job_backend(dispatcher.get_or_create_scenario("delivery").trainer, dispatcher=dispatcher)
+        backend = job_backend(dispatcher.lifecycle.registry.get_or_create("delivery").trainer, dispatcher=dispatcher)
         evaluate_candidate = backend.evaluate
 
         def blocked_evaluate(candidate: UpdateCandidate, **options) -> EvaluationResult:

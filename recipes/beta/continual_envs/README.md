@@ -47,7 +47,7 @@ document `results/<generation>` of the task store `generated-tasks`.
 ## What it trains
 
 The served model's weights, on Harbor tasks built from its own failures. Each traffic session ends with a report of a
-judge's score, with no verifier. Each round of the generated-task recipe runs these steps:
+judge's score, with no verifier. Each round of the generated-task method runs these steps:
 
 1. The round takes one window of sessions. It sends the sessions that scored at most `max_score` to a new run of the
    generation service.
@@ -55,7 +55,7 @@ judge's score, with no verifier. Each round of the generated-task recipe runs th
    about building tasks. A run publishes each task when it passes, and goes on across rounds.
 3. Each generation downloads the tasks that every working run published since the last one, and returns once
    `min_tasks` are there. Harbor's oracle and nop agents check each task on this host.
-4. The recipe trains on the tasks' rollouts with their verifier rewards. The next window is the traffic of the trained
+4. Reef trains on the tasks' rollouts with their verifier rewards. The next window is the traffic of the trained
    policy.
 
 A run has no time limit; one whose progress stops for `stall_seconds` is cancelled. [`generator.py`](generator.py)
@@ -75,7 +75,7 @@ See [generated tasks](../../../docs/user-guide/recipes/generated-tasks.rst) and 
 [settings reference](../../../docs/reference/configuration-settings.rst#recipe).
 
 The recipe file (`recipe.yaml`,
-[mounted on a scenario](../../../docs/reference/configuration-recipe.rst#mount-a-recipe-on-a-scenario)) sets the
+[mounted on a scenario](../../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)) sets the
 generator's keys in `recipe.samples.generator.config`:
 
 - `service_url`, `spec`, `generator` (required): the Platform's URL, the spec (`<name>` or `<name>@<version>`), and
@@ -148,7 +148,7 @@ continual_envs/
   sessions.py              the traffic sessions of a round's records, and the folders that a run reads
   examples/terminalworld/
     serve.yaml             Qwen3.5-9B on Slime, one node of 8 GPUs, on a replay of TerminalWorld traffic
-    recipe.yaml            the generated-task recipe, which the scenario traffic mounts
+    recipe.yaml            the recipe file of generated tasks, which the scenario traffic mounts
 ```
 
 The tests are in [`tests/recipes/continual_envs/`](../../../tests/recipes/continual_envs/).
