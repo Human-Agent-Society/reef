@@ -18,6 +18,7 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
+from reef.control.operations import artifact_evaluations
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
@@ -339,7 +340,7 @@ def test_the_next_round_waits_for_an_evaluation_and_a_stopped_run_leaves_it_runn
         await opened.evaluate("e", benchmark=benchmark)
         assert "no train or evaluate action" in await opened.call("POST", "/resume", status=400, json={"done": "x"})
         record = await opened.call("POST", "/resume", json={"done": "e"})
-        assert record["resume"] == {"done": "e", "script": "src"}
+        assert record["resume"] == {"evaluation": "e", "script": "src"}
         assert not resumes()
         opened.finish_rollout(1.0)
         await opened.ended("e")
@@ -376,7 +377,7 @@ def test_a_request_that_started_nothing_leaves_its_key_free(tmp_path: Path, monk
     with_round(tmp_path, check)
 
 
-def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path) -> None:
+def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatch) -> None:
     async def check(opened: Round) -> None:
         benchmark, tasks = await opened.tasks("made", "a")
         call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "e")
@@ -388,5 +389,16 @@ def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path) -> None:
         )
         assert client.status == 400 and "recipes use these IDs" in await client.text()
         await opened.evaluate("e", benchmark=benchmark)
+
+        # A release before the check took such an ID: its client still finds its evaluation, and the round does not.
+        call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "old")
+        body = {**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id}
+        with monkeypatch.context() as patch:
+            patch.setattr(artifact_evaluations, "RECIPE_CALL_PREFIX", "none:")
+            started = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        again = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+        assert started.status == again.status == 202
+        assert (await started.json())["evaluation_id"] == (await again.json())["evaluation_id"]
+        assert "another caller" in await opened.evaluate("old", status=409, benchmark=benchmark)
 
     with_round(tmp_path, check)

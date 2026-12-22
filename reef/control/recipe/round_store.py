@@ -63,8 +63,8 @@ class RoundResume:
       records that the scenario keeps count.
     - ``at`` is a finite positive Unix time in seconds: the next round opens at or after it.
     - ``done`` is the key of a ``train`` action of the run, of an evaluation that ``script`` started, or of both: the
-      next round opens once each of them ended, in success or failure. ``script`` is the script that set the
-      condition, or None in a record of a release before the evaluations: then ``done`` names a training alone.
+      next round opens once each of them ended, in success or failure. ``script`` is None when ``done`` names a
+      training alone.
 
     ``after_sequence`` and ``request_type`` are None when ``new_records`` is, and ``script`` when ``done`` is.
     Purpose: the resume route makes it; the round loop reads it before it opens the next round.
@@ -118,14 +118,18 @@ class RoundResume:
             return document
         if self.at is not None:
             return {"at": self.at}
-        return {"done": self.done, "script": self.script}
+        if self.script is not None:
+            # Not under "done": a release without evaluations would wait for a training alone, and open the round early.
+            # It cannot read this condition, so the run waits there.
+            return {"evaluation": self.done, "script": self.script}
+        return {"done": self.done}
 
     @classmethod
     def from_document(cls, document: JsonValue) -> RoundResume:
         """The condition of ``document``, an object that ``document`` made."""
         if not isinstance(document, dict):
             raise RoundStoreError("a stored resume condition is an object")
-        at, done = document.get("at"), document.get("done")
+        at, done = document.get("at"), document.get("evaluation", document.get("done"))
         new_records, after_sequence, retained_before, lost_before = (
             None if document.get(name) is None else require_int(document[name])
             for name in ("new_records", "after_sequence", "retained_before", "lost_before")

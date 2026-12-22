@@ -843,12 +843,11 @@ def resume_when(
         else:
             done = require_text(body["done"], "done")
             current = dispatcher.lifecycle.registry.require(credential.scenario)
-            if (
-                train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done) is None
-                and round_evaluation(current, rounds, credential.phase, done) is None
-            ):
+            training = train_action_progress(current, dispatcher.coordination.work_queue, credential.run_id, done)
+            evaluation = round_evaluation(current, rounds, credential.phase, done)
+            if training is None and evaluation is None:
                 raise ValueError(f"the run took no train or evaluate action with the key {done!r}")
-            resume = RoundResume(done=done, script=credential.phase)
+            resume = RoundResume(done=done, script=None if evaluation is None else credential.phase)
         return rounds.resume_when(record, resume).document()
 
 
