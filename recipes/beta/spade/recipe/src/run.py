@@ -65,10 +65,11 @@ MODEL_RETRY_SECONDS = 60.0
 MODEL_FAILURES = 30
 #: The checks of one agent on a task that may give no score before the task is refused.
 CHECK_ATTEMPTS = 3
-#: The evaluations that may give a task no reward with its hint before the report says that it was not measured. A round
-#: can open just before the version of the round before serves. The evaluation then starts on the older version, and the
-#: rollouts that have not started when the version changes fail.
+#: The evaluations that may give a task no reward with its hint before the report says that it was not measured.
 PLAY_ATTEMPTS = 3
+#: The rounds in a row that the plays with the hint wait, ``MODEL_RETRY_SECONDS`` apart, until the version of the round
+#: before has loaded. The generation then goes on without them.
+VERSION_WAITS = 60
 #: The most bytes of the JSON of one Designer reply that the state keeps (Reef's limit is 1 MiB for a value).
 MAX_REPLY_BYTES = 1_000_000
 #: The characters of an error that the state keeps, and the accepted tasks that a new one is compared with.
@@ -138,8 +139,9 @@ def new_generation(generation: int) -> dict[str, Any]:
         "check": None,
         # The job that runs or is about to: {number, tasks, start}. start is the artifact that it trains from.
         "job": None,
-        # The plays with the hint that run: {attempt, tasks, artifact}. tasks has the item IDs of the tasks with their
-        # hint, and artifact is the one that was active when the round that started them opened.
+        # The plays with the hint that run: {attempt, tasks, artifact, first_wait}. tasks has the item IDs of the tasks
+        # with their hint, and artifact is the one that was active when the round that started them opened. first_wait
+        # is the first of the rounds in a row that waited for the active version to load, or None.
         "play": None,
     }
 
@@ -443,7 +445,7 @@ def play_with_hints() -> dict[str, Any] | None:
             else:
                 by_item[item] = proposal
     if progress["play"] is None:
-        progress["play"] = {"attempt": 1, "tasks": list(by_item), "artifact": None}
+        progress["play"] = {"attempt": 1, "tasks": list(by_item), "artifact": None, "first_wait": None}
     play = progress["play"]
     while play["tasks"]:
         key = f"{key_of('hint')}-{play['attempt']}"
@@ -463,14 +465,27 @@ def play_with_hints() -> dict[str, Any] | None:
                 max_concurrent_rollouts=int(config["hint_concurrency"]),
             )
         except ReefClientError as exc:
-            # Such as a scenario that serves no model at this moment.
+            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+                # The wait is no attempt. The number of the round counts, so a round that runs again counts once.
+                if play["first_wait"] is None:
+                    play["first_wait"] = number
+                play["artifact"] = None
+                waits = number - play["first_wait"] + 1
+                if waits < VERSION_WAITS:
+                    save()
+                    print(f"the plays with the hint wait: {exc.body}")
+                    return {"at": time.time() + MODEL_RETRY_SECONDS}
+                why = f"no plays with the hint, the active version did not load in {waits} rounds: {exc.body}"
+                progress["error"] = progress["error"] or cut(why)
+                return None
+            # Such as a scenario that serves no model.
             if exc.status not in (400, 404):
                 raise
             print(f"Reef refused the plays with the hint: {exc}")
             if is_last:
                 progress["error"] = progress["error"] or cut(f"no plays with the hint: {exc}")
                 return None
-            play.update(attempt=play["attempt"] + 1, artifact=None)
+            play.update(attempt=play["attempt"] + 1, artifact=None, first_wait=None)
             save()
             return {"at": time.time() + MODEL_RETRY_SECONDS}
         if not evaluation.ended:
@@ -491,7 +506,7 @@ def play_with_hints() -> dict[str, Any] | None:
                 progress["error"] = progress["error"] or cut(error)
             else:
                 unscored.append(item)
-        play.update(attempt=play["attempt"] + 1, tasks=unscored, artifact=None)
+        play.update(attempt=play["attempt"] + 1, tasks=unscored, artifact=None, first_wait=None)
         save()
     return None
 

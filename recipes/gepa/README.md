@@ -155,6 +155,8 @@ and accepts and archives by the same rules. It differs in these points:
 - A model that does not answer loses no iteration: the next round asks again after five minutes. After 12 such rounds,
   the iteration ends without a child. It ends so at once when the model refuses the request, or when its reply holds no
   text.
+- While the scenario loads its model, an evaluation waits, and the next round asks again after five minutes. This loses
+  no try, no iteration and no metric call. After 12 rounds in a row, the run ends with the reason.
 - A model call follows no redirect, so its key goes to no other host. A redirect ends the run, with the reason.
 
 ## Files
