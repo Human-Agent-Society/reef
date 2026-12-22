@@ -32,6 +32,7 @@ RECIPE_ACTIONS = frozenset(
         "make_samples",
         "register_set",
         "register_tasks",
+        "import_artifact",
         "generate_tasks",
         "process",
         "train",

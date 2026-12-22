@@ -340,6 +340,16 @@
     "path": "/reef/scenarios/{scenario}/rounds/v1/train/{key}"
   },
   {
+    "operation": "recipe_rounds.get_artifact_tree",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts/{artifact_id}/tree"
+  },
+  {
+    "operation": "recipe_rounds.post_artifact",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts"
+  },
+  {
     "operation": "recipe_rounds.post_resume",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/rounds/v1/resume"
