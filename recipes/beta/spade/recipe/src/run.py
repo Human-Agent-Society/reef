@@ -486,7 +486,6 @@ def play_with_hints() -> dict[str, Any] | None:
         if not evaluation.ended:
             return {"done": key}
         unscored = []
-        artifact = evaluated_artifact(key)
         rollouts = {row["task"]: row["rollouts"] for row in evaluation.tasks}
         for item in play["tasks"]:
             proposal = by_item[item]
@@ -494,7 +493,7 @@ def play_with_hints() -> dict[str, Any] | None:
             scores = [rollout["score"] for rollout in own if rollout["score"] is not None]
             if scores:
                 proposal["with_hint"], proposal["rollouts"][1] = statistics.fmean(scores), len(scores)
-                proposal["artifacts"][1] = artifact
+                proposal["artifacts"][1] = evaluation.model_artifact_id
                 continue
             error = f"the plays of {proposal['name']} with its hint gave no reward: {own[0]['error']}"
             print(error)
@@ -505,13 +504,6 @@ def play_with_hints() -> dict[str, Any] | None:
         play.update(attempt=play["attempt"] + 1, tasks=unscored, first_wait=None)
         save()
     return None
-
-
-def evaluated_artifact(key: str) -> str | None:
-    """The version of the model that the evaluation ``key`` ran on, or None when Reef does not name it, such as an older
-    one."""
-    artifact = reef.request("GET", f"/evaluations/{key}?limit=1").get("model_artifact_id")
-    return None if artifact is None else str(artifact)
 
 
 # ---------------------------------------------------------------------------------------------------------- 5. close

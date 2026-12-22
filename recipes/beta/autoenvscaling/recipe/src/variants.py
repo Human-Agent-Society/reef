@@ -227,7 +227,7 @@ class Variants:
             if not evaluation.ended:
                 self.wait_for_calibration(slot)
                 return False
-            artifact = self.evaluated_artifact(key)
+            artifact = evaluation.model_artifact_id
             if None not in (artifact, serving) and artifact != serving:
                 # A person activated it after the round that started the evaluation opened. When the person went back
                 # since, only the answer shows it. The next round knows the version that serves then.
@@ -257,11 +257,6 @@ class Variants:
         if earlier is not None:
             slot["calibration"]["until"] = earlier["until"]
             self.check_time(slot)
-
-    def evaluated_artifact(self, key: str) -> str | None:
-        """The version that the evaluation ``key`` ran on, or None when Reef does not name it, such as an older one."""
-        artifact = self.reef.request("GET", f"/evaluations/{key}?limit=1").get("model_artifact_id")
-        return None if artifact is None else str(artifact)
 
     def wait_for_calibration(self, slot: dict[str, Any]) -> None:
         """Set the next look at a calibration, whose time must not be up."""
