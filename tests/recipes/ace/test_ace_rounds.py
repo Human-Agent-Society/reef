@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -181,6 +182,8 @@ class AceRounds:
         self.dispatcher.lifecycle.round_loop.stop()
         self.current = self.dispatcher.lifecycle.registry.get_or_create("s")
         self.served = Served(create_app(self.dispatcher, tokens=TOKEN))
+        #: The recipe directory whose script the rounds run.
+        self.recipe = RECIPE
         self.manifest = read_recipe_manifest(RECIPE)
         files = {
             str(path.relative_to(RECIPE)): path.read_bytes()
@@ -249,7 +252,7 @@ class AceRounds:
         round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
         credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
         self.output = subprocess.run(
-            [sys.executable, str(RECIPE / self.manifest.src.entry)],
+            [sys.executable, str(self.recipe / self.manifest.src.entry)],
             env={
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -962,22 +965,43 @@ def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], mode
 
 @pytest.mark.integration
 def test_the_state_keeps_every_lesson_that_the_harness_can_hold(rounds: Callable[..., AceRounds]) -> None:
-    wide = chr(0x1F600)
-    ace = rounds(job_samples=104)
-    names = [f"{number}{wide * 200}" for number in range(104)]
-    ace.accept(*(record for name in names for record in session(name, "Fix it.")))
-    lessons = [f"{number} {wide * 50_000}" for number in range(10)]
-    # The model refuses all runs but the first two. The second one stops the round, so the state holds the open job.
+    ace = rounds(job_samples=2)
+    ace.accept(*session("a", "First."), *session("b", "Second."))
+    # The state writes each character of the first two lessons as 12, and each one of the third as 4.
+    lessons = [*(f"{number} {chr(0x1F600) * 50_000}" for number in range(2)), '"' * 500_000]
+    # The second run stops the round, so the state holds the open job.
     ace.passed(reflection(), curation(*lessons), 503)
-    assert ace.state()["progress"]["playbook"]["parts"] > 1
+    held = ace.state()
+    assert held["progress"]["playbook"]["parts"] == 5
+    assert max(len(json.dumps(value)) for value in held.values()) > 0.9 * MAX_STATE_VALUE_BYTES
     open_next_round_now(ace)
-    ace.passed(reflection(), curation("Short."), *[400] * 102)
-    notes = ace.notes()
-    assert (notes["added"], notes["bullets"], len(notes["skipped"]), notes["skipped_more"]) == (11, 11, 100, 2)
+    ace.passed(reflection(), curation("Short."))
+    assert (ace.notes()["added"], ace.notes()["bullets"]) == (4, 4)
     assert all(lesson in ace.rules() for lesson in (*lessons, "Short."))
-    assert all(len(json.dumps(value)) < MAX_STATE_VALUE_BYTES for value in ace.state().values())
+    assert all(len(json.dumps(value)) < MAX_STATE_VALUE_BYTES for value in (*held.values(), *ace.state().values()))
     # The next job starts from all of them.
-    assert len(script_playbook(ace)["bullets"]) == 11
+    assert len(script_playbook(ace)["bullets"]) == 4
+
+
+@pytest.mark.integration
+def test_the_state_holds_any_names_of_runs_and_lists_the_first_ones_that_taught_nothing(
+    rounds: Callable[..., AceRounds], tmp_path: Path
+) -> None:
+    ace = rounds(job_samples=5)
+    # The script of this run lists 3 runs, not 100.
+    ace.recipe = tmp_path / "recipe"
+    shutil.copytree(RECIPE, ace.recipe, ignore=shutil.ignore_patterns("__pycache__"))
+    script = ace.recipe / ace.manifest.src.entry
+    text = script.read_text()
+    assert text.count("LISTED_SKIPS = 100\n") == 1
+    script.write_text(text.replace("LISTED_SKIPS = 100\n", "LISTED_SKIPS = 3\n"))
+    names = [f"{number}{chr(0x1F600) * 200}" for number in range(5)]
+    ace.accept(*(record for name in names for record in session(name, "Fix it.")))
+    ace.passed(*[400] * 5)
+    skipped = ace.state()["progress"]["job"]["skipped"]
+    assert skipped == ace.notes()["skipped"] and (len(skipped), ace.notes()["skipped_more"]) == (3, 2)
+    # So 100 of them take less than half of a state value. The other parts of it are numbers and short marks.
+    assert 100 * max(len(json.dumps(each)) for each in skipped) < MAX_STATE_VALUE_BYTES / 2
 
 
 @pytest.mark.integration
