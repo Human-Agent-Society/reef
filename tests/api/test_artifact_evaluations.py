@@ -30,10 +30,9 @@ from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.recipe.base import Recipe
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
@@ -206,7 +205,7 @@ def test_a_pending_evaluation_start_recovers_after_an_interrupted_append(
     )
     if interruption == "expired":
         monkeypatch.setattr(dispatcher, "work_retention_seconds", 0.000001)
-    evaluations = ArtifactEvaluations(dispatcher, pin_task_files=True)
+    evaluations = assemble_evaluations(dispatcher, pin_task_files=True)
     evaluation_reads = evaluations.reads
     original_append = dispatcher.coordination.work_queue.append
     restored_body: dict[str, object] = {}
@@ -574,7 +573,7 @@ def test_filtered_rollout_pages_keep_numeric_repeat_order(dispatcher_stack, tmp_
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
@@ -830,7 +829,7 @@ def test_an_evaluation_on_e2b_adds_the_rollouts_of_each_task_whose_template_item
 
     async def run() -> None:
         # No worker runs: the test takes and ends each item itself.
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
@@ -1149,7 +1148,7 @@ def test_with_prepared_templates_required_a_retry_that_waits_for_its_template_ho
 
     async def run() -> None:
         # No worker runs: the test takes and ends each item itself.
-        evaluations = ArtifactEvaluations(dispatcher, requires_prepared_templates=True)
+        evaluations = assemble_evaluations(dispatcher, requires_prepared_templates=True)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add", "sort")
             body = {
@@ -1311,7 +1310,7 @@ def test_collection_average_controls_progress_and_activation(
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         activated: list[str] = []
         evaluations.results.activations.activate = lambda scenario, request: activated.append(request.artifact_id)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
@@ -1360,9 +1359,7 @@ def test_collection_average_controls_progress_and_activation(
                         {key: value for key, value in row.items() if key not in newer} for row in kept["benchmarks"]
                     ]
                     store.keep_ended_progress(evaluation_id, stored.finished_at, {**older, "mean_score": 1.0})
-                later = EvaluationReads(
-                    dispatcher.lifecycle.access, dispatcher.data.queue, dispatcher.settings, dispatcher.data.store
-                )
+                later = EvaluationReads(dispatcher.settings, dispatcher.data.queue, dispatcher.data.store)
                 progress = later.status_json("s", [stored], score_levels=True)[0]["progress"]
                 assert progress["mean_score"] is None
                 for counts in (progress, *progress["benchmarks"]):
@@ -1384,7 +1381,7 @@ def test_a_retry_that_arrives_while_an_evaluation_ends_runs_after_the_end_and_re
     queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         store_end = evaluations.results.end
         retries: list[threading.Thread] = []
 

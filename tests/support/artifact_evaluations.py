@@ -20,7 +20,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.support.task_service_stubs import task_for
 
 from reef.artifact.artifact import Artifact
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation.policy import PolicyModel
@@ -150,7 +150,7 @@ def archive(root: Path, *names: str) -> bytes:
 def evaluating_server(dispatcher: Dispatcher, lab: TaskLab, **options: Any) -> tuple[TestServer, ArtifactEvaluations]:
     """The service and its evaluations. As in one process, the evaluation workers serve each candidate themselves;
     ``options`` go to ``ArtifactEvaluations``."""
-    evaluations = ArtifactEvaluations(dispatcher, **options)
+    evaluations = assemble_evaluations(dispatcher, **options)
     dispatcher.workers.add(
         EvaluationRolloutWorker(
             dispatcher.coordination.work_queue,

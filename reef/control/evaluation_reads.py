@@ -27,7 +27,6 @@ from reef.control.evaluation_progress import (
     rollout_waits,
 )
 from reef.control.evaluation_reads_calls import EvaluationCallReads
-from reef.control.scenario.access import ScenarioAccess
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
@@ -47,8 +46,7 @@ from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.data.store import DataStore
-from reef.storage.data.sync import ScenarioUses
-from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationSource, KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.record_items import evaluation_call_items
 
 #: The most ended evaluations whose progress one ``EndedProgress`` keeps.
@@ -147,7 +145,7 @@ def evaluation_summary(view: Mapping[str, object]) -> dict[str, object]:
 class EvaluationReads(EvaluationCallReads):
     """Reads the artifact evaluations of a service's scenarios, their rollouts, and the calls of their rollouts.
 
-    Values: ``access`` locks the scenarios. ``queue`` is the dispatcher's work queue, which holds the rollouts.
+    Values: ``source`` supplies scoped evaluation reads and owners. ``queue`` holds the rollouts.
     The reader extends ``EvaluationCallReads`` with rollout pages
     and evaluation status. ``ended_progress`` keeps the
     progress of ended evaluations for ``status_json``, and ``ended_summaries`` keeps their summaries for
@@ -161,10 +159,8 @@ class EvaluationReads(EvaluationCallReads):
     ended evaluation that it computed, and ``rollout_views`` the call totals of an ended rollout.
     """
 
-    def __init__(
-        self, access: ScenarioAccess, queue: WorkQueue, scenarios: ScenarioUses, store: DataStore | None
-    ) -> None:
-        super().__init__(access, queue, scenarios, store)
+    def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
+        super().__init__(source, queue, store)
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
@@ -514,8 +510,7 @@ class EvaluationReads(EvaluationCallReads):
         ]
         stored_progress: dict[str, dict[str, JsonValue] | None] = {}
         if unread:
-            with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-                store = current.store.evaluations
+            with self.source.evaluation_store(scenario) as store:
                 stored_progress = store.ended_progress(unread)
         for stored in evaluations:
             kept, progress = self.ended_progress.read(scenario, stored)
@@ -583,8 +578,7 @@ class EvaluationReads(EvaluationCallReads):
         ``ended_progress`` keeps its progress, for at most ``ENDED_PROGRESS_ENTRIES`` evaluations in the order of
         their last use. So a list reads and parses the request and the result of an ended evaluation once.
         """
-        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-            store = current.store.evaluations
+        with self.source.evaluation_store(scenario) as store:
             ends = store.newest_ends(limit=limit)
             with self.ended_summaries_lock:
                 kept = {
@@ -615,13 +609,13 @@ class EvaluationReads(EvaluationCallReads):
 
     def newest(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario``, newest first."""
-        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-            return current.store.evaluations.newest(limit=limit)
+        with self.source.evaluation_store(scenario) as store:
+            return store.newest(limit=limit)
 
     def newest_for_list(self, scenario: str, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         """At most ``limit`` evaluations of ``scenario`` for an HTTP list, newest first."""
-        with self.access.locked(scenario, wait_for_newest_commit=False) as current:
-            return current.store.evaluations.newest_for_list(limit=limit)
+        with self.source.evaluation_store(scenario) as store:
+            return store.newest_for_list(limit=limit)
 
 
 __all__ = [

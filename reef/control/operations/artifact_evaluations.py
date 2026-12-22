@@ -34,12 +34,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Literal, cast
 
-from reef.artifact.sources import ArtifactSources
-from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason, template_work
 from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifacts
 from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.evaluation_retries import RolloutAdmission, plan_rerun
 from reef.control.operations.evaluation_scheduling import apply_admission
 from reef.core.evaluation.requests import (
@@ -67,8 +65,8 @@ logger = logging.getLogger(__name__)
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    The dispatcher supplies ScenarioAccess (access) to lock scenarios and DispatcherSettings
-    (settings) to apply evaluation settings. Its WorkQueue (queue) carries rollouts to evaluation workers.
+    Admission supplies scenario access, result processing and the work queue for one deployment.
+    Settings applies evaluation changes to the same deployment.
     ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
     ``admission`` checks and queues each new evaluation. It holds the deployment's settings for them:
@@ -83,36 +81,17 @@ class ArtifactEvaluations:
     """
 
     def __init__(
-        self,
-        dispatcher: Dispatcher,
-        *,
-        task_sandbox_provider: str = "docker",
-        new_artifacts: NewArtifacts | None = None,
-        sources: ArtifactSources | None = None,
-        requires_prepared_templates: bool = False,
-        pin_task_files: bool = False,
+        self, admission: EvaluationAdmission, settings: DispatcherSettings, new_artifacts: NewArtifacts | None
     ) -> None:
-        if not isinstance(requires_prepared_templates, bool):
-            raise TypeError("requires_prepared_templates is a bool")
-        if not isinstance(pin_task_files, bool):
-            raise TypeError("pin_task_files is a bool")
-        self.reads = dispatcher.evaluation_reads
-        self.access = self.reads.access
-        self.settings = dispatcher.settings
+        self.admission = admission
+        self.settings = settings
         self.new_artifacts = new_artifacts
-        self.queue = self.reads.queue
-        self.results = EvaluationResults(self.reads, dispatcher.serving, dispatcher.work_retention_seconds)
+        self.results = admission.results
+        self.reads = self.results.reads
+        self.access = admission.access
+        self.queue = admission.queue
         self.reader: threading.Thread | None = None
-        self.admission = EvaluationAdmission(
-            dispatcher.lifecycle.candidates,
-            self.results,
-            dispatcher.data,
-            task_sandbox_provider=task_sandbox_provider,
-            sources=ArtifactSources.from_setting(()) if sources is None else sources,
-            requires_prepared_templates=requires_prepared_templates,
-            pin_task_files=pin_task_files,
-        )
-        self.automatic = AutomaticEvaluations(self.admission)
+        self.automatic = AutomaticEvaluations(admission)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""

@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from reef.assembly import ScenarioReads, ServiceSettings
-from reef.plugins.evaluation import ArtifactEvaluationRequest
+from reef.assembly import ScenarioReads, ServiceSettings, open_coordination
+from reef.plugins.data_store import evaluation_call_item
+from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
+from reef.plugins.work_queue import (
+    EVALUATION_ROLLOUT_KIND_CONTRACT,
+    EVALUATIONS_QUEUE,
+    EvaluationCall,
+    EvaluationCallSummary,
+    EvaluationRollout,
+)
 from reef.testing.samples import scenario_samples
 from reef.testing.scenarios import scenario_session
 
@@ -30,9 +39,9 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
         session.evaluations.fail("e1", error="failed", finished_at=2)
     reads = ScenarioReads.open(deployment)
     try:
-        assert reads.owner("math") == "acme"
+        assert reads.scenario_owner("math") == "acme"
         # A scenario without settings is its own owner.
-        assert reads.owner("other") == "other"
+        assert reads.scenario_owner("other") == "other"
         stored = reads.evaluation("math", "e1")
         assert stored is not None and (stored.state, stored.request.artifact_id) == ("failed", "artifact-1")
         assert reads.evaluation("math", "missing") is None
@@ -41,3 +50,33 @@ def test_a_scenario_reads_its_owner_and_its_stored_evaluations(tmp_path: Path) -
         assert list(scenario_samples(reads.data, "acme", "math").read([])) == []
     finally:
         reads.close()
+
+
+def test_standalone_reader_exports_stored_trajectory_after_reopen(tmp_path: Path) -> None:
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest("a", "weights", {"name": "native"}, task_names=("add",))
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="eval", request=request, owner="worker", created_at=1)
+    rollout = EvaluationRollout(
+        "math", "eval", "a", "weights", 0, "add", 0, PolicyModel("m"), {"name": "native"}, "docker", {}
+    )
+    call = EvaluationCall(
+        EvaluationCallSummary(0, 0, 1, 0, "/v1/chat/completions", 200, 2.0, 0.5, None, None, "stop", 0),
+        {"model": "m", "messages": [{"role": "user", "content": "Add one"}]},
+        {"choices": [{"message": {"role": "assistant", "content": "Two"}, "finish_reason": "stop"}]},
+    )
+    with closing(ScenarioReads.open(deployment)) as writer:
+        writer.data.create("acme", [evaluation_call_item("math", "a", "eval", call)])
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as source,
+    ):
+        queue = coordination.work_queue
+        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
+        queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
+        reader = EvaluationReads(source, queue, source.data)
+        assert reader.trajectories_json("math", "missing", 0, 0) is None
+        (trajectory,) = reader.trajectories_json("math", "eval", 0, 0)
+        assert trajectory["extra"]["reef"]["records"][0]["agent_record_id"] == "eval:0:0:1:0"

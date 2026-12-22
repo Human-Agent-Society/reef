@@ -38,10 +38,9 @@ from tests.support.runtime_stubs import served_weights_live
 from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.artifact import Artifact
-from reef.control.api.app import create_app
+from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, FAILURES_ERROR, ROLLOUTS_LOST_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.evaluation_settlement import FAILURE_CHECK_ROLLOUTS
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.snapshots import ScenarioSnapshots
@@ -500,7 +499,7 @@ def test_a_model_artifact_is_evaluated_with_a_harness_tree_from_an_artifact_item
     )
 
     async def run() -> None:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))) as client:
             artifact_id = await created(client, tmp_path, "add")
             await client.post("/reef/scenarios", headers=AUTH, json={"name": "other", "owner": "s"})
@@ -763,7 +762,7 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     try:
         dispatcher.lifecycle.registry.get_or_create("s", allow_implicit_creation=True)
-        results = ArtifactEvaluations(dispatcher).results
+        results = assemble_evaluations(dispatcher).results
         queue = dispatcher.coordination.work_queue
         request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
         with dispatcher.lifecycle.access.locked("s") as current:
@@ -812,7 +811,7 @@ def test_settlement_reads_scores_only_after_the_failure_check_can_stop_the_run(
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     try:
         dispatcher.lifecycle.registry.get_or_create("s", allow_implicit_creation=True)
-        results = ArtifactEvaluations(dispatcher).results
+        results = assemble_evaluations(dispatcher).results
         queue = dispatcher.coordination.work_queue
         request = ArtifactEvaluationRequest(
             "a1",
@@ -984,7 +983,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
 
     def kept(evaluation_id: str) -> dict[str, object]:
@@ -1031,9 +1030,7 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
             assert reads == []
             # A process that starts later has no progress in memory: the store gives the progress that was kept.
             stored = evaluation_reads.get("s", first)
-            later = EvaluationReads(
-                dispatcher.lifecycle.access, dispatcher.data.queue, dispatcher.settings, dispatcher.data.store
-            )
+            later = EvaluationReads(dispatcher.settings, dispatcher.data.queue, dispatcher.data.store)
             later_reads = counted(later)
             assert later.status_json("s", [stored])[0]["progress"] == ended["progress"]
             assert later_reads == []
@@ -1061,7 +1058,7 @@ def test_the_summary_list_reads_an_ended_evaluation_once(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     read_for_list = SQLEvaluationStore.read_for_list
     reads: list[list[str]] = []
 
@@ -1108,7 +1105,7 @@ def test_ended_progress_keeps_nothing_while_a_rollout_has_not_ended(dispatcher_s
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
     queue = dispatcher.coordination.work_queue
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
 
     async def run() -> None:
@@ -1135,7 +1132,7 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )
-    evaluations = ArtifactEvaluations(dispatcher)
+    evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
     reads: list[str] = []
 
@@ -1278,7 +1275,7 @@ def test_a_rollout_settles_its_evaluation_when_its_state_changes_and_not_for_a_l
     tmp_path: Path, monkeypatch
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
-    queue, results = dispatcher.coordination.work_queue, ArtifactEvaluations(dispatcher).results
+    queue, results = dispatcher.coordination.work_queue, assemble_evaluations(dispatcher).results
     settled: list[str] = []
     monkeypatch.setattr(results, "settle", lambda scenario, evaluation_id: settled.append(evaluation_id))
 
@@ -1313,7 +1310,7 @@ def test_a_rollout_settles_its_evaluation_when_its_state_changes_and_not_for_a_l
 def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, caplog) -> None:
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     try:
-        evaluations = ArtifactEvaluations(dispatcher)
+        evaluations = assemble_evaluations(dispatcher)
         with caplog.at_level(logging.ERROR, logger="reef.control.operations.evaluation_results"):
             evaluations.results.settle_changed("deleted-scenario", "evaluation-1")
         assert caplog.records == []

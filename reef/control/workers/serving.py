@@ -98,24 +98,15 @@ class ServingLease(LeaseExtender):
 
     def open_runtime(self) -> None:
         """Open once across serving slots. A partial open can be retried until ownership ends."""
-        with self.lifecycle.lock:
-            if self.lease_lost.is_set() or self.stopped.is_set():
-                raise WorkLeaseLostError("the serving worker has no runtime ownership")
-            if self.lifecycle.state == "open" and self.lifecycle.sequence == self.item.changed_sequence:
-                return
-            self.lifecycle.opening.set()
-            try:
-                # Stop may have begun before it could see the opening event.
-                if self.stopped.is_set():
-                    raise WorkLeaseLostError("the serving worker stopped before startup")
-                started = time.monotonic()
-                self.lifecycle.open(self.item.changed_sequence)
-            finally:
-                self.lifecycle.opening.clear()
-                if self.stopped.is_set() or self.lease_lost.is_set():
-                    self.shutdown_runtime()
+        started = time.monotonic()
+        try:
+            opened = self.lifecycle.open(self.item.changed_sequence, self.stopped, self.lease_lost)
+        finally:
             if self.stopped.is_set() or self.lease_lost.is_set():
-                raise WorkLeaseLostError("inference ownership ended during runtime startup")
+                self.shutdown_runtime()
+        if self.stopped.is_set() or self.lease_lost.is_set():
+            raise WorkLeaseLostError("inference ownership ended during runtime startup")
+        if opened:
             logger.info("opened the inference runtime in %.1f s", time.monotonic() - started)
 
     def shutdown_runtime(self) -> None:
@@ -149,7 +140,11 @@ class ServingLease(LeaseExtender):
         A later explicit stop must validate that claim before renewing it during cleanup.
         """
         renewal: LeaseExtender = self
-        if self.done.is_set() and self.lifecycle.state in ("partial", "open") and not self.lease_lost.is_set():
+        if (
+            self.done.is_set()
+            and self.lifecycle.needs_shutdown(self.item.changed_sequence)
+            and not self.lease_lost.is_set()
+        ):
             try:
                 self.queue.extend_lease(self.item.queue, self.item.id, self.worker_id, claim=self.item)
             except WorkLeaseLostError:
@@ -344,7 +339,7 @@ class ServingWorker(QueueWorker):
         # With one serving slot, each work ran to its end in this thread, so none runs now.
         if (
             self.release_due
-            and self.owner.lifecycle.state == "open"
+            and self.owner.lifecycle.running(self.owner.item.changed_sequence)
             and self.owner.lifecycle.runtime.serving_slots == 1
         ):
             self.release_unreferenced(self.owner.lifecycle.runtime)

@@ -25,9 +25,9 @@ from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
-from reef.control.operations.recipe_rounds import scenario_rounds, scenario_runs
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.round_worker import RoundTrialWorker
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
@@ -131,8 +131,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         # Round 0 reads all five reports: its cursor is the last one.
         cursor = dispatcher.lifecycle.registry.require("s").records.last_sequence("s")
         target = next(row["component"] for row in current.artifact_catalog.artifacts() if row["active"])
-        with dispatcher.lifecycle.registry.lock_for("s"):
-            run = scenario_runs(dispatcher, "s").start(
+        with dispatcher.lifecycle.access.locked("s") as current:
+            run = scenario_recipe_runs(current).start(
                 source_digest(data),
                 target,
                 manifest.config,
@@ -153,8 +153,8 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
 
         # Round 0 trains the four runs that passed, and proposes nothing yet.
         run_trial()
-        rounds = scenario_rounds(dispatcher, "s", run.run_id)
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
+            rounds = scenario_recipe_rounds(current, run.run_id)
             decided = rounds.current()
             assert (decided.round, decided.stage, decided.candidates) == (0, "decided", ())
             assert decided.resume is not None and decided.resume.done == "round-0-job"
@@ -162,14 +162,14 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         assert len(batches[0].samples) == 4
         # Round 1 opens once the job ended, proposes its artifact, and the recipe serves it.
         run_trial()
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
             decided = rounds.current()
             (summary,) = [item for item in rounds.summaries() if item.round == 1]
         assert decided.round == 1 and summary.outcome == "served" and summary.served_artifact is not None
         assert summary.served_artifact != first
         assert dispatcher.lifecycle.registry.get_or_create("s").serving_artifact_id() == summary.served_artifact
         # Round 2 waits for four more reports after the last that round 0 read.
-        with dispatcher.lifecycle.registry.lock_for("s"):
+        with dispatcher.lifecycle.access.locked("s") as current:
             assert decided.resume is not None
             resume = decided.resume
             assert (resume.new_records, resume.after_sequence, resume.request_type) == (4, cursor, "report")

@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -380,9 +381,27 @@ class KeyedEvaluationStore(EvaluationStore):
         """Clear the pending first work item after the work queue stores it."""
 
 
+class EvaluationSource(ABC):
+    """Read evaluation records and resolve the owner of their stored calls in one deployment.
+
+    Query services use this contract for registered scenarios. Control borrows a loaded session.
+    A standalone reader opens and closes a session for each operation. Neither transfers ownership
+    of the evaluation store to the caller.
+    """
+
+    @abstractmethod
+    def evaluation_store(self, scenario: str) -> AbstractContextManager[EvaluationStore]:
+        """Expose the scenario's store for the duration of a read. Release the session on every exit."""
+
+    @abstractmethod
+    def scenario_owner(self, scenario: str) -> str | None:
+        """Return the stored owner or the scenario name by default. Return None for a known missing scenario."""
+
+
 __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
+    "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
     "EvaluationStore",

@@ -37,6 +37,7 @@ from reef.control.operations.evaluation_settlement import (
 )
 from reef.control.recipe.interface.decisions import Activate
 from reef.control.recipe.interface.events import ArtifactEvaluated
+from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.scenario import Scenario
 from reef.control.serving import ScenarioServing
 from reef.core.errors import InternalError, ScenarioNotFoundError
@@ -76,7 +77,7 @@ MAX_STOPPED_EVALUATIONS = 1000
 class EvaluationResults:
     """Ends the artifact evaluations of a service's scenarios as their rollouts end.
 
-    The reader supplies scenario access and the rollout queue for the same deployment as serving.
+    Scenario access, rollout reads and serving belong to one deployment. Only settlement needs write access.
     The work retention interval determines how long missing initial work can be recovered.
     Service settings require a positive, finite interval.
     For a pending start with missing initial work, start_work_expired compares the evaluation's age
@@ -92,7 +93,10 @@ class EvaluationResults:
     rollouts the queue lost (``fail_stopped``).
     """
 
-    def __init__(self, reads: EvaluationReads, serving: ScenarioServing, work_retention_seconds: float) -> None:
+    def __init__(
+        self, access: ScenarioAccess, reads: EvaluationReads, serving: ScenarioServing, work_retention_seconds: float
+    ) -> None:
+        self.access = access
         self.reads = reads
         self.work_retention_seconds = work_retention_seconds
         self.thread: threading.Thread | None = None
@@ -101,7 +105,7 @@ class EvaluationResults:
         #: capacity wait of a parked rollout (``settle``). By scenario and evaluation ID; ``read_results`` runs them.
         self.due_settles: dict[tuple[str, str], float] = {}
         self.due_settles_lock = threading.Lock()
-        self.activations = EvaluationActivations(self.reads.access, serving, self.due_settles_lock)
+        self.activations = EvaluationActivations(self.access, serving, self.due_settles_lock)
 
     def open(self) -> None:
         """Start the thread that ends evaluations; a second call does nothing."""
@@ -322,7 +326,7 @@ class EvaluationResults:
         (``settle_after``). Queued again, it keeps its deferral count, which ``WorkQueue.retry`` resets, so that its
         next wait for capacity is longer."""
         activates = False
-        with self.reads.access.locked(scenario) as current:
+        with self.access.locked(scenario) as current:
             evaluations = current.store.evaluations
             stored = evaluations.read(evaluation_id)
             if stored is None or stored.state in ("finished", "failed"):
@@ -505,9 +509,9 @@ class EvaluationResults:
         Complete each pending keyed start first. An evaluation without initial work after this step lost its queue.
         Load each known scenario once.
         """
-        for scenario in self.reads.access.registry.directory.names():
+        for scenario in self.access.registry.directory.names():
             try:
-                with self.reads.access.locked(scenario) as current:
+                with self.access.locked(scenario) as current:
                     evaluations = current.store.evaluations
                     if isinstance(evaluations, KeyedEvaluationStore):
                         for evaluation_id, first_work_json in evaluations.pending_starts():

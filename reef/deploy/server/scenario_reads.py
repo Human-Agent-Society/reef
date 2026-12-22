@@ -9,16 +9,17 @@ evaluation opens the scenario as control opens it, which makes the empty storage
 
 from __future__ import annotations
 
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import open_scenario_storage
 from reef.storage.data.store import DataStore
-from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore, StoredEvaluation
 from reef.storage.scenario.store import ScenarioStorage
 
 
-class ScenarioReads:
+class ScenarioReads(EvaluationSource):
     """The stored state of the scenarios of one deployment.
 
     Values: ``data`` is the deployment's data store, which keeps the items of each scenario's owner.
@@ -35,16 +36,22 @@ class ScenarioReads:
         """Open the scenario storage and the data store that ``settings`` name."""
         return cls(*open_scenario_storage(settings))
 
-    def owner(self, scenario: str) -> str:
+    def scenario_owner(self, scenario: str) -> str:
         """The owner of ``scenario``: the owner in its settings, or the scenario's own name when it has none."""
         return self._storage.read_settings(scenario).owner or scenario
+
+    @contextmanager
+    def evaluation_store(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Open one session for an existing scenario and close it even when a query fails."""
+        with closing(self._storage.open(scenario)) as session:
+            yield session.evaluations
 
     def evaluation(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The stored evaluation ``evaluation_id`` of ``scenario``, or None when the scenario has none of that ID. Ask
         only for a scenario that exists: the read opens it, as control does, and so makes the empty storage of a
         scenario that has none."""
-        with closing(self._storage.open(scenario)) as session:
-            return session.evaluations.read(evaluation_id)
+        with self.evaluation_store(scenario) as store:
+            return store.read(evaluation_id)
 
     def close(self) -> None:
         """Close the data store, and then the scenario storage, which shares the data store's task file store."""

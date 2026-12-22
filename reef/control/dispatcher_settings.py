@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -18,7 +19,10 @@ from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 
 
-class DispatcherSettings(ItemSync, ScenarioUses):
+from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStore
+
+
+class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
     """Read and update settings and item ownership for the scenarios served by this deployment.
 
     Dispatcher pairs its ScenarioWork (work) with its ScenarioServing (serving).
@@ -57,6 +61,12 @@ class DispatcherSettings(ItemSync, ScenarioUses):
                 "parameters_schema": {kind: schema for kind, schema in schemas.items() if schema is not None},
                 "report_schema": None if current.report_type is None else current.report_type.json_schema(),
             }
+
+    @contextmanager
+    def evaluation_store(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Borrow the loaded store without waiting for unrelated artifact commits."""
+        with self.work.access.locked(scenario, wait_for_newest_commit=False) as current:
+            yield current.store.evaluations
 
     def scenario_owner(self, scenario: str) -> str | None:
         """The owner of ``scenario`` in the data store, or None when the scenario does not exist.
