@@ -1,0 +1,76 @@
+# AIME with the recipe directory of GEPA
+
+This example runs [GEPA's recipe directory](../../../README.md#run-the-recipe-directory) on the problems of the
+[AIME example](../README.md): 45 training and 45 validation problems. Each problem is a Harbor task, and pi solves it
+in the task's container with the model that the scenario serves.
+
+- **You will:** search for better rules of a pi harness, and see each version that scores higher serve.
+- **You need:**
+  - Docker on the host of Reef, for the rounds and the tasks.
+  - A model endpoint that speaks the OpenAI API, and no GPU.
+  - The Python package `datasets`, which downloads the problems from Hugging Face.
+
+## Run it
+
+From the repository root, write the problems as tasks and start Reef:
+
+```bash
+uv pip install datasets
+PYTHONPATH="$PWD" python recipes/gepa/examples/aime/rounds/tasks.py recipes/gepa/work/aime
+export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=... REEF_UPSTREAM_API_KEY=... GEPA_MODEL=...
+reef serve -c recipes/gepa/examples/aime/rounds/serve.yaml
+```
+
+In a second terminal, with the same variables, create the scenario and give it the two benchmarks for training:
+
+```bash
+api=http://127.0.0.1:8900/reef auth="Authorization: Bearer $REEF_TOKEN" json="Content-Type: application/json"
+curl -f -X POST "$api/scenarios" -H "$auth" -H "$json" -d "{\"name\": \"aime\", \"model\": \"$GEPA_MODEL\"}"
+for split in train validation; do
+  metadata="%7B%22benchmarks%22%3A%5B%22aime-$split%22%5D%7D"  # {"benchmarks":["aime-<split>"]}
+  curl -f -X POST "$api/namespaces/aime/data/tasks?metadata=$metadata" \
+    -H "$auth" -H "Content-Type: application/gzip" --data-binary "@recipes/gepa/work/aime/$split.tar.gz"
+  curl -f -X PUT "$api/namespaces/aime/scenarios/aime/benchmarks/aime-$split" -H "$auth" -H "$json" \
+    -d '{"split": "train"}'
+done
+```
+
+Then copy the recipe directory with the feedback of this benchmark, and run it:
+
+```bash
+cp -R recipes/gepa/recipe recipes/gepa/work/recipe
+cp recipes/gepa/examples/aime/rounds/feedback.py recipes/gepa/work/recipe/src/feedback.py
+reef recipe run aime recipes/gepa/work/recipe --config @recipes/gepa/examples/aime/rounds/config.json
+reef recipe status aime
+```
+
+The run ends when it spent 150 metric calls, and `reef recipe status` then gives the reason. The scenario serves the
+version with the best mean on the validation problems.
+
+## Score the held-out problems
+
+`tasks.py` also writes `test.tar.gz`: the 30 problems of AIME 2025. Upload it as the benchmark `aime-test`, give it to
+the scenario with `{"split": "eval"}`, and [start an evaluation](../../../../../docs/reference/http-api-evaluation.rst)
+of the first and the last version with `rollouts_per_task` 5. The recipe's script reaches no held-out task.
+
+## Differences from the example of the built-in method
+
+- The agent keeps pi's own system prompt and tools. The other example replaces the system prompt with the rules and
+  turns the tools off.
+- The verifier reads the last reply of the agent from its trajectory and looks for `### <answer>` in it.
+
+## Results
+
+No measured results. The [results of the AIME example](../README.md#the-validation-contract) are of the built-in method.
+
+## Files
+
+```text
+rounds/
+  README.md      this page
+  tasks.py       writes the problems as Harbor tasks, from the pinned splits of ../harness/aime.py
+  task/          the files that each task has: its image, limits and verifier
+  feedback.py    the feedback that the reflection model reads: the answer and the solution
+  config.json    the config of the run
+  serve.yaml     the deployment
+```

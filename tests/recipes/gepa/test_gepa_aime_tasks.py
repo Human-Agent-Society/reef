@@ -1,0 +1,126 @@
+"""The AIME tasks and feedback of the GEPA recipe directory, on made-up problems: nothing is downloaded, no model runs."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from reef.control.operations.data import check_task_directories
+
+AIME = Path(__file__).resolve().parents[3] / "recipes" / "gepa" / "examples" / "aime"
+RECIPE_SOURCE = AIME.parents[1] / "recipe" / "src"
+#: Two problems, one of them twice, as the test split repeats its problems.
+PROBLEMS = [
+    {"input": "What is 6 * 7?", "answer": "### 42", "additional_context": {"solution": "Multiply."}},
+    {"input": "What is 1 + 1?", "answer": "### 2"},
+    {"input": "What is 6 * 7?", "answer": "### 42", "additional_context": {"solution": "Multiply."}},
+]
+
+
+@pytest.fixture
+def tasks(tmp_path: Path) -> Path:
+    """The directory with the task directories of ``PROBLEMS``, from the archive that the converter writes."""
+    code = (
+        "import json, sys, pathlib, tasks; tasks.write_split('train', json.load(sys.stdin), pathlib.Path(sys.argv[1]))"
+    )
+    subprocess.run(
+        [sys.executable, "-B", "-c", code, str(tmp_path / "out")],
+        cwd=AIME / "rounds",
+        input=json.dumps(PROBLEMS),
+        text=True,
+        check=True,
+    )
+    with tarfile.open(tmp_path / "out" / "train.tar.gz") as tar:
+        tar.extractall(tmp_path / "unpacked", filter="data")
+    return tmp_path / "unpacked"
+
+
+def test_each_problem_becomes_one_task_that_harbor_loads(tasks: Path) -> None:
+    assert sorted(path.name for path in tasks.iterdir()) == ["aime-train-000", "aime-train-001"]
+    check_task_directories(tasks.iterdir())
+    first, second = tasks / "aime-train-000", tasks / "aime-train-001"
+    assert (first / "instruction.md").read_text() == "What is 6 * 7?"
+    assert (second / "tests" / "answer.txt").read_text() == "### 2"
+    assert (first / "solution" / "solution.md").read_text() == "Multiply." and not (second / "solution").exists()
+
+
+@pytest.mark.parametrize(
+    ("documents", "reply"),
+    [
+        (
+            [{"steps": [{"source": "user", "message": "### 42"}, {"source": "agent", "message": "It is ### 42."}]}],
+            True,
+        ),
+        ([{"steps": [{"source": "agent", "message": [{"type": "text", "text": "### 42"}]}]}], True),
+        ([{"steps": [{"source": "agent", "message": "### 42"}, {"source": "agent", "message": "### 41"}]}], False),
+        ([{"steps": [{"source": "agent", "message": "### 42"}, {"source": "agent", "message": ""}]}], True),
+        (
+            [
+                {"steps": [{"source": "agent", "message": "..."}]},
+                {"steps": [{"source": "agent", "message": "### 42"}]},
+            ],
+            True,
+        ),
+        ([], False),
+    ],
+)
+def test_the_verifier_reads_the_answer_from_the_last_reply(
+    tasks: Path, tmp_path: Path, documents: list[dict], reply: bool
+) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    names = ["trajectory.json", "trajectory.cont-1.json"]
+    for index, document in enumerate(documents):
+        more = {"continued_trajectory_ref": names[index + 1]} if index + 1 < len(documents) else {}
+        (logs / names[index]).write_text(json.dumps({**document, **more}))
+    code = "import pathlib, sys, verify; print(verify.last_reply(pathlib.Path(sys.argv[1])))"
+    read = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(logs)],
+        cwd=tasks / "aime-train-000" / "tests",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ("### 42" in read.stdout) == reply
+
+
+@pytest.mark.parametrize("score", [0.0, 1.0])
+def test_the_feedback_has_the_words_of_the_example_of_the_built_in_method(tasks: Path, score: float) -> None:
+    code = """
+import json, pathlib, sys
+sys.path[:0] = sys.argv[1:4]
+from example import Example
+from feedback import feedback
+from harness import aime
+
+problems, score = json.loads(sys.argv[5]), float(sys.argv[6])
+aime.register(problems)
+for directory in sorted(pathlib.Path(sys.argv[4]).iterdir()):
+    problem = (directory / "instruction.md").read_text()
+    example = Example(directory.name, directory.name, problem, directory, "a reply", score)
+    assert feedback(example) == aime.feedback(problem, "a reply", score)
+    print(feedback(example))
+"""
+    read = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            code,
+            str(AIME / "rounds"),
+            str(AIME),
+            str(RECIPE_SOURCE),
+            str(tasks),
+            json.dumps(PROBLEMS),
+            str(score),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert read.returncode == 0, read.stderr
+    assert ("solution: Multiply." in read.stdout) == (score == 0.0)

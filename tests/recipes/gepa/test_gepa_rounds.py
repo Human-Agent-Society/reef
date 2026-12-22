@@ -1,0 +1,786 @@
+"""The round script of the GEPA recipe directory, run as Reef runs it: by the real round loop, against a Reef app whose
+evaluations run on a rollout worker, with a pi harness and a model whose answers follow from the texts alone.
+
+The first test runs the search of ``tests.support.gepa_search`` with Reef's built-in harness method ``gepa`` and with
+the recipe, and compares every draw, score and decision. The other tests cover what only a round has: an attempt that
+runs again, an evaluation that fails or goes away, a child that Reef refuses, and a version that does not serve.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+from urllib.parse import urlencode
+
+import pytest
+from tests.support import gepa_search
+from tests.support.gepa_search import SEED_TEXT, TRAIN, VAL, output_for, reflect, score_of
+from tests.support.harness_jobs import IdleMethod, harness_recipe
+from tests.support.harness_service import harness_dispatcher
+from tests.support.polling import wait_until
+from tests.support.recipe_sources import tar_gz
+from tests.support.served_app import Served
+from tests.support.serving import wait_for_serving
+
+from reef.artifact.sources import DirectorySource
+from reef.control.api.app import assemble_evaluations, create_app
+from reef.control.recipe.base import Recipe
+from reef.control.recipe.round_loop import RoundLoop
+from reef.control.recipe.round_store import RecipeRun, RoundRecord, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.scenario.snapshot_files import component_files
+from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.evaluation.activation import activation_reference
+from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.worker import EvaluationRolloutWorker
+from reef.harness.harbor.rollouts import RolloutRow, TaskLab
+from reef.harness.tree.tree import HarnessTree
+from reef.inference.http import InferenceProxyRuntime
+from reef.train.harness_backend.methods.gepa.archive import Archive as MethodArchive
+
+GEPA_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "gepa"
+RECIPE = GEPA_DIRECTORY / "recipe"
+AIME_ROUNDS = GEPA_DIRECTORY / "examples" / "aime" / "rounds"
+TOKEN = "service-token"
+#: The feedback of ``gepa_search``, as a user's own ``src/feedback.py``.
+SEARCH_FEEDBACK = """
+def feedback(example):
+    return "correct" if example.score >= 1.0 else f"wrong for {example.instruction}"
+"""
+
+
+def loaded(name: str, path: Path) -> ModuleType:
+    """The file ``path`` as the module ``name``, which no other import finds."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[name]
+    return module
+
+
+class SearchModel(ThreadingHTTPServer):
+    """The one model of the scenario. It answers an agent, whose call has a system prompt, with ``output_for``. It
+    answers a reflection with the next of ``replies``, a text or a status; without one, a new prompt with the next of
+    ``texts`` and one that it knows with the same text again; else with ``reflect``. ``prompts`` holds the prompt of
+    each reflection."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), SearchHandler)
+        self.replies: list[str | int] = []
+        self.texts: list[str] = []
+        self.known: dict[str, str] = {}
+        self.prompts: list[str] = []
+
+
+class SearchHandler(BaseHTTPRequestHandler):
+    server: SearchModel
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["messages"]
+        reply: str | int
+        if messages[0]["role"] == "system":
+            reply = output_for(messages[0]["content"], messages[1]["content"])
+        else:
+            prompt = messages[0]["content"]
+            self.server.prompts.append(prompt)
+            if prompt not in self.server.known and self.server.texts and not self.server.replies:
+                self.server.known[prompt] = self.server.texts.pop(0)
+            reply = (
+                self.server.replies.pop(0) if self.server.replies else self.server.known.get(prompt, reflect(prompt))
+            )
+        content = {"choices": [{"message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
+        answer = b"refused" if isinstance(reply, int) else json.dumps(content).encode()
+        self.send_response(reply if isinstance(reply, int) else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+
+@pytest.fixture
+def model() -> Iterator[SearchModel]:
+    server = SearchModel()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class SearchLab(TaskLab):
+    """Runs a task as an agent whose system prompt is the harness's ``rules.md``, and scores the answer. ``scores`` maps
+    rules to the score of each train task and that of each validation task; other rules get ``score_of`` the answer.
+    ``runs`` holds the rules and the task of each run. A run of rules in ``broken`` fails, and ``open`` holds back every
+    run while it is not set."""
+
+    def __init__(self) -> None:
+        self.runs: list[tuple[str, str]] = []
+        self.broken: set[str] = set()
+        self.scores: dict[str, tuple[float, float]] = {}
+        self.open = threading.Event()
+        self.open.set()
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        rules = (Path(agent["kwargs"]["tree_dir"]) / "rules.md").read_text()
+        await asyncio.to_thread(self.open.wait)
+        self.runs.append((rules, task_path.name))
+        if rules in self.broken:
+            return RolloutRow(rewards={}, error="the harness does not start")
+        messages = [
+            {"role": "system", "content": rules},
+            {"role": "user", "content": (task_path / "instruction.md").read_text()},
+        ]
+        request = urllib.request.Request(
+            f"{agent['kwargs']['base_url']}/v1/chat/completions",
+            data=json.dumps({"model": "m", "messages": messages}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        body = await asyncio.to_thread(lambda: urllib.request.urlopen(request, timeout=30).read())
+        answer = json.loads(body)["choices"][0]["message"]["content"]
+        train, validation = self.scores.get(rules, (score_of(answer),) * 2)
+        return RolloutRow(rewards={"reward": validation if "validation" in task_path.name else train})
+
+    async def build_environment(self, task_path, *, overrides) -> str:
+        return ""
+
+
+class GepaRounds:
+    """A run of the GEPA recipe directory on the scenario ``s``, which has an empty pi harness and uses the benchmarks
+    ``aime-train`` and ``aime-validation`` in ``train``. The round loop opens and decides each round; ``round`` runs
+    its script, and the worker of the app the evaluations."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        endpoint: SearchModel,
+        *,
+        train: int = 5,
+        validation: int = 4,
+        held_out: tuple[str, ...] = (),
+        review: bool = False,
+        slots: int = 1,
+        feedback: str | None = None,
+        **config: Any,
+    ) -> None:
+        tmp_path.mkdir()
+        self.tmp_path, self.endpoint, self.lab = tmp_path, endpoint, SearchLab()
+        reference = {"module": "always", "config": {"review_kinds": ["rules"]}}
+        _, live = harness_recipe(tmp_path, IdleMethod())
+        runtime = InferenceProxyRuntime(model_path="qwen", base_url=f"http://127.0.0.1:{endpoint.server_port}")
+        self.dispatcher = harness_dispatcher(
+            tmp_path,
+            Recipe(activation=activation_reference(reference) if review else None),
+            replace(live, runtime=runtime),
+        )
+        self.queue = self.dispatcher.coordination.work_queue
+        self.dispatcher.lifecycle.round_loop.stop()
+        self.registry = self.dispatcher.lifecycle.registry
+        self.dispatcher.workers.add(
+            EvaluationRolloutWorker(
+                self.queue,
+                LocalCandidateEndpoints(self.dispatcher.lifecycle.candidates),
+                worker_id="rollouts",
+                lab=self.lab,
+                slots=slots,
+                agent_host="127.0.0.1",
+            )
+        )
+        evaluations = assemble_evaluations(self.dispatcher)
+        self.served = Served(create_app(self.dispatcher, tokens=TOKEN, evaluations=evaluations))
+        self.request("POST", "/reef/scenarios", {"name": "s"})
+        self.current = self.registry.require("s")
+        wait_for_serving(self.dispatcher, "s")
+        self.write_tasks({"train": TRAIN[:train], "validation": VAL[:validation]}, held_out)
+
+        self.recipe = tmp_path / "recipe"
+        shutil.copytree(RECIPE, self.recipe, ignore=shutil.ignore_patterns("__pycache__"))
+        if feedback is not None:
+            (self.recipe / "src" / "feedback.py").write_text(feedback)
+        self.manifest = read_recipe_manifest(self.recipe)
+        data = tar_gz(
+            {
+                str(path.relative_to(self.recipe)): path.read_bytes()
+                for path in self.recipe.rglob("*")
+                if path.is_file()
+            }
+        )
+        sources = DirectorySources(tmp_path / "sources")
+        sources.put(source_digest(data), data)
+        self.source = source_digest(data)
+        self.loop = RoundLoop(self.registry, self.queue, sources, self.dispatcher.serving)
+        self.rounds = 0
+        self.run = self.start(**config)
+
+    def start(self, **config: Any) -> RecipeRun:
+        given = {
+            "train_benchmark": "aime-train",
+            "validation_benchmark": "aime-validation",
+            "base_rules": SEED_TEXT,
+            "components": ["rules"],
+            "max_metric_calls": 0,
+        }
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return scenario_recipe_runs(self.current).start(
+                self.source,
+                "harness",
+                {**self.manifest.config, **given, **config},
+                actions=self.manifest.permissions.actions,
+            )
+
+    def close(self) -> None:
+        self.served.close()
+        self.dispatcher.close()
+
+    def request(self, method: str, path: str, body: Mapping | bytes) -> dict[str, Any]:
+        """The answer of the app to a request of a client with the service token."""
+        kind = "application/gzip" if isinstance(body, bytes) else "application/json"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.served.port}{path}",
+            data=body if isinstance(body, bytes) else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": kind},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raise AssertionError(f"{method} {path}: {exc.code} {exc.read().decode()}") from exc
+
+    def write_tasks(self, splits: Mapping[str, list], held_out: tuple[str, ...]) -> None:
+        """Upload each split as ``rounds/tasks.py`` of the AIME example writes it, and hold its benchmark in train, or
+        in eval for a split of ``held_out``."""
+        write_split = loaded("aime_tasks", AIME_ROUNDS / "tasks.py").write_split
+        for split, examples in splits.items():
+            archive = write_split(split, examples, self.tmp_path / "tasks")
+            query = urlencode({"metadata": json.dumps({"benchmarks": [f"aime-{split}"]})})
+            self.request("POST", f"/reef/namespaces/s/data/tasks?{query}", archive.read_bytes())
+            use = {"split": "eval" if split in held_out else "train"}
+            self.request("PUT", f"/reef/namespaces/s/scenarios/s/benchmarks/aime-{split}", use)
+
+    def serving(self) -> str:
+        active = self.current.artifact_status()["harness"]["active"]
+        assert active is not None
+        return active
+
+    def rules(self, artifact_id: str | None = None) -> str:
+        """The ``rules.md`` of the harness version ``artifact_id``, or of the served one; empty without one."""
+        _, artifact = self.current.resolve_artifact(artifact_id or self.serving(), "harness")
+        return component_files(self.current.components, artifact, "harness").get("rules.md", "")
+
+    def activate(self, files: Mapping[str, str]) -> str:
+        """Import ``files`` as a person does, serve them, and return their artifact."""
+        given, stored = (Path(tempfile.mkdtemp(dir=self.tmp_path)) for _ in range(2))
+        HarnessTree(files).write(given)
+        imported = self.dispatcher.artifacts.import_artifact(
+            "s",
+            DirectorySource(given, source_version="", link=False),
+            "harness",
+            source={"uri": given.as_uri(), "version": ""},
+            directory=stored,
+        )
+        self.dispatcher.serving.activate("s", imported.artifact_id)
+        return imported.artifact_id
+
+    def round(self, *replies: str | int, environ: Mapping[str, str] | None = None) -> RoundRecord | None:
+        """Wait for the next round, run it to its decision with the model's ``replies``, and return its record; None
+        when the run ended. An attempt whose script fails stays undecided, and the next call runs the next attempt."""
+        self.endpoint.replies = list(replies)
+        for _ in range(3000):
+            self.loop.step_scenario("s")
+            item = self.queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
+            if item is not None:
+                break
+            with self.dispatcher.lifecycle.access.locked("s"):
+                if scenario_recipe_runs(self.current).running() is None:
+                    return None
+            time.sleep(0.02)
+        else:
+            raise AssertionError("no round opened")
+        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        round_file = self.tmp_path / "round.json"
+        round_file.write_text(json.dumps(RoundTrialWorker.context(self.manifest, work).document(for_tests=False)))
+        credential = RoundCredential("s", work.run_id, work.round, work.attempt, "src", int(time.time()) + 600)
+        self.output = subprocess.run(
+            [sys.executable, str(self.recipe / self.manifest.src.entry)],
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "REEF_RECIPE_API_URL": round_routes_url(f"http://127.0.0.1:{self.served.port}", "s"),
+                "REEF_RECIPE_TOKEN": round_token_for(TOKEN, credential),
+                "REEF_ROUND_FILE": str(round_file),
+                "REEF_MODEL_GATEWAY_URL": f"http://127.0.0.1:{self.endpoint.server_port}",
+                **(environ or {}),
+            },
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.rounds += 1
+        error = None if self.output.returncode == 0 else "src failed"
+        self.queue.finish(RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item)
+        self.loop.step_scenario("s")
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return scenario_recipe_rounds(self.current, self.run.run_id).current()
+
+    def passed(self, *replies: str | int) -> RoundRecord:
+        """``round``, whose script must end without an error."""
+        record = self.round(*replies)
+        assert record is not None and self.output.returncode == 0, self.output.stderr
+        assert self.endpoint.replies == []
+        return record
+
+    def finished(self) -> str:
+        """Run rounds until the run ends, and return its reason."""
+        while self.round() is not None:
+            assert self.output.returncode == 0, self.output.stderr
+        with self.dispatcher.lifecycle.access.locked("s"):
+            run = scenario_recipe_runs(self.current).read(self.run.run_id)
+        assert run is not None and run.state == "finished", run
+        assert run.reason is not None
+        return run.reason
+
+    def state(self, key: str = "gepa") -> Any:
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return scenario_recipe_rounds(self.current, self.run.run_id).read_state("state", key)
+
+    def candidates(self) -> list[dict[str, Any]]:
+        """The value of each candidate, with its rules in place of its artifact and with its cursor."""
+        rows = []
+        for number, cursor in enumerate(self.state()["archive"]["cursors"]):
+            value = self.state(f"candidate-{number}")
+            rows.append({**value, "artifact": self.rules(value["artifact"]), "cursor": cursor})
+        return rows
+
+    def script(self, seed: tuple[float, float], **children: tuple[float, float]) -> None:
+        """Let the reflections write the rules ``children``, in order, with these scores on each train and validation
+        task, and ``seed`` for the rules ``SEED_TEXT``."""
+        self.lab.scores = {SEED_TEXT: seed, **children}
+        self.endpoint.texts, self.endpoint.known = list(children), {}
+
+    def idle(self) -> None:
+        """Wait until no evaluation runs."""
+
+        def ended() -> bool:
+            with self.dispatcher.lifecycle.access.locked("s"):
+                return not self.current.store.evaluations.active()
+
+        wait_until(ended, timeout_seconds=60.0, message="the evaluations did not end")
+
+    def evaluation(self) -> str:
+        """The ID of the newest evaluation."""
+        with self.dispatcher.lifecycle.access.locked("s"):
+            return self.current.store.evaluations.newest()[0].evaluation_id
+
+    def proposals(self) -> list[dict[str, Any]]:
+        return [self.state(f"proposal-{number}") for number in range(self.state()["archive"]["proposals"])]
+
+
+@pytest.fixture
+def rounds(tmp_path: Path, model: SearchModel) -> Iterator[Callable[..., GepaRounds]]:
+    opened: list[GepaRounds] = []
+
+    def open_rounds(**config: Any) -> GepaRounds:
+        opened.append(GepaRounds(tmp_path / f"rounds-{len(opened)}", model, **config))
+        return opened[-1]
+
+    try:
+        yield open_rounds
+    finally:
+        for each in opened:
+            each.close()
+
+
+def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, rounds, monkeypatch) -> None:
+    prompts: list[str] = []
+    monkeypatch.setattr(gepa_search, "reflect", lambda prompt: (prompts.append(prompt), reflect(prompt))[1])
+    (tmp_path / "method").mkdir()
+    archive, plans = gepa_search.run_method(tmp_path / "method", 12)
+    # The run ends when it spent as much as the method did in its iterations, so after the same iterations.
+    run = rounds(
+        train=len(TRAIN), validation=len(VAL), slots=8, feedback=SEARCH_FEEDBACK, max_metric_calls=archive.metric_calls
+    )
+    summaries: list[tuple[int, int]] = []
+    while run.round() is not None:
+        assert run.output.returncode == 0, run.output.stderr
+        for line in run.output.stdout.splitlines():
+            if line.startswith("{"):
+                summaries.append((json.loads(line)["iteration"], run.rounds))
+
+    index = run.state()["archive"]
+    expected = archive.to_state()
+    assert run.candidates() == [
+        {
+            "artifact": candidate["texts"]["rules.md"],
+            "parent": candidate["parent"],
+            "runs": [[score] for score in candidate["val_scores"]],
+            "minibatch_scores": candidate["minibatch_scores"],
+            "discovered_at": candidate["discovered_at"],
+            "cursor": candidate["cursor"],
+        }
+        for candidate in expected["candidates"]
+    ]
+    assert run.proposals() == expected["proposals"]
+    assert run.endpoint.prompts == prompts
+    for name in ("served", "metric_calls", "steps", "rejections", "iteration", "order", "epoch", "rng_state"):
+        assert index[name] == expected[name], name
+    assert run.rules() == archive.candidates[archive.served].texts["rules.md"]
+    # The search accepts, rejects, takes a parent that does not serve, and validates a child that does not serve.
+    accepted = [row for row in run.proposals() if row["accepted"]]
+    assert accepted and archive.rejections and any(row["parent"] != row["served"] for row in run.proposals())
+    assert archive.served not in (0, None)
+    assert len(plans) == 12 == len(summaries)
+
+    # Every run that the search needs, once: the minibatches of parents and children, and each validation pass.
+    children = sum(row["child_scores"] is not None for row in run.proposals())
+    assert len(run.lab.runs) == 3 * (12 + children) + len(VAL) * len(archive.candidates)
+
+
+def result_of(run: GepaRounds) -> dict[str, Any]:
+    """What the search of ``run`` found and drew, without the IDs of its artifacts."""
+    return {
+        "archive": run.state()["archive"],
+        "candidates": run.candidates(),
+        "proposals": run.proposals(),
+        "rules": run.rules(),
+        "runs": sorted(run.lab.runs),
+    }
+
+
+def small_search(run: GepaRounds) -> None:
+    """The first child serves, the second loses the minibatch, and the third joins the archive and does not serve."""
+    run.script((0.25, 0.25), better=(0.5, 0.5), worse=(0.0, 0.0), special=(0.75, 0.375))
+
+
+#: Ends the script after its ``CRASH_AFTER``th write, as a lost sandbox does. ``CRASH_AFTER`` counts from 1.
+CRASH = """
+import os
+
+from reef_client.recipe import Reef
+
+asked = Reef.request
+writes = 0
+
+
+def request(self, method, path, body=None):
+    global writes
+    answer = asked(self, method, path, body)
+    if method != "GET":
+        writes += 1
+        if writes == int(os.environ["CRASH_AFTER"]):
+            os._exit(9)
+    return answer
+
+
+Reef.request = request
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("after", [1, 3, 5, 7])
+def test_an_iteration_takes_two_to_four_rounds_and_a_repeated_attempt_changes_nothing(
+    rounds, model: SearchModel, tmp_path: Path, after: int
+) -> None:
+    clean = rounds()
+    small_search(clean)
+    served = []
+    for _ in range(11):
+        served.append(clean.rules())
+        clean.passed()
+    # Round 0 gives the harness its base rules. The first iteration takes rounds 1 to 4: the parent, the child, the
+    # validation and the proposal. Its child serves, so round 5 plans the next one. That one takes rounds 5 to 7: the
+    # child loses, so round 7 also plans the third one, whose child joins the archive and does not serve in round 10.
+    assert served == ["", *[SEED_TEXT] * 4, *["better"] * 6]
+    assert [(row["parent"], row["accepted"], row["candidate"]) for row in clean.proposals()] == [
+        (0, True, 1),
+        (1, False, None),
+        (1, True, 2),
+    ]
+    clean.idle()
+    expected, asked = result_of(clean), len(model.prompts)
+    assert asked == 3
+
+    (tmp_path / "sitecustomize.py").write_text(CRASH)
+    environ = {
+        "PYTHONPATH": f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+    }
+    run = rounds()
+    small_search(run)
+    crashes = 0
+    for _ in range(11):
+        # The first attempt ends after one write and the second after the next one; no round makes more than eight.
+        for write in (after, after + 1, 9):
+            lost = run.round(environ={**environ, "CRASH_AFTER": str(write)})
+            assert lost is not None
+            if not run.output.returncode:
+                break
+            assert run.output.returncode == 9, run.output.stderr
+            crashes += 1
+        assert run.output.returncode == 0
+    run.idle()
+    # No evaluation ran twice, and the search is the same.
+    assert result_of(run) == expected
+    assert crashes
+
+
+@pytest.mark.integration
+def test_a_child_whose_runs_fail_loses_and_a_failed_run_of_a_parent_explains_itself(
+    rounds, model: SearchModel
+) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), broken=(1.0, 1.0), better=(0.5, 0.5))
+    run.lab.broken = {"broken"}
+    for _ in range(4):
+        run.passed()
+    [row] = run.proposals()
+    assert (row["child_scores"], row["accepted"]) == ([0.0] * 3, False)
+    assert "This response scored 0.250." in model.prompts[0]
+
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.lab.broken = {SEED_TEXT}
+    for _ in range(4):
+        run.passed()
+    assert run.state("candidate-1")["minibatch_scores"] == [0.5] * 3
+    assert "the harness does not start" in model.prompts[-1] and "This response" not in model.prompts[-1]
+
+
+def cancel(run: GepaRounds) -> str:
+    """Cancel the newest evaluation, which ``run.lab.open`` holds back, as a person does, and return its ID."""
+    evaluation_id = run.evaluation()
+    run.request("POST", f"/reef/scenarios/s/evaluations/{evaluation_id}/cancel", {})
+    return evaluation_id
+
+
+@pytest.mark.integration
+def test_a_cancelled_evaluation_starts_again_and_the_third_one_counts(rounds) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.lab.open.clear()
+    run.passed()
+    run.passed()
+    cancelled = cancel(run)
+    run.passed()
+    assert run.evaluation() != cancelled and "i0-parent-1 failed" in run.output.stdout
+    run.lab.open.set()
+    run.idle()
+    run.lab.open.clear()
+    # The child: it loses when Reef cannot run it.
+    run.passed()
+    for _ in range(3):
+        cancel(run)
+        run.passed()
+    [row] = run.proposals()
+    assert (row["child_scores"], row["accepted"]) == ([0.0] * 3, False)
+    # The parent: the run ends.
+    for _ in range(3):
+        cancel(run)
+        assert run.round() is not None
+    run.lab.open.set()
+    assert "3 evaluations of the version" in run.finished()
+
+
+@pytest.mark.integration
+def test_an_evaluation_that_reef_no_longer_keeps_starts_again(rounds, monkeypatch) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    run.idle()
+    gone, read = run.evaluation(), run.current.store.evaluations.read
+    monkeypatch.setattr(
+        run.current.store.evaluations,
+        "read",
+        lambda evaluation_id: None if evaluation_id == gone else read(evaluation_id),
+    )
+    run.passed()
+    assert "i0-parent-1 is gone" in run.output.stdout and run.evaluation() != gone
+    run.passed()
+    assert run.state()["step"]["phase"] == "compare"
+
+
+@pytest.mark.integration
+def test_a_child_that_reef_refuses_and_a_reply_without_a_text_end_the_iteration(rounds) -> None:
+    skill = "---\nname: solve\ndescription: Solve it.\n---\nThink.\n"
+    run = rounds(components=["rules", "skill"], base_rules="")
+    run.activate({"rules.md": "rules", "skills/solve/SKILL.md": skill, "config/primary.json": "{}"})
+    run.lab.scores = {"rules": (0.5, 0.5), "better": (0.75, 0.75)}
+    run.passed()
+    # The components take turns: the rules, whose reply is empty, then the skill, whose new text holds a key.
+    run.passed("```\n```")
+    run.passed(f"```\nThe key is sk-{'a' * 24}\n```")
+    empty, refused = run.proposals()
+    assert (empty["component"], refused["component"]) == ("rules.md", "skills/solve/SKILL.md")
+    assert empty["child_scores"] is refused["child_scores"] is None and "inline credential" in refused["problems"][0]
+    run.passed("```\nbetter\n```")
+    for _ in range(3):
+        run.passed()
+    assert run.rules() == "better" and run.candidates()[1]["parent"] == 0
+    _, served = run.current.resolve_artifact(run.serving(), "harness")
+    files = component_files(run.current.components, served, "harness")
+    assert files["skills/solve/SKILL.md"] == skill and "config/primary.json" in files
+
+
+@pytest.mark.integration
+def test_a_version_that_waits_for_a_person_does_not_serve_and_the_search_goes_on(rounds) -> None:
+    run = rounds(review=True)
+    # Reef refuses the base rules too: nothing is left to search.
+    assert "holds no file" in run.finished()
+    assert "does not serve" in run.output.stdout
+
+    run = rounds(review=True, base_rules="")
+    seed = run.activate({"rules.md": SEED_TEXT})
+    run.script((0.25, 0.25), better=(0.5, 0.5), special=(0.75, 0.75))
+    for _ in range(3):
+        run.passed()
+    record = run.passed()
+    assert record.candidates == () and "does not serve" in run.output.stdout
+    assert run.serving() == seed and run.state()["archive"]["served"] == 0
+    # The candidate stays in the archive, and the next child is compared with the harness that serves.
+    assert run.state()["step"]["iteration"] == 1
+    held = run.state("candidate-1")["artifact"]
+    # A person serves it: the search goes on from the candidate, without a new seed.
+    run.dispatcher.serving.activate("s", held, "harness")
+    while run.state()["step"]["iteration"] == 1:
+        run.passed()
+    assert run.state()["archive"]["served"] == 1 and len(run.candidates()) == 3
+
+
+@pytest.mark.integration
+def test_a_harness_that_a_person_serves_is_a_new_seed(rounds) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5), special=(0.75, 0.75))
+    for _ in range(4):
+        run.passed()
+    spent = run.state()["archive"]["metric_calls"]
+    run.lab.scores["mine"] = (0.0, 0.0)
+    mine = run.activate({"rules.md": "mine"})
+    # The child is validated, and does not replace what the person serves.
+    record = run.passed()
+    assert record.candidates == () and run.serving() == mine
+    first, child, seed = run.candidates()
+    assert child["runs"] == [[0.5]] * 4 and first["runs"] == [[0.25]] * 4
+    assert (seed["artifact"], seed["parent"], seed["runs"]) == ("mine", None, None)
+    assert run.state()["archive"]["metric_calls"] == spent + 4 + 4 == seed["discovered_at"] + 4
+
+
+@pytest.mark.integration
+def test_the_script_waits_for_its_model_and_skips_what_it_refuses(rounds, model: SearchModel) -> None:
+    run = rounds()
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    waits = run.passed(503, 503, 503)
+    assert waits.resume is not None and waits.resume.at is not None and run.state()["waited"] == 1
+    spent, cursor = run.state()["archive"]["metric_calls"], run.state()["archive"]["cursors"]
+    assert (spent, cursor) == (4, [0])
+    with run.dispatcher.lifecycle.access.locked("s"):
+        opened = scenario_recipe_rounds(run.current, run.run.run_id)
+        opened.write(replace(waits, resume=None))
+    run.passed(400)
+    [row] = run.proposals()
+    assert row["child_scores"] is None and run.state()["archive"]["metric_calls"] == 7
+    run.passed()
+    assert run.state()["waited"] == 0 and run.state()["step"]["phase"] == "compare"
+
+
+@pytest.mark.integration
+def test_a_minibatch_larger_than_the_train_tasks_runs_a_task_twice(rounds) -> None:
+    run = rounds(train=2, minibatch_size=3, validation_rollouts=2, max_metric_calls=40)
+    run.script((0.25, 0.25), better=(0.5, 0.5))
+    run.passed()
+    run.passed()
+    run.idle()
+    minibatch = run.state()["step"]["minibatch"]
+    assert sorted(set(minibatch)) == [0, 1] and len(minibatch) == 3
+    for _ in range(3):
+        run.passed()
+    assert run.rules() == "better"
+    assert run.candidates()[0]["runs"] == [[0.25, 0.25]] * 4
+    # The seed's validation, the parent's and the child's minibatch, and the child's validation.
+    assert run.state()["archive"]["metric_calls"] == 8 + 3 + 3 + 8
+    assert "the budget of 40 metric calls is spent" in run.finished()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"held_out": ("validation",)}, "must use each task of 'aime-validation' for training alone"),
+        ({"train_benchmark": "missing"}, "does not use the benchmark 'missing'"),
+        ({"validation_benchmark": ""}, "set train_benchmark and validation_benchmark"),
+        ({"minibatch_size": 0}, "minibatch_size and validation_rollouts must be at least 1"),
+        ({"components": ["config"]}, "components names parts of text of the pi harness: rules, skill, command"),
+        ({"base_rules": ""}, "holds no file of rules"),
+    ],
+)
+def test_a_deployment_that_cannot_run_the_method_ends_the_run_with_the_reason(rounds, options, reason) -> None:
+    run = rounds(**options)
+    assert reason in run.finished()
+    assert run.lab.runs == []
+
+
+def test_the_archive_draws_as_that_of_the_built_in_method(monkeypatch) -> None:
+    archive_of = loaded("gepa_recipe_archive", RECIPE / "src" / "archive.py").Archive
+    keys = ["commands/a.md", "rules.md", "skills/b/SKILL.md"]
+    for seed in range(40):
+        script = random.Random(f"script {seed}")
+        train, validation, minibatch = script.randint(1, 7), script.randint(1, 5), script.randint(1, 4)
+        ours, theirs = archive_of(seed=seed), MethodArchive(rng_seed=seed)
+        ours.add_seed("0")
+        theirs.seed({"rules.md": "0"})
+        for step in range(30):
+            plan = theirs.plan(train, validation, minibatch)
+            assert ours.plan(train, validation, minibatch) == (plan["parent"], plan["minibatch"])
+            parent = plan["parent"]
+            assert ours.component(parent, keys) == theirs.next_component(parent, keys)
+            ours.pass_component(parent, keys)
+            if script.random() < 0.5:
+                child = ours.add_child(str(step), parent, [1.0])
+                assert child == theirs.add({"rules.md": str(step)}, parent, [1.0], step)
+                scores = [script.choice((0.0, 0.5, 1.0)) for _ in range(validation)]
+                seeds = [script.choice((0.0, 0.5, 1.0)) for _ in range(validation)]
+                served, selected = theirs.served, script.random() < 0.5
+                if theirs.candidates[served].val_scores is None:
+                    ours.record_validation(served, [[score] for score in seeds])
+                ours.record_validation(child, [[score] for score in scores])
+                theirs.settle(scores, seeds, selected, repeats=1)
+                ours.served = child if selected else served
+            # Each round reads the archive from the state again.
+            ours = archive_of.from_index(
+                json.loads(json.dumps(ours.to_index())),
+                json.loads(json.dumps([candidate.to_json() for candidate in ours.candidates])),
+            )
+            assert ours.fronts() == theirs.fronts()
+            assert [candidate.cursor for candidate in ours.candidates] == [each.cursor for each in theirs.candidates]
