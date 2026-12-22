@@ -21,7 +21,7 @@ from reef.core.recipe_rounds.round_result import read_round_check
 from reef.core.recipe_rounds.round_task import SRC_TOKEN_VARIABLE, TESTS_TOKEN_VARIABLE, RoundTask
 from reef.core.recipe_rounds.round_values import RoundCheckResult
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
-from reef.execution.sandbox.harbor_cli import harbor_command
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.protocol.base import ReefError
 
@@ -119,7 +119,6 @@ def run_round_trial(
                 env=child_environment,
                 timeout_seconds=timeout_seconds,
                 grace_seconds=STOP_GRACE_SECONDS,
-                capture_stdout=False,
             )
         )
     except ProcessScopeClosedError as exc:
@@ -131,7 +130,9 @@ def run_round_trial(
     if run.reason == "stopped":
         raise RoundTrialError("the round's Harbor run was stopped")
     if run.exit_code != 0:
-        raise RoundTrialError(f"the round's Harbor run exited {run.exit_code}: {run.stderr.strip()[-500:]}")
+        raise RoundTrialError(
+            f"the round's Harbor run exited {run.exit_code}: {failure_output(run.stdout, run.stderr)}"
+        )
 
     results = sorted(jobs_path.glob("*/*/result.json"))
     if len(results) != 1:
