@@ -59,7 +59,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     settings = settings_from_json(settings_value)
     # A task job and a dataset job roll out on the serving session's engines; another job trains on the
     # session's GPUs while a session holds them, else on GPUs of its own, without engines.
-    serving = job.kind == "task" or "dataset" in job.parameters or (directory.parent.parent / SERVING_FILE).exists()
+    serving = (
+        job.data.kind == "task" or "dataset" in job.parameters or (directory.parent.parent / SERVING_FILE).exists()
+    )
     if not serving:
         settings = settings_from_json({**settings_value, "arguments": [*settings.arguments, NO_ROLLOUT_ENGINES]})
 

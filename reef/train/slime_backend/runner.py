@@ -250,7 +250,7 @@ class SlimeJobRunner(SlimeJobs):
         if started is None or started["rollout_id"] != self.loaded_rollout_id:
             held = SlimeStart.read(Path(saved[-1].path)) if saved else start
             self.check_held_weights(held.rollout_id, job.start)
-        data = job.read_data()
+        data = job.data.read()
         rollout_metrics: dict[str, Any] = {}
         # Prepare the recorded trajectories for the actor, which computes log-probabilities with the weights
         # from the start of this job.
@@ -494,7 +494,7 @@ class SlimeJobRunner(SlimeJobs):
         tasks = tuple(
             # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
             (task_name(item), os.path.abspath(item.task_path))
-            for item in job.read_data().samples
+            for item in job.data.read().samples
             if isinstance(item, TaskSample)
         )
         source = TaskJobSource(

@@ -208,7 +208,7 @@ class LocalJobComponent(TrainingComponent):
                     # The job's process has no data store, so the file names the local copies.
                     "data": {
                         **job.data.to_dict(),
-                        "path": str(job.data_dir),
+                        "path": str(job.data.path),
                         "task_paths": [str(path) for path in job.data.task_paths],
                     },
                     "parameters": dict(job.parameters),

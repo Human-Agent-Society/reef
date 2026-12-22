@@ -1046,7 +1046,7 @@ def test_a_job_trainer_runs_each_request_as_a_job_and_a_failed_job_does_not_stop
     assert became_true(lambda: job_events(dispatcher) == expected), job_events(dispatcher)
     # Each job trains one request with the samples that it names.
     assert [
-        (job.request_id, [source_record_id(sample) for sample in job.read_data().samples])
+        (job.request_id, [source_record_id(sample) for sample in job.data.read().samples])
         for job in component.submitted
     ] == [("one", ["a"]), ("two", ["b"])]
     artifacts = dispatcher.registry.get_or_create("s").snapshot_queries.snapshot_rows(
@@ -1324,7 +1324,7 @@ def test_a_training_manager_decides_the_jobs_of_a_scenario_in_auto_mode(tmp_path
         manager.open.set()
         assert became_true(lambda: [event for _, event in job_events(dispatcher)].count("finished") >= 1)
         first = component.submitted[0]
-        assert first.request_id.startswith(MANAGER_REQUEST_PREFIX) and first.sample_count == 1
+        assert first.request_id.startswith(MANAGER_REQUEST_PREFIX) and first.data.sample_count == 1
         requests = [(record.metrics or {}).get("training_request") for record in scenario.store.history()]
         assert {request["session"] for request in requests if request} == {MANAGER_SESSION}
         # The trained sample no longer waits.
@@ -1419,7 +1419,7 @@ def test_a_job_trainer_skips_a_failed_request_instead_of_submitting_it_again(tmp
     make_samples(trainer)
     assert trainer.jobs.advance_job() is not None
     assert component.submit_texts == ["one", "two"]
-    assert [source_record_id(sample) for sample in component.submitted[-1].read_data().samples] == ["a"]
+    assert [source_record_id(sample) for sample in component.submitted[-1].data.read().samples] == ["a"]
     trainer.close()
 
 

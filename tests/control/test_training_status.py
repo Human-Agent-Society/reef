@@ -389,7 +389,7 @@ def assert_trains_the_generated_task(component: StubTrainingComponent) -> None:
     while not component.submitted and time.monotonic() < deadline:
         time.sleep(0.01)
     [job] = component.submitted
-    assert [sample.task_path.name for sample in job.read_data().samples] == [
+    assert [sample.task_path.name for sample in job.data.read().samples] == [
         stage_item_id("generated", "generated-task")
     ]
 

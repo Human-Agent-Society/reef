@@ -344,7 +344,7 @@ class SourceRecordingComponent(StubTrainingComponent):
         self.trained_data: list[list[str]] = []
 
     def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        self.trained_data.append([source_record_id(sample) for sample in job.read_data().samples])
+        self.trained_data.append([source_record_id(sample) for sample in job.data.read().samples])
         return super().train(job)
 
 

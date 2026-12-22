@@ -701,7 +701,7 @@ def test_an_sft_job_and_then_an_rl_job_each_take_the_parameters_of_their_request
     assert train(train_record("sft", {"learning_rate": 2e-5}, "t1")) == {"objective": "sft", "learning_rate": 2e-5}
     rl = {"objective": "provided:Objective", "rollout": {"rollouts_per_task": 4}}
     assert train(train_record("rl", rl, "task-a")) == rl
-    assert [type(sample).__name__ for job in component.jobs for sample in job.read_data().samples] == [
+    assert [type(sample).__name__ for job in component.jobs for sample in job.data.read().samples] == [
         "TrajectorySample",
         "TaskSample",
     ]
@@ -727,7 +727,7 @@ def test_a_task_in_a_train_benchmark_and_an_eval_benchmark_trains_once(component
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
     (job,) = component.jobs
     # The later eval use does not take the task from the trainer, and the job holds the task once.
-    assert [sample.metadata["task"]["name"] for sample in job.read_data().samples] == ["task-a"]
+    assert [sample.metadata["task"]["name"] for sample in job.data.read().samples] == ["task-a"]
     component.statuses[job.job_id] = JobStatus(job.job_id, "finished")
     trainer.jobs.settle_commit(trainer.jobs.prepare_commit(trainer.jobs.advance_job()))
     # A new train use of the trained task starts no second job.
