@@ -16,6 +16,7 @@ from harbor.models.verifier.result import VerifierResult
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
+from reef.execution.sandbox.harbor_cli import failure_output
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
@@ -203,6 +204,15 @@ def test_a_round_refuses_wrong_secrets_and_reports_a_failed_harbor(tmp_path):
             environment="docker",
             secrets={"E2B_API_KEY": "k"},
         )
+
+
+@pytest.mark.unit
+def test_a_failed_harbor_run_names_the_end_of_both_streams():
+    # Harbor 0.30 prints its own errors on stdout, with an empty stderr.
+    assert failure_output("", " \n") == ""
+    assert failure_output("Unknown option 'task_directory'.\n", "") == "stdout: Unknown option 'task_directory'."
+    assert failure_output("table", " docker daemon is not running\n") == "docker daemon is not running | stdout: table"
+    assert failure_output("", "x" * 600) == "x" * 500
 
 
 @pytest.mark.unit

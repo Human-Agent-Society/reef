@@ -30,7 +30,7 @@ from pathlib import Path
 from reef.core.errors import InternalError
 from reef.core.tasks.harbor import HarborTask, primary_reward
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessRequest, ProcessScope, ProcessScopeClosedError
-from reef.execution.sandbox.harbor_cli import harbor_command
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.protocol.samples.generator import SKILL_PATTERN, OracleResult
 from reef.samples.generator.designer import HarborReply
@@ -85,6 +85,7 @@ ORACLE_TIMEOUT_S = 1800.0
 STOP_GRACE_S = 30.0
 JOBS_DIRECTORY = ".harbor-jobs"
 STDERR_FILE = "harbor-stderr.txt"
+STDOUT_FILE = "harbor-stdout.txt"
 
 
 @dataclass(frozen=True)
@@ -370,7 +371,6 @@ def run_harbor_agent(
                 env=dict(os.environ),
                 timeout_seconds=timeout_s,
                 grace_seconds=STOP_GRACE_S,
-                capture_stdout=False,
             )
         )
     except ProcessScopeClosedError as exc:
@@ -382,7 +382,10 @@ def run_harbor_agent(
     if result.exit_code != 0:
         jobs_path.mkdir(parents=True, exist_ok=True)
         (jobs_path / STDERR_FILE).write_text(result.stderr, encoding="utf-8")
-        raise RuntimeError(f"harbor run -a {agent} exited {result.exit_code}: {result.stderr.strip()[-500:]}")
+        (jobs_path / STDOUT_FILE).write_text(result.stdout, encoding="utf-8")
+        raise RuntimeError(
+            f"harbor run -a {agent} exited {result.exit_code}: {failure_output(result.stdout, result.stderr)}"
+        )
     return trial_outcome(jobs_path)
 
 

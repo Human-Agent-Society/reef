@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, override
 
 from harbor.environments.definition import SNAPSHOT_HASH_LEN
-from harbor.environments.e2b import E2BEnvironment
+from harbor.environments.e2b import E2BEnvironment, E2BOptions
 from harbor.models.task.config import EnvironmentConfig, NetworkMode
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
@@ -169,6 +169,20 @@ class TemplateNotPreparedError(InternalError):
     prepared image and its sandbox service starts none."""
 
 
+class E2BTrialOptions(E2BOptions):
+    """The kwargs of ``E2BTrialEnvironment``: Harbor's ``E2BOptions`` and the three that ``environment_config`` adds.
+
+    Values: ``builds_templates``, ``prepared_images`` and ``task_directory`` as ``E2BTrialEnvironment`` reads them.
+    Purpose: Harbor 0.30 checks the environment kwargs of a job against the class's ``options_model`` before the first
+    trial (``EnvironmentFactory.validate_options``), and a ``harbor run`` child exits 1 for an option that the model does
+    not declare.
+    """
+
+    builds_templates: bool = True
+    prepared_images: list[PreparedImageJson] | None = None
+    task_directory: str | None = None
+
+
 class E2BTrialEnvironment(E2BEnvironment):
     """Harbor's ``E2BEnvironment`` whose sandbox is created with ``lifecycle={"on_timeout": "kill"}``, and whose
     template keeps the modes of ``COPY --chmod``.
@@ -208,6 +222,8 @@ class E2BTrialEnvironment(E2BEnvironment):
     ``stop`` deletes it, as before. Then ``start`` waits until the sandbox's systemd, if its first process is systemd,
     emptied ``/tmp`` (``SYSTEMD_TMP_CLEANUP_WAIT``).
     """
+
+    options_model = E2BTrialOptions
 
     #: The alias shared by template preparation and trial startup.
     _template_name: str

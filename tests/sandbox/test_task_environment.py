@@ -157,6 +157,30 @@ def test_an_e2b_trial_gets_reefs_class_on_harbors_template_with_the_tasks_limits
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("environment", ["e2b", "modal"])
+def test_harbors_job_accepts_each_environment_config_that_reef_makes(environment: str, tmp_path: Path) -> None:
+    """A ``harbor run`` child and a Harbor job check the config's kwargs against the class's ``options_model`` before
+    the first trial. Each kwarg that ``environment_config`` can give must be an option of Reef's class."""
+    pytest.importorskip(environment)
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.trial.config import EnvironmentConfig
+
+    task_path = harbor_e2b_environments(tmp_path)["reef"].environment_dir.parent
+    (task_path / "environment" / "docker-compose.yaml").write_text("services: {}\n")
+    images = (prepared_image(), prepared_image("tests", VERIFIER_IMAGE))
+    variants: list[dict[str, object]] = [{}]
+    if environment == "e2b":
+        variants += [{"builds_templates": False}, {"prepared_images": images}]
+        variants += [{"builds_templates": False, "prepared_images": images}]
+    else:
+        variants += [{"offline_agent": True}]
+    for agent in (None, {"override_timeout_sec": 7200}):
+        for options in variants:
+            config = environment_config(environment, task_path, agent, **options)
+            EnvironmentFactory.validate_options(EnvironmentConfig.model_validate(config))
+
+
+@pytest.mark.unit
 def test_saved_e2b_trial_paths_still_load_in_harbor() -> None:
     from harbor.utils.import_path import import_class
 
