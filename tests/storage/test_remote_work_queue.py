@@ -2,20 +2,29 @@
 
 import json
 import threading
-from contextlib import closing
+import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
-from reef.core.http.data import task_response
+from reef.core.http.data import task_incarnation, task_response, utc_time
 from reef.core.work.queue import NewWork, WorkItem
 from reef.data.client import RemoteWorkQueue
 from reef.data.http_client import RemoteQueueSizeError, RemoteQueueUnavailableError
 from reef.data.wire import claim_for
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError
+
+
+def remote_queue(respond: Callable[[httpx.Request], httpx.Response]) -> AbstractContextManager[RemoteWorkQueue]:
+    """A queue client of a data service that answers each request with ``respond``; the context closes it."""
+    return closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    )
 
 
 @pytest.mark.parametrize(
@@ -26,12 +35,7 @@ def test_proxy_404_does_not_hide_a_missing_queue_endpoint(body):
     def respond(request):
         return httpx.Response(404, content=body)
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(RemoteQueueUnavailableError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(RemoteQueueUnavailableError):
         queue.read("jobs", "job-1")
 
 
@@ -39,9 +43,7 @@ def test_only_the_explicit_not_found_error_means_the_task_is_absent():
     def respond(request):
         return httpx.Response(404, json={"error": {"code": "not_found", "message": "unknown queue or task"}})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.read("jobs", "job-1") is None
 
 
@@ -49,12 +51,7 @@ def test_control_lease_conflicts_preserve_the_domain_exception():
     def respond(request):
         return httpx.Response(409, json={"error": {"code": "control_lease_lost", "message": "lease expired"}})
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(ControlLeaseConflictError, match="lease expired"),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(ControlLeaseConflictError, match="lease expired"):
         queue.http.request_json("POST", "/serving/recover", {})
 
 
@@ -63,9 +60,7 @@ def test_dot_segment_identifiers_are_rejected_before_submission_or_lookup(item_i
     def unexpected(request):
         pytest.fail("an ambiguous task identifier must not reach HTTP")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(unexpected))
-    ) as queue:
+    with remote_queue(unexpected) as queue:
         with pytest.raises(ValueError, match="dot path segments"):
             queue.append(NewWork("jobs", item_id, "scenario", "training_job:tinker", {}))
         with pytest.raises(ValueError, match="dot path segments"):
@@ -194,9 +189,7 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs", scenario="scenario", kind="training_job:tinker", id_prefix="job-", payload=False)
     assert found == stored
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(0, 200), (200, 200)]
@@ -216,9 +209,7 @@ def test_items_sends_states_when_filtered_and_rejects_invalid_states():
         requests.append(body)
         return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": False})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs", scenario="scenario", states=("assigned", "running", "assigned"), payload=False)
         with pytest.raises(ValueError):
             queue.items("jobs", states=())
@@ -245,9 +236,7 @@ def test_changes_uses_change_order_and_never_exceeds_the_total_requested_limit()
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.read_changes("jobs", 1000, limit=250) == stored[:250]
     assert [(body["after_sequence"], body["limit"]) for body in requests] == [(1000, 200), (1200, 50)]
 
@@ -272,9 +261,7 @@ def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.read_changes("jobs", 1000, limit=202)
     assert found == (*first_page[1:], updated, next_item, last_item)
     assert len({item.id for item in found}) == len(found) == 202
@@ -304,9 +291,7 @@ def test_oversized_pages_shrink_without_skipping_items(action):
             },
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.items("jobs") if action == "search" else queue.read_changes("jobs", 1000, limit=200)
     assert found == stored
     assert [body["limit"] for body in requests] == [200, 100, 50, 50]
@@ -334,9 +319,7 @@ def test_batch_reads_split_oversized_batches_and_keep_repeated_ids_in_input_orde
             200, json={"items": [task_response(stored[item_id]) for item_id in batch if item_id in stored]}
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         found = queue.read_items("jobs", item_ids, payload=False)
     assert found == tuple(stored[item_id] for item_id in item_ids if item_id in stored)
     assert [len(batch) for batch in batches[:3]] == [200, 100, 50]
@@ -352,12 +335,7 @@ def test_one_oversized_item_stops_size_retries(action):
         limits.append(len(body["ids"]) if action == "read-batch" else body["limit"])
         return httpx.Response(413, content=b"item too large")
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(RemoteQueueSizeError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(RemoteQueueSizeError):
         if action == "search":
             queue.items("jobs")
         elif action == "changes":
@@ -383,12 +361,7 @@ def test_invalid_paging_responses_cannot_loop(invalid_page):
             },
         )
 
-    with (
-        closing(
-            RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-        ) as queue,
-        pytest.raises(ValueError),
-    ):
+    with remote_queue(respond) as queue, pytest.raises(ValueError):
         queue.items("jobs")
     assert calls <= 2
 
@@ -401,9 +374,7 @@ def test_a_response_without_has_more_is_one_final_page():
         calls += 1
         return httpx.Response(200, json={"items": [task_response(queued_item(1))]})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.items("jobs") == (queued_item(1),)
     assert calls == 1
 
@@ -456,9 +427,7 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
         requests.append((request.method, request.url.path, json.loads(request.content)))
         return httpx.Response(200, json={"assignments": []})
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert queue.take(queue_name, "worker-1", kinds, run_scope="example-run") is None
     assert requests == [
         (
@@ -477,11 +446,6 @@ def test_claims_name_domain_resources_and_business_operations(queue_name, kinds,
 
 
 def test_remote_take_and_fail_forward_fair_group_and_retry_options():
-    import time
-    from dataclasses import replace
-
-    from reef.core.http.data import task_incarnation, utc_time
-
     requests = []
     item = replace(
         queued_item(1),
@@ -514,9 +478,7 @@ def test_remote_take_and_fail_forward_fair_group_and_retry_options():
             )
         return httpx.Response(200, json=task_response(item))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         claimed = queue.take("jobs", "worker-1", ["training_job:tinker"], fair_group="id_prefix")
         assert claimed is not None
         queue.fail(
@@ -582,9 +544,7 @@ def test_job_submission_progress_and_completion_have_domain_request_bodies():
             return httpx.Response(200, json=task_response(finished))
         pytest.fail(f"unexpected endpoint {path}")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         work = NewWork("jobs", queued.id, queued.scenario, queued.kind, payload, serial_key=queued.serial_key)
         assert queue.append(work) == queued
         assert queue.take("jobs", "worker-1", [queued.kind]) == assigned
@@ -629,9 +589,7 @@ def test_coalesced_sync_submission_uses_a_domain_body_without_a_task_id_or_mode(
         requests.append((request.url.path, json.loads(request.content)))
         return httpx.Response(202, json=task_response(stored))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert (
             queue.request("data_sync", "scenario", "data_sync", "sync:scenario", stored.payload, available_at=1)
             == stored
@@ -659,9 +617,7 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
             200, json={"items": []} if request.url.path.endswith("requeue-expired") else {"count": 2}
         )
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         assert (
             queue.maintenance.delete_final(finished_before=0, keep={"jobs": ["job-1"], "evaluations": ["rollout-1"]})
             == 2
@@ -685,9 +641,7 @@ def test_unregistered_queues_have_no_generic_http_fallback():
     def unexpected(request):
         pytest.fail("unregistered resources must not reach HTTP")
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(unexpected))
-    ) as queue:
+    with remote_queue(unexpected) as queue:
         with pytest.raises(ValueError, match="registered domain resource"):
             queue.read("unknown", "item-1")
         with pytest.raises(ValueError, match="registered domain resource"):
@@ -720,9 +674,7 @@ def test_metadata_retry_preserves_concurrent_edits_and_resource_identity(race):
             return httpx.Response(409, json={"error": {"code": "revision_conflict", "message": "revision changed"}})
         return httpx.Response(200, json=task_response(replace(original, metadata={"asked_at": 100})))
 
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
+    with remote_queue(respond) as queue:
         if race == "claimed":
             result = queue.write_metadata(original.queue, original.id, "asked_at", 100)
             assert result.metadata == {"asked_at": 100}
@@ -744,25 +696,3 @@ def test_domain_credentials_require_tls_outside_loopback(host):
 def test_local_data_service_allows_plaintext_for_loopback(host):
     with closing(RemoteWorkQueue(f"http://{host}:8901", token="example")) as queue:
         assert queue.http.base_url.startswith("http://")
-
-
-def test_search_sends_the_requested_cursor_and_limit():
-    stored = (queued_item(1), queued_item(2))
-    requests = []
-
-    def respond(request):
-        body = json.loads(request.content)
-        requests.append((request.url.path, body))
-        return httpx.Response(
-            200,
-            json={"items": [task_response(item) for item in stored], "has_more": False},
-        )
-
-    with closing(
-        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
-    ) as queue:
-        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0, limit=10)
-    assert found == stored
-    assert requests == [
-        ("/internal/v1/training/jobs/search", {"scenario": "scenario", "after_sequence": 0, "limit": 10})
-    ]

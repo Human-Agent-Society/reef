@@ -321,7 +321,7 @@ def test_a_trainer_deletes_its_own_samples_from_the_scenario_and_no_other_sample
     assert scenario.ids() == ["upload", kept, other]
 
 
-def test_a_commit_that_fails_counts_no_sample(scenario, monkeypatch):
+def test_a_commit_that_fails_stores_nothing_and_a_retry_counts_once(scenario, monkeypatch):
     session = scenario.session
     scenario.data.create("acme", [upload("t1", math="train")])
     history = session.commit_history
@@ -332,13 +332,19 @@ def test_a_commit_that_fails_counts_no_sample(scenario, monkeypatch):
         raise RuntimeError("fails after the counts")
 
     monkeypatch.setattr(history, "append", append_then_fail)
+    commit = training_commit(1, consumed_sample_id("t1"))
     with pytest.raises(RuntimeError, match="after the counts"):
-        session.append_commit(expected_commit_number=0, commit=training_commit(1, consumed_sample_id("t1")))
+        session.append_commit(expected_commit_number=0, commit=commit)
     assert train_counts(scenario.samples) == {"t1": {}}
     assert session.history() == ()
 
+    monkeypatch.setattr(history, "append", append)
+    session.append_commit(expected_commit_number=0, commit=commit)
+    assert train_counts(scenario.samples) == {"t1": {"": 1}}
+    assert len(session.history()) == 1
 
-def test_imported_tasks_are_the_tasks_that_no_stage_made(scenario):
+
+def test_imported_tasks_are_the_tasks_that_no_stage_made_and_their_listing_reads_no_files(scenario, monkeypatch):
     samples = scenario.samples
     scenario.data.create("acme", [upload("t1", math="train")])
     scenario.task("task-a", "train")
@@ -356,25 +362,16 @@ def test_imported_tasks_are_the_tasks_that_no_stage_made(scenario):
     (imported,) = samples.imported_tasks(split="train")
     assert imported.sample.metadata == {"task": {"name": "task-a", "files_digest": train.digest, "split": "train"}}
     assert scenario.ids(kind="task") == ["task-a", "held", "math.generated-tasks.g"]
-
-
-def test_the_listing_of_the_imported_tasks_reads_no_task_files(scenario, monkeypatch):
-    samples = scenario.samples
-    scenario.task("task-a", "train")
-    scenario.task("held", "eval", 9001)
-    samples.for_trainer("").write_record_samples(
-        None, (), (("generated-tasks/g", made_task("g", metadata={"task": {"name": "g"}})),)
-    )
-    imported = samples.imported_tasks()
+    tasks = samples.imported_tasks()
 
     def refuse(item):
         raise AssertionError(f"the listing read the files of {item.item_id}")
 
     monkeypatch.setattr(scenario.data, "task_path", refuse)
-    listed = samples.listed_imported_tasks()
-    assert [(task.sample_id, task.split, task.digest, task.train_counts) for task in listed] == [
-        (task.sample_id, task.split, task.sample.metadata["task"]["files_digest"], task.train_counts)
-        for task in imported
+    assert [
+        (task.sample_id, task.split, task.digest, task.train_counts) for task in samples.listed_imported_tasks()
+    ] == [
+        (task.sample_id, task.split, task.sample.metadata["task"]["files_digest"], task.train_counts) for task in tasks
     ]
 
 

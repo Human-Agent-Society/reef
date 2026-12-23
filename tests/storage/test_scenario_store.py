@@ -122,18 +122,11 @@ def test_commit_validates_expected_commit_number(session, expected):
 def test_recover_adopts_checkpoint_and_preserves_its_fields(session):
     session.records.append(record("record-2"))
     checkpoint = replace(commit(2), metrics={"quality": 0.5})
-    head = session.recover(checkpoint=checkpoint)
 
-    assert head is checkpoint
-    assert head.commit_number == 2
-    assert head.checkpoint is True
-    assert head.operation == "training"
-    assert head.operation_verified is True
-    assert head.metrics == {"quality": 0.5}
-    assert head.consumed_ids == frozenset({"record-2"})
-    assert head.consumed_ids == frozenset({"record-2"})
+    assert session.recover(checkpoint=checkpoint) == checkpoint
+    assert checkpoint.operation_verified and checkpoint.consumed_ids == frozenset({"record-2"})
     assert session.records.count("math") == 1
-    assert session.history() == (head,)
+    assert session.history() == (checkpoint,)
     session.append_commit(expected_commit_number=2, commit=commit(3))
     assert session.training_run_position() == (0, 2)
 
@@ -205,6 +198,8 @@ def test_close_is_idempotent_and_rejects_further_use(session, monkeypatch):
         _ = session.records
     with pytest.raises(RuntimeError, match="store is closed"):
         session.observe(CommitObserver())
+    with pytest.raises(RuntimeError, match="closed"):
+        session.tasks.open("tasks")
 
 
 def test_sqlite_storage_closes_observers_and_task_files_when_an_anchor_fails_to_close(monkeypatch):
@@ -259,31 +254,6 @@ def test_recovery_preserves_records_from_commits_before_checkpoint(tmp_path):
         assert session.records.count("math") == 3
         assert len(session.records.audit_page("math")) == 3
         session.append_commit(expected_commit_number=3, commit=commit(4))
-
-
-@pytest.mark.parametrize("written", [False, True])
-def test_a_failed_append_stores_no_commit(monkeypatch, written):
-    """The append of a commit is one transaction, so a failure after the insert also rolls the insert back."""
-    with closing(sqlite_session()) as session:
-        journal = session.commit_history
-        session.records.append(record("record-1"))
-        append = journal.append
-
-        def interrupt_append(value):
-            if written:
-                append(value)
-            raise OSError("interrupted append")
-
-        monkeypatch.setattr(journal, "append", interrupt_append)
-        with pytest.raises(OSError, match="interrupted append"):
-            session.append_commit(expected_commit_number=0, commit=commit())
-        assert session.history() == ()
-        assert session.records.count("math") == 1
-
-        monkeypatch.setattr(journal, "append", append)
-        session.append_commit(expected_commit_number=0, commit=replace(commit(), recorded_at=9999.0))
-        assert len(session.history()) == 1
-        assert session.records.count("math") == 1
 
 
 @pytest.mark.parametrize(

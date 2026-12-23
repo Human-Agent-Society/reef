@@ -86,6 +86,9 @@ def test_a_copy_in_another_scenario_names_the_copies_of_its_references():
     assert copied_record(inference.item_id, inference.content, "math", "code").agent_record_id == "math/i1"
     copy = copied_record(report.item_id, report.content, "math", "code")
     assert (copy.scenario, copy.references, copy.payload["references"]) == ("code", ("math/i1",), ["math/i1"])
+    # A copy in its origin names the items themselves too.
+    own = copied_record(report.item_id, report.content, "math", "math")
+    assert (own.agent_record_id, own.references) == ("math/r1", ("math/i1",))
     for item_id, content, reason in [
         ("other/r1", report.content, "has the ID"),
         ("math/r1", {**report.content, "request_type": "train"}, "'inference' or 'report'"),
@@ -318,12 +321,6 @@ def test_a_session_of_a_run_reads_as_one_trajectory_for_each_conversation(item_r
     [only] = run_session_trajectories(data, "acme", "math", "generation", "r1", "s10")
     assert only["extra"]["reef"]["run"]["calls"] == [0]
     assert list(run_session_trajectories(data, "acme", "math", "generation", "r1", "s2")) == []
-
-
-def test_a_copy_in_its_origin_has_the_item_id_and_the_item_references():
-    item = record_item(plain("report", "first"))
-    copied = copied_record(item.item_id, item.content, "math", "math")
-    assert (copied.agent_record_id, copied.references) == ("math/report", ("math/first",))
 
 
 def test_a_scenarios_records_and_its_trainers_never_read_its_evaluation_calls(item_records):

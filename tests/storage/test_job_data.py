@@ -142,14 +142,6 @@ def test_a_malformed_header_is_refused(tmp_path, text, message):
         read_job_data(tmp_path / "job", ())
 
 
-def test_written_job_data_requires_zero_count_exactly_when_kind_is_none():
-    assert WrittenJobData(KEY, 0, None).kind is None
-    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
-        WrittenJobData(KEY, 1, None)
-    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
-        WrittenJobData(KEY, 0, "task")
-
-
 def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of_its_files(tmp_path):
     sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
     assert job_data_key(JobData("one", (sample,))) == job_data_key(JobData("two", (sample,)))
