@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import threading
@@ -16,6 +15,7 @@ from typing import Any
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.coordination import memory_coordination
+from tests.support.git_lfs import fake_git_lfs
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
@@ -66,6 +66,8 @@ from reef.train.service.job_queue import (
     scenario_jobs,
 )
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+
+__all__ = ["fake_git_lfs"]
 
 WAIT_SECONDS = 10.0
 #: The checks of a recipe that declares no component: they admit every checkpoint.
@@ -858,14 +860,12 @@ def test_the_sweep_discards_the_stored_checkpoints_of_an_ended_job_that_no_commi
     ],
 )
 def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
-    deleted: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    deleted: str, tmp_path: Path, fake_git_lfs: None
 ) -> None:
     """The delete of a scenario cancels the jobs that it finds in the queue, and the cycle that added a job after
     that look cancels it when it returns. Here the cycle's process stopped in between, so the job stays queued
     after the delete. The worker finds no registration of the scenario, when it takes the job or after it stored
     for a delete that ended meanwhile: it cancels the job, which records nothing, and discards what it stored."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     remote = tmp_path / "artifacts.git"
     control = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "control", cache_dir=tmp_path / "c-cache")
     root = tmp_path / "root"
@@ -952,10 +952,8 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
 
 @pytest.mark.integration
 def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_git_lfs: None
 ) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     backends = GitLFSRepositoryBackend.factory(
         tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
     )
@@ -983,20 +981,12 @@ def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
     assert backends.local_scenarios() == ()
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("is_reachable", [True, False], ids=("scenario exists", "artifact store away"))
 def test_a_job_fails_with_the_error_of_its_store(
     is_reachable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    backends = GitLFSRepositoryBackend.factory(
-        tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
-    )
-    root = tmp_path / "root"
-    root.mkdir()
-    (root / "config.json").write_text("{}")
-    backends("s").register(Artifact.local(root), metadata={})
+    backends = registered_backends(tmp_path / "artifacts")
 
     def fails(*_: object) -> None:
         if not is_reachable:
@@ -1006,7 +996,7 @@ def test_a_job_fails_with_the_error_of_its_store(
     def lookup_fails(scenario: str) -> bool:
         raise ArtifactPublicationError("command failed: git ls-remote")
 
-    monkeypatch.setattr(GitLFSContents, "store", fails)
+    monkeypatch.setattr(backends("s").contents, "store", fails)
     queue = memory_coordination(lease_seconds=30).work_queue
     queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
     data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
