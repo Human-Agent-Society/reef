@@ -240,7 +240,7 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
         raise ValueError(f"a create call holds 1 to {MAX_ITEMS_PER_CREATE} items")
     uses: dict[str, list[Use]] = {}
     created = [created_metadata(owner, item.metadata) for item in items]
-    if data.refuses_images:
+    if data.trained_modalities is not None:
         for item, checked in zip(items, created, strict=True):
             # A record item holds the record's payload; the store checks the shape of its content.
             content = (
@@ -253,10 +253,11 @@ def store_items(data: DataAccess, owner: str, items: Sequence[NewItem], *, wait:
                 and isinstance(content, Mapping)
                 and has_image_content(content)
             ):
-                if checked["kind"] == "record" or not data.trains_images:
+                trains_images = "image" in data.trained_modalities
+                if checked["kind"] == "record" or not trains_images:
                     raise ValueError(
                         f"item {item.item_id!r} holds an image, and the deployment does not train on images"
-                        + (" of records" if data.trains_images else "")
+                        + (" of records" if trains_images else "")
                     )
                 for part in image_parts(content):
                     try:

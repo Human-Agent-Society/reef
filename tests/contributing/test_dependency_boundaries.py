@@ -410,6 +410,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.core",
             "reef.protocol.samples",
             "reef.protocol.training.job_data",
+            "reef.protocol.training.modalities",
         ),
         "reef.storage.data.training_job": (
             "reef.protocol.samples.SampleKind",
@@ -803,6 +804,7 @@ def test_core_storage_and_sandbox_only_depend_on_lower_layers() -> None:
             "reef.protocol.records",
             "reef.protocol.samples",
             "reef.protocol.training.job_data",
+            "reef.protocol.training.modalities",
             "reef.storage",
         ),
         "execution/sandbox": (

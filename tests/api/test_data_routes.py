@@ -846,7 +846,7 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
 
 
 def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(StubFacts, "trains_images", True)
+    monkeypatch.setattr(StubFacts, "modalities", frozenset({"text", "image"}))
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     data = "/reef/namespaces/acme/data"
 

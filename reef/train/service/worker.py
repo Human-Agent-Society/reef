@@ -476,7 +476,7 @@ class TrainingCheckWorker(QueueWorker):
         if isinstance(check, JobCheckPayload):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
             try:
-                self.component.check_images(job)
+                self.component.check_modalities(job)
                 self.component.check_job(resolved_job(self.component, job, self.backends, self.local_artifact_dir))
             except ValueError as exc:
                 return CheckResult(str(exc)).to_json()
