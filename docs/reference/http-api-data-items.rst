@@ -671,8 +671,8 @@ than ``limit`` sets. A full page can be the last one: the page after it is then 
 
 .. container:: config
 
-   ``name`` : string
-       The name of the set.
+   ``kind``, ``name`` : string
+       The kind and the name of the set.
 
    ``item_count`` : integer
        Its items.
@@ -687,8 +687,9 @@ than ``limit`` sets. A full page can be the last one: the page after it is then 
    ``source_key``, ``attributes``, ``created_at`` : string, object, number
        Those of its `stored set <#create-a-stored-set>`__; null without one.
 
-With ``source_key`` or ``name``, the response is ``{"owner": string, "sets": list}`` with stored sets, also those
-without items. A name or a key without a stored set gives no entry.
+With ``source_key`` or ``name``, the response has the same four keys. ``next`` and ``next_name`` are null: one response
+has all the sets. ``sets`` then has stored sets, also those without items, each with ``kind``, ``name``, ``source_key``,
+``attributes`` and ``created_at`` only. A name or a key without a stored set gives no entry.
 
 **Errors:**
 
@@ -709,7 +710,7 @@ without items. A name or a key without a stored set gives no entry.
    .. code:: json
 
       {"owner": "my-agent",
-       "sets": [{"name": "math-hard", "item_count": 1, "first_sequence": 1, "last_sequence": 1,
+       "sets": [{"kind": "benchmark", "name": "math-hard", "item_count": 1, "first_sequence": 1, "last_sequence": 1,
                  "metadata": {"kind": "task", "owner": "my-agent", "benchmarks": ["math-hard"]},
                  "source_key": null, "attributes": {"title": "Hard math"}, "created_at": 1767000000.0}],
        "next": null, "next_name": null}
@@ -1649,7 +1650,12 @@ Hold a trajectory set
 
 Makes a scenario train on the trajectories of a set. It needs a recipe that trains on uploaded trajectories.
 
-**Request:** JSON body ``{}``.
+**Request:** JSON body, ``{}`` or:
+
+.. container:: config
+
+   ``split`` : string : train
+       Only ``train``: a trajectory always trains.
 
 **Response:** 200:
 
@@ -1669,7 +1675,7 @@ Makes a scenario train on the trajectories of a set. It needs a recipe that trai
 .. container:: errors
 
    400
-       A hold that the scenario cannot take.
+       Another ``split`` or another key, or a hold that the scenario cannot take.
 
 **Example:**
 
