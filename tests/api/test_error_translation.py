@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 
 import pytest
@@ -49,6 +50,7 @@ from reef.core.http.errors import (
     translate_model_error,
 )
 from reef.core.http.public import ROUTES
+from reef.core.http.web import service_application
 from reef.data.routes import problem
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.inference.api.routed_inference import InferenceRetryTimeoutError
@@ -404,14 +406,58 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
     asyncio.run(run())
 
 
+@pytest.mark.unit
+def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> None:
+    async def run() -> None:
+        app = service_application("secret")
+
+        async def own_body(request: web.Request) -> web.Response:
+            return error_response(409, "conflict", "taken", retryable=False)
+
+        async def raised(request: web.Request) -> web.Response:
+            raise web.HTTPNotFound(text="no such page")
+
+        app.router.add_get("/own", own_body)
+        app.router.add_get("/raised", raised)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            credential = {"Authorization": "Bearer secret"}
+            for path, headers in (("/own", credential), ("/raised", credential), ("/own", {})):
+                caplog.clear()
+                with caplog.at_level(logging.INFO, logger="reef.core.http.errors"):
+                    answered = await client.get(path, headers=headers)
+                assert answered.status >= 400
+                messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+                assert messages == [
+                    f"GET {path} answered HTTP {answered.status} (request {answered.headers['X-Request-ID']})"
+                ]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def concrete_path(template: str) -> str:
-    """``template`` with each variable filled: the first value of a list of choices, else ``missing``."""
+    """``template`` with each variable filled: ``1`` for a number, the first value of a list of choices, else
+    ``missing``. A variable's pattern can hold braces, such as ``{step:\\d{1,9}}``."""
 
     def value(match: re.Match[str]) -> str:
-        _, _, pattern = match.group(1).partition(":")
-        return pattern.split("|")[0] if pattern and pattern not in (".+", r"\d{1,9}") else "missing"
+        pattern = match.group(2) or ""
+        if pattern == r"\d{1,9}":
+            return "1"
+        if pattern and pattern != ".+":
+            return pattern.split("|")[0]
+        return "missing"
 
-    return re.sub(r"\{([^{}]*)\}", value, template)
+    return re.sub(r"\{(\w+)(?::((?:[^{}]|\{[^{}]*\})*))?\}", value, template)
+
+
+@pytest.mark.unit
+def test_concrete_path_fills_a_variable_whose_pattern_holds_braces() -> None:
+    assert concrete_path(r"/reef/harness/artifacts/{step:\d{1,9}}/page") == "/reef/harness/artifacts/1/page"
+    assert concrete_path("/reef/data/{item_id:.+}/archive") == "/reef/data/missing/archive"
+    assert concrete_path("/reef/{transfer:uploads|downloads}") == "/reef/uploads"
 
 
 @pytest.mark.integration
@@ -435,6 +481,7 @@ def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path)
                 continue
             for scenario in ("missing", "math"):
                 path = concrete_path(route.path).replace("/scenarios/missing", f"/scenarios/{scenario}", 1)
+                assert "{" not in path and "}" not in path, (operation, path)
                 for headers in ({}, credential):
                     body = {} if route.method in ("GET", "DELETE") else {"json": {"unknown_field": 1}}
                     response = await client.request(route.method, path, headers=headers, **body)

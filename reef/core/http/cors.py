@@ -4,6 +4,7 @@ from collections.abc import Iterable
 
 from aiohttp import web
 
+from reef.core.http.errors import error_response, raised_answer
 from reef.core.http.origins import console_origins
 
 METHODS = frozenset({"GET", "POST", "DELETE"})
@@ -16,7 +17,7 @@ def configure_browser_access(app: web.Application, origins: Iterable[str]) -> No
 
     Streamed responses prepare headers inside their handler, so CORS headers
     are attached with on_response_prepare, including for authentication errors.
-    Unlisted browser origins are refused before a handler can change state.
+    Unlisted browser origins are refused, in the JSON error body, before a handler can change state.
     Non-browser clients without an Origin header retain their existing behavior.
     """
     allowed = frozenset(console_origins(origins))
@@ -29,7 +30,7 @@ def configure_browser_access(app: web.Application, origins: Iterable[str]) -> No
         if origin is None:
             return await handler(request)
         if origin not in allowed:
-            raise web.HTTPForbidden(text="console origin is not allowed")
+            raise raised_answer(error_response(403, "forbidden", "console origin is not allowed", retryable=False))
         if request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers:
             method = request.headers["Access-Control-Request-Method"]
             headers = {
@@ -38,7 +39,11 @@ def configure_browser_access(app: web.Application, origins: Iterable[str]) -> No
                 if value.strip()
             }
             if method not in METHODS or not headers.issubset(HEADERS):
-                raise web.HTTPForbidden(text="console request method or headers are not allowed")
+                raise raised_answer(
+                    error_response(
+                        403, "forbidden", "console request method or headers are not allowed", retryable=False
+                    )
+                )
             response = web.Response(status=204)
             response.headers["Access-Control-Allow-Methods"] = ", ".join(sorted(METHODS))
             response.headers["Access-Control-Allow-Headers"] = ", ".join(sorted(HEADERS))

@@ -9,7 +9,7 @@ from aiohttp import web
 from aiohttp.typedefs import Handler
 
 from reef.core.http.auth import create_authentication_middleware
-from reef.core.http.errors import translate_errors
+from reef.core.http.errors import log_refusal, translate_errors
 from reef.core.http.public import ROUTES
 
 #: The largest request body a service reads. aiohttp's default is 1 MiB, and a coding agent's first call carries
@@ -35,12 +35,13 @@ def service_application(
     health_check: Callable[[], dict[str, object]] | None = None,
 ) -> web.Application:
     """An app behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation routes) that reads bodies of
-    up to ``MAX_REQUEST_BYTES``, translates Reef's errors to HTTP statuses, and answers ``/healthz``, which needs no
+    up to ``MAX_REQUEST_BYTES``, translates Reef's errors to HTTP statuses, logs the request ID of each refusal, and answers ``/healthz``, which needs no
     token. When ``health_check`` returns ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
     app = web.Application(
         middlewares=[create_authentication_middleware(tokens, evaluation_tokens=evaluation_tokens), translate_errors],
         client_max_size=MAX_REQUEST_BYTES,
     )
+    app.on_response_prepare.append(log_refusal)
 
     async def health(request: web.Request) -> web.Response:
         if health_check is None:
