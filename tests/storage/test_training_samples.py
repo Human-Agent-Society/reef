@@ -415,3 +415,32 @@ def test_a_task_that_the_scenario_uses_through_benchmarks_is_listed_for_each_use
     assert [stored.split for stored in samples.read(["task-a"])] == ["eval"]
     scenario.data.update("acme", ["task-a"], {"scenarios": {"math": None}})
     assert samples.read(["task-a"]) == ()
+
+
+def test_imported_tasks_skips_materializing_other_split_and_ended_uses_prefix(scenario, monkeypatch):
+    samples = scenario.samples
+    scenario.task("train-task", "train")
+    scenario.task("eval-task", "eval")
+    opened: list[str] = []
+    real_task_path = scenario.data.task_path
+
+    def tracked_task_path(item):
+        opened.append(item.item_id)
+        return real_task_path(item)
+
+    monkeypatch.setattr(scenario.data, "task_path", tracked_task_path)
+    assert [task.sample_id for task in samples.imported_tasks(split="eval")] == ["eval-task"]
+    assert opened == ["eval-task"]
+
+    trainer = samples.for_trainer("t")
+    trainer.end_records(["rec-1"])
+    seen_prefixes: list[str | None] = []
+    real_consumed = samples.state.consumed_record_ids
+
+    def tracked_consumed(name: str, *, prefix: str | None = None):
+        seen_prefixes.append(prefix)
+        return real_consumed(name, prefix=prefix)
+
+    monkeypatch.setattr(samples.state, "consumed_record_ids", tracked_consumed)
+    assert trainer.ended_record_ids() == frozenset({"rec-1"})
+    assert seen_prefixes == ["ended:"]

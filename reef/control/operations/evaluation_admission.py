@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import time
@@ -34,7 +35,7 @@ from reef.core.evaluation.requests import (
 from reef.core.serving import ServedArtifact
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
-from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, TreeHarnessSpec, candidate_work
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.evaluation.service.harnesses import TreeHarness, artifact_agent, harbor_agent, package_agent
 from reef.execution.sandbox.task_environment import package_source
@@ -202,6 +203,19 @@ class EvaluationAdmission:
     ) -> CheckedEvaluation:
         """The request of ``settings`` for ``artifact_id`` (None: the component's active artifact) with its policy.
         ``ValueError`` or ``ReefError`` when ``current`` cannot run it."""
+        prepared, pending = self.prepare_checked(current, artifact_id, settings, override)
+        if pending is None:
+            return prepared
+        return self.materialize_checked(prepared, *pending)
+
+    def prepare_checked(
+        self,
+        current: Scenario,
+        artifact_id: str | None,
+        settings: ArtifactEvaluationSettings,
+        override: Mapping[str, JsonValue] | None = None,
+    ) -> tuple[CheckedEvaluation, tuple[Artifact, InferenceRuntime, dict[str, JsonValue]] | None]:
+        """Validate ``settings`` under the scenario lock, deferring weight materialization when possible."""
         kinds = {name: component.kind for name, component in current.components.components.items()}
         component = settings.component
         if component is None:
@@ -225,7 +239,7 @@ class EvaluationAdmission:
         if kind == "harness":
             if override:
                 raise ValueError("the evaluation of a harness takes no serving_config: it calls the served model")
-            return self.checked_harness(current, runtime, request, artifact_id, component)
+            return self.checked_harness(current, runtime, request, artifact_id, component), None
         if request.harness is None:
             raise ValueError(f"component {component!r} is a {kind}: configure the harness that runs it")
         if calls_no_model(request.harness):
@@ -233,16 +247,27 @@ class EvaluationAdmission:
                 f"the harness {request.harness['name']!r} calls no model, so it evaluates no artifact: leave out "
                 "artifact_id"
             )
-        # The evaluated component alone is made local: the snapshot's other components stay in the store.
+        # The evaluated component alone is resolved under lock; materialization runs outside the lock.
         selected, snapshot = current.resolve_artifact(artifact_id, component)
-        artifact = current.components.component_artifact(snapshot, selected.component).materialize()
+        artifact = current.components.component_artifact(snapshot, selected.component)
         fields = current.serving_config.component(component)
         if override:
             fields.update(ServingConfig({component: override}).component(component))
             runtime.serving_config(fields)
-        serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
-        model = runtime.evaluation_model(artifact, serving_config=serving_config)
-        return CheckedEvaluation(request, model, runtime.client_apis, serving_config)
+        return CheckedEvaluation(request, None, runtime.client_apis, {}), (artifact, runtime, fields)
+
+    def materialize_checked(
+        self,
+        checked: CheckedEvaluation,
+        artifact: Artifact,
+        runtime: InferenceRuntime,
+        fields: dict[str, JsonValue],
+    ) -> CheckedEvaluation:
+        """Materialize ``artifact`` and compute its serving config and model outside the scenario lock."""
+        local = artifact.materialize()
+        serving_config = dict(runtime.evaluation_serving_config(local, fields))
+        model = runtime.evaluation_model(local, serving_config=serving_config)
+        return replace(checked, model=model, serving_config=serving_config)
 
     def checked_harness(
         self,
@@ -455,6 +480,7 @@ class EvaluationAdmission:
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
         held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
+        pending_materialization: tuple[Artifact, InferenceRuntime, dict[str, JsonValue]] | None = None
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.access.locked(scenario) as current:
             selection: dict[str, JsonValue] = {}
@@ -467,7 +493,7 @@ class EvaluationAdmission:
                 else:
                     checked = self.checked_served(current, current.runtime, request)
             else:
-                checked = self.checked(current, artifact_id, settings, override)
+                checked, pending_materialization = self.prepare_checked(current, artifact_id, settings, override)
                 evaluated_id, component = checked.request.evaluated_artifact()
                 selection = cast(
                     dict[str, JsonValue], {**current.artifact_selection().to_dict(), component: evaluated_id}
@@ -490,6 +516,9 @@ class EvaluationAdmission:
             for listed in () if samples is None else samples.listed_imported_tasks():
                 if listed.split == "eval":
                     held.setdefault(listed.sample_id, listed.digest)
+        if pending_materialization is not None:
+            checked = self.materialize_checked(checked, *pending_materialization)
+            request = checked.request
         names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held)
 
         # Plan the rollouts in task and repeat order.
@@ -510,7 +539,11 @@ class EvaluationAdmission:
                 harness_item_config(request.harness),
                 request.sandbox,
             )
-        tree = harness if isinstance(harness, TreeHarness) else None
+        tree = (
+            TreeHarnessSpec(harness.adapter, harness.api, harness.files, harness.env)
+            if isinstance(harness, TreeHarness)
+            else None
+        )
         agent = None if isinstance(harness, TreeHarness) else harness
         if agent is not None and agent.get("name") == PACKAGE and owner is None:
             owner = self.candidates.task_owner(scenario)
@@ -523,8 +556,9 @@ class EvaluationAdmission:
                 tuple(held[name] for name in names) if self.pin_task_files or settings.benchmark is not None else None
             ),
         )
-        planned_rollouts = (
-            EvaluationRollout(
+
+        def build_rollout(index: int, name: str, repeat: int) -> EvaluationRollout:
+            return EvaluationRollout(
                 scenario,
                 evaluation_id,
                 request.artifact_id,
@@ -544,12 +578,9 @@ class EvaluationAdmission:
                 serving_config=checked.serving_config,
                 served=checked.served,
             )
-            for index, name in enumerate(names)
-            for repeat in range(request.rollouts_per_task)
-        )
 
-        # Store the evaluation and queue its first work.
-        first = next(planned_rollouts)
+        # Construct only the initial rollouts needed for admission.
+        first = build_rollout(0, names[0], 0)
         dedicated = first.dedicated
         if start is not None or dedicated:
             return self.store_before_first_work(
@@ -563,11 +594,23 @@ class EvaluationAdmission:
                 start=start,
                 dedicated=dedicated,
             )
+        if request.sandbox == "e2b":
+            initial_rollouts = [
+                build_rollout(index, name, 0)
+                for index, name in enumerate(names[: evaluation_scheduling.TEMPLATE_TASKS_AHEAD])
+            ]
+        else:
+            planned_rollouts = (
+                build_rollout(index, name, repeat)
+                for index, name in enumerate(names)
+                for repeat in range(request.rollouts_per_task)
+            )
+            initial_rollouts = list(itertools.islice(planned_rollouts, request.max_concurrent_rollouts))
         return self.store_after_initial_work(
             scenario,
             evaluation_id,
             request,
-            [first, *planned_rollouts],
+            initial_rollouts,
             state=state,
             recipe_call=recipe_call,
             served_artifact_id=served_artifact_id,
@@ -712,10 +755,7 @@ class EvaluationAdmission:
         evaluation is stored, and the error propagates.
         """
         initial_work = (
-            [
-                template_work(rollout)
-                for rollout in rollouts[:: request.rollouts_per_task][: evaluation_scheduling.TEMPLATE_TASKS_AHEAD]
-            ]
+            [template_work(rollout) for rollout in rollouts[: evaluation_scheduling.TEMPLATE_TASKS_AHEAD]]
             if request.sandbox == "e2b"
             else [rollout_work(rollout) for rollout in rollouts[: request.max_concurrent_rollouts]]
         )

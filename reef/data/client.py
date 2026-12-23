@@ -85,6 +85,7 @@ class RemoteWorkQueue(WorkQueue):
         self.lock_queue = lock_queue
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()
+        self.claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]] = {}
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
 
@@ -93,6 +94,7 @@ class RemoteWorkQueue(WorkQueue):
         self.http.close()
         with self.claim_lock:
             self.claims.clear()
+            self.claims_by_attempt.clear()
 
     def resource(self, queue: str) -> Resource:
         """The registered domain resource for this queue; unknown queues have no HTTP fallback."""
@@ -125,9 +127,15 @@ class RemoteWorkQueue(WorkQueue):
             key = (item.queue, item.id, item.created_sequence, item.attempt_count, worker)
             with self.claim_lock:
                 self.claims[key] = credential
+                self.claims_by_attempt.setdefault(key[:4], {})[worker] = credential
                 self.claims.move_to_end(key)
                 while len(self.claims) > MAX_CACHED_CLAIMS:
-                    self.claims.popitem(last=False)
+                    evicted_key, _ = self.claims.popitem(last=False)
+                    by_worker = self.claims_by_attempt.get(evicted_key[:4])
+                    if by_worker is not None:
+                        by_worker.pop(evicted_key[4], None)
+                        if not by_worker:
+                            self.claims_by_attempt.pop(evicted_key[:4], None)
         return item
 
     def response_items(self, value: object, field: str = "items") -> tuple[WorkItem, ...]:
@@ -186,6 +194,7 @@ class RemoteWorkQueue(WorkQueue):
         found: list[WorkItem] = []
         changes: OrderedDict[str, WorkItem] = OrderedDict()
         page_size = READ_PAGE_SIZE
+        consecutive_ok = 0
         while True:
             count = len(changes) if action == "changes" else len(found)
             if limit is not None and count >= limit:
@@ -200,6 +209,7 @@ class RemoteWorkQueue(WorkQueue):
             except RemoteQueueSizeError:
                 if page_limit == 1:
                     raise
+                consecutive_ok = 0
                 page_size = max(1, page_limit // 2)
                 continue
             page = self.response_items(value)
@@ -225,11 +235,20 @@ class RemoteWorkQueue(WorkQueue):
             if not sequences:
                 raise ValueError("an empty queue page cannot have more items")
             after_sequence = sequences[-1]
+            # Recover toward READ_PAGE_SIZE after two consecutive successes so constant-limit servers stay steady.
+            consecutive_ok += 1
+            if page_size < READ_PAGE_SIZE and consecutive_ok >= 2:
+                page_size = min(READ_PAGE_SIZE, page_size * 2)
+                consecutive_ok = 0
         return tuple(changes.values()) if action == "changes" else tuple(found)
 
-    def read_changes(self, queue: str, after_sequence: int, *, limit: int = 1000) -> tuple[WorkItem, ...]:
+    def read_changes(
+        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
+    ) -> tuple[WorkItem, ...]:
         require_integer(limit, "limit", minimum=1)
-        return self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit)
+        # Omit payload when True so older servers that reject the key remain compatible.
+        filters: Mapping[str, object] = {} if payload else {"payload": False}
+        return self.read_pages(queue, "changes", filters, after_sequence=after_sequence, limit=limit)
 
     def items(
         self,
@@ -588,18 +607,24 @@ class RemoteWorkQueue(WorkQueue):
         return None if value is None else self.response_item(value)
 
     def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+        if not item_ids:
+            return 0
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
-        return self.response_count(
-            self.http.request_json(
-                "POST",
-                self.collection_path(queue, "cancel-batch"),
-                {
-                    "ids": list(item_ids),
-                    "reason": error,
-                },
+        path = self.collection_path(queue, "cancel-batch")
+        total = 0
+        for start in range(0, len(item_ids), READ_PAGE_SIZE):
+            total += self.response_count(
+                self.http.request_json(
+                    "POST",
+                    path,
+                    {
+                        "ids": list(item_ids[start : start + READ_PAGE_SIZE]),
+                        "reason": error,
+                    },
+                )
             )
-        )
+        return total
 
     def relabel_failed(
         self,
@@ -656,23 +681,32 @@ class RemoteWorkQueue(WorkQueue):
         *,
         lease: WorkItem | tuple[str, int] | None = None,
     ) -> WorkItem | None:
-        item = self.read(queue, item_id)
-        if item is None:
+        if isinstance(lease, WorkItem):
+            if lease.queue != queue or lease.id != item_id:
+                raise WorkLeaseLostError("the metadata claim does not match this item")
+            if lease.worker_id is None:
+                raise WorkLeaseLostError("the metadata claim has no worker")
+            item = lease
+            _, credential = self.held_claim(queue, item_id, lease.worker_id, lease)
+            body: dict[str, object] = {
+                "incarnation": task_incarnation(item),
+                "updates": {name: value},
+                "claim": credential,
+            }
+        else:
+            fetched = self.read(queue, item_id)
+            if fetched is None:
+                if lease is not None:
+                    raise WorkLeaseLostError("the metadata task no longer exists")
+                return None
+            item = fetched
+            body = {"incarnation": task_incarnation(item), "updates": {name: value}}
             if lease is not None:
-                raise WorkLeaseLostError("the metadata task no longer exists")
-            return None
-        body: dict[str, object] = {"incarnation": task_incarnation(item), "updates": {name: value}}
-        if lease is not None:
-            if isinstance(lease, WorkItem):
-                if lease.worker_id is None:
-                    raise WorkLeaseLostError("the metadata claim has no worker")
-                _, credential = self.held_claim(queue, item_id, lease.worker_id, lease)
-            else:
                 worker_id, attempt = lease
                 _, credential = self.held_claim(queue, item_id, worker_id, item, attempt)
-            body["claim"] = credential
-        else:
-            body["expected_revision"] = item.changed_sequence
+                body["claim"] = credential
+            else:
+                body["expected_revision"] = item.changed_sequence
         # A worker can claim, start and finish a check while Control refreshes asked_at.
         # Rebase only the single untouched field, never an assignment or a replacement resource.
         path = self.item_path(queue, item_id, "metadata")
@@ -719,28 +753,44 @@ class RemoteWorkLogs(WorkLogs):
     ) -> None:
         if not lines:
             return
-        current = self.work_queue.read(queue, item_id)
-        if current is None or (created_sequence is not None and current.created_sequence != created_sequence):
-            return
-        with self.work_queue.claim_lock:
-            matches = [
-                credential
-                for key, credential in self.work_queue.claims.items()
-                if key[:4] == (queue, item_id, current.created_sequence, attempt)
-            ]
-        if len(matches) != 1:
-            raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
+        target_sequence = created_sequence
+        credential: dict[str, object] | None = None
+        if target_sequence is not None:
+            with self.work_queue.claim_lock:
+                by_worker = self.work_queue.claims_by_attempt.get((queue, item_id, target_sequence, attempt))
+                if by_worker is not None:
+                    if len(by_worker) != 1:
+                        raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
+                    credential = dict(next(iter(by_worker.values())))
+        if credential is None:
+            current = self.work_queue.read(queue, item_id)
+            if current is None or (created_sequence is not None and current.created_sequence != created_sequence):
+                return
+            target_sequence = current.created_sequence
+            with self.work_queue.claim_lock:
+                by_worker = self.work_queue.claims_by_attempt.get((queue, item_id, target_sequence, attempt))
+                if by_worker is None or len(by_worker) != 1:
+                    raise WorkLeaseLostError("this client has no unique credential for the logged attempt")
+                credential = dict(next(iter(by_worker.values())))
+        path = self.work_queue.item_path(queue, item_id, "logs")
         for start in range(0, len(lines), 500):
-            self.work_queue.http.request_json(
-                "POST",
-                self.work_queue.item_path(queue, item_id, "logs"),
-                {
-                    "claim": matches[0],
-                    "lines": [log_line(line) for line in lines[start : start + 500]],
-                    "created_sequence": current.created_sequence,
-                },
-                missing_ok=True,
-            )
+            try:
+                self.work_queue.http.request_json(
+                    "POST",
+                    path,
+                    {
+                        "claim": credential,
+                        "lines": [log_line(line) for line in lines[start : start + 500]],
+                        "created_sequence": target_sequence,
+                    },
+                    missing_ok=True,
+                )
+            except WorkLeaseLostError:
+                if created_sequence is not None:
+                    current = self.work_queue.read(queue, item_id)
+                    if current is None or current.created_sequence != created_sequence:
+                        return
+                raise
 
     def read(
         self,

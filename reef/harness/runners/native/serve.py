@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -165,7 +166,8 @@ class Server(ServeState, ArtifactUpdateListener):
         self._pending: _Pending | None = None
         self._trial: str | None = None
         self._builtin_tools: list[HostTool] = []
-        self._conversations: dict[str, _Conversation] = {}
+        self._conversations: OrderedDict[str, _Conversation] = OrderedDict()
+        self.max_conversations = 256
         self._current: _Conversation | None = None
         self._deadline = 0.0
         self._turn_lock = threading.Lock()
@@ -372,9 +374,101 @@ class Server(ServeState, ArtifactUpdateListener):
         if not self._turn_lock.acquire(blocking=False):
             return
         try:
+            if self._trial is not None:
+                return
+            with self._state_lock:
+                pending, self._pending = self._pending, None
+            if pending is None:
+                return
+        finally:
+            self._turn_lock.release()
+        # Fetch manifest and build the candidate host outside _turn_lock so incoming turns do not block on network I/O.
+        prepared = self.prepare_manifest(pending)
+        if not self._turn_lock.acquire(blocking=False):
+            if isinstance(prepared, tuple):
+                shutil.rmtree(prepared[2], ignore_errors=True)
+            with self._state_lock:
+                if self._pending is None:
+                    self._pending = pending
+                else:
+                    pending.settle(
+                        {
+                            "mounted": False,
+                            **pending.identity,
+                            "error": f"superseded by {next(iter(self._pending.identity.values()))}",
+                        }
+                    )
+            return
+        try:
+            if self._trial is not None:
+                if prepared is not None:
+                    shutil.rmtree(prepared[2], ignore_errors=True)
+                with self._state_lock:
+                    if self._pending is None:
+                        self._pending = pending
+                    else:
+                        pending.settle(
+                            {
+                                "mounted": False,
+                                **pending.identity,
+                                "error": f"superseded by {next(iter(self._pending.identity.values()))}",
+                            }
+                        )
+                return
+            with self._state_lock:
+                superseded = self._pending
+            if superseded is not None:
+                if prepared is not None:
+                    shutil.rmtree(prepared[2], ignore_errors=True)
+                pending.settle(
+                    {
+                        "mounted": False,
+                        **pending.identity,
+                        "error": f"superseded by {next(iter(superseded.identity.values()))}",
+                    }
+                )
+            elif isinstance(prepared, dict):
+                pending.settle(prepared)
+            else:
+                manifest, tree, directory, host = prepared
+                parent = manifest.get("parent_artifact_id")
+                self.activate_host(
+                    host,
+                    directory,
+                    tree,
+                    pending.artifact_id,
+                    None if parent is None else str(parent),
+                    source=pending.source,
+                    manifest=manifest,
+                )
+                pending.settle({"mounted": True, "artifact_id": pending.artifact_id, "error": None})
             self._drain_pending()
         finally:
             self._turn_lock.release()
+
+    def prepare_manifest(
+        self, pending: _Pending
+    ) -> dict[str, Any] | tuple[dict[str, Any], HarnessTree, Path, NativeHost]:
+        try:
+            manifest = pending.fetch(self.client)
+            tree = tree_of(manifest)
+        except (ServeError, ArtifactClientError) as exc:
+            self._log.write(
+                "harness/mount-failed",
+                {**pending.identity, "source": pending.source, "error": str(exc)},
+            )
+            if isinstance(exc, ArtifactClientError) and exc.timed_out and pending.artifact_id is not None:
+                self._watch.forget(pending.artifact_id)
+            return {"mounted": False, **pending.identity, "error": str(exc)}
+        try:
+            host, directory = self.build_host(tree)
+        except (RenderError, LoadError, GraphError) as exc:
+            self._log.write(
+                "harness/mount-failed",
+                {"artifact_id": pending.artifact_id, "source": pending.source, "error": str(exc)},
+            )
+            return {"mounted": False, "artifact_id": pending.artifact_id, "error": str(exc)}
+        return manifest, tree, directory, host
 
     def _drain_pending(self) -> None:
         """Land the newest queued mount; the caller holds the turn lock. A trial keeps its tree until the turn ends."""
@@ -434,7 +528,34 @@ class Server(ServeState, ArtifactUpdateListener):
         except (RenderError, LoadError, GraphError) as exc:
             self._log.write("harness/mount-failed", {"artifact_id": artifact_id, "source": source, "error": str(exc)})
             return {"error": str(exc)}
-        self.mounts.replace(host, directory, tree)
+        self.activate_host(
+            host,
+            directory,
+            tree,
+            artifact_id,
+            parent_artifact_id,
+            source=source,
+            manifest=manifest,
+            extra=extra,
+        )
+        return None
+
+    def activate_host(
+        self,
+        host: NativeHost,
+        directory: Path,
+        tree: HarnessTree,
+        artifact_id: str | None,
+        parent_artifact_id: str | None,
+        *,
+        source: str,
+        manifest: Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        if source == "try":
+            self.mounts.enter_trial(host, directory, tree)
+        else:
+            self.mounts.replace(host, directory, tree)
         if source in ("boot", "release"):
             with self._state_lock:
                 self._tree = tree
@@ -457,7 +578,6 @@ class Server(ServeState, ArtifactUpdateListener):
                 **(extra or {}),
             },
         )
-        return None
 
     def build_host(self, tree: HarnessTree) -> tuple[NativeHost, Path]:
         """Build a candidate host without replacing the current mount."""
@@ -505,7 +625,18 @@ class Server(ServeState, ArtifactUpdateListener):
         if self._trial is None:
             return
         try_id, self._trial = self._trial, None
-        self._mount(self.served_tree(), self._artifact_id, self._parent_artifact_id, source="rollback")
+        if not self.mounts.exit_trial():
+            self._mount(self.served_tree(), self._artifact_id, self._parent_artifact_id, source="rollback")
+        else:
+            self._log.write(
+                "harness/mount",
+                {
+                    "artifact_id": self._artifact_id,
+                    "parent_artifact_id": self._parent_artifact_id,
+                    "source": "rollback",
+                    "files": len(self.mounts.live_tree.files),
+                },
+            )
         self._proxy.tags.pop("trial", None)
         self._log.write("harness/unmount", {"try_id": try_id, "artifact_id": self._artifact_id})
 
@@ -534,6 +665,14 @@ class Server(ServeState, ArtifactUpdateListener):
                 conversation = self._conversations[session_id] = _Conversation(
                     session_id, self.sessions_dir / session_id
                 )
+            else:
+                self._conversations.move_to_end(session_id)
+            if len(self._conversations) > self.max_conversations:
+                for key in list(self._conversations):
+                    if len(self._conversations) <= self.max_conversations:
+                        break
+                    if self._conversations[key] is not self._current:
+                        self._conversations.pop(key)
             return conversation
 
     def turn(

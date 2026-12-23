@@ -480,7 +480,8 @@ def test_remote_take_and_fail_forward_fair_group_and_retry_options():
     import time
     from dataclasses import replace
 
-    from reef.core.http.data import task_incarnation, utc_time
+    from reef.core.http.data import task_incarnation
+    from reef.core.work.queue import utc_time
 
     requests = []
     item = replace(
@@ -765,4 +766,99 @@ def test_search_sends_the_requested_cursor_and_limit():
     assert found == stored
     assert requests == [
         ("/internal/v1/training/jobs/search", {"scenario": "scenario", "after_sequence": 0, "limit": 10})
+    ]
+
+
+def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
+    from reef.data.http_client import RemoteQueueSizeError
+
+    limits: list[int] = []
+    change_bodies: list[dict[str, object]] = []
+    retried = False
+
+    def respond(request):
+        nonlocal retried
+        body = json.loads(request.content)
+        if request.url.path.endswith("/changes"):
+            change_bodies.append(body)
+            return httpx.Response(200, json={"items": [], "has_more": False})
+        limits.append(body["limit"])
+        if not retried:
+            retried = True
+            raise RemoteQueueSizeError("too large")
+        after = body["after_sequence"]
+        if after == 0:
+            return httpx.Response(200, json={"items": [task_response(queued_item(1))], "has_more": True})
+        if after == 1:
+            return httpx.Response(200, json={"items": [task_response(queued_item(2))], "has_more": True})
+        return httpx.Response(200, json={"items": [task_response(queued_item(3))], "has_more": False})
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0)
+        queue.read_changes("jobs", 0, payload=True)
+        queue.read_changes("jobs", 0, payload=False)
+
+    assert [item.id for item in found] == ["job-1", "job-2", "job-3"]
+    assert limits == [200, 100, 100, 200]
+    assert change_bodies == [
+        {"after_sequence": 0, "limit": 200},
+        {"payload": False, "after_sequence": 0, "limit": 200},
+    ]
+
+
+def test_remote_work_logs_and_leased_write_metadata_skip_get_and_cancel_batches():
+    import dataclasses
+    import time
+
+    from reef.core.http.data import task_incarnation
+    from reef.core.work.queue import WorkLogLine
+
+    requests: list[tuple[str, str]] = []
+    leased = dataclasses.replace(
+        queued_item(1),
+        state="assigned",
+        worker_id="worker-1",
+        attempt_count=1,
+        lease_expires_at=time.time() + 60.0,
+    )
+    leased_response = {
+        **task_response(leased),
+        "lease": {"incarnation": task_incarnation(leased), "attempt": 1, "worker_id": "worker-1", "token": "tok-1"},
+    }
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json={"item": leased_response})
+        if request.url.path.endswith("/logs"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/metadata"):
+            return httpx.Response(200, json=leased_response)
+        if request.url.path.endswith("/cancel-batch"):
+            return httpx.Response(200, json={"count": len(json.loads(request.content)["ids"])})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with closing(
+        RemoteWorkQueue("https://data.example.test", token="example", transport=httpx.MockTransport(respond))
+    ) as queue:
+        claimed = queue.response_item(leased_response)
+        queue.logs.append(
+            claimed.queue,
+            claimed.id,
+            claimed.attempt_count,
+            [WorkLogLine(0, 1.0, "INFO", "test", "hello")],
+            created_sequence=claimed.created_sequence,
+        )
+        queue.write_metadata(claimed.queue, claimed.id, "k", "v", lease=claimed)
+        cancelled = queue.cancel_items("jobs", [f"job-{index}" for index in range(205)], "stop")
+
+    assert cancelled == 205
+    assert ("GET", "/internal/v1/training/jobs/job-1") not in requests
+    assert requests == [
+        ("POST", "/internal/v1/training/jobs/job-1/logs"),
+        ("POST", "/internal/v1/training/jobs/job-1/metadata"),
+        ("POST", "/internal/v1/training/jobs/cancel-batch"),
+        ("POST", "/internal/v1/training/jobs/cancel-batch"),
     ]

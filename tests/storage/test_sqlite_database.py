@@ -331,3 +331,32 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
             assert tuple(executor.map(open_store, range(2))) == (ScenarioSettings(),) * 2
     with closing(sqlite3.connect(database)) as reopened:
         assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.unit
+def test_evaluation_indexes_exist_on_fresh_and_upgraded_databases(tmp_path: Path) -> None:
+    expected = {
+        "artifact_evaluation_created_seq",
+        "artifact_evaluation_state_created_seq",
+        "artifact_evaluation_start_pending",
+    }
+    fresh_path = tmp_path / "fresh.sqlite3"
+    with SQLiteScenarioDatabase(fresh_path):
+        pass
+    with closing(sqlite3.connect(fresh_path)) as connection:
+        names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert expected <= names
+
+    old_path = tmp_path / "old.sqlite3"
+    with SQLiteScenarioDatabase(old_path):
+        pass
+    with closing(sqlite3.connect(old_path)) as connection:
+        for name in expected:
+            connection.execute(f"DROP INDEX {name}")
+        connection.execute("UPDATE schema_version SET version = 26")
+        connection.commit()
+    with SQLiteScenarioDatabase(old_path):
+        pass
+    with closing(sqlite3.connect(old_path)) as connection:
+        upgraded = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert expected <= upgraded

@@ -92,8 +92,9 @@ class HarborTask:
     config: Mapping[str, object] = field(default_factory=dict)
     metadata: Mapping[str, object] = field(default_factory=dict)
     source_agent_record_ids: tuple[str, ...] = ()
+    content_digest: str = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
+    def validate_fields(self) -> None:
         if not isinstance(self.name, str) or not TASK_NAME_PATTERN.fullmatch(self.name) or ".." in self.name:
             raise HarborTaskError(
                 f"task name {self.name!r} must match {TASK_NAME_PATTERN.pattern} and never contain '..'"
@@ -113,10 +114,15 @@ class HarborTask:
             or len(set(record_ids)) != len(record_ids)
         ):
             raise HarborTaskError("source_agent_record_ids must be a tuple of distinct non-empty strings")
+        canonical = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
+        object.__setattr__(self, "content_digest", hashlib.sha256(canonical.encode("utf-8")).hexdigest())
         try:
             self.task_toml().encode("utf-8")
         except UnicodeEncodeError as exc:
             raise HarborTaskError(f"task.toml is not valid Unicode text: {exc.reason}") from exc
+
+    def __post_init__(self) -> None:
+        self.validate_fields()
         # Harbor decides what a task is: its own loader reads the directory this value lays out.
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch) / self.name
@@ -126,6 +132,31 @@ class HarborTask:
                 HarborTaskLoader(directory)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise HarborTaskError(f"Harbor cannot load the task {self.name!r}: {exc}") from exc
+
+    @classmethod
+    def from_validated_directory(
+        cls,
+        *,
+        name: str,
+        files: Mapping[str, str | bytes],
+        config: Mapping[str, object],
+        metadata: Mapping[str, object],
+        source_agent_record_ids: tuple[str, ...],
+        directory: Path,
+    ) -> HarborTask:
+        """Build a task validated directly against an existing on-disk directory without copying to scratch."""
+        task = object.__new__(cls)
+        object.__setattr__(task, "name", name)
+        object.__setattr__(task, "files", files)
+        object.__setattr__(task, "config", config)
+        object.__setattr__(task, "metadata", metadata)
+        object.__setattr__(task, "source_agent_record_ids", source_agent_record_ids)
+        task.validate_fields()
+        try:
+            HarborTaskLoader(directory)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HarborTaskError(f"Harbor cannot load the task {task.name!r}: {exc}") from exc
+        return task
 
     def document(self) -> dict[str, object]:
         """Return the fields of the task as JSON values.
@@ -137,8 +168,7 @@ class HarborTask:
     @property
     def digest(self) -> str:
         """sha256 over the task's content and its source record ids, the same for the same task however it was built."""
-        canonical = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return self.content_digest
 
     def directory_files(self) -> dict[str, str | bytes]:
         """Every file the directory holds, ``task.toml`` included, as {relative posix path: content}."""
@@ -233,12 +263,13 @@ def read_harbor_task(path: Path) -> HarborTask:
     empty = sorted(directory for directory in directories if directory not in parents_of_files)
     if empty:
         raise HarborTaskError(f"{path} holds entries reef did not write: {', '.join(empty)}")
-    task = HarborTask(
+    task = HarborTask.from_validated_directory(
         name=name,
         files={relative: content for relative, content in files.items() if relative != "task.toml"},
         config={key: value for key, value in document.items() if key not in ("version", "metadata")},
         metadata={key: value for key, value in metadata.items() if key != "reef"},
         source_agent_record_ids=tuple(record_ids),
+        directory=path,
     )
     if reef_table["digest"] != task.digest:
         raise HarborTaskError(

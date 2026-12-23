@@ -237,6 +237,12 @@ class TaskStoreReads(ABC):
     def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
         """Return the published tasks in generation and candidate order, optionally of one split."""
 
+    def generations_and_tasks(
+        self, *, split: SplitName | None = None
+    ) -> tuple[tuple[GenerationState, ...], tuple[StoredTask, ...]]:
+        """Return ``(generations(), tasks(split=split))``; remote readers fetch both in one request."""
+        return self.generations(), self.tasks(split=split)
+
     @abstractmethod
     def documents(self) -> Mapping[str, str]:
         """Return ``D``: every saved document by its key."""

@@ -752,3 +752,33 @@ def test_a_renamed_task_directory_is_refused_with_the_reason(tmp_path: Path) -> 
     moved = root.rename(tmp_path / "sum-392")
     with pytest.raises(HarborTaskError, match="edited, renamed or read through another name"):
         read_harbor_task(moved)
+
+
+def test_read_harbor_task_validates_in_place_and_caches_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    import reef.core.tasks.harbor as harbor_module
+
+    created = task()
+    expected_digest = created.digest
+    root = write_harbor_task(created, tmp_path)
+
+    def forbid_tempdir(*args, **kwargs):
+        raise AssertionError("read_harbor_task must validate the existing directory in place")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", forbid_tempdir)
+    loaded = read_harbor_task(root)
+    calls = 0
+    real_task_document = harbor_module.task_document
+
+    def counted_task_document(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_task_document(*args, **kwargs)
+
+    monkeypatch.setattr(harbor_module, "task_document", counted_task_document)
+    assert loaded.digest == expected_digest
+    assert loaded.digest == expected_digest
+    assert calls == 0

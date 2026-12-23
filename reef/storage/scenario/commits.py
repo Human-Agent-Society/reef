@@ -455,10 +455,68 @@ class CommitRecord:
             selection=selection,
         )
 
+    def with_snapshot(self, snapshot: SnapshotRef) -> CommitRecord:
+        """Return a copy of this normalized record with ``snapshot`` replaced, without re-serializing JSON fields."""
+        if not isinstance(snapshot, SnapshotRef):
+            raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
+        if snapshot.selection_view and self.selection is None:
+            raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+        copied = object.__new__(CommitRecord)
+        object.__setattr__(copied, "scenario", self.scenario)
+        object.__setattr__(copied, "commit_number", self.commit_number)
+        object.__setattr__(copied, "snapshot", snapshot)
+        object.__setattr__(copied, "checkpoint", self.checkpoint)
+        object.__setattr__(copied, "algorithm_state", self.algorithm_state)
+        object.__setattr__(copied, "high_water_sequence", self.high_water_sequence)
+        object.__setattr__(copied, "high_water_offset", self.high_water_offset)
+        object.__setattr__(copied, "consumed_ids", self.consumed_ids)
+        object.__setattr__(copied, "recorded_at", self.recorded_at)
+        object.__setattr__(copied, "operation", self.operation)
+        object.__setattr__(copied, "operation_verified", self.operation_verified)
+        object.__setattr__(copied, "activated", self.activated)
+        object.__setattr__(copied, "metrics", self.metrics)
+        object.__setattr__(copied, "training_job_id", self.training_job_id)
+        object.__setattr__(copied, "train_from", self.train_from)
+        object.__setattr__(copied, "isolated", self.isolated)
+        object.__setattr__(copied, "component", self.component)
+        object.__setattr__(copied, "components", self.components)
+        object.__setattr__(copied, "selection", self.selection)
+        return copied
+
+    def same_fields(self, other: CommitRecord, *, include_recorded_at: bool) -> bool:
+        """Compare canonical fields directly without sorting ``consumed_ids`` or copying ``metrics``.
+
+        Matches ``to_dict()`` semantics: ``snapshot`` is compared only when ``selection`` is None.
+        """
+        if include_recorded_at and self.recorded_at != other.recorded_at:
+            return False
+        if self.selection != other.selection:
+            return False
+        if self.selection is None and self.snapshot != other.snapshot:
+            return False
+        return (
+            self.scenario == other.scenario
+            and self.commit_number == other.commit_number
+            and self.checkpoint == other.checkpoint
+            and self.operation == other.operation
+            and self.operation_verified == other.operation_verified
+            and self.activated == other.activated
+            and self.high_water_sequence == other.high_water_sequence
+            and self.high_water_offset == other.high_water_offset
+            and self.consumed_ids == other.consumed_ids
+            and self.training_job_id == other.training_job_id
+            and self.train_from == other.train_from
+            and self.isolated == other.isolated
+            and self.component == other.component
+            and self.components == other.components
+            and self.algorithm_state == other.algorithm_state
+            and self.metrics == other.metrics
+        )
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CommitRecord):
             return NotImplemented
-        return self.to_dict() == other.to_dict()
+        return self.same_fields(other, include_recorded_at=True)
 
     def __repr__(self) -> str:
         return f"CommitRecord(scenario={self.scenario!r}, commit_number={self.commit_number}, snapshot={self.snapshot.revision!r})"

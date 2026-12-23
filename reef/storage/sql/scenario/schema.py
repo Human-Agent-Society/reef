@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import BigInteger, Column, MetaData, Table, Text, select, update
+from sqlalchemy import BigInteger, Column, MetaData, Table, Text, inspect, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
@@ -197,9 +197,56 @@ class EvaluationSandbox(SchemaStep):
                 replace_setting(connection, settings, dict(row), setting)
 
 
+class EvaluationIndexes(SchemaStep):
+    """Version 26 to 27 of the scenario tables: add composite indexes on ``artifact_evaluation`` and a partial
+    index on ``artifact_evaluation_start`` for pending keyed starts."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        preparer = connection.dialect.identifier_preparer
+        prefix = "" if schema is None else f"{preparer.quote_schema(schema)}."
+        columns = {column["name"] for column in inspect(connection).get_columns("artifact_evaluation", schema=schema)}
+        if "storage_id" in columns:
+            statements = (
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_storage_created_seq "
+                    f"ON {prefix}artifact_evaluation (storage_id, created_at, sequence)"
+                ),
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_storage_state_created_seq "
+                    f"ON {prefix}artifact_evaluation (storage_id, state, created_at, sequence)"
+                ),
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_start_pending "
+                    f"ON {prefix}artifact_evaluation_start (storage_id, start_id) WHERE first_work_json IS NOT NULL"
+                ),
+            )
+        else:
+            statements = (
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_created_seq "
+                    f"ON {prefix}artifact_evaluation (created_at, sequence)"
+                ),
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_state_created_seq "
+                    f"ON {prefix}artifact_evaluation (state, created_at, sequence)"
+                ),
+                (
+                    f"CREATE INDEX IF NOT EXISTS artifact_evaluation_start_pending "
+                    f"ON {prefix}artifact_evaluation_start (start_id) WHERE first_work_json IS NOT NULL"
+                ),
+            )
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+
+
 #: The steps of the scenario tables, in the order of their versions: ``SCENARIO_SCHEMA_STEPS[0]`` upgrades
 #: ``SCENARIO_FIRST_VERSION``.
-SCENARIO_SCHEMA_STEPS: tuple[SchemaStep, ...] = (SamplesConfigName(), RecipeReferences(), EvaluationSandbox())
+SCENARIO_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
+    SamplesConfigName(),
+    RecipeReferences(),
+    EvaluationSandbox(),
+    EvaluationIndexes(),
+)
 
 
 __all__ = ["SCENARIO_FIRST_VERSION", "SCENARIO_SCHEMA_STEPS", "SCENARIO_VERSION_TABLE"]

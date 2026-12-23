@@ -799,3 +799,23 @@ def test_a_legacy_install_resolves_its_snapshot_before_writing_artifact_metadata
     saved = json.loads((dest / HARNESS_SNAPSHOT_FILE).read_text())
     assert saved["artifact_id"] == "artifact:harness"
     assert "release_id" not in saved and "parent_release_id" not in saved
+
+
+def test_trial_rollback_reuses_served_host_and_conversations_are_bounded(tmp_path: Path, reef: FakeReef) -> None:
+    reef.publish("r1", {**RULES, **tool_files("shout")})
+    with running(pulled_tree(tmp_path, reef, "r1")) as server:
+        served_host = server.host
+        served_mounts = server.mounts.mount_count
+        trial_host, trial_dir = server.build_host(server.served_tree())
+        server.mounts.enter_trial(trial_host, trial_dir, server.served_tree())
+        assert server.host is trial_host
+        assert server.mounts.exit_trial() is True
+        assert server.host is served_host
+        assert server.mounts.mount_count == served_mounts + 1
+
+        server.max_conversations = 2
+        server._conversation("s1")
+        server._conversation("s2")
+        server._conversation("s1")
+        server._conversation("s3")
+        assert list(server._conversations) == ["s1", "s3"]

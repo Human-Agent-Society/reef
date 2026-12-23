@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import uuid
@@ -403,6 +404,26 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
+        self.task_identities: dict[Path, tuple[tuple[int, int] | None, dict[str, str]]] = {}
+        self.task_identities_lock = threading.Lock()
+
+    def cached_task_identity(self, task_path: Path) -> dict[str, str]:
+        resolved = task_path.resolve()
+        toml_path = task_path / "task.toml"
+        try:
+            stat_result = toml_path.stat()
+            stamp: tuple[int, int] | None = (stat_result.st_mtime_ns, stat_result.st_size)
+        except OSError:
+            stamp = None
+        with self.task_identities_lock:
+            cached = self.task_identities.get(resolved)
+            if cached is not None and cached[0] == stamp and stamp is not None:
+                return dict(cached[1])
+        identity = task_identity(task_path)
+        if stamp is not None:
+            with self.task_identities_lock:
+                self.task_identities[resolved] = (stamp, identity)
+        return dict(identity)
 
     @property
     def agent_name(self) -> str:
@@ -597,7 +618,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         report_ids: tuple[str, ...] = ()
         if self.is_reporting and reward is not None and receipts:
             try:
-                report_ids = self.report(task_path, rollout_id, reward, row, receipts, extra_instructions)
+                report_ids = await asyncio.to_thread(
+                    self.report, task_path, rollout_id, reward, row, receipts, extra_instructions
+                )
             except TaskRolloutError as exc:
                 # A refused report is this rollout's failure, not the caller's: the rollout comes back unreported
                 # with the reason, and the other rollouts in flight go on.
@@ -688,7 +711,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             "score": reward,
             "feedback": f"verifier reward {reward} on {task_path.name}",
             "metadata": {
-                "task": task_identity(task_path),
+                "task": self.cached_task_identity(task_path),
                 "rollout": rollout,
             },
         }

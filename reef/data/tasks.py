@@ -351,11 +351,11 @@ def read_tasks(queue: SQLWorkQueue, name: str, action: str, body: dict[str, Json
         )
         return {"counts": {state: list(count) for state, count in counts.items()}}
     if action == "changes":
-        check_fields(body, "after_sequence", "limit")
+        check_fields(body, "after_sequence", "limit", "payload")
         limit = read_int(body, "limit", minimum=1, default=1000)
         if limit > 1000:
             raise ValueError("at most 1000 changes per page")
-        items = queue.read_changes(name, read_int(body, "after_sequence"), limit=limit + 1)
+        items = queue.read_changes(name, read_int(body, "after_sequence"), limit=limit + 1, payload=payload)
         return {**task_list(queue, items[:limit]), "has_more": len(items) > limit}
     if action == "read-batch":
         check_fields(body, "ids", "payload")
