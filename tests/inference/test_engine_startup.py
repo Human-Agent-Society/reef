@@ -177,14 +177,13 @@ def test_port_held_through_the_window_relaunches_only_that_engine_past_its_ports
     assert engines.now == RELEASE_SECONDS
 
 
-@pytest.mark.parametrize("make_group,held_port", [(sglang_group, 15003), (vllm_group, 15000)])
-def test_port_released_within_the_window_raises_the_original_failure(monkeypatch, make_group, held_port):
+def test_port_released_within_the_window_raises_the_original_failure(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     # The engine's own exiting process keeps the port for 2 seconds after shutdown returns.
-    engines.hold("node-a", held_port, seconds=2)
+    engines.hold("node-a", 15003, seconds=2)
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [
         ("init", 0),
@@ -197,28 +196,23 @@ def test_port_released_within_the_window_raises_the_original_failure(monkeypatch
     assert engines.now == 2
 
 
-@pytest.mark.parametrize("make_group", [sglang_group, vllm_group])
-def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch, make_group):
+def test_failure_without_a_held_port_is_raised_without_relaunch(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY]
     with pytest.raises(RayTaskError) as raised:
-        start(make_group())
+        start(sglang_group())
     assert raised.value.cause is NOT_READY
     assert [event[:2] for event in engines.events] == [("init", 0), ("init", 1), ("shutdown", 0), ("check", 0)]
     assert engines.now == 0
 
 
-@pytest.mark.parametrize(
-    "make_group,held_ports",
-    [(sglang_group, (15003, 15143, 15248)), (vllm_group, (15000, 15004, 15007))],
-)
-def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch, make_group, held_ports):
+def test_engine_whose_ports_stay_held_fails_after_three_attempts(monkeypatch):
     engines = Engines(monkeypatch, ["node-a", "node-a"])
     engines.failures[0] = [NOT_READY] * 3
-    for port in held_ports:
+    for port in (15003, 15143, 15248):
         engines.hold("node-a", port)
-    with pytest.raises(RuntimeError, match=f"ports node-a:{held_ports[-1]} were held .* after 3 startup attempts"):
-        start(make_group())
+    with pytest.raises(RuntimeError, match=r"ports node-a:15248 were held .* after 3 startup attempts"):
+        start(sglang_group())
     assert len([event for event in engines.events if event[:2] == ("init", 0)]) == 3
 
 

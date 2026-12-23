@@ -190,27 +190,24 @@ def test_a_changed_serving_config_reaches_the_engine_and_each_request_without_an
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "update",
-    [
-        {"weights": {"gpu": "B200"}},
-        {"weights": {"min_replicas": -1}},
-        {"harness": {"temperature": 0.3}},
-        {"weights": "fast"},
-    ],
-)
-def test_a_refused_serving_config_answers_400_and_stores_nothing(serving, update):
+def test_a_refused_serving_config_answers_400_and_stores_nothing(serving):
     control_of, worker = serving[0], serving[1]
     control = control_of()
 
     async def run() -> None:
         async with TestClient(TestServer(create_app(control))) as client:
             assert (await client.post("/reef/scenarios", json={"name": "math"})).status == 201
-            response = await client.post("/reef/scenarios/math/update", json={"serving_config": update})
-            assert response.status == 400, await response.text()
-            settings = await (await client.get("/reef/scenarios/math/settings")).json()
-            assert settings["serving_config"] == {}
-            assert settings["effective_serving_config"] == {"weights": {"min_replicas": 0, "temperature": 1.0}}
+            for update in (
+                {"weights": {"gpu": "B200"}},
+                {"weights": {"min_replicas": -1}},
+                {"harness": {"temperature": 0.3}},
+                {"weights": "fast"},
+            ):
+                response = await client.post("/reef/scenarios/math/update", json={"serving_config": update})
+                assert response.status == 400, (update, await response.text())
+                settings = await (await client.get("/reef/scenarios/math/settings")).json()
+                assert settings["serving_config"] == {}, update
+                assert settings["effective_serving_config"] == {"weights": {"min_replicas": 0, "temperature": 1.0}}
 
     try:
         asyncio.run(run())

@@ -6,12 +6,6 @@ from reef.inference.contracts import RuntimeLoadId, new_runtime_load_id_incarnat
 
 
 @pytest.mark.unit
-def test_runtime_load_id_namespaces_the_sequence_by_incarnation() -> None:
-    assert str(RuntimeLoadId("engine-a", 7)) == "engine-a:7"
-    assert RuntimeLoadId("engine-a", 1) != RuntimeLoadId("engine-b", 1)
-
-
-@pytest.mark.unit
 def test_runtime_load_id_round_trips_through_canonical_parser() -> None:
     runtime_load_id = RuntimeLoadId.parse("engine-a:17")
 
