@@ -30,7 +30,7 @@ Prompt = TypeVar("Prompt")
 class TaskJobSource:
     """The task job that the save root's ``DATASET_FILE`` records.
 
-    Values: ``job_id`` and ``token`` are non-empty strings, and each driver makes a new ``token``. ``tasks`` is a
+    Values: ``job_id`` and ``token`` are non-empty strings, and each run of a job makes a new ``token``. ``tasks`` is a
     non-empty tuple of ``(name, path)`` pairs in the job's order, with distinct names and absolute paths.
     ``harbor`` is how to run the rollouts. ``job_directory`` is the job's absolute directory.
     ``timeout_seconds`` is a positive bound on one model call. ``skip_rollouts`` is a non-negative int, the job's
@@ -475,7 +475,7 @@ def apply_fields(sample: Any, fields: SampleFields) -> None:
 class TaskRolloutResult:
     """What one rollout of a task job came to.
 
-    Values: ``token`` names the driver whose rollout it was, ``task`` the task's name, and ``group_index`` Slime's
+    Values: ``token`` names the job run whose rollout it was, ``task`` the task's name, and ``group_index`` Slime's
     prompt group. ``reward`` holds the verifier score, including zero. It is None when the trial could not run or
     completed without a score. An unscored trial contributes no sample and no value to the reward mean.
     ``assembled`` holds exactly when the rollout's sample trains, which requires a score.

@@ -22,7 +22,9 @@ from reef.core.training_request import TrainingRequest
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
+from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
+from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,
     SLIME_SYNC_ROLLOUT_PATH,
@@ -63,7 +65,9 @@ class DatasetRolloutGroup(SlimeRolloutGroup):
         self.events.append("close")
 
 
-def dataset_stack(tmp_path: Path, *, rollouts_per_epoch: int = 4) -> tuple[Stack, list[str], DatasetRolloutGroup]:
+def dataset_stack(
+    tmp_path: Path, *, rollouts_per_epoch: int = 4, **overrides: object
+) -> tuple[Stack, list[str], DatasetRolloutGroup]:
     events: list[str] = []
     group = DatasetRolloutGroup(events, rollouts_per_epoch=rollouts_per_epoch, root=tmp_path / "save")
     stack = Stack(
@@ -72,6 +76,7 @@ def dataset_stack(tmp_path: Path, *, rollouts_per_epoch: int = 4) -> tuple[Stack
         rollout_group=group,
         rank_metrics=[{"rollout/raw_reward": 0.25, "train/pg_loss": -0.1}],
         loss_family_override="slime",
+        **overrides,
     )
     group.root = stack.root
     return stack, events, group
@@ -300,6 +305,126 @@ def test_a_dataset_checkpoint_keeps_its_reward_after_an_interrupted_save(tmp_pat
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("failing_call", "started"), [("sync", None), ("generate", {"rollout_id": 0, "step": 1})])
+def test_a_job_records_its_first_rollout_before_it_generates(
+    tmp_path, dataset_args, monkeypatch, failing_call, started
+) -> None:
+    # A new driver takes the job of a failed idle driver only while the job has no such record.
+    stack, _, group = dataset_stack(tmp_path)
+
+    def fail(*arguments) -> None:
+        raise RuntimeError(f"{failing_call} failed")
+
+    monkeypatch.setattr(group, failing_call, fail)
+    try:
+        stack.component.submit(dataset_job(stack, "job-0"))
+        status = finished(stack.component, "job-0")
+        assert status.state == "failed" and f"{failing_call} failed" in status.error
+        assert read_json(stack.component.job_directory("job-0") / ROLLOUT_FILE) == started
+        assert not stack.group.train_calls
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+def test_a_job_that_stopped_in_an_unsaved_rollout_resumes_after_its_last_checkpoint(
+    tmp_path, dataset_args, monkeypatch
+) -> None:
+    stack, _, group = dataset_stack(tmp_path)
+    job = dataset_job(stack, "job-0")
+    directory = stack.component.job_directory("job-0")
+    directory.mkdir(parents=True)
+    generate = group.generate
+
+    def stop_in_the_third_rollout(rollout_id: int) -> str:
+        if rollout_id == 2:
+            raise RuntimeError("the engines stopped")
+        return generate(rollout_id)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(group, "generate", stop_in_the_third_rollout)
+        with pytest.raises(RuntimeError, match="the engines stopped"):
+            stack.component.run(job, directory)
+    stack.component.close()
+
+    # The job started its third rollout, but a new driver loads the checkpoint of the second one.
+    assert read_json(directory / ROLLOUT_FILE) == {"rollout_id": 2, "step": 3}
+    assert continued_rollout_id(job, directory, stack.storage.megatron_root) == 1
+    restarted = Stack(
+        tmp_path,
+        start_rollout_id=2,
+        loss_family=FAMILY,
+        rollout_group=group,
+        storage=stack.storage,
+        loss_family_override="slime",
+    )
+    try:
+        restarted.component.run(job, directory)
+        assert [rollout for rollout, _ in restarted.group.train_calls] == [2, 3]
+        assert [checkpoint.step for checkpoint in restarted.component.saved(directory)] == [2, 4]
+    finally:
+        restarted.component.close()
+
+
+@pytest.mark.unit
+def test_the_next_dataset_job_on_the_same_workers_has_its_own_prompts(tmp_path, dataset_args, monkeypatch) -> None:
+    stack, events, group = dataset_stack(tmp_path, rollouts_per_epoch=2)
+    checks: list[object] = []
+    stack.group.check_health = lambda: checks.append("workers")
+    monkeypatch.setattr(group, "check_health", checks.append)
+    try:
+        stack.component.submit(dataset_job(stack, "job-0", path="/data/a.jsonl"))
+        first = finished(stack.component, "job-0")
+        assert first.state == "finished", first.error
+        stack.component.prepare_next_job()
+        # The driver checks its workers, and the serving session with the timeout of a worker call.
+        assert checks == ["workers", 600.0]
+        stack.start = first.checkpoints[-1].path
+        stack.component.submit(dataset_job(stack, "job-1", path="/data/b.jsonl"))
+        second = finished(stack.component, "job-1")
+        assert second.state == "finished", second.error
+
+        assert [(record["job_id"], record["path"], record["skip_rollouts"]) for record in group.records] == [
+            ("job-0", "/data/a.jsonl", 0),
+            ("job-0", "/data/a.jsonl", 0),
+            ("job-1", "/data/b.jsonl", 0),
+            ("job-1", "/data/b.jsonl", 0),
+        ]
+        # The data source loads its prompts again when the token changes.
+        tokens = [record["token"] for record in group.records]
+        assert tokens[0] == tokens[1] and tokens[2] == tokens[3] and tokens[0] != tokens[2]
+        # The engines take the workers' weights before each rollout, also before the first one of the second job.
+        assert events == [event for rollout in range(4) for event in ("sync", f"generate:{rollout}", "release")]
+        assert Path(second.checkpoints[-1].path).name == "rollout_3"
+
+        def lost_session(timeout_s: float) -> None:
+            raise RuntimeError("the serving session ended")
+
+        monkeypatch.setattr(group, "check_health", lost_session)
+        with pytest.raises(RuntimeError, match="the serving session ended"):
+            stack.component.prepare_next_job()
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
+def test_the_first_dataset_job_after_a_load_without_the_optimizer_state_reports_it(tmp_path, dataset_args) -> None:
+    stack, _, _ = dataset_stack(tmp_path, rollouts_per_epoch=1, start_rollout_id=3, no_load_optim=True)
+    SlimeStart(2, None, {}, None).write(Path(stack.start))
+    try:
+        reported = []
+        for job_id in ("job-0", "job-1"):
+            stack.component.submit(dataset_job(stack, job_id))
+            status = finished(stack.component, job_id)
+            assert status.state == "finished", status.error
+            reported.append(status.metrics.get("optimizer_restarted"))
+            stack.start = status.checkpoints[-1].path
+        assert reported == [1, None]
+    finally:
+        stack.component.close()
+
+
+@pytest.mark.unit
 def test_dataset_jobs_and_the_slime_family_go_together(tmp_path, dataset_args) -> None:
     stack, _, _ = dataset_stack(tmp_path)
     try:
@@ -389,10 +514,16 @@ def test_the_data_source_loads_the_recorded_job_and_skips_its_trained_rollouts(t
     # Two rollouts of two prompts were trained: the next prompts are q4 and q5, each in a group of two.
     groups = source.get_samples(2)
     assert [[sample.label for sample in group] for group in groups] == [["4", "4"], ["5", "5"]]
-    # The same driver keeps its position; a new driver's record starts the job again.
+    # The same record keeps its position.
     assert [group[0].label for group in source.get_samples(1)] == ["0"]
-    write_json(root / DATASET_FILE, {"job_id": "job-1", "path": str(prompts), "skip_rollouts": 0, "token": "b"})
-    assert [group[0].label for group in source.get_samples(1)] == ["0"]
+    # The next job's record loads its own file from the first prompt, without the groups that the last job left.
+    source.buffer = [groups[0]]
+    other = tmp_path / "other.jsonl"
+    rows = [{"input": f"p{index}", "label": f"other-{index}"} for index in range(2)]
+    other.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    write_json(root / DATASET_FILE, {"job_id": "job-1", "path": str(other), "skip_rollouts": 0, "token": "b"})
+    assert [group[0].label for group in source.get_samples(2)] == ["other-0", "other-1"]
+    assert len(source) == 2
 
 
 @pytest.mark.unit

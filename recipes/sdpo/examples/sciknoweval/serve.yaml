@@ -6,10 +6,10 @@
 # 32 questions per step with 8 on-policy samples each, one optimizer step per
 # grid, learning rate 1e-5 after 10 warmup steps, a 2048-token prompt window and
 # an 8192-token response window inside an 18944-token model window, the teacher
-# reprompt capped at 10240 tokens, an EMA teacher (rate 5%) seeded from the
-# weights that each job starts with, the generalized JSD over the student's top 100 ids plus the rest of
-# the vocabulary as one bucket, and detached per-token importance weights capped
-# at 2.
+# reprompt capped at 10240 tokens, an EMA teacher (rate 5%) initialized when
+# workers start, the generalized JSD over the student's top 100 ids plus the
+# rest of the vocabulary as one bucket, and detached per-token importance
+# weights capped at 2.
 #
 # GPU budget: eight GPUs, four for the actor (tensor parallel 4) and four for
 # four single-GPU rollout engines. A step runs three forwards over the batch (the

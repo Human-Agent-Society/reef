@@ -85,9 +85,8 @@ training:
     # bounded by pruning old exports.
     reef-checkpoint-max-storage: "1500GB"
     use-critic: true
-    # The critic is never saved, so each job's new driver starts the critic
-    # again from --load (the actor's latest checkpoint) instead of the critic
-    # that the last job trained.
+    # Without a critic checkpoint, new workers initialize the critic from
+    # the actor's latest checkpoint (--load).
     critic-save-interval: "100000"
 storage:
   # Every update publishes a full copy of the model (tens of GB); keep the

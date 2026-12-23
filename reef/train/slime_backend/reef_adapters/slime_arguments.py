@@ -111,7 +111,7 @@ def finalize_reef_slime_args(args: SlimeArguments, arguments: Sequence[str]) -> 
     if "--no-load-optim" in arguments:
         # Slime sets no_load_optim itself on a first start, so only the written flag tells the user's choice apart.
         raise ValueError(
-            "--no-load-optim restarts the optimizer at every job: each job's driver loads the latest checkpoint, "
+            "--no-load-optim restarts the optimizer whenever a job gets new workers: they load the latest checkpoint, "
             "and its optimizer state when the checkpoint holds one; remove --no-load-optim"
         )
     if explicitly_enabled_critic:

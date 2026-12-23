@@ -234,6 +234,68 @@ def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("loaded_rollout", "trained_samples", "expected"),
+    [
+        # The new worker trains rollout 2 again: the copy of that pass does not move a second time.
+        (1, 16, 2.25),
+        # The new worker goes on after rollout 2: the copy moves half of the way to the new weights.
+        (2, 24, 3.125),
+        # A checkpoint without the optimizer state holds no count. The new worker estimates fewer samples than the
+        # last one counted, more, or as many as at an earlier pass.
+        (1, 4, 2.25),
+        (1, 64, 2.25),
+        (2, 16, 3.125),
+    ],
+)
+def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
+    tmp_path, loaded_rollout: int, trained_samples: int, expected: float
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    # One worker trains the rollouts 0, 1 and 2, each as a job, from the startup weights.
+    copy = worker.KeptCopy(0.5, path)
+    actor = JobActor(weight=1.0, trained_samples=0)
+    weights = []
+    for rollout_id in range(3):
+        actor.model["w"].fill_(1.0 + rollout_id)
+        actor.opt_param_scheduler.num_steps = 8 * rollout_id
+        actor.training_rollout_id = rollout_id
+        weights.append(teacher_weight(copy, actor))
+    assert weights == [1.0, 1.5, 2.25]
+
+    # A checkpoint holds the weights after its rollout: rollout 1 holds 3.0, and rollout 2 holds 4.0.
+    new = JobActor(
+        weight=2.0 + loaded_rollout,
+        trained_samples=trained_samples,
+        loaded_rollout=loaded_rollout,
+        trains_rollout=loaded_rollout + 1,
+    )
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("kept", "expected"),
+    [
+        # The writer trained one rollout after it loaded rollout 1: this worker trains that rollout again.
+        ({"loaded_rollout": 1, "trained_rollout": 2, "moved_at": 16}, 9.0),
+        # The writer trained two rollouts, so its copy moved toward weights that this worker does not hold.
+        ({"loaded_rollout": 1, "trained_rollout": 3, "moved_at": 24}, 3.0),
+        # This worker goes on after the writer: the copy moves half of the way from 9.0 to 3.0.
+        ({"loaded_rollout": 0, "trained_rollout": 1, "moved_at": 8}, 6.0),
+    ],
+)
+def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
+    tmp_path, kept: dict[str, int], expected: float
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    # The earlier version names the rollout that its worker loaded, also after that worker trained others.
+    torch.save({**kept, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
+    new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4)
+    assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+
+
+@pytest.mark.unit
 def test_a_self_teacher_that_does_not_move_keeps_the_weights_of_the_start_over_the_jobs(tmp_path) -> None:
     path = tmp_path / "rank-0.pt"
     # With the update rate 0 the copy stays at the weights of the start, 1.0. Each job still writes the file,

@@ -81,8 +81,8 @@ def sdpo_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
     # 1. The self-teacher is a copy of the model's weights. Before each pass it moves toward the trained weights
     #    by ``teacher_update_rate``, 0.05 by default: 0 keeps the weights of the start, and 1 is the trained
-    #    model itself. The copy lives in the worker and starts from the weights that the job starts with. An
-    #    SDPO job is one optimizer step, so the teacher of a step has the weights that the step starts with.
+    #    model itself. The copy lives in the worker. It starts from the weights that the worker starts with, and
+    #    moves on over the jobs that the worker trains.
     self_teacher = process_teacher_weights(settings)
 
     # 2. Two forward passes without gradients. The first runs on the trained weights over each student's

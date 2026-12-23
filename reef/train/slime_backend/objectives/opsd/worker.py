@@ -17,7 +17,7 @@ Two sets of weights score the teacher sequences, and the teacher sequence of a s
   moves toward the trained weights after every step, and it reads the hint;
 - the anchor scores each sequence that is the student's own. It is the weights of the start, which do not move.
 
-Reef starts new workers for each job, from the checkpoint of the job before. So neither set can be a copy that
+A job can get new workers, which start from the checkpoint of the job before. So neither set can be a copy that
 only the worker's memory holds: the anchor loads the base model, and the self-teacher's copy is kept in a file
 beside the checkpoints (``KeptCopy``).
 
@@ -148,18 +148,19 @@ class KeptCopy(TeacherWeights):
     Values: ``update_rate`` is a number in [0, 1); ``path`` is the file of the kept copy, or None to keep it in
     the worker's memory only.
     Purpose: ``opsd_actor_pre_train`` switches it in for the pass over the hinted samples. Before the pass the
-    copy moves toward the model's weights by ``update_rate``, once for each count of trained samples: a job that
-    runs again does not move it twice. The copy is a float32 accumulator, so a small move does not vanish in
-    bfloat16 rounding. The worker writes it to ``path`` after each move, and the worker of the next job reads it
-    there. Without a kept copy, the copy starts from the model's weights at the first pass.
+    copy moves toward the model's weights by ``update_rate``, once for the same weights: a job that runs again does
+    not move it twice. The copy is a float32 accumulator, so a small move does not vanish in bfloat16 rounding.
+    The worker writes it to ``path`` at each pass, and a new worker reads it there. Without a kept copy, the copy
+    starts from the model's weights at the first pass.
 
     The jobs of a save root share the file, and a job can start from any checkpoint that the root kept. So the
-    file names the checkpoints that its copy belongs to: ``loaded_rollout``, the rollout whose checkpoint the
-    writing worker loaded (None for the startup weights), and ``trained_rollout``, the rollout that it trained
-    when the copy last moved. A worker takes the copy in two cases only (``read_kept``): it loaded the checkpoint
-    of ``trained_rollout``, so it goes on after the writer; or it loaded the same checkpoint as the writer and
-    holds no fewer trained samples than the copy, so it runs the writer's job again. A copy of another branch
-    of the root's history matches neither, and the copy starts again from the model's weights.
+    file names the checkpoints that its copy belongs to: ``trained_rollout``, the rollout that the writing worker
+    trained at its last pass, and ``held_rollout``, the rollout whose checkpoint has the model's weights at that
+    pass (None for the startup weights). A new worker takes the copy in two cases only (``read_kept``). When it
+    loaded the checkpoint of ``trained_rollout``, it goes on after the writer, and the copy moves. When it loaded
+    the checkpoint of ``held_rollout``, it trains from the writer's weights again, and the copy already moved
+    toward them. A copy of another branch of the root's history matches neither, and the copy starts again from
+    the model's weights.
     """
 
     def __init__(self, update_rate: float, path: Path | None) -> None:
@@ -168,11 +169,12 @@ class KeptCopy(TeacherWeights):
         self.update_rate = update_rate
         self.path = path
         self.weights: dict[str, torch.Tensor] = {}
-        #: The count of trained samples of the model's weights that the copy last moved toward.
+        #: This worker's count of trained samples for the weights that the copy last moved toward. None: the copy did
+        #: not move toward the weights that the worker loaded.
         self.moved_at: int | None = None
-        #: The rollout whose checkpoint this worker loaded, None for the startup weights; and the rollout that the
-        #: worker trained when the copy last moved.
-        self.loaded_rollout: int | None = None
+        #: The rollout that this worker loaded or saved before its last pass, None for the startup weights; and the
+        #: rollout that it trained after that pass, None before the first pass.
+        self.held_rollout: int | None = None
         self.trained_rollout: int | None = None
 
     def read_kept(self, trained_samples: int) -> bool:
@@ -180,28 +182,33 @@ class KeptCopy(TeacherWeights):
         if self.path is None or not self.path.is_file():
             return False
         kept = torch.load(self.path, map_location="cpu", weights_only=True)
-        # A file of an earlier format names no rollout, and belongs to no checkpoint.
-        goes_on = self.loaded_rollout is not None and kept.get("trained_rollout") == self.loaded_rollout
-        runs_again = (
-            "loaded_rollout" in kept
-            and kept["loaded_rollout"] == self.loaded_rollout
-            and kept["moved_at"] <= trained_samples
-        )
+        goes_on = self.held_rollout is not None and kept.get("trained_rollout") == self.held_rollout
+        if "held_rollout" in kept:
+            runs_again = kept["held_rollout"] == self.held_rollout
+        else:
+            # An earlier version wrote ``loaded_rollout``, the rollout that its worker started from. The copy could
+            # move toward later weights of the same job, and then it moved at more samples than this worker holds.
+            # A file of the earliest format names no rollout, and belongs to no checkpoint.
+            runs_again = (
+                "loaded_rollout" in kept
+                and kept["loaded_rollout"] == self.held_rollout
+                and kept["moved_at"] <= trained_samples
+            )
         if not goes_on and not runs_again:
             logger.warning(
-                "opsd: the kept self-teacher at %s belongs to another checkpoint (it loaded rollout %s, trained "
-                "rollout %s and moved at %d trained samples; this worker loaded rollout %s with %d trained "
-                "samples): the copy starts again from the model's weights",
+                "opsd: the kept self-teacher at %s belongs to another checkpoint (it moved toward rollout %s and "
+                "trained rollout %s; this worker loaded rollout %s): the copy starts again from the model's weights",
                 self.path,
-                kept.get("loaded_rollout"),
+                kept.get("held_rollout", kept.get("loaded_rollout")),
                 kept.get("trained_rollout"),
-                kept["moved_at"],
-                self.loaded_rollout,
-                trained_samples,
+                self.held_rollout,
             )
             return False
-        self.weights, self.moved_at = kept["weights"], kept["moved_at"]
-        logger.info("opsd: the self-teacher goes on from %s, moved at %d trained samples", self.path, self.moved_at)
+        self.weights = kept["weights"]
+        # The rollouts decide, not the writer's count of samples. A worker that loaded a checkpoint without the
+        # optimizer state only estimates its count, so the two counts can differ for the same weights.
+        self.moved_at = trained_samples if runs_again else None
+        logger.info("opsd: the self-teacher goes on from %s, moved at %d trained samples", self.path, kept["moved_at"])
         return True
 
     def write_kept(self) -> None:
@@ -212,7 +219,7 @@ class KeptCopy(TeacherWeights):
         partial = self.path.with_name(self.path.name + ".partial")
         kept = {
             "moved_at": self.moved_at,
-            "loaded_rollout": self.loaded_rollout,
+            "held_rollout": self.held_rollout,
             "trained_rollout": self.trained_rollout,
             "weights": self.weights,
         }
@@ -224,20 +231,24 @@ class KeptCopy(TeacherWeights):
         trained_samples = int(actor.opt_param_scheduler.num_steps)
         if TEACHER_TAG not in backuper.backup_tags:
             backuper.backup(TEACHER_TAG)
-            self.loaded_rollout = actor.args.ckpt_step
+            self.held_rollout = actor.args.ckpt_step
             if not self.read_kept(trained_samples):
                 self.weights = {
                     name: tensor.float() if tensor.is_floating_point() else tensor.clone()
                     for name, tensor in backuper.get(TEACHER_TAG).items()
                 }
         backuper.backup(ACTOR_TAG)
+        if self.trained_rollout is not None:
+            # The model holds the rollout that this worker trained and saved last. A new worker that runs the present
+            # job again loads that checkpoint, not the one that this worker loaded.
+            self.held_rollout = self.trained_rollout
+        self.trained_rollout = actor.training_rollout_id
         if self.moved_at != trained_samples:
             mix_teacher_weights(self.weights, backuper.get(ACTOR_TAG), self.update_rate)
             self.moved_at = trained_samples
-            self.trained_rollout = actor.training_rollout_id
-            # Also a copy that does not move (update rate 0) is written at each step: the file names the rollout
-            # that the worker trains, and the worker of the next job looks for that rollout.
-            self.write_kept()
+        # Also a copy that did not move is written: the file names the rollout that the worker trains, and a new
+        # worker that goes on from that rollout looks for it.
+        self.write_kept()
         teacher_backup = backuper.get(TEACHER_TAG)
         for name, weights in self.weights.items():
             teacher_backup[name].copy_(weights)
@@ -383,7 +394,7 @@ def opsd_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
     # 2. The self-teacher is a second copy of the weights. Before each pass it moves toward the trained weights by
     #    ``teacher_update_rate``: 0 keeps the weights of the start, and 1 is the trained model itself. The copy
-    #    is kept in a file, so the worker of the next job goes on from it.
+    #    is kept in a file, so a new worker goes on from it.
     self_teacher = process_self_teacher(actor.args, settings)
 
     # 3. The samples whose teacher sequence is the student's own have no hint: the anchor scores them. The

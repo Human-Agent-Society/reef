@@ -50,10 +50,9 @@ Each training step:
 - gives the teacher the question with the first correct attempt of another rollout appended. The teacher scores the
   attempt's own tokens. An attempt whose question no other rollout got right stays in the step with weight 0.
 
-The teacher is a copy of the weights that each job starts with. It moves 5% toward the policy after each step of a
-job, and a job here is one step, so each step's teacher has the student's weights. The loss is the
-Jensen-Shannon divergence over the student's top 100 tokens plus one bucket for the rest of the vocabulary, with
-per-token importance weights capped at 2.
+The workers initialize the teacher from the student and keep it across jobs. Before each step, the teacher
+moves 5% toward the student. The loss is the Jensen-Shannon divergence over the student's top 100
+tokens plus one bucket for the rest of the vocabulary, with per-token importance weights capped at 2.
 
 Every five steps (`SDPO_EVAL_EVERY`), the test split is scored at temperature 0.6, with `SDPO_EVAL_SAMPLES` samples
 per question (16 by default; the recorded run used eight). Evaluation samples are never reported, so they never

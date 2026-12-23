@@ -330,8 +330,8 @@ that it reads:
      - ``0``
      - The first tokens of each reply that the loss leaves out
 
-A few constraints follow from this design. A job trains its data once: the teacher is the model as the job starts, so
-a second pass would distil a teacher that the first pass already moved away from. The training service does not import
+A job trains on its data once. The teacher scores the replies before training, so a second pass would reuse
+scores from before the first update. The training service does not import
 ``worker.py``, which imports torch; it reads the file and checks that both functions exist, so a misspelt name
 fails when Reef starts. SDFT runs on Slime only, because the loss reads the teacher's whole distribution at each token,
 which Tinker's losses do not take. Each function in the loss comes from the distillation library that SDFT shares
@@ -508,8 +508,8 @@ vLLM integration serves full weights only. Each adapter load pauses generation, 
 Limits
 ------
 
-- The teacher of a one-step job is the model as the step starts. Each job starts its own training workers, so
-  ``teacher-update-rate`` has an effect only when a job holds several steps.
+- The self-teacher persists across jobs on the same workers. New workers initialize it from the student's
+  current weights.
 - A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 

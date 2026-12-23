@@ -56,8 +56,8 @@ class SdpoAlgorithm(DistillAlgorithm):
     """
 
     name = "sdpo"
-    # The teacher scores a step once, from the weights that the step starts with; a second pass over
-    # the data would distil a teacher the first pass already moved away from.
+    # The teacher scores the samples once, before the step; a second pass over the data would distil
+    # scores the first pass already moved away from.
     supports_multiple_epochs = False
     settings_type = SdpoSettings
     # GPU workers, before they train the job's samples: the self-teacher's pass over each sample.

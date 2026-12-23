@@ -9,7 +9,7 @@ otherwise places the job with Slime's own placement and starts no engines
 (``--rollout-num-gpus=0``). The driver starts the workers with the loss family
 of the job's objective and trains the job with ``SlimeJobRunner``
 (``start_slime_runner``), which records its checkpoints in the directory, and writes the job's metrics to
-``driver-result.json``.
+``driver-result.json``, with the seconds since the driver started (``driver_uptime_s``).
 
 The component can send another job ID as a JSON string on one line of standard input. The driver switches to
 that job's directory and log and trains on the same workers. On EOF or SIGTERM it releases its workers and
@@ -25,6 +25,7 @@ import json
 import os
 import signal
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from types import FrameType
@@ -43,6 +44,7 @@ DISPOSE_TIMEOUT_S = 120.0
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    started_at = time.monotonic()
     arguments = sys.argv[1:] if argv is None else list(argv)
     if arguments[:1] == ["--dispose"] and len(arguments) == 4:
         root, ray_address, namespace = arguments[1:]
@@ -77,10 +79,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     runner = start_slime_runner(settings, job, directory, serving=serving)
     try:
         while True:
-            metrics = runner.run(job, directory)
+            metrics = {**runner.run(job, directory), "driver_uptime_s": time.monotonic() - started_at}
             # The result tells the component that the job ended, so the job's log is complete before it.
             sys.stdout.flush()
-            write_json(directory / DRIVER_RESULT_FILE, {"metrics": dict(metrics)})
+            write_json(directory / DRIVER_RESULT_FILE, {"metrics": metrics})
             request = sys.stdin.readline()
             if not request:
                 break

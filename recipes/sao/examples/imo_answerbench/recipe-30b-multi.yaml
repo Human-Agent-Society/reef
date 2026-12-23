@@ -22,12 +22,9 @@ recipe:
         rollout-batch-size: "${SAO_BATCH}"
         global-batch-size: "${SAO_BATCH}"
         rollout-max-response-len: "24576"
-        # Checkpoints hold the weights only: with the optimizer state, each job
-        # would write about 4 times as much to the shared storage below. The cost:
-        # each job's new driver rebuilds the actor's fp32 master weights from the
-        # saved bf16 weights and starts Adam again. One 1e-6 step does not change
-        # a bf16 weight larger than about 5e-4, so while each job is one step,
-        # those actor weights do not move.
+        # Saving optimizer state would quadruple writes to shared storage.
+        # New workers restart Adam and rebuild fp32 master weights from bf16.
+        # At lr 1e-6, rounding can erase a single step's update.
         optimizer: "adam"
         lr: "1e-6"
         lr-decay-style: "constant"

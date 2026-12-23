@@ -44,9 +44,7 @@ recipe:
         top-k: "100"
         top-k-source: student
         top-k-distribution: tail
-        # Each job's new driver seeds the EMA teacher from the weights that the job
-        # starts from, so the teacher moves only within a job: a job of one step
-        # trains against a teacher with the student's weights.
+        # The workers keep the EMA teacher across jobs and update it before each step.
         teacher-update-rate: "0.05"
         importance-sampling-level: token
         importance-sampling-cap: "2.0"

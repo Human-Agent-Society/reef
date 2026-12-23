@@ -88,10 +88,10 @@ def dispose_serving(session: str, timeout_s: float) -> None:
 class SlimeRolloutGroup:
     """The rollout engines of one Slime training component, behind Slime's ``RolloutManager``.
 
-    Values: ``startup`` is Slime's ``RolloutStartup`` of this driver: the manager's Ray handle, the serving
-    session's placements and the arguments with the router's address. ``colocated`` is True when the engines
-    share the training GPUs, so they hold GPU memory only between ``sync`` and ``release``. ``router_url`` is
-    the non-empty base URL of the engines' router.
+    Values: ``startup`` is Slime's ``RolloutStartup`` of this driver: the Ray handles of the manager and the serving
+    owner, the serving session's placements and the arguments with the router's address. ``colocated`` is True when
+    the engines share the training GPUs, so they hold GPU memory only between ``sync`` and ``release``.
+    ``router_url`` is the non-empty base URL of the engines' router.
     Purpose: ``start`` creates or attaches to the component's serving session; the component syncs the engines
     to the actor's weights before each rollout and releases them before it trains, and ``close`` detaches the
     driver, leaving the engines to the next job.
@@ -122,6 +122,17 @@ class SlimeRolloutGroup:
     def placements(self) -> dict[str, GpuBundles | None]:
         """The serving session's GPUs, by role (``actor``, ``critic``, ``rollout``), which the workers train on."""
         return {role: None if value is None else GpuBundles(*value) for role, value in self.startup.placements.items()}
+
+    def check_health(self, timeout_s: float) -> None:
+        """Raise unless the session's rollout manager and serving owner both answer within ``timeout_s`` seconds.
+
+        The check uses the handles of the two actors that this driver attached to, so a later session of the same name
+        does not pass. ``RuntimeError``: the startup holds no serving owner, as with external engines.
+        """
+        owner = self.startup.serving
+        if owner is None:
+            raise RuntimeError("Slime's rollout startup holds no serving owner, so Reef cannot check its session")
+        ray.get([actor.__ray_ready__.remote() for actor in (self.manager, owner)], timeout=timeout_s)
 
     def sync(self, actor_group: SlimeTrainGroup) -> None:
         """Load the actor's weights into the engines, which then hold GPU memory and serve."""

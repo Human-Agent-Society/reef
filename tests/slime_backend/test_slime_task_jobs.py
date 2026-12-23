@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -180,6 +181,28 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (record["skip_rollouts"], record["harbor"]["sandbox"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
+
+
+@pytest.mark.unit
+def test_the_next_task_job_on_the_same_workers_runs_only_its_own_tasks(tmp_path, task_stack) -> None:
+    stack, events, group = task_stack
+    stack.component.submit(task_job(stack, tmp_path / "first", count=2))
+    first = finished(stack.component, "job-0")
+    assert first.state == "finished", first.error
+    following = task_job(stack, tmp_path / "second", count=1)
+    stack.component.submit(replace(following, job_id="job-1", start=first.checkpoints[-1].path))
+    second = finished(stack.component, "job-1")
+    assert second.state == "finished", second.error
+
+    assert [(record["job_id"], [name for name, _ in record["tasks"]]) for record in group.records] == [
+        ("job-0", ["task-0", "task-1"]),
+        ("job-1", ["task-0"]),
+    ]
+    assert group.records[0]["token"] != group.records[1]["token"]
+    # Both jobs name a task task-0. Each job reports only the rewards of its own rollouts.
+    assert first.metrics["rollout_rewards"] == {"task-0": [1.0, 1.0], "task-1": []}
+    assert second.metrics["rollout_rewards"] == {"task-0": [1.0, 1.0]}
+    assert events == ["sync", "generate:0", "release", "sync", "generate:1", "release"]
 
 
 @pytest.mark.unit
@@ -477,6 +500,40 @@ def test_the_rollout_group_holds_gpu_memory_only_between_sync_and_release(monkey
     events.clear()
     group.release()
     assert events == released
+
+
+def session_actor(error: Exception | None = None) -> SimpleNamespace:
+    """An actor of the serving session. Its ready call gives ``error``, which the test's ``ray.get`` raises."""
+    return SimpleNamespace(__ray_ready__=SimpleNamespace(remote=lambda: error))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("manager", "owner", "refusal"),
+    [
+        (session_actor(), session_actor(), None),
+        (session_actor(RuntimeError("the manager died")), session_actor(), "the manager died"),
+        (session_actor(), session_actor(RuntimeError("the owner died")), "the owner died"),
+        # Slime owns no engines of this session.
+        (session_actor(), None, "holds no serving owner"),
+    ],
+)
+def test_the_session_passes_its_check_while_the_manager_and_the_owner_of_its_start_run(
+    monkeypatch, manager, owner, refusal
+) -> None:
+    def get(errors: list[Exception | None], timeout: float) -> None:
+        assert timeout == 30.0
+        for error in errors:
+            if error is not None:
+                raise error
+
+    # A later session with the same actor names runs, and does not stand in for the one that the driver attached to.
+    monkeypatch.setattr(rollout_group_module.ray, "get_actor", lambda name, namespace: session_actor())
+    monkeypatch.setattr(rollout_group_module.ray, "get", get)
+    startup = SimpleNamespace(manager=manager, serving=owner)
+    group = SlimeRolloutGroup(startup, colocated=True, router_url="http://router:3000")
+    with nullcontext() if refusal is None else pytest.raises(RuntimeError, match=refusal):
+        group.check_health(30.0)
 
 
 @pytest.mark.unit

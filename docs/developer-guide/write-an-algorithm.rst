@@ -290,7 +290,7 @@ are in three layers. Most algorithms write only the first:
        The recipe file sets the options under ``recipe.algorithm``, or, for a built-in algorithm that it names by
        ``objective``, under ``recipe.config.job-parameters.algorithm_options``. Each job of the algorithm carries
        them in its ``algorithm_options`` parameter. A ``bool`` field is a switch, another field takes one value of its type.
-       The job's driver, the process that runs one job on the GPU workers, gives the job's options to the workers
+       The job's driver, the process that runs the job on the GPU workers, gives the job's options to the workers
        as these flags. The base class parses the flags,
        checks the type of ``bind``'s config, and writes each value on Slime's arguments as ``<algorithm>_<name>``,
        where the worker functions read it. ``settings_attribute_prefix`` replaces ``<algorithm>`` there: the

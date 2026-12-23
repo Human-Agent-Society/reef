@@ -109,8 +109,8 @@ Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` c
   - `algorithm_options`: the options of the `sdft` algorithm and its
     [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
     `sdft-<name>`. `divergence: forward` is SDFT's own loss, KL(teacher || student).
-  - `algorithm_options.teacher-update-rate`: the self-teacher is a copy of the weights that a job starts with, and
-    this rate moves it between the steps of one job (0.01).
+  - `algorithm_options.teacher-update-rate`: how far the self-teacher moves toward the student before each step
+    (0.01). The same workers keep the teacher across jobs.
   - `algorithm_options.teacher` and `top-k`: SDFT's method is `teacher: self` with `top-k: 0`. With
     `teacher: separate` or a `top-k` above 0, the workers run the general functions of the distillation base.
   - `algorithm_options.importance-sampling-cap`: the importance weight compares the trainer with the sampler when

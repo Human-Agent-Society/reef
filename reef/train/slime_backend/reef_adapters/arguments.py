@@ -68,6 +68,8 @@ class SlimeArguments(Namespace):
     no_load_optim: bool = False
     # Slime's --keep-old-actor: the workers keep a copy of the checkpoint that they loaded when they started.
     keep_old_actor: bool = False
+    # Slime's --ref-update-interval: the workers replace the reference model with the trained weights at each interval.
+    ref_update_interval: int | None = None
     no_load_rng: bool
     finetune: bool
     ckpt_step: int | None

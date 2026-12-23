@@ -31,8 +31,8 @@ from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STAR
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import task_name
 
-#: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.
-#: Slime's own loop writes it before the save and adds the checkpoint's retention reward.
+#: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
+#: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward.
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"

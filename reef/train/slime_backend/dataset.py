@@ -10,7 +10,7 @@ deployment's loss family is ``slime`` (``reef.train.slime_backend.objectives.nat
 
 The job's driver records the job in the save root's ``DATASET_FILE``:
 ``job_id``, ``path``, ``skip_rollouts`` (the job's rollouts trained before
-this driver) and ``token``, new for each driver. A task job's record holds
+this driver) and ``token``, new for each run of a job. A task job's record holds
 ``TaskJobSource`` instead of ``path``. The serving session's rollout manager
 reads the record through ``ReefDatasetSource``
 (``reef.train.slime_backend.dataset_source``), which loads the job's prompts again

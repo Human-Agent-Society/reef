@@ -1,9 +1,9 @@
 """The data source of Slime's rollout manager for dataset jobs and task jobs: the prompts the save root records.
 
 Slime's rollout manager builds its data source once and keeps it for the
-serving session, across drivers. ``ReefDatasetSource`` therefore reads the job
+serving session, across jobs. ``ReefDatasetSource`` therefore reads the job
 from ``DATASET_FILE`` (``reef.train.slime_backend.dataset``) when it serves
-prompts. A new driver's token loads the job's prompts and skips those of the
+prompts. A new token loads the job's prompts and skips those of the
 rollouts that the job trained before this driver. A dataset job's prompts come
 from Slime's own ``Dataset``, with the tokenizer, chat template and prompt
 length limit of Slime's arguments. A task job's prompts are its tasks
@@ -39,7 +39,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     Slime creates one source per serving session with its parsed arguments.
     The arguments include a checkpoint path template and a positive rollout batch size.
     ``record_path`` is ``DATASET_FILE`` in the absolute save root derived from the template.
-    ``token`` is None until the first successful refresh, then it is the loaded driver's token.
+    ``token`` is None until the first successful refresh, then it is the token of the loaded record.
     The tokenizer and processor start as None. Slime loads them from the configured checkpoint for file datasets.
 
     After refresh, ``dataset`` holds the ordered prompts of the loaded job.
@@ -53,7 +53,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
     def __init__(self, args: Any) -> None:
         super().__init__(args)
         self.record_path = save_root(args.save_hf) / DATASET_FILE
-        # The token of the driver whose job this source serves.
+        # The token of the record whose job this source serves.
         self.token: str | None = None
         self.job_id: str | None = None
         self.tokenizer: Any = None
@@ -99,7 +99,7 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         return dataset
 
     def refresh(self) -> None:
-        """Load the job's prompts when its recorded driver token changes.
+        """Load the job's prompts when the recorded token changes.
 
         Reset Slime's buffer. For a task job with ``cursor_state``, restore ``epoch_id`` and ``sample_offset`` from
         that cursor and ignore ``skip_rollouts``. Otherwise position the cursor after

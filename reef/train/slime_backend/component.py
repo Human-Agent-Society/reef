@@ -88,7 +88,7 @@ from reef.train.slime_backend.jobs import (
     objective_loss_family,
 )
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
@@ -120,6 +120,10 @@ SCENARIO_FILE = "reef-scenario.json"
 MODEL_BASE_PREFIX = "base-model-"
 #: In the start of a scenario model's startup weights, the model: ``{"model": <model>}``.
 MODEL_FILE = "model.json"
+#: The built-in loss families whose ``at_worker_start`` and ``before_train`` functions keep state in a worker that also
+#: fits the job that continues the worker's last one. A teacher then moves on over the jobs, as over the rollouts of
+#: one job.
+CONTINUING_LOSS_FAMILIES = ("opd", "openclawrl", "opsd", "sdft", "sdpo")
 
 
 @dataclass(frozen=True)
@@ -157,12 +161,15 @@ class SlimeTrainingComponent(SlimeJobs):
     ``DRIVER_STOP_TIMEOUT_S``); a closed job resumes in a new driver after a
     restart.
 
-    A compatible continuation (``continues_job``) keeps the live fp32 master weights and Adam state even with
-    weights-only checkpoints. The idle driver keeps its GPUs until the next job is incompatible or fails during
-    setup, its last job's checkpoint is rejected, no attempt continues its last job after a failure or lost lease,
-    the scenario is archived or the component closes.
-    If the driver dies, a new driver can take the job only before training starts.
+    A compatible continuation (``continues_job``) keeps the live fp32 master weights, the Adam state and a
+    self-distillation teacher, even with weights-only checkpoints. The idle driver keeps its GPUs until the next job
+    is incompatible or fails during setup, its last job's checkpoint is rejected, no attempt continues its last job
+    after a failure or lost lease, the scenario is archived or the component closes.
+    If the driver dies, a new driver can take the job only before its first rollout starts (``ROLLOUT_FILE``).
     Cancelled jobs and jobs whose scenario was archived during training leave no idle driver.
+    A finished job reports the metric ``driver_uptime_s``, the seconds from its driver's start to the job's end. A job
+    that finished in a new driver also reports ``driver_started`` as 1. A new driver can load the checkpoint's
+    optimizer state, so only ``optimizer_restarted`` (``SlimeJobRunner``) says that Adam started again.
 
     The component's save root, ``root``, holds the jobs, the start of the startup weights and the serving session.
     A job trains in the save root of its start (``save_root_of``): its scenario's save root under
@@ -414,31 +421,40 @@ class SlimeTrainingComponent(SlimeJobs):
     def can_keep_workers(self, job: TrainingJob) -> bool:
         """Whether the workers that train ``job`` can train the job that continues it.
 
-        They can when such a job trains as the next rollout of ``job`` would. A dataset job and a task job use the
-        serving session, as every job does while a session runs. Some workers also keep a copy of weights that
-        belongs to the job they started with: Slime's old actor, and what the algorithm's ``at_worker_start`` and
-        ``before_train`` functions keep, such as a teacher. The deployment or the algorithm
-        (``configure_backend_args``) turns on the old actor, so the check reads the arguments of the job's workers.
+        They can when such a job trains as the next rollout of ``job`` would. Some workers keep weights that would
+        make a difference: Slime's old actor, a reference model that Slime updates from the trained weights, and what
+        the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment or the algorithm
+        (``configure_backend_args``) selects the first two, so the check reads the arguments of the job's workers.
+        Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm can name these functions or
+        none; with any other function, each job needs new workers.
         """
         family = objective_loss_family(job.parameters["objective"])
+        args = self.loss_family_args(family, SlimeJobParameters.from_parameters(job.parameters))
+        known_functions: set[str | None] = {None}
+        for name in CONTINUING_LOSS_FAMILIES:
+            built_in = resolve_loss_family(name)
+            known_functions.update((built_in.at_worker_start, built_in.before_train))
         return (
-            job.data.kind == "trajectory"
-            and job.parameters.get("load_optimizer_state") is not False
-            and not (self.root / SERVING_FILE).exists()
-            and family.at_worker_start is None
-            and family.before_train is None
-            and not self.loss_family_args(family, SlimeJobParameters.from_parameters(job.parameters)).keep_old_actor
+            job.parameters.get("load_optimizer_state") is not False
+            and {family.at_worker_start, family.before_train} <= known_functions
+            and not args.keep_old_actor
+            and args.ref_update_interval is None
         )
 
     def continues_job(self, previous: TrainingJob, job: TrainingJob) -> bool:
         """Whether ``job`` can train on the workers that finished ``previous``.
 
-        ``job`` must be new and must name ``previous`` as its previous job and the last checkpoint of ``previous`` as
-        its start. Both jobs must have the same scenario, component, parameters and driver settings, which name the
-        save root and the model. A job that starts Adam again (``load_optimizer_state`` false) needs new workers.
+        ``job`` must not have started a rollout and must name ``previous`` as its previous job and the last checkpoint
+        of ``previous`` as its start. Both jobs must have the same scenario, component, parameters and driver settings,
+        which name the save root and the model. Only the value of ``dataset`` can differ: the data source reads it for
+        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers.
         """
         previous_directory, directory = self.job_directory(previous.job_id), self.job_directory(job.job_id)
         status = self.status(previous.job_id)
+        previous_parameters, parameters = (
+            json.dumps({**item.parameters, "dataset": "dataset" in item.parameters}, sort_keys=True)
+            for item in (previous, job)
+        )
         return (
             self.can_keep_workers(job)
             and job.previous_job_id == previous.job_id
@@ -446,7 +462,7 @@ class SlimeTrainingComponent(SlimeJobs):
             and bool(status.checkpoints)
             and job.start == status.checkpoints[-1].path
             and (job.scenario, job.component) == (previous.scenario, previous.component)
-            and json.dumps(job.parameters, sort_keys=True) == json.dumps(previous.parameters, sort_keys=True)
+            and parameters == previous_parameters
             and read_json(directory / DRIVER_FILE) == read_json(previous_directory / DRIVER_FILE)
             and not (directory / ROLLOUT_FILE).exists()
         )
@@ -564,8 +580,9 @@ class SlimeTrainingComponent(SlimeJobs):
             try:
                 return self.driver_metrics(continued, job, directory)
             except RuntimeError:
-                # The runner writes ROLLOUT_FILE before the workers train. Without it and without a result, the job
-                # changed nothing, so a new driver can train it. With either one, the job must not run again.
+                # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
+                # Without it and without a result, the job changed nothing, so a new driver can train it. With either
+                # one, the job must not run again.
                 if self.stopping(directory):
                     return {}
                 if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
@@ -588,7 +605,7 @@ class SlimeTrainingComponent(SlimeJobs):
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        return self.driver_metrics(driver, job, directory)
+        return {**self.driver_metrics(driver, job, directory), "driver_started": 1}
 
     def driver_metrics(self, driver: subprocess.Popen[bytes], job: TrainingJob, directory: Path) -> Mapping[str, Any]:
         """Wait until ``driver`` trained ``job``, whose directory is ``directory``, and return the job's metrics.

@@ -425,14 +425,14 @@ def rollout_context_tokens(args: SlimeArguments) -> int | None:
     return min(limits, default=None)
 
 
-#: The session of the driver that the save root's record names, by its token: at most one, in the rollout manager.
+#: The session of the job run that the save root's record names, by its token: at most one, in the rollout manager.
 SESSIONS: dict[str, HarborRolloutSession] = {}
 
 
 def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | None:
-    """The session of driver ``token``, or None when a newer driver replaced that driver's record.
+    """The session of the job run ``token``, or None when a newer run replaced its record.
 
-    A new token closes the previous driver's session. Slime calls the generate function on one event loop, so this
+    A new token closes the previous run's session. Slime calls the generate function on one event loop, so this
     function has one caller at a time.
     """
     session = SESSIONS.get(token)

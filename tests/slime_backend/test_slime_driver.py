@@ -59,6 +59,7 @@ from reef.train.slime_backend.component import (
     scenario_save_root,
 )
 from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_LOG, DRIVER_RESULT_FILE, ROLLOUT_FILE
+from reef.train.slime_backend.objectives.sdft.algorithm import SdftAlgorithm
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 
@@ -116,8 +117,9 @@ def parsed(tmp_path, monkeypatch):
         # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
         models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
         model = models[-1] if models else None
-        old_actor = "--keep-old-actor" in arguments
-        args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, keep_old_actor=old_actor, **roots)
+        args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots)
+        args.keep_old_actor = "--keep-old-actor" in arguments
+        args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
         return args, None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
@@ -171,7 +173,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         # The driver started from the deployment's settings, with the checkpoint paths of the scenario's save root.
         driver_settings = component.save_root_settings(scenario_save_root(component.root, "s"))
         assert driver_settings.arguments[: len(SETTINGS.arguments)] == SETTINGS.arguments
-        assert status.metrics == {"arguments": list(driver_settings.arguments)}
+        assert status.metrics == {"arguments": list(driver_settings.arguments), "driver_started": 1}
         directory = component.job_directory("job-0")
         assert read_json(directory / DRIVER_FILE) == settings_to_json(driver_settings)
         # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
@@ -599,10 +601,14 @@ def test_a_continuing_job_trains_in_the_idle_driver_and_another_scenarios_job_re
     process_id = driver_events(reusing)[0][0]
     assert driver_events(reusing) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "train  job-1")]
     for number, status in enumerate((first, second)):
-        assert (status.state, status.metrics) == ("finished", {"rollout_id": number}), status.error
+        assert status.state == "finished", status.error
         assert Path(status.checkpoints[-1].path).name == f"rollout_{number}"
         log = (reusing.job_directory(status.job_id) / DRIVER_LOG).read_text()
         assert f"training {status.job_id}" in log and f"job-{1 - number}" not in log
+    # Only the first job reports a new driver, and the driver's uptime grows from job to job.
+    first_uptime, second_uptime = (status.metrics.pop("driver_uptime_s") for status in (first, second))
+    assert 0 <= first_uptime < second_uptime
+    assert (first.metrics, second.metrics) == ({"rollout_id": 0, "driver_started": 1}, {"rollout_id": 1})
 
     # Another scenario's job needs other workers: the idle driver releases its own before the next driver starts.
     assert ended(reusing, replace(sft_job(reusing, "job-2"), scenario="other")).state == "finished"
@@ -615,6 +621,20 @@ def test_a_continuing_job_trains_in_the_idle_driver_and_another_scenarios_job_re
     assert reusing.idle_driver is not None and reusing.idle_driver.job.job_id == "job-2"
     reusing.archive_scenario("other")
     assert reusing.idle_driver is None and driver_events(reusing)[-1] == (other_id, "close")
+
+
+@pytest.mark.unit
+def test_the_idle_driver_of_a_dataset_job_trains_the_next_dataset(reusing):
+    def dataset_job(job: TrainingJob, path: str) -> TrainingJob:
+        chosen = {**parameters("slime_dataset"), "dataset": {"path": path}}
+        return replace(job, data=job_data_ref(JobData(job.job_id)), parameters=chosen)
+
+    first = ended(reusing, dataset_job(sft_job(reusing), "/data/a.jsonl"))
+    second = ended(reusing, dataset_job(continuing_job(reusing, "job-0", "job-1"), "/data/b.jsonl"))
+
+    assert (first.state, second.state) == ("finished", "finished"), (first.error, second.error)
+    process_id = driver_events(reusing)[0][0]
+    assert driver_events(reusing) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "train job-1")]
 
 
 @pytest.mark.unit
@@ -634,7 +654,8 @@ def test_a_new_driver_trains_the_job_when_the_idle_one_ended_before_it_trained(r
             reusing.idle_driver = replace(reusing.idle_driver, requests=unread)
         status = ended(reusing, job)
 
-    assert (status.state, status.metrics) == ("finished", {"rollout_id": 1}), status.error
+    assert status.state == "finished", status.error
+    assert (status.metrics["rollout_id"], status.metrics["driver_started"]) == (1, 1)
     trained = [(process_id, event) for process_id, event in driver_events(reusing) if event != "close"]
     assert [event for _, event in trained] == ["start", "train job-0", "start", "train job-1"]
     assert trained[0][0] != trained[2][0] and reusing.idle_driver.job.job_id == "job-1"
@@ -705,7 +726,8 @@ def test_archiving_a_finishing_job_stops_its_driver_even_if_the_scenario_name_is
 
     # A new scenario of that name trains from the startup weights in a new driver, which stays for its next job.
     second = ran(stepped, sft_job(stepped, "job-1"))
-    assert (second.state, second.metrics) == ("finished", {"rollout_id": 0}), second.error
+    assert second.state == "finished", second.error
+    assert (second.metrics["rollout_id"], second.metrics["driver_started"]) == (0, 1)
     events = driver_events(stepped)[3:]
     new_id = events[0][0]
     assert events == [(new_id, "start"), (new_id, "train job-1")] and new_id != process_id
@@ -957,30 +979,91 @@ def test_a_job_that_starts_adam_again_needs_new_workers(tmp_path, parsed, load_o
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("objective", "keeps"),
-    # The workers of the distillation families keep a teacher, or a copy of the weights that they started with.
-    [("sft", True), ("pg", True), ("sao", True), ("opd", False), ("sdft", False), ("openclawrl", False)],
+    ("previous_dataset", "dataset", "changes", "continues"),
+    [
+        # The data source reads the file and the epochs of each job.
+        ({"path": "/data/a.jsonl"}, {"path": "/data/b.jsonl", "epochs": 2}, {}, True),
+        ({"path": "/data/a.jsonl"}, {"path": "/data/a.jsonl"}, {"save_interval": 1}, False),
+        ({"path": "/data/a.jsonl"}, {"path": "/data/a.jsonl"}, {"options": {"lr": 1e-5}}, False),
+        ({"path": "/data/a.jsonl"}, None, {"harbor": {}}, False),
+        (None, {"path": "/data/a.jsonl"}, {}, False),
+    ],
 )
-def test_workers_that_keep_weights_of_their_first_job_train_no_further_job(tmp_path, parsed, objective, keeps):
+def test_the_jobs_of_one_driver_can_name_other_datasets_only(
+    tmp_path, parsed, previous_dataset, dataset, changes, continues
+):
     component = Component(SETTINGS)
-    job = replace(sft_job(component), parameters=parameters(SLIME_ALGORITHMS[objective]))
-    assert component.can_keep_workers(job) is keeps
+    previous, following = finished_and_continuing_jobs(component)
+
+    def dataset_parameters(value: dict[str, Any] | None) -> dict[str, Any]:
+        return parameters("slime_dataset") if value is None else {**parameters("slime_dataset"), "dataset": value}
+
+    previous = replace(previous, parameters=dataset_parameters(previous_dataset))
+    following = replace(following, parameters={**dataset_parameters(dataset), **changes})
+    assert component.continues_job(previous, following) is continues
+
+
+def keep_weights(actor, rollout_data):
+    """A worker function that a deployment provides; no test calls it on a worker."""
+
+
+class InheritedTeacherAlgorithm(SdftAlgorithm):
+    """A provided algorithm that keeps the worker functions of the built-in ``sdft``."""
+
+
+class ProvidedTeacherAlgorithm(SdftAlgorithm):
+    """The built-in ``sdft`` with a provided function before the training."""
+
+    before_train = f"{__name__}:keep_weights"
+
+
+class ProvidedStartAlgorithm(PgAlgorithm):
+    """The test family ``pg`` with a provided function at the worker's start."""
+
+    at_worker_start = f"{__name__}:keep_weights"
 
 
 @pytest.mark.unit
-def test_a_driver_with_slimes_old_actor_or_rollout_engines_trains_one_job(tmp_path, parsed):
+@pytest.mark.parametrize(
+    ("objective", "algorithm_options", "keeps"),
+    [
+        *((name, {}, True) for name in ("sft", "pg", "sao", "slime_dataset", "sdft", "sdpo", "opsd", "openclawrl")),
+        ("opd", {"teacher-checkpoint": "/models/teacher"}, True),
+        (f"{__name__}:InheritedTeacherAlgorithm", {}, True),
+        # Reef does not know what a provided function keeps in a worker, also when it replaces a built-in one.
+        (f"{__name__}:ProvidedTeacherAlgorithm", {}, False),
+        (f"{__name__}:ProvidedStartAlgorithm", {}, False),
+    ],
+)
+def test_only_the_worker_functions_that_reef_provides_fit_the_next_job(
+    tmp_path, parsed, objective, algorithm_options, keeps
+):
     component = Component(SETTINGS)
+    chosen = {
+        "objective": SLIME_ALGORITHMS.get(objective, objective),
+        "algorithm_options": algorithm_options,
+    }
+    assert component.can_keep_workers(replace(sft_job(component), parameters=chosen)) is keeps
+
+
+@pytest.mark.unit
+def test_a_driver_that_holds_a_serving_session_can_train_the_next_job(tmp_path, parsed):
+    component = Component(SETTINGS)
+    write_json(component.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
     job = sft_job(component)
     assert component.can_keep_workers(job)
-    # A task job and a dataset job, which has no samples, run on the serving session that their driver starts.
+    # A task job and a dataset job, which has no samples, run on the session.
     (tmp_path / "add").mkdir()
     for data in (JobData("tasks", (TaskSample(tmp_path / "add"),)), JobData("dataset")):
         rollout_job = replace(job, data=job_data_ref(data), parameters=parameters("slime_dataset"))
-        assert not component.can_keep_workers(rollout_job)
-    old_actor = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, "--keep-old-actor")))
-    assert not old_actor.can_keep_workers(job)
-    write_json(component.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32})
-    assert not component.can_keep_workers(job)
+        assert component.can_keep_workers(rollout_job)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("option", ["--keep-old-actor", "--ref-update-interval=4"])
+def test_a_driver_whose_workers_replace_a_second_copy_of_the_weights_trains_one_job(tmp_path, parsed, option):
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, option)))
+    assert not component.can_keep_workers(sft_job(component))
 
 
 @dataclass(frozen=True)
@@ -1105,7 +1188,8 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     assert calls["serving"] is serving
     assert arguments == (SETTINGS.arguments if serving else (*SETTINGS.arguments, NO_ROLLOUT_ENGINES))
     assert calls["job"].job_id == "job-0" and calls["closed"]
-    assert json.loads((directory / DRIVER_RESULT_FILE).read_text()) == {"metrics": {"train/loss": 0.25}}
+    metrics = json.loads((directory / DRIVER_RESULT_FILE).read_text())["metrics"]
+    assert metrics["train/loss"] == 0.25 and set(metrics) == {"train/loss", "driver_uptime_s"}
 
 
 @pytest.mark.unit

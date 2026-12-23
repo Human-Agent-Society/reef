@@ -116,9 +116,9 @@ class SlimeJobRunner(SlimeJobs):
     dataset job or a task job, or None. ``resources`` is the driver's Ray session
     and GPUs, which ``close`` releases.
 
-    The first job that trains recorded trajectories on workers that loaded a
-    saved rollout without its optimizer state reports the metric
-    ``optimizer_restarted`` as 1. Every other job omits it.
+    The first job that trains on workers that loaded a saved rollout without
+    its optimizer state reports the metric ``optimizer_restarted`` as 1. Every
+    other job omits it.
     """
 
     def __init__(
@@ -179,7 +179,8 @@ class SlimeJobRunner(SlimeJobs):
         )
 
     def prepare_next_job(self) -> None:
-        """Prepare for a job that continues the last one on the same workers. Raise when a worker is unavailable.
+        """Prepare for a job that continues the last one on the same workers. Raise when a worker or the serving
+        session is unavailable.
 
         The workers keep their weights and optimizer state. The algorithm gets the state of a new run, as in a new
         driver.
@@ -187,6 +188,8 @@ class SlimeJobRunner(SlimeJobs):
         for group in (self.group, self.critic_group):
             if group is not None:
                 group.check_health()
+        if self.rollout_group is not None:
+            self.rollout_group.check_health(self.train_timeout_s)
         self.algorithm = self.bound_algorithm()
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
@@ -591,8 +594,12 @@ class SlimeJobRunner(SlimeJobs):
             if self.stopping(directory):
                 break
             rollout_id = self.next_rollout_id
+            step = index + 1
             try:
                 self.rollout_group.sync(self.group)
+                # Generation has side effects, such as task sandboxes. The component reads this file and does not run a
+                # job again whose driver failed after it.
+                write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step})
                 data = self.rollout_group.generate(rollout_id)
             except BaseException:
                 try:
@@ -610,13 +617,15 @@ class SlimeJobRunner(SlimeJobs):
             else:
                 task_reward = None
             self.resolve(self.group.async_train(rollout_id, data))
+            if self.optimizer_restarted:
+                metrics["optimizer_restarted"] = 1
+                self.optimizer_restarted = False
             rollout_metrics = merge_rank_metrics(self.resolve(self.group.async_pop_metrics()))
             # Workers that keep an earlier job's recipe schedule report their update count; this loop has no schedule.
             rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
             if task_reward is not None:
                 rollout_metrics["rollout/raw_reward"] = task_reward
             metrics.update(rollout_metrics)
-            step = index + 1
             if step % interval and step != total:
                 self.next_rollout_id = rollout_id + 1
                 continue
