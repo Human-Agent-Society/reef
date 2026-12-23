@@ -1150,3 +1150,81 @@ def test_generator_contracts_decode_without_a_task_loader():
     assert generator.task_fields(document)["files"] == {"binary": b"\xff"}
     with pytest.raises(generator.WireError, match="valid base64"):
         generator.task_fields({"name": "demo", "files": {"binary": {"base64": "!"}}})
+
+
+def distinct_task(index: int) -> HarborTask:
+    port = 8500 + index
+    document = json.loads(json.dumps(DOCUMENT).replace("8471", str(port)))
+    return HarborTask(
+        name=f"cached-task-{index:03d}",
+        files={
+            "instruction.md": document["instruction"],
+            "environment/Dockerfile": document["environment"]["Dockerfile"],
+            "tests/test.sh": document["tests"]["test.sh"],
+            "solution/solve.sh": document["solution"]["solve.sh"],
+        },
+        source_agent_record_ids=(f"designer-{index}",),
+    )
+
+
+def test_writing_many_tasks_caches_hashes_and_delete_evicts_the_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.samples.generator.server as server_module
+
+    calls: list[Path] = []
+    real_read = server_module.read_harbor_task
+
+    def counted_read(path: Path) -> HarborTask:
+        calls.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(server_module, "read_harbor_task", counted_read)
+    built, _, _, _ = service(tmp_path)
+    tasks = [distinct_task(index) for index in range(20)]
+
+    async def write_twenty(generator: HttpGenerator) -> None:
+        for task in tasks:
+            written = await generator.write_task(task)
+            assert written.created
+        # Deleting a task evicts its hash so the same content can be written again under another name.
+        with pytest.raises(DuplicateTaskError):
+            await generator.write_task(replace(tasks[0], name="duplicate-before-delete"))
+        await generator.delete_task(tasks[0].name)
+        rewritten = await generator.write_task(replace(tasks[0], name="rewritten-after-delete"))
+        assert rewritten.created
+
+    run_with(built, write_twenty)
+    # No pre-existing tasks on disk: writing 20 new tasks and rewriting after delete never re-parses the root.
+    assert calls == []
+
+    # Add an invalid directory and hydrate a fresh server: existing valid tasks are read once total.
+    bad_dir = tmp_path / "tasks" / "broken-task"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "task.toml").write_text("not valid toml = [")
+    fresh, _, _, _ = service(tmp_path)
+
+    async def write_more_on_fresh(generator: HttpGenerator) -> None:
+        assert len(fresh.known_hashes()) == 20
+        assert (await generator.write_task(distinct_task(20))).created
+        assert (await generator.write_task(distinct_task(21))).created
+        assert len(fresh.known_hashes()) == 22
+
+    run_with(fresh, write_more_on_fresh)
+    # 20 valid task directories + 1 invalid task directory read once during initial hydration, not per write.
+    assert len(calls) == 21
+
+
+def test_concurrent_duplicate_writes_accept_only_one_task(tmp_path: Path) -> None:
+    built, _, _, _ = service(tmp_path)
+    first = distinct_task(0)
+    second = replace(first, name="cached-task-duplicate")
+
+    async def body(generator: HttpGenerator) -> list[int]:
+        responses = await asyncio.gather(
+            generator.request("POST", "/tasks", body=task_document(first)),
+            generator.request("POST", "/tasks", body=task_document(second)),
+        )
+        return sorted(status for status, _ in responses)
+
+    assert run_with(built, body) == [201, 409]

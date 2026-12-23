@@ -28,6 +28,7 @@ import asyncio
 import logging
 import queue
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Mapping
@@ -73,10 +74,52 @@ def split_source_ids(task: HarborTask) -> tuple[str, ...]:
     return tuple(record_id for record_id in task.source_agent_record_ids if record_id != designer_record_id)
 
 
-def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fraction: float) -> SplitName:
+class SplitSourceCache:
+    """Thread-safe cache mapping task ``files_digest`` values to ``split_source_ids``.
+
+    Values: ``sources_by_digest`` maps each cached task directory ``files_digest`` (a non-empty string) to its
+    ``split_source_ids`` tuple (possibly empty, preserving order). ``lock`` serializes all reads and writes to
+    ``sources_by_digest``. For each entry ``(digest, source_ids)``, ``source_ids`` equals
+    ``split_source_ids(read_harbor_task(store.path(digest)))``. Because ``files_digest`` hashes the directory name,
+    file paths, file bytes (including ``task.toml``), and executable flags, one digest uniquely determines those
+    source record ids.
+
+    Purpose: ``GenerationRunner.generated`` creates one instance per attempt and shares it across concurrent
+    ``assigned_split`` calls so each published task directory is read from disk at most once per attempt.
+    """
+
+    def __init__(self) -> None:
+        self.sources_by_digest: dict[str, tuple[str, ...]] = {}
+        self.lock = threading.Lock()
+
+    def get_or_read(self, store: TaskStore, files_digest: str) -> tuple[str, ...]:
+        """Return cached ``split_source_ids`` for ``files_digest``, reading and caching it once on a miss."""
+        with self.lock:
+            cached = self.sources_by_digest.get(files_digest)
+            if cached is not None:
+                return cached
+            source_ids = split_source_ids(read_harbor_task(store.path(files_digest)))
+            self.sources_by_digest[files_digest] = source_ids
+            return source_ids
+
+    def record(self, files_digest: str, source_ids: tuple[str, ...]) -> None:
+        """Store ``source_ids`` under ``files_digest`` when ``files_digest`` is not already cached."""
+        with self.lock:
+            self.sources_by_digest.setdefault(files_digest, source_ids)
+
+
+def assigned_split(
+    store: TaskStore,
+    task: HarborTask,
+    *,
+    seed: int,
+    eval_fraction: float,
+    source_cache: SplitSourceCache | None = None,
+) -> SplitName:
     """Return the split of a task: the split of its published name, or else the split of its source records.
 
-    Tasks that share a source record get the same split, and a published task keeps its split. Raises
+    Tasks that share a source record get the same split, and a published task keeps its split. When
+    ``source_cache`` is given, each published task's ``files_digest`` is parsed at most once per cache. Raises
     ``TaskSplitConflictError`` if the sources of the task join tasks of both splits.
     """
     published = {stored.name: stored for stored in store.tasks()}
@@ -89,12 +132,17 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
         seed=seed,
         eval_fraction=eval_fraction,
     )
+    previous_sources = {
+        name: (
+            source_cache.get_or_read(store, stored.files_digest)
+            if source_cache is not None
+            else split_source_ids(read_harbor_task(store.path(stored.files_digest)))
+        )
+        for name, stored in published.items()
+    }
     assigned = extend_split_by_source(
         previous=previous,
-        previous_sources={
-            name: split_source_ids(read_harbor_task(store.path(stored.files_digest)))
-            for name, stored in published.items()
-        },
+        previous_sources=previous_sources,
         sources={task.name: split_source_ids(task)},
     )
     return "eval" if task.name in assigned.eval else "train"
@@ -522,6 +570,7 @@ class GenerationRunner:
         check_slots = asyncio.Semaphore(self.validation_concurrency)
         # The files of the published tasks, read once: each candidate that this attempt publishes adds its own.
         published_digests = {stored.files_digest for stored in task_store.tasks()}
+        source_cache = SplitSourceCache()
 
         async def publish_or_reject(index: int) -> None:
             candidate = candidates[index]
@@ -537,7 +586,15 @@ class GenerationRunner:
                 task_store.reject_task(generation=job.generation, index=index, reason="; ".join(validation.errors))
             else:
                 try:
-                    split = assigned_split(task_store, task, seed=self.split_seed, eval_fraction=self.eval_fraction)
+                    split = await asyncio.to_thread(
+                        assigned_split,
+                        task_store,
+                        task,
+                        seed=self.split_seed,
+                        eval_fraction=self.eval_fraction,
+                        source_cache=source_cache,
+                    )
+                    source_cache.record(candidate.files_digest, split_source_ids(task))
                     task_store.publish_task(generation=job.generation, index=index, split=split)
                     published_digests.add(candidate.files_digest)
                 except (TaskConflictError, TaskSplitConflictError) as conflict:

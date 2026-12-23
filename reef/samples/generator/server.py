@@ -478,7 +478,9 @@ class GeneratorServer:
     Values: ``tasks_root`` is the directory of the written tasks. ``designer``, ``checks`` and ``rollouts`` do the
     designer calls, the oracle checks and the rollouts. ``designer_model`` is the model of every designer call, a
     non-empty string, or None: then each proposal asks for the request's model (``model_for``). ``jobs`` runs the
-    jobs, and ``probes`` decide readiness.
+    jobs, and ``probes`` decide readiness. ``name_hashes`` is None until hydrated from ``tasks_root``, then maps
+    each valid task directory name under ``tasks_root`` to its ``content_hash``; ``task_cache_lock`` serializes
+    reads and updates to ``name_hashes`` and the associated write/delete disk operations.
     Purpose: ``reef.deploy.generator_process`` makes it from the deployment and serves ``app``; the HTTP routes of
     the module docstring are its handlers.
     """
@@ -503,6 +505,8 @@ class GeneratorServer:
         self.jobs = jobs if jobs is not None else JobRunner()
         self.probes = tuple(probes) if probes is not None else readiness_probes()
         self.reported_missing: tuple[str, ...] = ()
+        self.name_hashes: dict[str, str] | None = None
+        self.task_cache_lock = threading.RLock()
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -528,16 +532,53 @@ class GeneratorServer:
 
     def known_hashes(self) -> set[str]:
         """The content hashes of the tasks under the root, so one is never written twice."""
-        hashes: set[str] = set()
-        if not self.tasks_root.is_dir():
-            return hashes
-        for entry in sorted(self.tasks_root.iterdir()):
-            if entry.is_dir() and (entry / "task.toml").is_file():
-                try:
-                    hashes.add(content_hash(read_harbor_task(entry)))
-                except HarborTaskError:
-                    continue
-        return hashes
+        with self.task_cache_lock:
+            if self.name_hashes is None:
+                loaded: dict[str, str] = {}
+                if self.tasks_root.is_dir():
+                    for entry in sorted(self.tasks_root.iterdir()):
+                        if entry.is_dir() and (entry / "task.toml").is_file():
+                            try:
+                                loaded[entry.name] = content_hash(read_harbor_task(entry))
+                            except HarborTaskError:
+                                continue
+                self.name_hashes = loaded
+            return set(self.name_hashes.values())
+
+    def store_task(self, task: HarborTask) -> tuple[int, dict[str, object]]:
+        """Check for an existing task or duplicate, write ``task``, and update ``name_hashes`` atomically.
+
+        Returns ``(status, body)``: 200 when the same task is already written, 201 when it is newly written, or 409
+        for a duplicate content hash or a different task under the same name.
+        """
+        with self.task_cache_lock:
+            if self.holds_task(task):
+                path = self.tasks_root / task.name
+                return 200, {"path": str(path), "name": task.name, "digest": task.digest}
+            digest = content_hash(task)
+            if digest in self.known_hashes():
+                return 409, {"error": "duplicate of a task already under the root", "duplicate": True}
+            try:
+                path = write_harbor_task(task, self.tasks_root)
+            except HarborTaskConflictError as exc:
+                return 409, {"error": f"a different task holds the name {task.name}: {exc}", "duplicate": False}
+            if self.name_hashes is not None:
+                self.name_hashes[task.name] = digest
+            return 201, {"path": str(path), "name": task.name, "digest": task.digest}
+
+    def remove_task(self, name: str) -> bool:
+        """Delete task directory ``name`` under ``tasks_root`` and evict it from ``name_hashes``.
+
+        Returns True when the directory existed and was removed, or False when no directory existed.
+        """
+        path = self.tasks_root / name
+        with self.task_cache_lock:
+            if not path.is_dir():
+                return False
+            shutil.rmtree(path, True)
+            if self.name_hashes is not None:
+                self.name_hashes.pop(name, None)
+            return True
 
     def holds_task(self, task: HarborTask) -> bool:
         """Whether the tasks root holds this task under its name, with the same digest."""
@@ -641,26 +682,15 @@ class GeneratorServer:
             task = task_from_document(await self.body_of(request))
         except WireError as exc:
             return error_response(400, str(exc))
-        if await asyncio.to_thread(self.holds_task, task):
-            path = self.tasks_root / task.name
-            return web.json_response({"path": str(path), "name": task.name, "digest": task.digest}, status=200)
-        digest = content_hash(task)
-        if digest in await asyncio.to_thread(self.known_hashes):
-            return error_response(409, "duplicate of a task already under the root", duplicate=True)
-        try:
-            path = await asyncio.to_thread(write_harbor_task, task, self.tasks_root)
-        except HarborTaskConflictError as exc:
-            return error_response(409, f"a different task holds the name {task.name}: {exc}", duplicate=False)
-        return web.json_response({"path": str(path), "name": task.name, "digest": task.digest}, status=201)
+        status, body = await asyncio.to_thread(self.store_task, task)
+        return web.json_response(body, status=status)
 
     async def delete_task(self, request: web.Request) -> web.Response:
         name = request.match_info["name"]
         if not TASK_NAME_PATTERN.fullmatch(name) or ".." in name:
             return error_response(400, f"{name!r} is not a task name")
-        path = self.tasks_root / name
-        if not path.is_dir():
+        if not await asyncio.to_thread(self.remove_task, name):
             return error_response(404, f"no task {name} under {self.tasks_root}")
-        await asyncio.to_thread(shutil.rmtree, path, True)
         return web.Response(status=204)
 
     async def check(self, request: web.Request) -> web.Response:

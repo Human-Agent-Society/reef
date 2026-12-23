@@ -4,6 +4,8 @@ published train tasks from the task store."""
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
@@ -39,6 +41,9 @@ from reef.samples.generated_tasks.generation import (
     DeliveryOutcome,
     GenerationJob,
     GenerationOutcome,
+    GenerationRunner,
+    SplitSourceCache,
+    assigned_split,
     generation_receipt,
     job_from_json,
     job_to_json,
@@ -288,3 +293,74 @@ def test_a_test_runs_one_generation_of_a_generator_as_the_stage_does(tmp_path: P
         # The state of the generator is in the same store, beside the stage's own documents.
         state.write("note", "kept")
         assert generator_state(store).read("note") == "kept"
+
+
+def test_generation_caches_split_sources_and_runs_assigned_split_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.samples.generated_tasks.generation as generation_module
+    from reef.testing.generated_tasks import generated_task_store
+
+    calls: list[tuple[Path, int]] = []
+    real_read = generation_module.read_harbor_task
+
+    def counted_read(path: Path) -> HarborTask:
+        calls.append((path, threading.get_ident()))
+        return real_read(path)
+
+    monkeypatch.setattr(generation_module, "read_harbor_task", counted_read)
+
+    async def exercise() -> tuple[int, int]:
+        event_loop_thread = threading.get_ident()
+        with generated_task_store(tmp_path / "scenario", "s") as store:
+            runner = GenerationRunner(
+                "s",
+                store,
+                CountedGenerator(20),
+                description="shell tasks",
+                generation_attempts=1,
+                generation_failure_limit=1,
+                generation_deadline_seconds=30.0,
+                eval_fraction=0.2,
+                split_seed=0,
+                validation_concurrency=4,
+            )
+            await runner.generated(GenerationJob(receipt=generation_receipt(0), generation=0))
+            assert len(store.tasks()) == 20
+            # Each candidate is read once (20 total); assigned_split never re-parses earlier publications.
+            assert len(calls) == 20
+
+            # Calling assigned_split directly with a shared cache reads the 20 published tasks only once.
+            calls.clear()
+            cache = SplitSourceCache()
+            extra_first = task_for("harbor-extra-000", "designer-extra-0", 9500)
+            extra_second = task_for("harbor-extra-001", "designer-extra-1", 9501)
+            assigned_split(store, extra_first, seed=0, eval_fraction=0.2, source_cache=cache)
+            assigned_split(store, extra_second, seed=0, eval_fraction=0.2, source_cache=cache)
+            assert len(calls) == 20
+
+            # With pre-existing published tasks in the store, assigned_split reads them off the event loop thread.
+            calls.clear()
+            second_runner = GenerationRunner(
+                "s",
+                store,
+                CountedGenerator(1),
+                description="shell tasks",
+                generation_attempts=1,
+                generation_failure_limit=1,
+                generation_deadline_seconds=30.0,
+                eval_fraction=0.2,
+                split_seed=0,
+                validation_concurrency=1,
+            )
+            await second_runner.generated(GenerationJob(receipt=generation_receipt(1), generation=1))
+            assert len(store.tasks()) == 21
+            assert len(calls) == 21
+            # calls[0] reads the candidate; calls[1:] read the 20 pre-existing tasks inside assigned_split.
+            assert calls[0][1] == event_loop_thread
+            assert all(thread_id != event_loop_thread for _, thread_id in calls[1:])
+            return event_loop_thread, len({thread_id for _, thread_id in calls[1:]})
+
+    loop_thread, off_loop_thread_count = asyncio.run(exercise())
+    assert off_loop_thread_count >= 1
+    assert any(thread_id != loop_thread for _, thread_id in calls)
