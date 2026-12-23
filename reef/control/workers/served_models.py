@@ -84,10 +84,8 @@ class ServedModelsPublisher(IntervalWorker):
 
     ``registry`` owns the scenarios; ``coordination`` stores requests and the lease.
     ``instance`` stops control work after lease loss. ``stop_delay_seconds`` bounds route draining.
-    The positive ``interval_seconds`` is shorter than the control lease. ``lease`` is absent until acquisition
-    and after loss or release; ``lease_renewed_at`` is the timestamp of the last successful acquisition or renewal,
-    and absent whenever ``lease`` is absent. Only a standby waits for another holder. Stop and lease loss are
-    terminal.
+    The positive ``interval_seconds`` is shorter than the control lease. The lease is absent until acquisition
+    and after loss or release. Only a standby waits for another holder. Stop and lease loss are terminal.
 
     A serving request states the selection that a scenario should serve, so its failure is not final: each round
     retries a failed current request of the desired payload once ``retry_delay_seconds`` of its automatic retry count
@@ -298,30 +296,20 @@ class ServedModelsPublisher(IntervalWorker):
             )
 
     def run_once(self, *, now: float | None = None) -> bool:
-        """Renew the lease when due and hand every loaded scenario to the publish threads, which also retries the
-        failed requests that are due; return whether this instance holds the lease. The call does not wait for a
-        publish.
-
-        Renewal runs when ``now`` precedes ``lease.expires_at - lease_seconds``, or when the remaining lease time is
-        no greater than ``max(lease_seconds * 2 / 3, interval_seconds)``. This derives the deadline from the stored
-        expiry so delayed acquisitions and long polling intervals renew before expiry.
-        """
+        """Renew the lease and hand every loaded scenario to the publish threads, which also retries the failed
+        requests that are due; return whether this instance holds the lease. The call does not wait for a publish."""
         moment = time.time() if now is None else now
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
-        lease_seconds = self.coordination.control_lease.lease_seconds
-        granted_at = self.lease.expires_at - lease_seconds
-        renew_margin = max(lease_seconds * (2 / 3), self.interval_seconds)
-        if moment < granted_at or self.lease.expires_at - moment <= renew_margin:
-            state = self.coordination.control_lease.extend(self.instance_id, now=moment)
-            if state is None or state.number != self.lease.number:
-                self.lease = None
-                self.stopped.set()
-                logger.error("control instance %s lost the control lease", self.instance_id)
-                self.instance.control_lease_lost()
-                return False
-            self.lease = state
+        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+        if state is None or state.number != self.lease.number:
+            self.lease = None
+            self.stopped.set()
+            logger.error("control instance %s lost the control lease", self.instance_id)
+            self.instance.control_lease_lost()
+            return False
+        self.lease = state
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         for current in self.registry.loaded_scenarios():
             if current.name not in self.publishing:

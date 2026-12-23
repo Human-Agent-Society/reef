@@ -341,7 +341,7 @@ def renewed_after(store: Coordination, expires_at: float):
 
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
-    store = coordination(lease_seconds=1.5)
+    store = coordination()
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
@@ -401,7 +401,7 @@ def held() -> Iterator[HeldRegistry]:
 
 @pytest.mark.unit
 def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_lease(held: HeldRegistry) -> None:
-    store = coordination(lease_seconds=1.5)
+    store = coordination()
     instance = Instance()
     publisher = ServedModelsPublisher(
         held, store, instance, instance_id="control-1", stop_delay_seconds=60, interval_seconds=0.05
@@ -495,7 +495,7 @@ def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
 
 
 @pytest.mark.unit
-def test_steady_state_round_skips_serving_writes_and_throttles_lease_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_steady_state_round_skips_serving_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = Runtime()
     store = coordination(lease_seconds=300.0)
     publisher = ServedModelsPublisher(
@@ -503,10 +503,8 @@ def test_steady_state_round_skips_serving_writes_and_throttles_lease_renewal(mon
     )
     request_calls: list[tuple[bool, int]] = []
     write_calls: list[int] = []
-    extend_calls: list[float] = []
     real_request = store.serving_requests.request
     real_write = store.database.write
-    real_extend = store.control_lease.extend
 
     def tracked_request(scenario, payload, **kwargs):
         request_calls.append((kwargs.get("retry_failed", False), kwargs.get("automatic_retries", 0)))
@@ -516,30 +514,17 @@ def test_steady_state_round_skips_serving_writes_and_throttles_lease_renewal(mon
         write_calls.append(sequence)
         return real_write(sequence)
 
-    def tracked_extend(instance_id, *, now=None):
-        extend_calls.append(now)
-        return real_extend(instance_id, now=now)
-
     monkeypatch.setattr(store.serving_requests, "request", tracked_request)
     monkeypatch.setattr(store.database, "write", tracked_write)
-    monkeypatch.setattr(store.control_lease, "extend", tracked_extend)
 
     publisher.acquire(now=100.0)
-    assert publisher.lease is not None and publisher.lease.expires_at == 400.0
     assert published_round(publisher, now=100.0)
-    assert len(request_calls) == 1 and len(write_calls) == 1 and extend_calls == []
+    assert len(request_calls) == 1 and len(write_calls) == 1
 
-    # Steady-state rounds before lease_seconds / 3 skip both serving writes and lease extensions.
+    # Steady-state rounds skip both serving writes and WORK_SEQUENCE locks.
     assert published_round(publisher, now=101.0)
     assert published_round(publisher, now=199.9)
-    assert len(request_calls) == 1 and len(write_calls) == 1 and extend_calls == []
-
-    # Renewal runs at lease_seconds / 3 and after a backward clock step.
-    assert published_round(publisher, now=200.0)
-    assert extend_calls == [200.0] and publisher.lease.expires_at == 500.0
     assert len(request_calls) == 1 and len(write_calls) == 1
-    assert published_round(publisher, now=150.0)
-    assert extend_calls == [200.0, 150.0] and publisher.lease.expires_at == 450.0
 
     # A failed matching request waits until its retry delay ends.
     fail_current_request(store, now=150.0)
@@ -565,38 +550,3 @@ def test_steady_state_round_skips_serving_writes_and_throttles_lease_renewal(mon
     assert len(request_calls) == 4
     publisher.stop()
     assert publisher.lease is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("interval_seconds", "acquire_now", "round_now"),
-    [
-        # Acquisition sampled t=0 but returned at t=25 on a 30s lease: first round renews immediately.
-        (1.0, 0.0, 25.0),
-        # Long polling interval (25s on a 30s lease): round at t=8 renews before t=33 crosses expiry.
-        (25.0, 0.0, 8.0),
-    ],
-)
-def test_renewal_uses_stored_expiry_and_polling_interval(monkeypatch, interval_seconds, acquire_now, round_now):
-    store = coordination(lease_seconds=30.0)
-    publisher = ServedModelsPublisher(
-        Registry(Runtime()),
-        store,
-        Instance(),
-        instance_id="control",
-        stop_delay_seconds=60,
-        interval_seconds=interval_seconds,
-    )
-    extend_calls: list[float] = []
-    real_extend = store.control_lease.extend
-
-    def tracked_extend(instance_id, *, now=None):
-        extend_calls.append(now)
-        return real_extend(instance_id, now=now)
-
-    monkeypatch.setattr(store.control_lease, "extend", tracked_extend)
-    publisher.acquire(now=acquire_now)
-    assert published_round(publisher, now=round_now)
-    assert extend_calls == [round_now]
-    assert publisher.lease is not None and publisher.lease.expires_at == round_now + 30.0
-    publisher.stop()
