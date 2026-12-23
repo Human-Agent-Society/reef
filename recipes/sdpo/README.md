@@ -9,7 +9,8 @@ Slime's built-in `sdpo` algorithm on the first complete step of reports. The ref
 - **You will:** train Qwen3-8B on the Chemistry split of SciKnowEval, 32 questions eight times per step, and score the
   test split every five steps.
 - **You need:**
-  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), with
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
     Slime.
   - Docker and `uv` on the host: each round of the recipe and the example's stage run in containers.
   - Eight GPUs for the example: four train and four serve.
@@ -19,6 +20,8 @@ Slime's built-in `sdpo` algorithm on the first complete step of reports. The ref
 ```bash
 hf download Qwen/Qwen3-8B --local-dir ~/models/Qwen3-8B
 cd recipes/sdpo/examples/sciknoweval
+# Linux: the address of Docker's bridge. Docker Desktop: leave this line out.
+export SDPO_RECIPE_API_URL=http://172.17.0.1:28902
 ./run.sh
 ```
 
@@ -42,8 +45,8 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-On Linux, Docker does not give the host this name: see the
-[minimal recipe](../minimal/README.md#run-the-example) for the address to set.
+On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
+[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
 
 Start the recipe directory on a scenario:
 
@@ -98,8 +101,8 @@ Each round of `recipe/src/run.py` does one of these:
    The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
    the serving one, and reads on.
 2. Else it reads the reports after the last job, and trains the first complete step:
-   - It leaves out each stale attempt: one that a version older than the serving one sampled (`max_artifact_lag`). A
-     step with such an attempt does not complete.
+   - It leaves out each stale attempt: one that none of the last `max_artifact_lag + 1` versions that served sampled.
+     A step with such an attempt does not complete.
    - It checks that one artifact sampled the whole step, and that the attempts at each question had one request. A
      step that fails a check never trains.
    - It writes each attempt's teacher request: the question, then the reply of the first correct sibling, in the

@@ -402,16 +402,25 @@ of that model:
        state-dir: /var/lib/reef/tinker   # keep it, and use it for this deployment only
        lora-rank: 32
 
-Run the paid smoke test once for each new state directory (`the example <../../tutorials/tinker/README.md>`__). It
-runs a recipe directory, so it needs Docker on the host of Reef. On Linux, first set the address of Reef in
-``serve.yaml`` as its page says:
+Run the paid smoke test once for each new state directory (`the example <../../tutorials/tinker/README.md>`__). It runs
+a recipe directory, so it needs Docker on the host of Reef. The two flags are for Linux: with Docker Desktop, leave
+them out. With them, other machines can reach Reef, so the token is random:
 
 .. code:: bash
 
    uv pip install -e '.[tinker]'
-   export TINKER_API_KEY="..." REEF_TOKEN=reef-local REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
-   reef serve -c tutorials/tinker/serve.yaml
-   python tutorials/tinker/smoke.py      # in another terminal, when /healthz answers
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+   export REEF_TOKEN=$(cat ~/.reef-token) TINKER_API_KEY="..." REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
+   reef serve -c tutorials/tinker/serve.yaml \
+     --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+
+In another terminal, when ``/healthz`` answers:
+
+.. code:: bash
+
+   export REEF_TOKEN=$(cat ~/.reef-token)
+   python tutorials/tinker/smoke.py
 
 It trains one step on synthetic rewards, and prints ``Committed one Tinker update``.
 
@@ -613,7 +622,8 @@ from the store, and runs its scripts with Harbor in a sandbox. The scripts call 
      - Default
      - Meaning
    * - ``reef.recipe-sources``
-     - Unset: Reef refuses an upload
+     - Unset: the ``sources`` of a recipe host (``reef.recipe-host.config.sources``). Without them too, Reef refuses an
+       upload
      - Where control keeps the uploaded directories. The evaluation service reads them there, so on several hosts the
        path is on the shared disk
    * - ``reef.recipe-api-url``
@@ -631,7 +641,8 @@ With Docker on the same host as Reef, the URL depends on the system:
 
 - **Docker Desktop:** ``http://host.docker.internal:8900``.
 - **Linux:** the address of the host on Docker's bridge, usually ``http://172.17.0.1:8900``, with
-  ``reef.host: 0.0.0.0``. Other machines can then reach Reef too.
+  ``reef.host: 0.0.0.0``. Other machines can then reach Reef too, so use a random token, for example of
+  ``openssl rand -hex 32``.
 
 Set the variables that a recipe names in ``src.secrets`` in the environment of the evaluation service. Docker does not
 limit which hosts a script reaches; E2B and Modal do (`Network and secrets

@@ -28,8 +28,8 @@ This deployment file (``serve.yaml``) declares a harness on the Pi adapter, in f
      adapter: pi
      state_dir: work/harness
 
-A recipe directory also needs ``reef.recipe-sources`` and ``reef.recipe-api-url``. For a complete file, see the
-`deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
+A recipe directory needs ``reef.tokens``, ``reef.recipe-api-url``, and ``reef.recipe-sources`` or ``sources``
+of the recipe host. For a complete file, see the `deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
 
 The keys
 --------
@@ -118,23 +118,31 @@ underscores:
      - string
      - Unset
      - The environment variable that holds the key. Use it in place of ``api_key``, which puts the key in the file.
+   * - ``metadata``
+     - object
+     - Unset
+     - The model's ``context_window`` (a positive token count) and ``reasoning`` (a boolean). It needs both.
 
 .. code:: yaml
 
    harness:
      models:
-       reflection:
+       reflection:            # a model of the method
          url: https://api.openai.com
          model: gpt-5
          api_key_env: REFLECTION_API_KEY
-     model_metadata:
-       gpt-5:
-         context_window: 400000
+         metadata:
+           context_window: 400000
+           reasoning: true
+     model_metadata:          # the served model, by its exact name
+       Qwen/Qwen3-8B:
+         context_window: 40960
          reasoning: true
 
-``harness.model_metadata`` maps an exact model name to ``context_window`` (a positive token count) and ``reasoning`` (a
-boolean). Each entry needs both. Only an adapter that writes model metadata, such as ``codex``, uses them. Without an
-entry, such an adapter reads the provider's ``/models``.
+``harness.model_metadata`` gives the same two values for the served model. It maps an exact model name to them, and does
+not apply to the models of ``harness.models``. Only an adapter that writes model metadata, such as ``codex``, uses the
+values. Without an entry for the served model, such an adapter reads the provider's ``/models``. Reef does not read
+``/models`` for a model of ``harness.models``.
 
 The coding agent
 ----------------

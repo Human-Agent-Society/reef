@@ -8,7 +8,8 @@ paper fidelity and the reproduction results.
 - **You will:** run one search and training step of Erdős minimum overlap on the paper grid: 8 groups of 64 rollouts
   with Qwen3-8B, thinking on, then one LoRA update.
 - **You need:** four GPUs (two train, two serve) with the [Reef GPU
-  image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), Docker, and at
+  image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), Docker, and at
   least 256 GiB of host memory. Or a Tinker account instead of the GPUs.
 
 ## Setup (once)
@@ -59,8 +60,8 @@ packing tasks need a longer context (`32768`) on the same GPUs, so they get a sm
 
 The run trains one step. For more, set the same number in two places: `training.config.steps` in `serve.yaml`, which the
 harness reads, and `num-rollout` under `job_parameters.options` in `config.json`. A run keeps the config that it started
-with, so change `config.json` before the first start, or use a new state directory. The harness stops before its first
-model call when the two numbers differ.
+with, so change `config.json` before the first start, or [start again](#restart-and-resume) with fresh state. The
+harness stops before its first model call when the two numbers differ.
 
 The step grid has one source: `groups_per_step` and `rollouts_per_group` in `config.json`.
 `harness/config.py` reads them, so the harness sends exactly the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
@@ -85,10 +86,22 @@ component the same value, so that it renders each rollout as the engine served i
 model download on this machine. It keeps the paper's LoRA, Adam, KL and sampling settings, with the reduced 2 x 3 grid
 for one step.
 
-1. Export `TINKER_API_KEY`, `TTTD_STATE_DIR` (an absolute path) and `REEF_TOKEN` (a token that you choose), and set
-   `TTTD_STACK=serve-tinker.yaml` for the harness.
-2. Start `python -m reef serve -c serve-tinker.yaml`.
-3. In a second terminal with the same variables, start the recipe directory:
+1. Set the variables, with a random token in a file that only you can read. The harness reads `TTTD_STACK`:
+
+   ```bash
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+   export REEF_TOKEN=$(cat ~/.reef-token) TTTD_STACK=serve-tinker.yaml
+   export TINKER_API_KEY="..." TTTD_STATE_DIR="$PWD/work/tinker"    # an absolute path
+   ```
+
+2. Start Reef. The two flags are for Linux: with Docker Desktop, leave them out.
+
+   ```bash
+   python -m reef serve -c serve-tinker.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+   ```
+
+3. In a second terminal, set the same variables again, and start the recipe directory:
 
    ```bash
    python ../start_recipe.py tttd-erdos-min-overlap --model Qwen/Qwen3-8B --config config-tinker.json
@@ -96,9 +109,9 @@ for one step.
 
 4. Run `python run.py`.
 
-`serve-tinker.yaml` gives the rounds' containers the address `http://host.docker.internal:8900`, a name that Docker
-Desktop knows. On Linux, set `reef.host` to `0.0.0.0` and `reef.recipe-api-url` to an address of the host that a
-container reaches, such as `http://172.17.0.1:8900`, and use a random token.
+`serve-tinker.yaml` gives the rounds' containers the address `http://host.docker.internal:8900`, a name that only
+Docker Desktop knows. On Linux, the flags make Reef listen on every address of the host, and give the containers the
+usual address of Docker's bridge. Other machines may then reach Reef, and the token opens every route: keep it secret.
 
 Raise `rollouts_per_group` before you read the update. Tinker's `batch-size` is the rollouts in one
 optimizer step. It must not be more than the rollouts of the grid, which the harness checks at its start; equal to the
@@ -115,12 +128,24 @@ archive committed only after Reef's durable training transaction advances the sc
 - A restart with the same scenario, task instruction, and sampling settings resumes that paired state. The run of the
   recipe goes on too, with the config that it started with. `start_recipe.py` stops when the config file changed.
 - `start_recipe.py` does not start a second run after one that ended, because a new run would train the steps of the
-  scenario again. Use a new state directory then.
+  scenario again. Start with fresh state then.
 - A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.
 - Reef's scenario step is the check. When a correctly restored step serves another artifact (for example, after an
   operator activated one), the controller records that artifact.
 - The controller refuses a state file of an older format. Start a fresh scenario. A state directory of an earlier
   version of this example, which mounted a recipe file, does not go on either.
+
+**Start with fresh state.** `run.sh` always uses `work/<task>/`, also when you set `TTTD_STATE_DIR`. To start a problem
+again from the base model, stop `run.sh` and move its directory aside:
+
+```bash
+export TTTD_TASK=erdos_min_overlap   # the task that you start again
+mv "work/$TTTD_TASK" "work/$TTTD_TASK-$(date +%Y%m%d-%H%M%S)"
+./run.sh
+```
+
+On Tinker, move the same directory aside, which holds the PUCT state, and set a new `TTTD_STATE_DIR` before you start
+Reef.
 
 Use a fresh scenario for each discovery problem: TTT-Discover fine-tunes on one test problem; it does not learn a
 general task policy.

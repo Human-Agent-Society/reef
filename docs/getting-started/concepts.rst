@@ -86,8 +86,8 @@ The deployment file, ``serve.yaml`` (`The deployment file <../reference/configur
    * - The address, the tokens, the storage
      - ``reef``, ``storage``
    * - What recipe directories need
-     - ``reef.recipe-sources``, where Reef keeps the uploaded directories, and ``reef.recipe-api-url``, where their
-       rounds reach Reef
+     - ``reef.tokens``, from which Reef makes the token of each round, ``reef.recipe-sources``, where Reef keeps the
+       uploaded directories, and ``reef.recipe-api-url``, where their rounds reach Reef
 
 The recipe, in one of its two forms:
 
@@ -140,12 +140,14 @@ The ``minimal`` recipe fine-tunes a model on the runs that pass your own check. 
 `recipes/minimal/ <../../recipes/minimal/README.md>`__, with two example deployment files in its ``examples/``.
 
 The deployment file names the GPUs, the training backend and the storage. It names no model. These are its main
-lines. ``REEF_MINIMAL_STATE_DIR`` is an environment variable that you set to a directory for Reef's state:
+lines. You set two environment variables: ``REEF_TOKEN``, the token that clients send, and ``REEF_MINIMAL_STATE_DIR``,
+a directory for Reef's state:
 
 .. code:: yaml
 
    # serve.yaml: what Reef runs
    reef:
+     tokens: ["${REEF_TOKEN:?}"]  # the rounds need one too
      recipe-sources:  # where Reef keeps the uploaded recipe directories
        module: reef.plugins.recipe_host:DirectorySources
        config:

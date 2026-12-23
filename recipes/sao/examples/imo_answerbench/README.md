@@ -11,9 +11,11 @@ configurations, and a completed comparison with GRPO(+DIS).
 
 ## Setup (once)
 
-In a shell of the GPU image, from this directory:
+In a shell of the GPU image, which the command below starts at the root of the checkout, go to this example's directory.
+Run every command of this page there:
 
 ```bash
+cd recipes/sao/examples/imo_answerbench
 pip install -e .
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
 ```

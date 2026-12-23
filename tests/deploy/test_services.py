@@ -509,6 +509,34 @@ def test_the_inference_component_answers_from_served_models_alone(tmp_path: Path
 
 
 @pytest.mark.unit
+def test_the_inference_service_without_a_serving_runtime_still_checks_scenario_registration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deployment = settings(tmp_path)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(service_apps, "build_artifact_backend", lambda _: repository)
+    workers: list[object] = []
+    monkeypatch.setattr(service_apps, "ServingWorker", lambda *args, **kwargs: workers.append((args, kwargs)))
+
+    async def run() -> None:
+        app = build_service_app("inference", deployment, environ={})
+        assert workers == []
+        async with TestClient(TestServer(app)) as client:
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            missing = await client.get("/reef/scenarios/missing/inference/status", headers=auth)
+            assert missing.status == 404
+            assert (await missing.json())["error"]["code"] == "scenario_not_found"
+            root = tmp_path / "root"
+            root.mkdir()
+            repository("math").register(Artifact.local(root), metadata={})
+            known = await client.get("/reef/scenarios/math/inference/status", headers=auth)
+            assert known.status == 200
+            assert (await known.json())["state"] == "not_serving"
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("layout", "model_status", "report_status"),
     [("one process", 400, 400), ("control", 404, 400), ("inference", 400, 404), ("data", 404, 404)],
@@ -1124,3 +1152,35 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_serving_inference_app_initializes_artifact_backend_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[ServiceSettings] = []
+
+    class RecordingBackend:
+        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
+            return scenario == "math" and fresh
+
+    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
+        calls.append(config)
+        return RecordingBackend()
+
+    config = settings(tmp_path)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
+    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
+    app = build_service_app("inference", config, environ={})
+    assert calls == []
+
+    lazy = service_apps.LazyRegisteredScenarios(config)
+    assert calls == []
+    assert lazy.has("math") is True
+    assert lazy.has("missing") is False
+    assert calls == [config]
+
+    async def close() -> None:
+        await app.cleanup()
+
+    asyncio.run(close())

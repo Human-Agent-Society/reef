@@ -8,6 +8,7 @@ teacher that read a correct attempt at the same question.
   five steps.
 - **You need:** eight GPUs with the
   [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
   Docker for the task container and for the rounds of the recipe, and `uv`.
 
 The data, the prompts, the scoring rule and the training settings come from the reference implementation

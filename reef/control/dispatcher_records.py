@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control import ingest
+from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.scenario.scenario import Scenario
 from reef.control.workers.store_changes import ScenarioWork
 from reef.core.errors import ScenarioNotFoundError
@@ -54,11 +55,16 @@ class DispatcherRecords:
             )
 
     def read_record(self, scenario: str, record_id: str) -> dict[str, Any] | None:
-        """Read a retained trace within its scenario, including consumed records."""
+        """Read a retained trace within its scenario, including consumed records: None for an unknown record, and
+        ``ScenarioNotFoundError`` for an unknown scenario."""
         from reef.control.scenario.history import read_record
 
         if self.record_access is not None:
-            return self.record_access.read(scenario, record_id)
+            detail = self.record_access.read(scenario, record_id)
+            # The Data Service gives one answer for an unknown record and an unknown scenario.
+            if detail is None and not ScenarioDirectory(self.registry).has(scenario):
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            return detail
         with self.registry.lock_for(scenario):
             return read_record(self.registry.require(scenario), record_id)
 

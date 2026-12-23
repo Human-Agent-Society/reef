@@ -16,14 +16,13 @@ What you need
 -------------
 
 - Two GPUs, one to serve the model and one to train it, inside the
-  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__.
+  `Reef GPU image <../getting-started/installation.rst#build-the-gpu-image-for-weight-training>`__,
+  started with the `command for recipe rounds
+  <../getting-started/installation.rst#run-recipe-rounds-from-the-image>`__.
 - ``Qwen/Qwen2.5-1.5B-Instruct`` in ``~/models/Qwen2.5-1.5B-Instruct``.
 - Docker on the host of Reef. Each round runs in a Docker container, with Harbor, which installs with Reef.
 - About 13 GB of disk for each step, under ``work/checkpoints``. On two H100 GPUs, a step took about three and a half
   minutes.
-
-On Linux, Docker gives the container no ``host.docker.internal``: before you start, see the note of
-`the minimal recipe <../../recipes/minimal/README.md#run-the-example>`__.
 
 Run it
 ------
@@ -34,8 +33,15 @@ Run every command from the root of the checkout.
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
-   reef serve -c recipes/sdft/examples/quickstart/serve.yaml
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+   export REEF_TOKEN=$(cat ~/.reef-token)
+   reef serve -c recipes/sdft/examples/quickstart/serve.yaml \
+     --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+
+The two flags are for Linux (`the minimal recipe <../../recipes/minimal/README.md#run-the-example>`__ explains them):
+with Docker Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token,
+in a file that only you can read.
 
 The deployment file, `serve.yaml <../../recipes/sdft/examples/quickstart/serve.yaml>`__, trains with Slime and sets
 the architecture flags of the model. Like ``minimal``'s, it keeps the uploaded recipe directories and gives the
@@ -57,7 +63,7 @@ Reef is ready when ``http://127.0.0.1:8900/healthz`` answers ``{"ok": true}``.
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)
    reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
      --config @recipes/sdft/examples/quickstart/config.json
 

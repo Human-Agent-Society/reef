@@ -20,14 +20,21 @@ The recipe directory runs the method as a script in rounds, each in a Docker con
 Reef with a token:
 
 ```bash
-export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=http://127.0.0.1:8000
-reef serve -c recipes/ace/examples/serve.yaml
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_URL=http://127.0.0.1:8000
+reef serve -c recipes/ace/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
 
 In another terminal, run the directory on a scenario that mounts no recipe file, here `ace`:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run ace recipes/ace/recipe --model qwen3-8b
 ```
 
@@ -38,9 +45,7 @@ Then:
 
 The first round gives the harness the base rules. Each later round learns from the next `job_samples` reports, imports
 the new `rules.md`, with its `## Playbook` block below the base rules, as a new version of the harness, and serves it.
-`reef recipe status ace` shows the runs, and `reef recipe stop ace RUN_ID` stops one. On Linux, change `reef.host` and
-`reef.recipe-api-url` in a copy of the deployment file, so that a container reaches Reef, and start Reef with this copy
-and a long random token ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+`reef recipe status ace` shows the runs, and `reef recipe stop ace RUN_ID` stops one.
 
 ## What it trains
 

@@ -78,6 +78,27 @@ REMEMBERED_TASKS = 2000
 #: The file of a task whose text Reef gives the agent after the instruction.
 EXTRA_INSTRUCTIONS_FILE = "extra_instructions.md"
 
+
+def reef_refusal(refusal: ReefClientError) -> tuple[str, str]:
+    """The code and the message of Reef's JSON error body ``{"error": {"code", "message", ...}, "request_id"}``.
+
+    Recognizes the legacy ``model_not_ready:`` text prefix for rollback compatibility. Any other body gives an empty
+    code and the whole body as the message.
+    """
+    try:
+        body = json.loads(refusal.body)
+    except ValueError:
+        if refusal.body.startswith("model_not_ready:"):
+            return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
+        return "", refusal.body
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
+        return error["code"], error["message"]
+    if refusal.body.startswith("model_not_ready:"):
+        return "model_not_ready", refusal.body.removeprefix("model_not_ready:").strip()
+    return "", refusal.body
+
+
 started_at = time.monotonic()
 reef = Reef.from_env()
 config = reef.config
@@ -463,16 +484,17 @@ def play_with_hints() -> dict[str, Any] | None:
                 max_concurrent_rollouts=int(config["hint_concurrency"]),
             )
         except ReefClientError as exc:
-            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+            code, message = reef_refusal(exc)
+            if exc.status == 409 and code == "model_not_ready":
                 # The wait is no attempt. The number of the round counts, so a round that runs again counts once.
                 if play["first_wait"] is None:
                     play["first_wait"] = number
                 waits = number - play["first_wait"] + 1
                 if waits < VERSION_WAITS:
                     save()
-                    print(f"the plays with the hint wait: {exc.body}")
+                    print(f"the plays with the hint wait: {code}: {message}")
                     return {"at": time.time() + MODEL_RETRY_SECONDS}
-                why = f"no plays with the hint, the active version did not load in {waits} rounds: {exc.body}"
+                why = f"no plays with the hint, the active version did not load in {waits} rounds: {code}: {message}"
                 progress["error"] = progress["error"] or cut(why)
                 return None
             # Such as a scenario that serves no model.

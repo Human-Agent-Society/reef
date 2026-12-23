@@ -9,7 +9,8 @@ at `dfe4d77e8e8c`; Reef runs it on Slime.
 
 - **You will:** distil Qwen3-32B into a Qwen3-8B-Base SFT student on math prompts for 55 updates, and score AIME'24.
 - **You need:**
-  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), with
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with
     Slime.
   - Eight 80 GB GPUs for the example.
   - Docker on the host of Reef: each round of the recipe runs in a container.
@@ -51,8 +52,8 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-On Linux, Docker does not give the host this name: see the
-[minimal recipe](../minimal/README.md#run-the-example) for the address to set.
+On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
+[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
 
 Start the recipe directory on a scenario:
 
@@ -103,7 +104,7 @@ Each round of `recipe/src/run.py` does one of these:
    The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
    the serving one, and reads on.
 2. Else it takes the next `job_samples` reports since the last job, oldest first, without the stale ones: a report is
-   stale when a version older than the serving one answered its call (`max_artifact_lag`). It registers them as a
+   stale when none of the last `max_artifact_lag + 1` versions that served answered its call. It registers them as a
    trajectory set, in which each report is one sample, and trains the built-in `opd` algorithm on the set. The next
    round opens when the job ends.
 

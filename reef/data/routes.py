@@ -7,7 +7,6 @@ import hashlib
 import hmac
 import logging
 import time
-import uuid
 from collections.abc import Mapping
 from functools import partial
 from typing import cast
@@ -18,6 +17,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import QUEUE_ROUTES
 from reef.core.http.data import log_line, task_incarnation, task_response, utc_time, work_item
+from reef.core.http.errors import error_response
 from reef.core.http.resources import (
     DATA_ROUTES,
     READS,
@@ -350,13 +350,8 @@ def queue_request(
 
 
 def problem(status: int, code: str, message: str) -> web.Response:
-    return web.json_response(
-        {
-            "error": {"code": code, "message": message, "retryable": status == 503},
-            "request_id": uuid.uuid4().hex,
-        },
-        status=status,
-    )
+    """The JSON error answer (``error_response``) of a queue route; only an unavailable store (503) is retryable."""
+    return error_response(status, code, message, retryable=status == 503)
 
 
 def records_request(

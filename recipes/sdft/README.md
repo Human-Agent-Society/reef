@@ -21,15 +21,22 @@ Start Reef with the quickstart's deployment file:
 
 ```bash
 hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir ~/models/Qwen2.5-1.5B-Instruct
-export REEF_TOKEN=reef-local
-reef serve -c recipes/sdft/examples/quickstart/serve.yaml
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef serve -c recipes/sdft/examples/quickstart/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
 
 When `/healthz` answers, open a second terminal. Start the recipe directory on the client's scenario,
 `sdft-quickstart`, and run the client:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run sdft-quickstart recipes/sdft/recipe --model ~/models/Qwen2.5-1.5B-Instruct \
   --config @recipes/sdft/examples/quickstart/config.json
 python recipes/sdft/examples/quickstart/client.py
@@ -47,12 +54,6 @@ Read the runs of the scenario, and stop one:
 reef recipe status sdft-quickstart
 reef recipe stop sdft-quickstart RUN_ID
 ```
-
-Each round runs in a Docker container on the host of Reef, and reaches Reef at `reef.recipe-api-url` of
-`serve.yaml`: `http://host.docker.internal:8900`. Docker Desktop gives the host this name. On Linux, Docker does not
-give it by default: bind Reef to an address that the container reaches, such as `reef.host: 0.0.0.0` (Reef then
-needs a token), and set `reef.recipe-api-url` to an address of the host that the container reaches, such as the
-address of Docker's bridge, `http://172.17.0.1:8900`.
 
 ## What it trains
 
@@ -95,7 +96,8 @@ Each round of `recipe/src/run.py` does one of these:
    The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
    the serving one, and reads on.
 2. Else it takes the next `job_samples` reports since the last job, oldest first, without those that have no
-   demonstration and without the stale ones: a report is stale when a version older than the serving one answered its call (`max_artifact_lag`). Then it:
+   demonstration and without the stale ones: a report is stale when none of the last `max_artifact_lag + 1` versions
+   that served answered its call. Then it:
    - writes a teacher request for each report: the student's request with the demonstration block;
    - registers the reports with these requests as a trajectory set, in which each report is one sample, the model's own
      answer;

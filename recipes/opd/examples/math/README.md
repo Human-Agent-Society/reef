@@ -19,6 +19,12 @@ example starts from a published SFT checkpoint; it does not train one.
 
 ## Setup (once)
 
+Start the GPU image with the command that
+[runs recipe rounds from the image](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+and add the mount `-v /work:/work` to it. The host's Docker reads the files of each round below `OPD_RUN_DIR`, so this
+directory must have the same path on the host and in the image. The mount also keeps the models and the results on the
+host.
+
 `serve.yaml` puts the TP2 actor, four single-GPU serving engines and the TP2 teacher engine on separate GPUs. It
 expects the models, the data and the output under `/work`.
 

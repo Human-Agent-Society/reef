@@ -1,21 +1,26 @@
-"""The error-to-status table is the service's whole error contract.
+"""The error-to-status table and the JSON error body are the service's whole error contract.
 
 Every route raises domain errors and lets ``translate_errors`` answer, so the
-table in ``reef/core/http/errors.py`` decides what a client sees. Two properties
-carry the contract and neither is visible from a single route test: the table's
+table in ``reef/core/http/errors.py`` decides what a client sees. Three properties
+carry the contract and none is visible from a single route test: the table's
 most-specific-first ordering (a subclass must not inherit its base's status),
-and the upstream relay, which passes a provider's own 4xx through so an agent
-can repair the next attempt but refuses to blame the caller for a 5xx.
+the one JSON error body with the error's own code, and the upstream relay,
+which passes a provider's own 4xx through so an agent can repair the next
+attempt but refuses to blame the caller for a 5xx. Model routes keep the
+bodies that model clients read.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.trajectory_uploads import TOKEN, UploadRecipe, dispatcher_for, served
 
 from reef.artifact.artifact import (
     ArtifactConflictError,
@@ -37,10 +42,19 @@ from reef.core.errors import (
     UpstreamLimit,
     UpstreamStatusError,
 )
-from reef.core.http.errors import translate_error, translate_errors
+from reef.core.http.errors import (
+    MODEL_ROUTES,
+    error_response,
+    translate_error,
+    translate_errors,
+    translate_model_error,
+)
+from reef.core.http.public import ROUTES
+from reef.core.http.web import service_application
+from reef.data.routes import problem
 from reef.evaluation.service.artifact_endpoint import refusal_limit
 from reef.inference.api.routed_inference import InferenceRetryTimeoutError
-from reef.protocol.base import ReefError
+from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError
 from reef.storage.data.sets import SetNotFoundError
 from reef.storage.data.task_collections import CollectionNotFoundError
@@ -86,8 +100,84 @@ def test_domain_errors_translate_to_their_status(error: Exception, status: int) 
 
     assert translated is not None, type(error).__name__
     assert translated.status == status
+    body = error_body(translated)
     # The message travels: agents read these bodies to repair the next attempt.
-    assert str(error) in translated.text
+    assert body["error"]["message"] == str(error)
+    if isinstance(error, ReefError):
+        assert (body["error"]["code"], body["error"]["retryable"]) == (error.code, error.retryable)
+    else:
+        assert (body["error"]["code"], body["error"]["retryable"]) == ("invalid_request", False)
+
+
+def error_body(answer: web.Response) -> dict:
+    """The JSON error body of ``answer``, checked against the envelope that every service route answers."""
+    assert answer.content_type == "application/json"
+    body = json.loads(answer.text)
+    assert set(body) == {"error", "request_id"}
+    assert set(body["error"]) == {"code", "message", "retryable", "details"}
+    assert ERROR_CODE_PATTERN.fullmatch(body["error"]["code"])
+    assert isinstance(body["error"]["message"], str)
+    assert isinstance(body["error"]["retryable"], bool)
+    assert isinstance(body["error"]["details"], dict)
+    assert isinstance(body["request_id"], str) and len(body["request_id"]) == 32
+    assert answer.headers["X-Request-ID"] == body["request_id"]
+    return body
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error", "code", "retryable"),
+    [
+        (ScenarioNotFoundError("no such scenario"), "scenario_not_found", False),
+        (ArtifactNotFoundError("no such artifact"), "artifact_not_found", False),
+        (ArtifactSourceError("source unreachable"), "artifact_source_unavailable", True),
+        (CommitPendingError("a training result waits for its commit"), "commit_pending", True),
+        (InferenceUnavailableError("no inference"), "inference_unavailable", False),
+        (RequestStatusError("slow down", code="busy", status=429), "busy", True),
+        (RequestStatusError("refused", code="refused", status=400), "refused", False),
+        (UpstreamStatusError("refused", status=400), "upstream_error", False),
+        (UpstreamStatusError("down", status=503), "upstream_error", True),
+        (UpstreamStatusError("not JSON", status=502, is_unusable_answer=True), "upstream_error", False),
+        (UpstreamStatusError("cap", status=403, limit=UpstreamLimit.PAYMENT), "payment_required", False),
+        (UpstreamStatusError("wait", status=429, limit=UpstreamLimit.RATE), "rate_limit", True),
+    ],
+)
+def test_an_error_answers_its_own_code_and_retryable(error: ReefError, code: str, retryable: bool) -> None:
+    translated = translate_error(error)
+
+    assert translated is not None
+    body = error_body(translated)
+    assert (body["error"]["code"], body["error"]["retryable"]) == (code, retryable)
+
+
+@pytest.mark.unit
+def test_the_details_carry_the_fields_of_the_failure() -> None:
+    too_large = RequestStatusError("too large", code="too_large", status=413, max_body_bytes=1024)
+    message = MessageError("model must be a string", key="model")
+    upstream = UpstreamStatusError("down", status=503)
+
+    assert [error_body(translate_error(error))["error"]["details"] for error in (too_large, message, upstream)] == [
+        {"max_body_bytes": 1024},
+        {"key": "model"},
+        {"upstream_status": 503},
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"), [(399, "refused", False), (600, "refused", False), (400, "Refused", False)]
+)
+def test_an_error_answer_refuses_an_undefined_body(status: int, code: str, retryable: bool) -> None:
+    with pytest.raises(ValueError):
+        error_response(status, code, "refused", retryable=retryable)
+
+
+@pytest.mark.unit
+def test_an_error_class_with_an_invalid_code_is_refused() -> None:
+    with pytest.raises(ValueError):
+        type("BadCodeError", (ReefError,), {"code": "Bad Code"})
+    with pytest.raises(ValueError):
+        type("BadRetryError", (ReefError,), {"retryable": "yes"})
 
 
 @pytest.mark.unit
@@ -96,12 +186,20 @@ def test_scenario_capacity_keeps_its_retry_after_wait() -> None:
 
     assert translated is not None and translated.status == 503
     assert translated.headers["Retry-After"] == "17"
+    assert error_body(translated)["error"]["retryable"] is True
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("status", "code", "max_body_bytes"),
-    [(500, "refused", None), (400, "", None), (413, "too_large", None), (413, "too_large", 0), (400, "refused", 1)],
+    [
+        (500, "refused", None),
+        (400, "", None),
+        (400, "Not A Code", None),
+        (413, "too_large", None),
+        (413, "too_large", 0),
+        (400, "refused", 1),
+    ],
 )
 def test_explicit_request_errors_reject_undefined_responses(
     status: int, code: str, max_body_bytes: int | None
@@ -123,8 +221,7 @@ def test_explicit_request_errors_reject_undefined_responses(
         (409, 409),
         (422, 422),
         (429, 429),
-        # 413's aiohttp class needs a max_size argument, so it is deliberately
-        # absent from the relay table and falls back to 400 rather than crash.
+        # 413 is absent from the relay table and falls back to 400, as it always has.
         (413, 400),
         (451, 400),
         # The upstream's own fault, not the caller's request.
@@ -135,11 +232,10 @@ def test_explicit_request_errors_reject_undefined_responses(
 def test_upstream_statuses_relay_or_become_a_bad_gateway(upstream_status: int, status: int) -> None:
     error = UpstreamStatusError(f"upstream said {upstream_status}", status=upstream_status)
 
-    translated = translate_error(error)
-
-    assert translated is not None
-    assert translated.status == status
-    assert str(error) in translated.text
+    for translated in (translate_error(error), translate_model_error(error)):
+        assert translated is not None
+        assert translated.status == status
+        assert str(error) in translated.text
 
 
 @pytest.mark.unit
@@ -150,12 +246,11 @@ def test_an_upstream_refusal_keeps_its_retry_after_wait(
 ) -> None:
     error = UpstreamStatusError("slow down", status=upstream_status, retry_after_seconds=wait_seconds)
 
-    translated = translate_error(error)
-
-    assert translated is not None
-    assert translated.status == upstream_status
-    # Whole seconds, rounded up, so the caller never tries before the upstream's wait ends.
-    assert translated.headers.get("Retry-After") == retry_after
+    for translated in (translate_error(error), translate_model_error(error)):
+        assert translated is not None
+        assert translated.status == upstream_status
+        # Whole seconds, rounded up, so the caller never tries before the upstream's wait ends.
+        assert translated.headers.get("Retry-After") == retry_after
 
 
 @pytest.mark.unit
@@ -177,15 +272,20 @@ def test_a_refusal_that_names_a_limit_answers_with_its_code(
 ) -> None:
     error = UpstreamStatusError("refused", status=upstream_status, limit=limit)
 
-    translated = translate_error(error)
+    translated = translate_model_error(error)
 
     assert translated is not None
     assert translated.status == upstream_status
     assert translated.content_type == "application/json"
     body = json.loads(translated.text)
+    # A model route keeps the provider's body.
     assert body == {"error": {"message": "refused", "code": code}}
     # The producer's body is the one the evaluation endpoint's reader understands.
     assert refusal_limit(upstream_status, body) is limit
+    # The JSON error body of the other routes carries the same code.
+    service_answer = translate_error(error)
+    assert service_answer is not None and service_answer.status == upstream_status
+    assert refusal_limit(upstream_status, error_body(service_answer)) is limit
 
 
 @pytest.mark.unit
@@ -193,7 +293,7 @@ def test_a_refusal_that_names_a_limit_answers_with_its_code(
 def test_a_refusal_without_a_limit_keeps_its_plain_message(upstream_status: int) -> None:
     error = UpstreamStatusError("refused", status=upstream_status)
 
-    translated = translate_error(error)
+    translated = translate_model_error(error)
 
     assert translated is not None
     assert translated.status == upstream_status
@@ -205,11 +305,10 @@ def test_a_refusal_without_a_limit_keeps_its_plain_message(upstream_status: int)
 def test_a_refusal_carries_both_its_limit_and_its_retry_after_wait() -> None:
     error = UpstreamStatusError("slow down", status=429, retry_after_seconds=2.2, limit=UpstreamLimit.RATE)
 
-    translated = translate_error(error)
-
-    assert translated is not None
-    assert translated.headers.get("Retry-After") == "3"
-    assert json.loads(translated.text)["error"]["code"] == "rate_limit"
+    for translated in (translate_error(error), translate_model_error(error)):
+        assert translated is not None
+        assert translated.headers.get("Retry-After") == "3"
+        assert json.loads(translated.text)["error"]["code"] == "rate_limit"
 
 
 @pytest.mark.unit
@@ -219,6 +318,7 @@ def test_a_refusal_carries_both_its_limit_and_its_retry_after_wait() -> None:
 )
 def test_unmapped_errors_stay_untranslated(error: Exception) -> None:
     assert translate_error(error) is None
+    assert translate_model_error(error) is None
 
 
 @pytest.mark.unit
@@ -238,7 +338,19 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
         async def internal(request: web.Request) -> web.Response:
             raise InternalError("the engine went down")
 
+        async def raised(request: web.Request) -> web.Response:
+            raise web.HTTPMethodNotAllowed("GET", ["POST"], text="send a POST")
+
+        async def already_json(request: web.Request) -> web.Response:
+            raise web.HTTPServiceUnavailable(text='{"error": {"type": "starting"}}', content_type="application/json")
+
+        async def model(request: web.Request) -> web.Response:
+            raise RequestStatusError("no such target", code="unknown_target", status=400)
+
         app.router.add_get("/conflict", conflict)
+        app.router.add_get("/raised", raised)
+        app.router.add_get("/json", already_json)
+        app[MODEL_ROUTES] = {app.router.add_get("/v1/model", model), app.router.add_get("/v1/raised", raised)}
         app.router.add_get("/unmapped", unmapped)
         app.router.add_get("/refused", refused)
         app.router.add_get("/internal", internal)
@@ -247,7 +359,31 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
         try:
             answered = await client.get("/conflict")
             assert answered.status == 409
-            assert "record id already used" in await answered.text()
+            body = await answered.json()
+            assert body["error"]["code"] == "record_conflict"
+            assert body["error"]["message"] == "record id already used"
+
+            # An HTTP error that a route raises as text gets the same body, by its status, and keeps its headers.
+            answered = await client.get("/raised")
+            assert answered.status == 405 and answered.headers["Allow"] == "POST"
+            assert (await answered.json())["error"] == {
+                "code": "method_not_allowed",
+                "message": "send a POST",
+                "retryable": False,
+                "details": {},
+            }
+            # A path that no route matches, too.
+            answered = await client.get("/nowhere")
+            assert answered.status == 404 and (await answered.json())["error"]["code"] == "not_found"
+            # A body that is JSON already is left as it is.
+            answered = await client.get("/json")
+            assert answered.status == 503 and await answered.json() == {"error": {"type": "starting"}}
+
+            # A model route keeps the bodies that model clients read.
+            answered = await client.get("/v1/model")
+            assert answered.status == 400 and await answered.text() == "unknown_target: no such target"
+            answered = await client.get("/v1/raised")
+            assert answered.status == 405 and await answered.text() == "send a POST"
 
             # An unmapped error is a bug, not a client-facing contract: it
             # stays a 500 and never leaks a translated status.
@@ -268,3 +404,148 @@ def test_middleware_answers_mapped_errors_and_lets_the_rest_become_a_500(caplog:
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_every_refusal_logs_its_request_id(caplog: pytest.LogCaptureFixture) -> None:
+    async def run() -> None:
+        app = service_application("secret")
+
+        async def own_body(request: web.Request) -> web.Response:
+            return error_response(409, "conflict", "taken", retryable=False)
+
+        async def raised(request: web.Request) -> web.Response:
+            raise web.HTTPNotFound(text="no such page")
+
+        app.router.add_get("/own", own_body)
+        app.router.add_get("/raised", raised)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            credential = {"Authorization": "Bearer secret"}
+            for path, headers in (("/own", credential), ("/raised", credential), ("/own", {})):
+                caplog.clear()
+                with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+                    answered = await client.get(path, headers=headers)
+                assert answered.status >= 400
+                messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+                assert messages == [
+                    f"GET {path!r} answered HTTP {answered.status} (request {answered.headers['X-Request-ID']})"
+                ]
+            # Percent-encoded newlines are escaped so one refusal stays on one log line.
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="reef.core.http.errors"):
+                answered = await client.get("/own%0aforged", headers=credential)
+            assert answered.status == 404
+            messages = [record.getMessage() for record in caplog.records if record.name == "reef.core.http.errors"]
+            assert len(messages) == 1 and "\n" not in messages[0] and "\\nforged" in messages[0]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_missing_boto3_is_not_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from reef.artifact.sources import S3Reader
+    from reef.core.http.errors import translate_error
+
+    real_import = builtins.__import__
+
+    def block_boto3(name: str, *args, **kwargs):
+        if name == "boto3":
+            raise ImportError("no boto3")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_boto3)
+    with pytest.raises(Exception) as raised:
+        S3Reader().open("s3://bucket/prefix")
+    response = translate_error(raised.value)
+    assert response is not None and response.status == 503
+    assert json.loads(response.text or "")["error"]["retryable"] is False
+
+
+def concrete_path(template: str) -> str:
+    """``template`` with each variable filled: ``1`` for a number, the first value of a list of choices, else
+    ``missing``. A variable's pattern can hold braces, such as ``{step:\\d{1,9}}``."""
+
+    def value(match: re.Match[str]) -> str:
+        pattern = match.group(2) or ""
+        if pattern == r"\d{1,9}":
+            return "1"
+        if pattern and pattern != ".+":
+            return pattern.split("|")[0]
+        return "missing"
+
+    return re.sub(r"\{(\w+)(?::((?:[^{}]|\{[^{}]*\})*))?\}", value, template)
+
+
+@pytest.mark.unit
+def test_concrete_path_fills_a_variable_whose_pattern_holds_braces() -> None:
+    assert concrete_path(r"/reef/harness/artifacts/{step:\d{1,9}}/page") == "/reef/harness/artifacts/1/page"
+    assert concrete_path("/reef/data/{item_id:.+}/archive") == "/reef/data/missing/archive"
+    assert concrete_path("/reef/{transfer:uploads|downloads}") == "/reef/uploads"
+
+
+@pytest.mark.integration
+def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path) -> None:
+    """Each public route, without a credential and with a refused body, answers its errors in the one JSON body.
+
+    The model routes are left out: they answer as a model provider does.
+    """
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    checked: list[str] = []
+
+    async def check(client: TestClient) -> None:
+        credential = {"Authorization": f"Bearer {TOKEN}"}
+        created = await client.post("/reef/scenarios", headers=credential, json={"name": "math"})
+        assert created.status == 201, await created.text()
+        for operation, route in ROUTES.items():
+            if operation.startswith("inference.post_") or operation in (
+                "service.get_health",
+                "inference.get_readiness",
+            ):
+                continue
+            for scenario in ("missing", "math"):
+                path = concrete_path(route.path).replace("/scenarios/missing", f"/scenarios/{scenario}", 1)
+                assert "{" not in path and "}" not in path, (operation, path)
+                for headers in ({}, credential):
+                    body = {} if route.method in ("GET", "DELETE") else {"json": {"unknown_field": 1}}
+                    response = await client.request(route.method, path, headers=headers, **body)
+                    if response.status < 400:
+                        continue
+                    text = await response.text()
+                    assert response.content_type == "application/json", (operation, path, response.status, text)
+                    answer = web.Response(
+                        status=response.status,
+                        text=text,
+                        content_type="application/json",
+                        headers={"X-Request-ID": response.headers["X-Request-ID"]},
+                    )
+                    error_body(answer)
+                    checked.append(operation)
+
+    served(dispatcher, check)
+    # Each route refuses at least the request without a credential.
+    assert set(checked) >= {
+        operation
+        for operation in ROUTES
+        if not operation.startswith("inference.post_")
+        and operation not in ("service.get_health", "inference.get_readiness")
+    }
+
+
+@pytest.mark.unit
+def test_a_queue_route_refusal_is_the_json_error_body() -> None:
+    answer = problem(409, "lease_lost", "the assignment is no longer current")
+
+    body = error_body(answer)
+    assert body["error"] == {
+        "code": "lease_lost",
+        "message": "the assignment is no longer current",
+        "retryable": False,
+        "details": {},
+    }
+    assert error_body(problem(503, "unavailable", "queue storage is unavailable"))["error"]["retryable"] is True

@@ -562,7 +562,7 @@ Lists the scenario's samples in the order in which it got them. A sample has one
    ``kind`` : string : all kinds
        ``trajectory`` or ``task``.
 
-**Response:** 200 with ``scenario``, ``samples`` and ``next``, which is null after the last page. A sample has:
+**Response:** 200 with ``scenario``, ``samples`` and ``next``, which is null when the page is not full. A sample has:
 
 .. container:: config
 
@@ -884,7 +884,7 @@ line.
        Each ``{number, at, level, logger, message}``.
 
    ``next`` : integer or null
-       The ``after`` of the next page; null at the end of the lines so far.
+       The ``after`` of the next page; null when the page is not full.
 
 **Errors:**
 

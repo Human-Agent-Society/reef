@@ -238,11 +238,13 @@ Docker, Harbor and ``uv``, and runs only when you ask for it:
 Run the recipe
 --------------
 
-A deployment runs recipe directories when it keeps their sources and gives the rounds an address of Reef. The
-example deployment files set both (`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__):
+A deployment runs recipe directories when it has a service token, keeps their sources, and gives the rounds an address
+of Reef. The example deployment files set all three
+(`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__):
 
 .. code:: yaml
 
+   tokens: ["${REEF_TOKEN:?}"]
    # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
    recipe-sources:
      module: reef.plugins.recipe_host:DirectorySources
@@ -251,19 +253,29 @@ example deployment files set both (`serve.yaml <../../recipes/minimal/examples/s
    # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
    recipe-api-url: http://host.docker.internal:8900
 
-``host.docker.internal`` is the host's name in Docker Desktop. On Linux, Docker does not give it by default: set
-``reef.recipe-api-url`` to an address of the host that a container reaches, such as Docker's bridge,
-``http://172.17.0.1:8900``, and bind Reef to it, for example with ``reef.host: 0.0.0.0``.
+Clients send a token of ``tokens``, and Reef makes the token of each round from it.
+
+``host.docker.internal`` is the host's name in Docker Desktop. On Linux, Docker does not give it by default, and a
+container does not reach a Reef that listens on ``127.0.0.1``. So the command below has two flags for Linux:
+``--reef.host`` makes Reef listen on every address of the host, and ``--reef.recipe-api-url`` gives the rounds the
+usual address of Docker's bridge. With Docker Desktop, leave both flags out.
+
+With ``--reef.host 0.0.0.0``, other machines can reach Reef too, and its token opens every route. So the commands make
+a random token once, in a file that only you can read, and read it in each terminal.
 
 .. container:: steps
 
-   #. Set the two variables that ``serve.yaml`` reads, and start the deployment inside the Reef GPU image:
+   #. Make the token, set the two variables that ``serve.yaml`` reads, and start the deployment inside the Reef GPU
+      image:
 
       .. code:: bash
 
-         export REEF_TOKEN=reef-local
+         touch ~/.reef-token && chmod 600 ~/.reef-token
+         [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+         export REEF_TOKEN=$(cat ~/.reef-token)
          export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-         reef serve -c recipes/minimal/examples/slime/serve.yaml
+         reef serve -c recipes/minimal/examples/slime/serve.yaml \
+           --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
       Wait until ``http://127.0.0.1:8900/healthz`` answers.
 
@@ -271,7 +283,7 @@ example deployment files set both (`serve.yaml <../../recipes/minimal/examples/s
 
       .. code:: bash
 
-         export REEF_TOKEN=reef-local
+         export REEF_TOKEN=$(cat ~/.reef-token)
          reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
            --config @recipes/minimal/examples/slime/config.json
 
