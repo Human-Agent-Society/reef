@@ -1141,6 +1141,7 @@ def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_depl
         ["cell..svc"],
         ["cell-.svc"],
         ["a" * 64],
+        [".".join(["a" * 63] * 4)],
         [""],
         [1],
     ],
