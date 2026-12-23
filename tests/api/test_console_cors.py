@@ -80,6 +80,8 @@ def test_untrusted_origins_cannot_execute_even_simple_requests():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Origin" not in response.headers
+                body = await response.json()
+                assert body["error"]["code"] == "forbidden" and body["request_id"] == response.headers["X-Request-ID"]
             assert calls == []
             # Existing SDKs have no Origin and retain their prior behavior.
             response = await client.post("/reef/train", headers={"Authorization": "Bearer local-secret"})
@@ -104,6 +106,7 @@ def test_preflight_rejects_unlisted_headers_and_methods():
                 )
                 assert response.status == 403
                 assert "Access-Control-Allow-Methods" not in response.headers
+                assert (await response.json())["error"]["code"] == "forbidden"
             assert calls == []
 
     asyncio.run(run())

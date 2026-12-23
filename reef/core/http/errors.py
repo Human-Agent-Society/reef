@@ -237,6 +237,18 @@ def raised_answer(answer: web.Response) -> web.HTTPError:
     return error
 
 
+async def log_refusal(request: web.Request, response: web.StreamResponse) -> None:
+    """Log the method, path, status and ``X-Request-ID`` of an answer that ``error_response`` made.
+
+    The app calls it before it sends each answer (``on_response_prepare``), so the log holds the request ID of
+    every refusal: a raised HTTP error, an authentication or origin refusal, and a route's own JSON error body.
+    Another answer has no ``X-Request-ID`` and is not logged.
+    """
+    request_id = response.headers.get("X-Request-ID")
+    if request_id is not None and response.status >= 400:
+        logger.info("%s %s answered HTTP %d (request %s)", request.method, request.path, response.status, request_id)
+
+
 @web.middleware
 async def translate_errors(request: web.Request, handler):
     """Answer a refused request with the JSON error body, and a model route with the body that model clients read.
@@ -274,7 +286,9 @@ __all__ = [
     "ERROR_STATUS_TABLE",
     "MODEL_ROUTES",
     "error_response",
+    "log_refusal",
     "model_route",
+    "raised_answer",
     "translate_error",
     "translate_errors",
     "translate_http_error",
