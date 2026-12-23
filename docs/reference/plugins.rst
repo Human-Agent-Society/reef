@@ -405,7 +405,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Other classes and values**
 
-``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``SandboxProgram``.
+``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``SandboxProgram``.
 
 **Constants**
 
