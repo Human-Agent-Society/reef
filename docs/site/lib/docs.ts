@@ -164,14 +164,10 @@ const navigationSources: ReadonlyArray<{ title: string; files: ReadonlyArray<str
     ],
   },
   {
-    title: "Service API Proposal",
+    title: "Internal Data Service API",
     files: [
       "reference/data-service-rest/overview.rst",
       "reference/data-service-rest/runtime-training.rst",
-      "reference/data-service-rest/proposal.rst",
-      "reference/data-service-rest/walkthrough.rst",
-      "reference/data-service-rest/messages.rst",
-      "reference/data-service-rest/resources.rst",
     ],
   },
 ];
