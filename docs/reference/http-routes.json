@@ -20,6 +20,16 @@
     "path": "/reef/namespaces/{owner}/data"
   },
   {
+    "operation": "data.post_read",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/read"
+  },
+  {
+    "operation": "data.post_count",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/count"
+  },
+  {
     "operation": "data.post_create_trajectories",
     "method": "POST",
     "path": "/reef/namespaces/{owner}/data/trajectories"
@@ -38,6 +48,11 @@
     "operation": "data.post_update",
     "method": "POST",
     "path": "/reef/namespaces/{owner}/data/metadata"
+  },
+  {
+    "operation": "data.post_update_lists",
+    "method": "POST",
+    "path": "/reef/namespaces/{owner}/data/metadata/lists"
   },
   {
     "operation": "data.post_start",

@@ -724,7 +724,8 @@ TASK_DIGEST = "1" * 64
 
 
 class ImageBuilder(TaskTemplateBuilder):
-    """A builder that makes no template and gives ``images`` as the prepared images of each task version."""
+    """A builder that makes no template and returns ``images`` as the prepared images of each task version, as it is:
+    a tuple of ``PreparedImage`` values, None, or an invalid value that the worker must refuse."""
 
     def __init__(self, images: object) -> None:
         self.images = images

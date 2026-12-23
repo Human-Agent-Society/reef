@@ -44,7 +44,8 @@ from reef.storage.data.local_tasks import (
     task_file_order,
     task_limit_errors,
 )
-from reef.storage.data.metadata import created_metadata, patched_metadata
+from reef.storage.data.metadata import ListChange, created_metadata, patched_metadata
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.segments import (
     DirectoryStore,
@@ -94,6 +95,7 @@ __all__ = [
     "EvaluationCallTotals",
     "FilesDigest",
     "ItemConflictError",
+    "ItemFilter",
     "ItemGroup",
     "ItemNotFoundError",
     "ItemUse",
@@ -106,6 +108,7 @@ __all__ = [
     "JobPayload",
     "JobRequestSummary",
     "JobSource",
+    "ListChange",
     "LocalJobData",
     "LocalTaskFileStore",
     "Message",

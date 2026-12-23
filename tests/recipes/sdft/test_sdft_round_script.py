@@ -38,15 +38,6 @@ def remove(reef: ServedReef, monkeypatch: pytest.MonkeyPatch, *record_ids: str) 
     monkeypatch.setattr(records, "read_for_audit", lambda s, r: None if r in record_ids else kept(s, r))
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path)
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 @pytest.mark.integration
 def test_a_job_of_more_records_than_one_set_takes_registers_several_sets(reef: ServedReef, tmp_path: Path) -> None:
     accept_reports(reef.dispatcher, 5, metadata={"teacher_context": "Answer: 4"})

@@ -26,7 +26,7 @@ from reef.control.recipe.channel import (
     stages_json,
     write_frame,
 )
-from reef.control.recipe.host import CHILD_VARIABLES, InProcessHost, SubprocessHost, recipe_host
+from reef.control.recipe.host import CHILD_VARIABLES, TLS_TRUST_VARIABLES, InProcessHost, SubprocessHost, recipe_host
 from reef.control.recipe.interface.events import RecordArrived
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -141,9 +141,33 @@ def test_a_recipe_in_its_own_process_answers_and_gets_no_credential(monkeypatch)
     assert not channel.alive()
     environment = SubprocessHost.child_environment()
     assert "REEF_SECRET_FOR_THE_TEST" not in environment
-    assert environment["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
-    assert environment["SSL_CERT_DIR"] == "/etc/ssl/custom-certs"
+    assert "SSL_CERT_FILE" not in environment
+    assert "SSL_CERT_DIR" not in environment
     assert set(environment) <= {*CHILD_VARIABLES, "PYTHONPATH"}
+    tls_environment = SubprocessHost.child_environment(include_tls_trust=True)
+    assert "REEF_SECRET_FOR_THE_TEST" not in tls_environment
+    assert tls_environment["SSL_CERT_FILE"] == "/etc/ssl/custom-ca.pem"
+    assert tls_environment["SSL_CERT_DIR"] == "/etc/ssl/custom-certs"
+    assert set(tls_environment) <= {*CHILD_VARIABLES, *TLS_TRUST_VARIABLES, "PYTHONPATH"}
+
+
+def test_subprocess_host_forwards_tls_trust_only_with_data_service_reads(monkeypatch) -> None:
+    from reef.storage.scenario.data_service import DataServiceReads, StaticDataServiceCredentials
+
+    captured: list[bool] = []
+
+    class RecordingSubprocessHost(SubprocessHost):
+        def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
+            captured.append(include_tls_trust)
+            raise RecipeHostError("stop before spawning")
+
+    host = RecordingSubprocessHost()
+    reads = DataServiceReads("https://data.example.test", StaticDataServiceCredentials("token"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"))
+    with pytest.raises(RecipeHostError, match="stop before spawning"):
+        host.start(stages(NoSamples), PipelineContext("s"), reads=reads)
+    assert captured == [False, True]
 
 
 def test_a_config_that_the_recipe_refuses_stops_its_start() -> None:

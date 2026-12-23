@@ -80,9 +80,8 @@ from reef.samples.service.making import SampleWorkers, made_set
 from reef.storage.data.tasks import ComponentTaskReads, TaskReads, TaskStoreError
 from reef.storage.scenario.data_service import DataServiceCredentials, DataServiceReads
 
-#: The variables that the child process keeps from control's environment: what Python needs to run, its locale,
-#: and its TLS certificate trust settings. No other variable, such as a credential, reaches the recipe.
-#: ``PYTHONPATH`` is control's import path.
+#: The variables that the child process keeps from control's environment: what Python needs to run and its locale.
+#: No other variable, such as a credential, reaches the recipe. ``PYTHONPATH`` is control's import path.
 CHILD_VARIABLES = (
     "PATH",
     "PYTHONHOME",
@@ -91,6 +90,10 @@ CHILD_VARIABLES = (
     "LC_ALL",
     "TMPDIR",
     "HOME",
+)
+
+#: TLS certificate trust settings passed to a subprocess recipe only when it reads the data service over HTTPS.
+TLS_TRUST_VARIABLES = (
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
 )
@@ -198,16 +201,18 @@ class SubprocessHost(ProcessHost):
         return cls(timeout_seconds=float(timeout), sources=recipe_sources(config.get("sources")))
 
     @staticmethod
-    def child_environment() -> dict[str, str]:
-        """The variables of the child process: those of ``CHILD_VARIABLES`` that this process has, and
-        ``PYTHONPATH``, the directories of this process's import path. So the child imports what control imports,
-        such as the recipe package that control added to its path (``reef.deploy.orchestrator``)."""
-        environment = {name: os.environ[name] for name in CHILD_VARIABLES if name in os.environ}
+    def child_environment(*, include_tls_trust: bool = False) -> dict[str, str]:
+        """The variables of the child process: those of ``CHILD_VARIABLES`` that this process has,
+        ``TLS_TRUST_VARIABLES`` when ``include_tls_trust`` is true, and ``PYTHONPATH``, the directories of this
+        process's import path. So the child imports what control imports, such as the recipe package that control
+        added to its path (``reef.deploy.orchestrator``)."""
+        names = (*CHILD_VARIABLES, *TLS_TRUST_VARIABLES) if include_tls_trust else CHILD_VARIABLES
+        environment = {name: os.environ[name] for name in names if name in os.environ}
         environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path and os.path.isdir(path))
         return environment
 
-    def connect(self, context: PipelineContext) -> ProcessConnection:
-        environment = self.child_environment()
+    def connect(self, context: PipelineContext, *, include_tls_trust: bool = False) -> ProcessConnection:
+        environment = self.child_environment(include_tls_trust=include_tls_trust)
         # Unbuffered pipes: a frame wait (``select``) sees every byte that the recipe wrote.
         process = subprocess.Popen(
             [sys.executable, "-m", "reef.control.recipe.host"],
@@ -217,6 +222,21 @@ class SubprocessHost(ProcessHost):
             bufsize=0,
         )
         return ProcessConnection(process)
+
+    def start(
+        self, stages: PipelineSettings, context: PipelineContext, reads: DataServiceReads | None = None
+    ) -> RecipeChannel:
+        """The channel to a new child recipe process of ``stages`` for ``context``. Forwards ``TLS_TRUST_VARIABLES``
+        only when ``reads`` is provided so unrelated recipes keep their default trust store."""
+        source = None if stages.source is None else self.source(stages.source)
+        return RecipeChannel.started(
+            self.connect(context, include_tls_trust=reads is not None),
+            stages,
+            context,
+            reads,
+            source=source,
+            timeout_seconds=self.timeout_seconds,
+        )
 
 
 #: The seconds after which ``HostedSampleWorkers`` closes a sample worker that made no samples.

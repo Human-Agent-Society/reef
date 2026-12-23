@@ -7,10 +7,18 @@ request for its own accounting, and a component reads only the data and the job'
 
 Format 2 of a directory:
 
-- ``job.json``: ``{"format": 2, "key": str, "sample_count": int, "kind": "trajectory" | "task" | null}``.
+- ``job.json``: ``{"format": 2, "key": str, "sample_count": int, "kind": "trajectory" | "task" | null}``, with
+  exactly these keys (``WrittenJobData``, ``job_header``).
 - ``samples.jsonl``: one sample per line, in job order, as ``JobData.to_dict`` gives it, except that a task has no
   ``task_path``, and its ``files`` holds ``{"partition", "digest", "name"}``: the directory's name in the task file
   store (``TaskFiles``), and the name of the directory itself.
+
+Format 3 is the format of a job that trains a trajectory more than once. ``samples.jsonl`` holds each trajectory once,
+and the line of a trajectory that trains ``n > 1`` times has the key ``"repeat": n``. ``job.json`` has the further key
+``line_count``, the number of lines, and its ``sample_count`` counts each time that a trajectory trains. A directory
+whose lines all train once has format 2. A reader of format 2 refuses format 3, so it cannot train too little without
+an error. ``job_data_rows`` gives each line once with its count, for a component that repeats by index.
+``job_data_samples`` and ``read_job_data`` give a sample as often as it trains.
 
 The directory holds no task files. The task file store keeps the one copy of each task's directory
 (``reef.storage.data.tasks.TaskFileStore``).
@@ -20,7 +28,8 @@ in Reef's own process or host reads ``JobDataRef.path`` and ``JobDataRef.task_pa
 read makes the local copy of the directory, and takes each task's local directory from the task file store. A
 component that converts each sample on its own reads them one at a time with ``job_data_samples``. A
 component that runs the job elsewhere mounts or copies the URI there and takes the task directories from its own
-access to the store, by the ``files`` of each line. It reads neither path, so Reef makes no local copy for it.
+access to the store, by the ``files`` of each line (``job_tasks``). It reads neither path, so Reef makes no local copy
+for it. After a copy across storage, it can check the copy against its header (``verify_job_data``).
 
 ``key`` is ``job_data_key`` of the samples, so two jobs of the same samples share one directory. A directory does
 not change after it is written. Control writes the directory of a job of many samples in batches: several threads
@@ -33,31 +42,43 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Condition
 from typing import IO, Any
 
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import (
+    FILES_DIGEST_PATTERN,
     SAMPLE_KINDS,
     Sample,
     SampleKind,
     TaskFiles,
     TaskSample,
+    TrajectorySample,
     sample_from_dict,
     sample_to_dict,
 )
 from reef.protocol.training.job_data import JobData
 
 JOB_DATA_FORMAT = 2
+#: The format of a directory with a trajectory that trains more than once.
+REPEATED_JOB_DATA_FORMAT = 3
 JOB_FILE = "job.json"
 SAMPLES_FILE = "samples.jsonl"
+#: The keys of ``job.json``: no more and no fewer.
+JOB_HEADER_KEYS = frozenset({"format", "key", "sample_count", "kind"})
+#: The key of ``job.json`` that only ``REPEATED_JOB_DATA_FORMAT`` adds, and that of a repeated line of ``samples.jsonl``.
+LINE_COUNT_KEY = "line_count"
+REPEAT_KEY = "repeat"
+#: A job data key: the lowercase hexadecimal SHA-256 of the lines of the samples.
+JOB_DATA_KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -133,6 +154,36 @@ class StoredJobData(JobData):
             raise ValueError(f"malformed job data: {exc!r}") from exc
 
 
+@dataclass(frozen=True)
+class JobRow:
+    """One line of ``samples.jsonl``: a sample, and the number of times that the job trains it.
+
+    Values: ``sample`` is the sample. ``repeat`` is a positive int and not a bool, and is 1 for a task.
+    Purpose: ``job_data_rows`` makes it. A component that repeats a sample by index reads it, so that it converts and
+    keeps the sample once.
+    """
+
+    sample: Sample
+    repeat: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.repeat) is not int or self.repeat < 1:
+            raise ValueError(f"JobRow.repeat must be a positive int, got {self.repeat!r}")
+        if self.repeat > 1 and not isinstance(self.sample, TrajectorySample):
+            raise ValueError("only a trajectory can train more than once in one job")
+
+
+def repeated_sample(sample: Sample, copy: int) -> Sample:
+    """``sample`` as the job trains it for the time ``copy``, counted from 0. The result shares the document of
+    ``sample``. A later copy of a comparison group is a group of its own, because the trajectories of one group are
+    contiguous in a job (``trajectory_groups``). Its name ends with a digest of the original name, so it is not the
+    name of another group."""
+    if copy == 0 or not isinstance(sample, TrajectorySample) or sample.group_id is None:
+        return sample
+    digest = hashlib.sha256(f"{copy}\0{sample.group_id}".encode()).hexdigest()
+    return replace(sample, group_id=f"{sample.group_id}#{copy + 1}:{digest}")
+
+
 def job_data_kind(data: JobData) -> SampleKind | None:
     """The kind of the samples of ``data``, or None for data without samples; ``ValueError`` for mixed kinds."""
     return data.sample_kind
@@ -174,45 +225,88 @@ def key_encoding(entry: Mapping[str, Any]) -> bytes:
 
 @dataclass(frozen=True)
 class WrittenJobData:
-    """What one written job data directory holds.
+    """What one written job data directory holds: the header of the directory, which ``job.json`` stores.
 
-    Values: ``key`` is its ``job_data_key``, 64 hexadecimal characters. ``sample_count`` is its number of samples,
-    a non-negative int. ``kind`` is the kind of those samples, or None when it has none.
+    Values: ``key`` is its ``job_data_key``, 64 lowercase hexadecimal characters. ``sample_count`` is its number of
+    samples, each counted as often as it trains, a non-negative int and not a bool, and is 0 exactly when ``kind`` is
+    None. ``kind`` is the kind of those samples, ``"trajectory"`` or ``"task"``, or None when it has none.
+    ``line_count`` is the number of lines of ``samples.jsonl``, an int and not a bool from 1 to ``sample_count`` for a
+    directory with samples. It is ``sample_count`` exactly when no sample repeats, and None stands for that.
 
     Purpose: ``write_job_data_rows`` returns it, and ``JobDirectories.write`` reads it to make the
-    ``JobDataRef`` of the directory.
+    ``JobDataRef`` of the directory. ``job_header`` reads it back from ``job.json``, and ``read_job_data`` takes the
+    default data ID from its key.
     """
 
     key: str
     sample_count: int
     kind: SampleKind | None
+    line_count: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.key, str) or len(self.key) != 64:
-            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 characters")
+        if not isinstance(self.key, str) or JOB_DATA_KEY_PATTERN.fullmatch(self.key) is None:
+            raise ValueError("WrittenJobData.key must be a SHA-256 digest of 64 lowercase hexadecimal characters")
         if isinstance(self.sample_count, bool) or not isinstance(self.sample_count, int) or self.sample_count < 0:
             raise ValueError("WrittenJobData.sample_count must be a non-negative int")
         if self.kind is not None and self.kind not in SAMPLE_KINDS:
             raise ValueError("WrittenJobData.kind must be trajectory, task or None")
+        if (self.sample_count == 0) != (self.kind is None):
+            raise ValueError("WrittenJobData.sample_count is 0 exactly when its kind is None")
+        if self.line_count is None:
+            object.__setattr__(self, "line_count", self.sample_count)
+        elif type(self.line_count) is not int or not min(self.sample_count, 1) <= self.line_count <= self.sample_count:
+            raise ValueError("WrittenJobData.line_count must be an int from 1 to its sample_count")
+        if self.line_count != self.sample_count and self.kind != "trajectory":
+            raise ValueError("only trajectories can train more than once in one job")
+
+    @property
+    def repeats(self) -> bool:
+        """Whether a sample trains more than once."""
+        return self.line_count != self.sample_count
 
 
 def job_file(written: WrittenJobData) -> bytes:
     """The bytes of ``job.json`` of the directory that ``written`` describes."""
     header = {
-        "format": JOB_DATA_FORMAT,
+        "format": REPEATED_JOB_DATA_FORMAT if written.repeats else JOB_DATA_FORMAT,
         "key": written.key,
         "sample_count": written.sample_count,
         "kind": written.kind,
+        **({LINE_COUNT_KEY: written.line_count} if written.repeats else {}),
     }
     return json.dumps(header).encode("utf-8")
 
 
-def parse_job_header(text: str, directory: Path) -> Mapping[str, Any]:
-    """Decode the job header and report an unsupported format at its source directory."""
-    header = json.loads(text)
-    if not isinstance(header, Mapping) or header.get("format") != JOB_DATA_FORMAT:
-        raise ValueError(f"{directory} is no job data directory of format {JOB_DATA_FORMAT}")
-    return header
+def parse_job_header(text: str, directory: Path) -> WrittenJobData:
+    """The header that the text ``text`` of ``job.json`` of the directory ``directory`` holds.
+
+    The text must be one JSON object with exactly the keys ``format``, ``key``, ``sample_count`` and ``kind``, and
+    ``line_count`` in ``REPEATED_JOB_DATA_FORMAT``. ``format`` is the int ``JOB_DATA_FORMAT`` or
+    ``REPEATED_JOB_DATA_FORMAT``, the format that ``job_file`` gives the other keys, which hold a valid
+    ``WrittenJobData``. ``ValueError``, which names ``directory``, for any other text.
+    """
+    try:
+        header = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{directory}/{JOB_FILE} is not JSON: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"{directory}/{JOB_FILE} is not a JSON object")
+    format_number = header.get("format")
+    if type(format_number) is not int or format_number not in (JOB_DATA_FORMAT, REPEATED_JOB_DATA_FORMAT):
+        raise ValueError(
+            f"{directory} is no job data directory of format {JOB_DATA_FORMAT} or {REPEATED_JOB_DATA_FORMAT}"
+        )
+    is_repeated = format_number == REPEATED_JOB_DATA_FORMAT
+    keys = JOB_HEADER_KEYS | {LINE_COUNT_KEY} if is_repeated else JOB_HEADER_KEYS
+    if set(header) != keys:
+        raise ValueError(f"{directory}/{JOB_FILE} must hold exactly the keys {sorted(keys)}")
+    try:
+        written = WrittenJobData(header["key"], header["sample_count"], header["kind"], header.get(LINE_COUNT_KEY))
+    except ValueError as exc:
+        raise ValueError(f"{directory}/{JOB_FILE} is malformed: {exc}") from exc
+    if written.repeats != is_repeated:
+        raise ValueError(f"{directory}/{JOB_FILE} of format {format_number} must count a repeated sample")
+    return written
 
 
 def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
@@ -220,18 +314,23 @@ def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
     return json.dumps(entry, sort_keys=sort_keys, allow_nan=False, separators=(",", ":"))
 
 
-def task_files_from_lines(lines: Iterable[str]) -> tuple[TaskFiles, ...]:
-    """Read the file store references in the same order as the job's tasks."""
-    return tuple(
-        TaskFiles(entry["partition"], entry["digest"]) for entry in (json.loads(line)["files"] for line in lines)
-    )
+def line_repeat(entry: Mapping[str, object], directory: Path) -> int:
+    """The number of times that the job trains the sample of the line ``entry``. ``ValueError`` for a ``repeat`` that a
+    writer does not write: 1, or no int."""
+    if REPEAT_KEY not in entry:
+        return 1
+    repeat = entry[REPEAT_KEY]
+    if type(repeat) is not int or repeat < 2:
+        raise ValueError(f"malformed job data: {directory}/{SAMPLES_FILE} repeats a sample {repeat!r} times")
+    return repeat
 
 
-def decode_samples(lines: Iterable[str], task_paths: Sequence[Path], directory: Path) -> Iterator[Sample]:
-    """Restore a local path per task and stream the samples without reading any files."""
+def decode_rows(lines: Iterable[str | bytes], task_paths: Sequence[Path], directory: Path) -> Iterator[JobRow]:
+    """Restore a local path per task and stream the rows without reading any files."""
     paths = iter(task_paths)
     for line in lines:
         entry = json.loads(line)
+        repeat = line_repeat(entry, directory)
         if entry.get("kind") == "task":
             path = next(paths, None)
             if path is None:
@@ -239,9 +338,10 @@ def decode_samples(lines: Iterable[str], task_paths: Sequence[Path], directory: 
             files = {key: value for key, value in entry["files"].items() if key != "name"}
             entry = {**entry, "files": files, "task_path": str(path)}
         try:
-            yield sample_from_dict(entry)
+            sample = sample_from_dict({key: value for key, value in entry.items() if key != REPEAT_KEY})
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"malformed job data: {exc!r}") from exc
+        yield JobRow(sample, repeat)
     if next(paths, None) is not None:
         raise ValueError(f"{directory} holds fewer tasks than the {len(task_paths)} task paths")
 
@@ -292,7 +392,8 @@ class SampleBatches(ABC):
 
     Values: ``batch_count`` is a non-negative int. ``read_batch(index)``, for ``0 <= index < batch_count``, returns
     the samples of the batch ``index``. The job's samples are those of batch 0, then those of batch 1, and so on.
-    Reads of different batches can run at once, each in its own thread.
+    ``read_repeats(index)`` returns the number of times that the job trains each of them, in the same order, or None
+    when it trains each once. Reads of different batches can run at once, each in its own thread.
 
     Purpose: the training pipeline makes it from the plan of a job (``reef.control.trainers.pipeline``), and
     ``write_job_data_batches`` reads each batch once.
@@ -304,6 +405,9 @@ class SampleBatches(ABC):
 
     @abstractmethod
     def read_batch(self, index: int) -> Sequence[Sample]: ...
+
+    def read_repeats(self, index: int) -> Sequence[int] | None:
+        return None
 
 
 def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int) -> WrittenJobData:
@@ -328,20 +432,25 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     digest = hashlib.sha256()
     turn = Condition()
     next_index = 0
+    line_count = 0
     sample_count = 0
     kind: SampleKind | None = None
     failed = False
 
     def write(index: int, lines_file: IO[bytes]) -> None:
-        nonlocal next_index, sample_count, kind, failed
+        nonlocal next_index, line_count, sample_count, kind, failed
         try:
             if failed:
                 return
             lines: list[bytes] = []
             kinds: set[SampleKind] = set()
-            for sample in batches.read_batch(index):
-                kinds.add("task" if isinstance(sample, TaskSample) else "trajectory")
-                entry = sample_line(sample)
+            samples = batches.read_batch(index)
+            repeats = batches.read_repeats(index) or (1,) * len(samples)
+            for row in (JobRow(sample, repeat) for sample, repeat in zip(samples, repeats, strict=True)):
+                kinds.add("task" if isinstance(row.sample, TaskSample) else "trajectory")
+                entry = sample_line(row.sample)
+                if row.repeat > 1:
+                    entry[REPEAT_KEY] = row.repeat
                 lines.append(sample_text(entry, sort_keys=True).encode())
             with turn:
                 turn.wait_for(lambda: failed or next_index == index)
@@ -354,7 +463,8 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 for line in lines:
                     digest.update(line)
                     lines_file.write(line + b"\n")
-                sample_count += len(lines)
+                line_count += len(lines)
+                sample_count += sum(repeats)
                 kind = next(iter(kinds), kind)
                 next_index += 1
                 turn.notify_all()
@@ -371,7 +481,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
                 writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
             for written_batch in writes:
                 written_batch.result()
-        written = WrittenJobData(digest.hexdigest(), sample_count, kind)
+        written = WrittenJobData(digest.hexdigest(), sample_count, kind, line_count)
         (staged / JOB_FILE).write_bytes(job_file(written))
         os.replace(staged, directory)
         return written
@@ -385,43 +495,187 @@ def write_job_data(data: JobData, directory: Path) -> WrittenJobData:
     return write_job_data_rows(data.samples, directory)
 
 
-def job_header(directory: Path) -> Mapping[str, Any]:
-    """The content of ``job.json`` of the job data directory ``directory``; ``ValueError`` for another format."""
+def job_header(directory: Path) -> WrittenJobData:
+    """The header in ``job.json`` of the job data directory ``directory`` (``parse_job_header``). ``ValueError`` for
+    another format or a malformed header."""
     return parse_job_header((directory / JOB_FILE).read_text(encoding="utf-8"), directory)
 
 
-def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
-    """The name in the task file store of each task of the job data directory ``directory``, in job order; empty
-    for a job of trajectories. ``ValueError`` for another format."""
-    if job_header(directory)["kind"] != "task":
+@dataclass(frozen=True)
+class JobTask:
+    """One task of a job data directory, as its line in ``samples.jsonl`` names it.
+
+    Values: ``files`` names the task's directory in the task file store, and its ``digest`` is 64 lowercase
+    hexadecimal characters. ``name`` is the name of the task's directory: one path component that is not empty, not
+    ``.`` or ``..``, and holds no ``/``, ``\\`` or NUL character. The files of the task are in the directory ``name``
+    of the store's directory of ``files``.
+
+    Purpose: ``job_tasks`` makes it from the lines of a directory. A component that runs the job elsewhere reads it
+    to find each task in its own copy of the task file store, such as ``mount / task.files.digest / task.name``.
+    """
+
+    files: TaskFiles
+    name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.files, TaskFiles):
+            raise TypeError("JobTask.files must be a TaskFiles")
+        if FILES_DIGEST_PATTERN.fullmatch(self.files.digest) is None:
+            raise ValueError("JobTask.files.digest must be 64 lowercase hexadecimal characters")
+        if (
+            not isinstance(self.name, str)
+            or self.name in ("", ".", "..")
+            or any(character in self.name for character in "/\\\0")
+        ):
+            raise ValueError(f"JobTask.name must be one safe path component, got {self.name!r}")
+
+
+def job_tasks(directory: Path) -> tuple[JobTask, ...]:
+    """Each task of the job data directory ``directory``, in job order; empty for a job of trajectories or of no
+    sample. ``ValueError`` for another format, or for a line whose ``files`` is not a valid ``JobTask``."""
+    if job_header(directory).kind != "task":
         return ()
+    tasks = []
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
-        return task_files_from_lines(lines)
+        for number, line in enumerate(lines, start=1):
+            try:
+                files = json.loads(line)["files"]
+                tasks.append(JobTask(TaskFiles(files["partition"], files["digest"]), files["name"]))
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} names no valid task: {exc!r}") from exc
+    return tuple(tasks)
 
 
-def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sample]:
-    """The samples of the job data directory ``directory``, in job order, one at a time. ``task_paths`` holds the
+def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
+    """The name in the task file store of each task of the job data directory ``directory``, in job order.
+
+    Reads only ``partition`` and ``digest`` from each line's ``files`` object, so store-backed reads still accept
+    existing task directory names that ``JobTask`` rejects (such as a POSIX name holding ``\\``). ``digest`` must be
+    64 lowercase hexadecimal characters. ``ValueError`` for another format or for a line without valid ``partition``
+    and ``digest`` fields.
+    """
+    if job_header(directory).kind != "task":
+        return ()
+    found = []
+    with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
+        for number, line in enumerate(lines, start=1):
+            try:
+                files = json.loads(line)["files"]
+                digest = files["digest"]
+                if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
+                    raise ValueError("digest must be 64 lowercase hexadecimal characters")
+                found.append(TaskFiles(files["partition"], digest))
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(
+                    f"{directory}/{SAMPLES_FILE} line {number} names no valid task files: {exc!r}"
+                ) from exc
+    return tuple(found)
+
+
+def verify_job_data(directory: Path) -> WrittenJobData:
+    """The header of the job data directory ``directory``, after a check that ``samples.jsonl`` agrees with it.
+
+    The check reads one line at a time. The number of lines must be the header's ``line_count``, the sum of their
+    repeats its ``sample_count``, each line's ``kind`` must match the header's ``kind``, and the SHA-256 of the ``key_encoding`` of each line, in order, must
+    be the header's ``key``. ``ValueError`` for another format, for a line that is not a JSON object, or for a count,
+    a kind or a key that differs.
+
+    A component calls it after it copies a directory across storage. Reef's own reads do not call it.
+    """
+    header = job_header(directory)
+    digest = hashlib.sha256()
+    line_count = sample_count = 0
+    with (directory / SAMPLES_FILE).open("rb") as lines:
+        for line in lines:
+            line_count += 1
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {line_count} is not JSON: {exc}") from exc
+            if not isinstance(entry, dict):
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {line_count} is not a JSON object")
+            if entry.get("kind") != header.kind:
+                raise ValueError(
+                    f"{directory}/{SAMPLES_FILE} line {line_count} has kind {entry.get('kind')!r}, "
+                    f"and the header names {header.kind!r}"
+                )
+            sample_count += line_repeat(entry, directory)
+            digest.update(key_encoding(entry))
+    if line_count != header.line_count:
+        raise ValueError(
+            f"{directory}/{SAMPLES_FILE} holds {line_count} lines, and the header names {header.line_count}"
+        )
+    if sample_count != header.sample_count:
+        raise ValueError(
+            f"{directory}/{SAMPLES_FILE} holds {sample_count} samples, and the header names {header.sample_count}"
+        )
+    if digest.hexdigest() != header.key:
+        raise ValueError(f"the samples of {directory} do not have the key {header.key} of the header")
+    return header
+
+
+def job_data_rows(directory: Path, task_paths: Sequence[Path]) -> Iterator[JobRow]:
+    """Each line of the job data directory ``directory`` once, in order, with its repeat. ``task_paths`` holds the
     local directory of each task, in job order (``JobDataRef.task_paths``). The generator holds one line of
     ``samples.jsonl`` at a time, so a component that converts each sample on its own reads a job of gigabytes in
     the memory of one sample.
 
     ``ValueError`` for another format, for a malformed line, or for a count of ``task_paths`` that is not the count
-    of the tasks. The generator checks the format before the first sample, and a short count of tasks after the
-    last one.
+    of the tasks. The generator checks the format before the first row, and a short count of tasks after the last one.
     """
     job_header(directory)
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
-        yield from decode_samples(lines, task_paths, directory)
+        yield from decode_rows(lines, task_paths, directory)
+
+
+def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sample]:
+    """The samples of the job data directory ``directory``, in job order, one at a time: the sample of each line, then
+    those that train a second time, then those that train a third time, and so on (``repeated_sample``). It reads a
+    repeated line again for each time, and holds one line at a time.
+
+    ``ValueError`` as ``job_data_rows`` raises it.
+    """
+    job_header(directory)
+    repeated: list[tuple[int, int]] = []
+    with (directory / SAMPLES_FILE).open("rb") as lines:
+        end = 0
+
+        def _lines() -> Iterator[bytes]:
+            nonlocal end
+            while line := lines.readline():
+                end += len(line)
+                yield line
+
+        start = 0
+        for row in decode_rows(_lines(), task_paths, directory):
+            if row.repeat > 1:
+                repeated.append((start, row.repeat))
+            start = end
+            yield row.sample
+        copy = 1
+        while repeated := [(start, repeat) for start, repeat in repeated if repeat > copy]:
+            for start, _ in repeated:
+                lines.seek(start)
+                (row,) = decode_rows([lines.readline()], (), directory)
+                yield repeated_sample(row.sample, copy)
+            copy += 1
 
 
 def read_job_data(directory: Path, task_paths: Sequence[Path], data_id: str | None = None) -> JobData:
     """The ``JobData`` of the job data directory ``directory``, without a request: its samples
-    (``job_data_samples``) in memory. The data's ID is ``data_id``, or the directory's key.
+    in memory, in the order of ``job_data_samples``. The times that one sample trains share its document. The data's ID
+    is ``data_id``, or the directory's key.
 
-    ``ValueError`` as ``job_data_samples`` raises it.
+    ``ValueError`` as ``job_data_rows`` raises it.
     """
     header = job_header(directory)
-    return JobData(data_id or header["key"], tuple(job_data_samples(directory, task_paths)))
+    rows = list(job_data_rows(directory, task_paths))
+    samples = [row.sample for row in rows]
+    copy = 1
+    while rows := [row for row in rows if row.repeat > copy]:
+        samples.extend(repeated_sample(row.sample, copy) for row in rows)
+        copy += 1
+    return JobData(data_id or header.key, tuple(samples))
 
 
 class JobDataReader(ABC):
@@ -553,6 +807,7 @@ __all__ = [
     "SAMPLES_FILE",
     "JobDataReader",
     "JobDataRef",
+    "JobTask",
     "LocalJobData",
     "SampleBatches",
     "WrittenJobData",
@@ -560,11 +815,14 @@ __all__ = [
     "job_data_kind",
     "job_data_samples",
     "job_file",
+    "job_header",
     "job_task_files",
+    "job_tasks",
     "key_encoding",
     "read_job_data",
     "sample_line",
     "sample_lines",
+    "verify_job_data",
     "write_job_data",
     "write_job_data_batches",
     "write_job_data_rows",

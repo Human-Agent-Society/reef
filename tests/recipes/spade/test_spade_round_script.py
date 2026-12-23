@@ -51,6 +51,7 @@ from reef.samples.generator.client import ProposedTask
 from reef.samples.generator.designer import Designer, DesignerAnswer
 from reef.samples.generator.server import ProposalJob
 from reef.samples.generator.wire import task_from_document
+from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "tinker"
 DESCRIPTION = "shell tasks with hidden state under /var and /etc"
@@ -611,7 +612,7 @@ def test_the_tasks_of_the_eval_split_do_not_train(start: Callable[..., Rounds]) 
     assert [(entry["split"], entry["score"]) for entry in report["proposals"]] == [("eval", None)] * 2
     assert report["experience"] == [] and "nothing recorded yet" in rounds.designer.prompts[-1]
     store = rounds.dispatcher.data.store
-    items = [item.item_id for item in store.query(SCENARIO, kind="task", content=False)]
+    items = [item.item_id for item in store.query(SCENARIO, ItemFilter(kind="task"), content=False)]
     assert store.uses.splits(SCENARIO, SCENARIO, items) == {item: {"eval"} for item in items} and len(items) == 4
 
 
@@ -1134,7 +1135,7 @@ def test_an_attempt_after_a_stop_makes_each_task_job_and_evaluation_once(
         [(arm, name) for arm in ("oracle", "nop") for name in (FIRST, SECOND, THIRD)]
         + [("hint", FIRST), ("hint", SECOND)]
     )
-    owned = rounds.dispatcher.data.store.query(SCENARIO, kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query(SCENARIO, ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == sorted([FIRST, SECOND, THIRD, FIRST, SECOND])
     assert [entry["score"] for entry in rounds.report(0)["proposals"]] == [0.75, 0.5, None]
     assert rounds.serving() != rounds.designer.writers[0]

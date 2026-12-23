@@ -19,9 +19,10 @@ from pathlib import Path
 
 import pytest
 from tests.support.records import inference, report
-from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.round_scripts import TOKEN, SavingComponent
+from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, live_objects
 from tests.support.served_app import Served
-from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
+from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
@@ -34,25 +35,15 @@ from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
 from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE
 from reef.deploy.recipe_cli import pack_recipe_directory
-from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MINIMAL = REPO_ROOT / "recipes" / "minimal" / "recipe"
-TOKEN = "service-token"
 REPLY = {"choices": [{"message": {"role": "assistant", "content": "4"}, "finish_reason": "stop"}]}
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("REEF_HARBOR_E2E") != "1" or shutil.which("docker") is None or shutil.which("uv") is None,
     reason="runs real Harbor rounds in Docker: set REEF_HARBOR_E2E=1 on a host with Docker and uv",
 )
-
-
-class SavingComponent(UploadComponent):
-    """An upload component whose jobs save one checkpoint, so that each finished job publishes an artifact."""
-
-    def train(self, job: TrainingJob):
-        super().train(job)
-        return StubTrainingComponent.train(self, job)
 
 
 def recipe_with_local_client(tmp_path: Path) -> Path:

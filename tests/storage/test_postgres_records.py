@@ -8,7 +8,7 @@ from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
-from sqlalchemy import Connection, func, select, text
+from sqlalchemy import Connection, create_engine, func, select, text
 
 from reef.config.layout import translate_layout
 from reef.config.loading import load_config
@@ -56,13 +56,19 @@ def test_schema_version_and_database_close(postgres_config):
     url, schema = postgres_config
     database = PostgresRecordDatabase(url, schema=schema)
     with database.transaction() as connection:
-        version = database.settings_table.metadata.tables[f"{schema}.schema_version"]
-        connection.execute(version.update().values(version=999))
+        connection.execute(text(f"UPDATE {schema}.schema_version SET version = 999"))
     database.close()
     database.close()
     with pytest.raises(RuntimeError, match="closed"), database.transaction():
         pass
-    with pytest.raises(ReefError, match="unsupported PostgreSQL record schema version"):
+    with pytest.raises(ReefError, match="a later Reef wrote them"):
+        PostgresRecordDatabase(url, schema=schema)
+    # A schema before version 23 has no step.
+    engine = create_engine(postgres_url(url))
+    with engine.begin() as connection:
+        connection.execute(text(f"UPDATE {schema}.schema_version SET version = 22"))
+    engine.dispose()
+    with pytest.raises(ReefError, match="upgrades only version 23 and later"):
         PostgresRecordDatabase(url, schema=schema)
 
 
