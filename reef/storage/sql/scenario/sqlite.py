@@ -346,10 +346,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if not database.exists():
                 self.evict_settings_database(key)
                 return ScenarioSettings()
-            opened = self.cached_settings_database(key, database)
-            if opened is None:
-                return ScenarioSettings()
             try:
+                opened = self.cached_settings_database(key, database)
+                if opened is None:
+                    return ScenarioSettings()
                 return opened.read_settings()
             except OperationalError:
                 if not database.exists():
@@ -381,10 +381,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if not database.exists():
                 self.evict_settings_database(key)
                 return None
-            opened = self.cached_settings_database(key, database)
-            if opened is None:
-                return None
             try:
+                opened = self.cached_settings_database(key, database)
+                if opened is None:
+                    return None
                 return opened.advance_owner_change(expected)
             except OperationalError:
                 if not database.exists():
