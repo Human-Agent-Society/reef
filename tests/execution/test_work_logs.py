@@ -416,6 +416,60 @@ def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored
         (2, "after-recovery"),
     ]
 
+    # Subcase C: direct SQLWorkLogs (without strict_append) preserves old line 3 without raising
+    # WorkConflictError; needs_resync reconciles stored_next_number() == 4 before reusing line 3.
+    sql_commit_then_fail = True
+
+    def sql_commit_then_drop(q_name, item_id, attempt, lines, *, created_sequence=None):
+        nonlocal sql_commit_then_fail
+        if sql_commit_then_fail:
+            sql_commit_then_fail = False
+            real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+            raise OSError("timed out after SQL commit")
+        return real_append(q_name, item_id, attempt, lines, created_sequence=created_sequence)
+
+    monkeypatch.setattr(queue.logs, "append", sql_commit_then_drop)
+    log.retry_count = work_logs.MAX_FLUSH_RETRIES
+    log.add(make_log_record("sql-persisted-before-timeout"))
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+    assert log.needs_resync is True
+    log.add(make_log_record("sql-after-recovery"))
+    flusher.flush()
+    assert log.needs_resync is False
+    assert [(line.number, line.message) for line in real_read("jobs", "a", 1)] == [
+        (0, "kept-0"),
+        (1, "persisted-before-timeout"),
+        (2, "after-recovery"),
+        (3, "sql-persisted-before-timeout"),
+        (4, "sql-after-recovery"),
+    ]
+
+
+@pytest.mark.unit
+def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, monkeypatch):
+    monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    log = work_logs.AttemptLog(queue, item)
+    for idx in range(6):
+        log.add(make_log_record(f"line-{idx}"))
+    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
+    assert log.pending[-1].message == "the log was cut after 4 lines"
+
+    # Simulate lines 0 and 1 having been detached into an in-flight batch that is then dropped.
+    with log.lock:
+        log.pending = log.pending[2:]
+        log.rebase_pending_locked(0)
+    assert [line.number for line in log.pending] == [0, 1]
+    assert all("was cut" not in line.message for line in log.pending)
+    assert log.count == 2
+
+    for idx in range(3):
+        log.add(make_log_record(f"after-rewind-{idx}"))
+    assert [line.number for line in log.pending] == [0, 1, 2, 3, 4]
+    assert log.pending[-1].message == "the log was cut after 4 lines"
+
 
 @pytest.mark.unit
 def test_persistent_work_conflict_retries_with_backoff_then_drops(queue, caplog, monkeypatch):

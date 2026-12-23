@@ -44,8 +44,9 @@ class AttemptLog:
     it does not keep yet, in number order; ``count`` is the next line number to assign, at most ``MAX_LOG_LINES + 1``
     (where ``MAX_LOG_LINES`` is the cut line); ``retry_count`` is the number of consecutive transient flush failures
     for the current batch (0 to ``MAX_FLUSH_RETRIES``); ``next_flush_at`` is the monotonic time in seconds before
-    which non-forced ``flush`` waits, or ``None`` when ready; ``flush_lock`` serializes uploads and retry-state
-    updates per attempt (lock order: ``flush_lock`` -> ``lock`` -> ``FLUSHER.lock``).
+    which non-forced ``flush`` waits, or ``None`` when ready; ``needs_resync`` is True after a batch drop so the next
+    flush reconciles ``stored_next_number`` before reusing line numbers; ``flush_lock`` serializes uploads and
+    retry-state updates per attempt (lock order: ``flush_lock`` -> ``lock`` -> ``FLUSHER.lock``).
 
     Purpose: ``capture_log`` makes one for each attempt; ``WorkLogHandler`` adds lines, and the flusher and the end
     of the attempt write them while preserving contiguous line numbering on recovery.
@@ -58,6 +59,7 @@ class AttemptLog:
         self.count = 0
         self.retry_count = 0
         self.next_flush_at: float | None = None
+        self.needs_resync = False
         self.lock = threading.Lock()
         self.flush_lock = threading.Lock()
 
@@ -74,6 +76,8 @@ class AttemptLog:
 
     def rebase_pending_locked(self, start: int) -> None:
         """Renumber ``self.pending`` contiguously from ``start`` (up to ``MAX_LOG_LINES``) while holding ``lock``."""
+        if self.pending and self.pending[-1].number == MAX_LOG_LINES:
+            self.pending = self.pending[:-1]
         if start > MAX_LOG_LINES:
             self.pending = []
             self.count = MAX_LOG_LINES + 1
@@ -104,10 +108,12 @@ class AttemptLog:
         """Write the pending lines to the queue.
 
         Uploads are serialized per attempt by ``flush_lock``. When ``force`` is True (such as at attempt end), backoff
-        delay is bypassed. On ``WorkConflictError``, resyncs the next stored line number once and rebases the batch if
-        it drifted; unresolved conflicts and errors in ``queue.unavailable_errors`` retry with exponential backoff up
-        to ``MAX_FLUSH_RETRIES`` times before dropping and rewinding line numbers for continuity. Other errors drop the
-        batch after logging once and rewind line numbers for continuity.
+        delay is bypassed. After a dropped batch (``needs_resync``), reconciles ``stored_next_number`` before sending
+        so direct SQL storage never silently discards new lines behind an already-committed row. On
+        ``WorkConflictError``, resyncs the next stored line number once and rebases the batch if it drifted; unresolved
+        conflicts and errors in ``queue.unavailable_errors`` retry with exponential backoff up to ``MAX_FLUSH_RETRIES``
+        times before dropping and rewinding line numbers for continuity. Other errors drop the batch after logging once
+        and rewind line numbers for continuity.
         """
         with self.flush_lock:
             with self.lock:
@@ -121,17 +127,10 @@ class AttemptLog:
                     self.next_flush_at = None
                     FLUSHER.discard(self)
                     return
+                needs_resync = self.needs_resync
             transient_error: Exception | None = None
             permanent_error: Exception | None = None
-            try:
-                self.queue.logs.append(
-                    self.item.queue,
-                    self.item.id,
-                    self.item.attempt_count,
-                    lines,
-                    created_sequence=self.item.created_sequence,
-                )
-            except WorkConflictError as conflict:
+            if needs_resync:
                 try:
                     actual_next = self.stored_next_number()
                 except self.queue.unavailable_errors as read_error:
@@ -141,6 +140,7 @@ class AttemptLog:
                 else:
                     if actual_next > MAX_LOG_LINES:
                         with self.lock:
+                            self.needs_resync = False
                             self.pending = []
                             self.count = MAX_LOG_LINES + 1
                             self.retry_count = 0
@@ -152,35 +152,76 @@ class AttemptLog:
                             self.item.id,
                         )
                         return
-                    if actual_next == lines[0].number:
-                        transient_error = conflict
-                    else:
-                        rebased = [
-                            replace(line, number=actual_next + index)
-                            for index, line in enumerate(lines)
-                            if actual_next + index <= MAX_LOG_LINES
-                        ]
-                        with self.lock:
+                    with self.lock:
+                        self.needs_resync = False
+                        if actual_next != lines[0].number:
+                            rebased = [
+                                replace(line, number=actual_next + index)
+                                for index, line in enumerate(lines)
+                                if actual_next + index <= MAX_LOG_LINES
+                            ]
                             self.rebase_pending_locked(actual_next + len(rebased))
-                        lines = rebased
-                        try:
-                            self.queue.logs.append(
-                                self.item.queue,
+                            lines = rebased
+            if transient_error is None and permanent_error is None:
+                try:
+                    self.queue.logs.append(
+                        self.item.queue,
+                        self.item.id,
+                        self.item.attempt_count,
+                        lines,
+                        created_sequence=self.item.created_sequence,
+                    )
+                except WorkConflictError as conflict:
+                    try:
+                        actual_next = self.stored_next_number()
+                    except self.queue.unavailable_errors as read_error:
+                        transient_error = read_error
+                    except Exception as read_error:
+                        permanent_error = read_error
+                    else:
+                        if actual_next > MAX_LOG_LINES:
+                            with self.lock:
+                                self.needs_resync = False
+                                self.pending = []
+                                self.count = MAX_LOG_LINES + 1
+                                self.retry_count = 0
+                                self.next_flush_at = None
+                                FLUSHER.discard(self)
+                            logger.warning(
+                                "dropped %d log lines of %s because the stored log is already full",
+                                len(lines),
                                 self.item.id,
-                                self.item.attempt_count,
-                                lines,
-                                created_sequence=self.item.created_sequence,
                             )
-                        except WorkConflictError as retry_error:
-                            transient_error = retry_error
-                        except self.queue.unavailable_errors as retry_error:
-                            transient_error = retry_error
-                        except Exception as retry_error:
-                            permanent_error = retry_error
-            except self.queue.unavailable_errors as error:
-                transient_error = error
-            except Exception as error:
-                permanent_error = error
+                            return
+                        if actual_next == lines[0].number:
+                            transient_error = conflict
+                        else:
+                            rebased = [
+                                replace(line, number=actual_next + index)
+                                for index, line in enumerate(lines)
+                                if actual_next + index <= MAX_LOG_LINES
+                            ]
+                            with self.lock:
+                                self.rebase_pending_locked(actual_next + len(rebased))
+                            lines = rebased
+                            try:
+                                self.queue.logs.append(
+                                    self.item.queue,
+                                    self.item.id,
+                                    self.item.attempt_count,
+                                    lines,
+                                    created_sequence=self.item.created_sequence,
+                                )
+                            except WorkConflictError as retry_error:
+                                transient_error = retry_error
+                            except self.queue.unavailable_errors as retry_error:
+                                transient_error = retry_error
+                            except Exception as retry_error:
+                                permanent_error = retry_error
+                except self.queue.unavailable_errors as error:
+                    transient_error = error
+                except Exception as error:
+                    permanent_error = error
 
             if transient_error is not None:
                 with self.lock:
@@ -188,6 +229,7 @@ class AttemptLog:
                         retries = self.retry_count
                         self.retry_count = 0
                         self.next_flush_at = None
+                        self.needs_resync = True
                         retry_delay_seconds: float | None = None
                         self.rebase_pending_locked(lines[0].number)
                         if self.pending:
@@ -228,6 +270,7 @@ class AttemptLog:
                 with self.lock:
                     self.retry_count = 0
                     self.next_flush_at = None
+                    self.needs_resync = True
                     self.rebase_pending_locked(lines[0].number)
                     if self.pending:
                         FLUSHER.hold(self)
