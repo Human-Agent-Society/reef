@@ -1416,10 +1416,12 @@ def test_candidate_requires_a_live_rollout_lease(stoppable, monkeypatch, reason)
     rollout = rollout_item_id("eval", 0, 0)
     scenario = "code" if reason == "other-scenario" else "math"
     if reason != "missing":
-        now = 1 if reason == "expired" else time.time()
-        queue.append(NewWork(EVALUATIONS_QUEUE, rollout, scenario, EVALUATION_ROLLOUT_KIND, {}), now=now)
-        queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND], now=now)
-        queue.start(EVALUATIONS_QUEUE, rollout, "evaluation", now=now)
+        queue.append(NewWork(EVALUATIONS_QUEUE, rollout, scenario, EVALUATION_ROLLOUT_KIND, {}))
+        queue.take(EVALUATIONS_QUEUE, "evaluation", [EVALUATION_ROLLOUT_KIND])
+        queue.start(EVALUATIONS_QUEUE, rollout, "evaluation")
+    if reason == "expired":
+        # The lease ends only now: control returns an expired item at any moment, also between a take and a start.
+        assert queue.extend_lease(EVALUATIONS_QUEUE, rollout, "evaluation", now=1).lease_expires_at < time.time()
 
     read_items = queue.read_items
     reads = 0
