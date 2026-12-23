@@ -122,7 +122,7 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
         "name": "probe",
         "executor": backend,
         "command": [sys.executable, "-c", probe, str(marker)],
-        "ready": f"test -s {marker}",
+        "ready": ["test", "-s", str(marker)],
         "ready_timeout": 30,
     }
     monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [probe_service])
