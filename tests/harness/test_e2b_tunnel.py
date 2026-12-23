@@ -14,6 +14,8 @@ import tarfile
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,17 +53,17 @@ def test_command_disconnect_reconnects_without_starting_the_command_again(tmp_pa
         resumed.wait.return_value = SimpleNamespace(exit_code=0, stdout="complete output", stderr="")
     else:
         resumed.wait.side_effect = failure
-    session = E2BSession(sandbox)
     pushed, pulled = [], []
-    monkeypatch.setattr(session, "push", pushed.append)
-    monkeypatch.setattr(session, "pull", pulled.append)
-    if disconnects == 1:
-        outcome = session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-        assert outcome == ProcessOutcome(0, "complete output", "")
-    else:
-        with pytest.raises(ProgramLaunchError, match="connection"):
-            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-        sandbox.commands.kill.assert_called_once_with(42)
+    with closing(E2BSession(sandbox)) as session:
+        monkeypatch.setattr(session, "push", pushed.append)
+        monkeypatch.setattr(session, "pull", pulled.append)
+        if disconnects == 1:
+            outcome = session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+            assert outcome == ProcessOutcome(0, "complete output", "")
+        else:
+            with pytest.raises(ProgramLaunchError, match="connection"):
+                session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+            sandbox.commands.kill.assert_called_once_with(42)
     sandbox.commands.run.assert_called_once()
     assert sandbox.commands.run.call_args.kwargs["background"] is True
     assert sandbox.commands.connect.call_count == min(disconnects, 2)
@@ -78,15 +80,18 @@ def test_command_timeout_kills_the_process_before_copying_its_files(tmp_path, mo
     command = sandbox.commands.run.return_value
     command.pid = 42
     command.wait.side_effect = e2b.TimeoutException("deadline exceeded")
-    session = E2BSession(sandbox)
-    monkeypatch.setattr(session, "push", lambda root: None)
+    pulled = []
 
     def pull(root):
         sandbox.commands.kill.assert_called_once_with(42)
+        pulled.append(root)
 
-    monkeypatch.setattr(session, "pull", pull)
-    with pytest.raises(ProgramTimeoutError):
-        session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+    with closing(E2BSession(sandbox)) as session:
+        monkeypatch.setattr(session, "push", lambda root: None)
+        monkeypatch.setattr(session, "pull", pull)
+        with pytest.raises(ProgramTimeoutError):
+            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+    assert pulled == [tmp_path]
     sandbox.commands.connect.assert_not_called()
 
 
@@ -103,11 +108,11 @@ def test_reconnecting_does_not_extend_the_command_deadline(tmp_path, monkeypatch
     process = sandbox.commands.run.return_value
     process.pid = 42
     process.wait.side_effect = rpc.ConnectError(Code.INTERNAL, "connection interrupted")
-    session = E2BSession(sandbox)
-    monkeypatch.setattr(session, "push", lambda root: None)
-    monkeypatch.setattr(session, "pull", lambda root: None)
-    with pytest.raises(ProgramTimeoutError):
-        session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+    with closing(E2BSession(sandbox)) as session:
+        monkeypatch.setattr(session, "push", lambda root: None)
+        monkeypatch.setattr(session, "pull", lambda root: None)
+        with pytest.raises(ProgramTimeoutError):
+            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
     sandbox.commands.connect.assert_not_called()
     sandbox.commands.kill.assert_called_once_with(42)
 
@@ -234,6 +239,38 @@ def serve(handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+@contextmanager
+def connected(
+    relay: Relay,
+    tunnel_handler: type[BaseHTTPRequestHandler],
+    *,
+    pollers: int = 1,
+    tunnel_headers: Mapping[str, str] | None = None,
+) -> Iterator[tuple[Gateway, str]]:
+    """A gateway behind ``relay`` in this process, with ``tunnel_handler`` on the side of the started pump: the
+    gateway, and the address that a process of the sandbox calls."""
+    gateway = Gateway()
+    local_server, tunnel_server = serve(relay.local_handler()), serve(tunnel_handler)
+    pump = TunnelPump(
+        f"http://127.0.0.1:{tunnel_server.server_port}",
+        "test-secret",
+        gateway.port,
+        pollers=pollers,
+        tunnel_headers=tunnel_headers,
+    )
+    try:
+        pump.start(timeout=10)
+        assert pump.failure is None
+        yield gateway, f"http://127.0.0.1:{local_server.server_port}"
+    finally:
+        gateway.release.set()
+        pump.stop()
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+        gateway.close()
 
 
 #: The traffic access token of a private sandbox in these tests.
@@ -378,7 +415,6 @@ def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_tracebac
 @pytest.mark.unit
 @pytest.mark.parametrize("lost_acknowledgements", [1, 3])
 def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(lost_acknowledgements: int) -> None:
-    gateway = Gateway()
     relay = Relay("test-secret")
     handler = relay.tunnel_handler()
     lost: list[int] = []
@@ -392,36 +428,21 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(lost_ack
                 return
             super().answer(status, body)
 
-    local_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.local_handler())
-    tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), LoseAcknowledgement)
-    for server in (local_server, tunnel_server):
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=1)
-    try:
-        pump.start(timeout=10)
+    with connected(relay, LoseAcknowledgement) as (gateway, local_url):
         gateway.release.set()
-        request = post(f"http://127.0.0.1:{local_server.server_port}/stream", {})
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(post(f"{local_url}/stream", {}), timeout=10) as response:
             if lost_acknowledgements == 1:
                 assert response.read() == b"data: one\n\ndata: two\n\n"
             else:
                 with pytest.raises(http.client.IncompleteRead):
                     response.read()
         assert len(lost) == lost_acknowledgements
-    finally:
-        pump.stop()
-        for server in (local_server, tunnel_server):
-            server.shutdown()
-            server.server_close()
-        gateway.close()
 
 
 @pytest.mark.unit
 def test_a_request_whose_handout_was_lost_goes_out_again_and_reaches_the_gateway_once(monkeypatch) -> None:
     # The pump's first poll loses the answer that carried the request, as a failed sandbox exchange does.
     monkeypatch.setattr(relay_module, "REOFFER_SECONDS", 0.3)
-    gateway = Gateway()
     relay = Relay("test-secret")
     lost: list[str] = []
 
@@ -434,64 +455,36 @@ def test_a_request_whose_handout_was_lost_goes_out_again_and_reaches_the_gateway
                 return
             super().answer(status, body)
 
-    local_server = serve(relay.local_handler())
-    tunnel_server = serve(LoseHandout)
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=2)
-    try:
-        pump.start(timeout=10)
-        with urllib.request.urlopen(
-            post(f"http://127.0.0.1:{local_server.server_port}/echo", {"x": 1}), timeout=10
-        ) as r:
-            assert r.status == 201 and json.loads(r.read())["body"] == {"x": 1}
+    with connected(relay, LoseHandout, pollers=2) as (gateway, local_url):
+        with urllib.request.urlopen(post(f"{local_url}/echo", {"x": 1}), timeout=10) as response:
+            assert response.status == 201 and json.loads(response.read())["body"] == {"x": 1}
         assert len(lost) == 1
         assert len(gateway.received) == 1
-    finally:
-        pump.stop()
-        for server in (local_server, tunnel_server):
-            server.shutdown()
-            server.server_close()
-        gateway.close()
 
 
 @pytest.mark.unit
 def test_a_slow_answer_goes_out_again_but_reaches_the_gateway_once(monkeypatch) -> None:
     monkeypatch.setattr(relay_module, "REOFFER_SECONDS", 0.1)
-    gateway = Gateway()
     relay = Relay("test-secret")
-    local_server = serve(relay.local_handler())
-    tunnel_server = serve(relay.tunnel_handler())
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=3)
     waited: list[bytes] = []
-    try:
-        pump.start(timeout=10)
+    with connected(relay, relay.tunnel_handler(), pollers=3) as (gateway, local_url):
         waiter = threading.Thread(
-            target=lambda: waited.append(
-                urllib.request.urlopen(
-                    post(f"http://127.0.0.1:{local_server.server_port}/wait", {}), timeout=10
-                ).read()
-            )
+            target=lambda: waited.append(urllib.request.urlopen(post(f"{local_url}/wait", {}), timeout=10).read())
         )
         waiter.start()
         assert gateway.waiting.wait(10)
         # The relay gives the unanswered request out again several times while the gateway holds it.
         threading.Event().wait(0.6)
-        urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/arrive", {}), timeout=10).read()
+        urllib.request.urlopen(post(f"{local_url}/arrive", {}), timeout=10).read()
         waiter.join(10)
         assert waited == [b"waited"]
         assert len(gateway.received) == 2
         assert not relay.given and not relay.waiting
-    finally:
-        pump.stop()
-        for server in (local_server, tunnel_server):
-            server.shutdown()
-            server.server_close()
-        gateway.close()
 
 
 @pytest.mark.unit
 def test_a_relay_that_answers_after_a_refused_poll_starts_the_pump() -> None:
     # The sandbox is reachable a moment before its relay listens, and E2B answers that first poll with 502.
-    gateway = Gateway()
     relay = Relay("test-secret")
     refused: list[str] = []
 
@@ -502,25 +495,13 @@ def test_a_relay_that_answers_after_a_refused_poll_starts_the_pump() -> None:
                 status = 502
             super().answer(status, body)
 
-    tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), RefuseFirstReady)
-    tunnel_server.daemon_threads = True
-    threading.Thread(target=tunnel_server.serve_forever, daemon=True).start()
-    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=1)
-    try:
-        pump.start(timeout=10)
+    with connected(relay, RefuseFirstReady):
         assert refused == ["/ready"]
-        assert pump.failure is None
-    finally:
-        pump.stop()
-        tunnel_server.shutdown()
-        tunnel_server.server_close()
-        gateway.close()
 
 
 @pytest.mark.unit
 def test_a_private_port_gets_the_token_on_each_relay_request_and_the_reef_port_never_does() -> None:
     # The relay behind a private E2B port: the provider refuses a request without the sandbox's token.
-    gateway = Gateway()
     relay = Relay("test-secret")
     seen: list[tuple[str, str | None, str | None]] = []
 
@@ -533,25 +514,11 @@ def test_a_private_port_gets_the_token_on_each_relay_request_and_the_reef_port_n
                 return False
             return super().allowed()
 
-    local_server, tunnel_server = serve(relay.local_handler()), serve(PrivatePort)
-    pump = TunnelPump(
-        f"http://127.0.0.1:{tunnel_server.server_port}",
-        "test-secret",
-        gateway.port,
-        pollers=1,
-        tunnel_headers={TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN},
-    )
-    try:
-        pump.start(timeout=10)
-        request = post(f"http://127.0.0.1:{local_server.server_port}/echo", {"x": 1}, {"Authorization": "Bearer in"})
+    tunnel_headers = {TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN}
+    with connected(relay, PrivatePort, tunnel_headers=tunnel_headers) as (gateway, local_url):
+        request = post(f"{local_url}/echo", {"x": 1}, {"Authorization": "Bearer in"})
         with urllib.request.urlopen(request, timeout=10) as response:
             assert json.loads(response.read()) == {"body": {"x": 1}, "auth": "Bearer in"}
-    finally:
-        pump.stop()
-        for server in (local_server, tunnel_server):
-            server.shutdown()
-            server.server_close()
-        gateway.close()
     assert {path for path, _, _ in seen} == {"ready", "next", "reply"}
     assert all(token == TRAFFIC_TOKEN and secret == "test-secret" for _, token, secret in seen)
     # The Reef port gets the process's request only: neither the provider's token nor the relay's secret.
@@ -565,7 +532,6 @@ def test_a_private_port_gets_the_token_on_each_relay_request_and_the_reef_port_n
 def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
     """A redirect from the relay's address fails the one request it answers. Neither the provider's token nor the
     relay's secret reaches the redirect's target, and an answer the relay did not take never counts as delivered."""
-    gateway = Gateway()
     relay = Relay("test-secret")
     redirected: list[str] = []
     stolen: list[dict[str, str]] = []
@@ -601,17 +567,9 @@ def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
             self.end_headers()
             return False
 
-    local_server, tunnel_server = serve(relay.local_handler()), serve(RedirectOnce)
-    pump = TunnelPump(
-        f"http://127.0.0.1:{tunnel_server.server_port}",
-        "test-secret",
-        gateway.port,
-        pollers=1,
-        tunnel_headers={TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN},
-    )
-    request = post(f"http://127.0.0.1:{local_server.server_port}/echo", {"x": 1})
-    try:
-        pump.start(timeout=10)
+    tunnel_headers = {TRAFFIC_ACCESS_TOKEN_HEADER: TRAFFIC_TOKEN}
+    with connected(relay, RedirectOnce, tunnel_headers=tunnel_headers) as (_, local_url):
+        request = post(f"{local_url}/echo", {"x": 1})
         if redirected_path == "reply":
             # The relay did not take the answer's first piece, so the process gets an error and not the answer.
             with pytest.raises(urllib.error.HTTPError) as failed:
@@ -622,12 +580,8 @@ def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
             # A refused /ready or /next is tried again, and the tunnel still answers.
             with urllib.request.urlopen(request, timeout=10) as response:
                 assert json.loads(response.read())["body"] == {"x": 1}
-    finally:
-        pump.stop()
-        for server in (local_server, tunnel_server, target):
-            server.shutdown()
-            server.server_close()
-        gateway.close()
+    target.shutdown()
+    target.server_close()
     assert len(redirected) == 1 and redirected[0].startswith(f"/{redirected_path}")
     assert stolen == []
 
@@ -769,10 +723,11 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
     e2b = pytest.importorskip("e2b")
 
     import reef.execution.sandbox.remote as remote_executor
-    from reef.execution.sandbox.e2b.executor import SANDBOX_MAX_TIMEOUT_S, E2BExecutor, E2BSession
+    from reef.execution.sandbox.e2b import executor
 
     asked: list[int] = []
     extended: list[int] = []
+    renewed = threading.Event()
 
     class Sandbox:
         def __init__(self):
@@ -780,6 +735,7 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
 
         def set_timeout(self, seconds):
             extended.append(seconds)
+            renewed.set()
 
         def kill(self):
             return True
@@ -790,27 +746,19 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
 
     monkeypatch.setattr(e2b.Sandbox, "create", staticmethod(create))
     monkeypatch.setattr(remote_executor, "REAPED_OWNERS", set())
+    monkeypatch.setattr(executor, "SANDBOX_RENEW_MARGIN_S", 3599)
 
     # Four hours of agent run: the sandbox is still created within what E2B grants.
-    session = E2BExecutor(api_key="k", template="reef-pi", timeout_s=14400).open()
-    try:
-        assert asked == [SANDBOX_MAX_TIMEOUT_S]
-        # The keeper asks for the ceiling again rather than waiting out its own period.
-        session.keeper.sandbox.set_timeout(SANDBOX_MAX_TIMEOUT_S)
-        assert extended == [SANDBOX_MAX_TIMEOUT_S]
-        assert session.keeper.is_alive() and not session.keeper.stopped.is_set()
-    finally:
-        session.close()
-    assert session.keeper.stopped.is_set()
+    with closing(E2BExecutor(api_key="k", template="reef-pi", timeout_s=14400).open()) as session:
+        assert asked == [3600]
+        assert renewed.wait(10), "the keeper never extended the sandbox deadline"
+        assert extended[0] == 3600
+    session.keeper.join(timeout=10)
+    assert not session.keeper.is_alive()
 
     # A short run asks for what it needs and no more.
     E2BExecutor(api_key="k", template="reef-pi", timeout_s=60).open().close()
     assert asked[-1] == 660
-
-    # A session closed twice stops its keeper once and stays closed.
-    plain = E2BSession(Sandbox())
-    plain.close()
-    assert plain.keeper.stopped.is_set()
 
 
 class CreatedSandbox:
