@@ -1173,6 +1173,11 @@ def test_tunnel_pump_bounds_taken_request_ids(monkeypatch) -> None:
             ) as response:
                 assert response.status == 201
                 assert json.loads(response.read())["body"] == {"i": index}
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while seen_ids[-1] not in pump.taken and time.monotonic() < deadline:
+            time.sleep(0.01)
         pump.stop()
         assert list(pump.taken.keys()) == seen_ids[-4:]
     finally:
@@ -1391,5 +1396,140 @@ def test_tunnel_pump_resets_stream_finished_across_retry_attempts(monkeypatch: p
 
         assert attempts == 3
         assert server_hits == 2
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_tunnel_pump_retains_unresolved_request_id_across_taken_evictions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    monkeypatch.setattr(remote_module, "MAX_TAKEN_REQUESTS", 2)
+
+    async def exercise() -> None:
+        local_hits: list[str] = []
+        queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        finished: dict[str, asyncio.Event] = {}
+
+        async def local_handler(request: web.Request) -> web.Response:
+            local_hits.append(request.path)
+            return web.Response(text=request.path)
+
+        async def tunnel_ready(request: web.Request) -> web.Response:
+            return web.Response(status=200)
+
+        async def tunnel_next(request: web.Request) -> web.Response:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.05)
+            except TimeoutError:
+                return web.Response(status=204)
+            return web.json_response(item)
+
+        async def tunnel_reply(request: web.Request) -> web.Response:
+            rid = request.match_info["id"]
+            await request.read()
+            if rid == "unconfirmed-1":
+                return web.Response(status=503)
+            event = finished.get(rid)
+            if event is not None:
+                event.set()
+            return web.Response(status=200)
+
+        local_app = web.Application()
+        local_app.router.add_get("/{name}", local_handler)
+        tunnel_app = web.Application()
+        tunnel_app.router.add_get("/ready", tunnel_ready)
+        tunnel_app.router.add_get("/next", tunnel_next)
+        tunnel_app.router.add_post("/reply/{id}", tunnel_reply)
+
+        async with TestServer(local_app) as local_server, TestServer(tunnel_app) as tunnel_server:
+            pump = TunnelPump(str(tunnel_server.make_url("")), "test-secret", local_server.port, pollers=1)
+            for rid in ("ok-1", "ok-2", "ok-3", "ok-4"):
+                finished[rid] = asyncio.Event()
+            await queue.put(
+                {"id": "unconfirmed-1", "method": "GET", "path": "/unconfirmed", "headers": {}, "body": ""}
+            )
+            await asyncio.to_thread(pump.start, 10)
+            try:
+                for rid in ("ok-1", "ok-2", "ok-3", "ok-4"):
+                    await queue.put({"id": rid, "method": "GET", "path": f"/{rid}", "headers": {}, "body": ""})
+                    await asyncio.wait_for(finished[rid].wait(), timeout=5)
+                await queue.put(
+                    {"id": "unconfirmed-1", "method": "GET", "path": "/unconfirmed", "headers": {}, "body": ""}
+                )
+                await asyncio.sleep(0.15)
+                assert "unconfirmed-1" in pump.unresolved
+                assert "unconfirmed-1" not in pump.taken
+                assert len(pump.taken) == 2
+                assert local_hits.count("/unconfirmed") == 1
+                pump.unresolved["unconfirmed-1"] = pump.loop.time() - 1.0
+                pump.prune_unresolved()
+                assert "unconfirmed-1" not in pump.unresolved
+            finally:
+                await asyncio.to_thread(pump.stop)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.unit
+def test_tunnel_pump_sends_502_when_relay_rejects_oversized_empty_body_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def exercise() -> None:
+        oversized_headers = {f"X-Pad-{index}": "x" * 7000 for index in range(10)}
+
+        async def local_huge_headers(request: web.Request) -> web.Response:
+            return web.Response(status=204, headers=oversized_headers)
+
+        local_app = web.Application()
+        local_app.router.add_get("/huge", local_huge_headers)
+        relay = Relay("test-secret")
+        seen_ids: list[str] = []
+        original_enqueue = relay.enqueue
+
+        def tracking_enqueue(method: str, path: str, headers: dict[str, str], body: bytes):
+            pending = original_enqueue(method, path, headers, body)
+            seen_ids.append(pending.id)
+            return pending
+
+        monkeypatch.setattr(relay, "enqueue", tracking_enqueue)
+        relay_local = serve(relay.local_handler())
+        relay_tunnel = serve(relay.tunnel_handler())
+
+        async with TestServer(local_app) as local_server:
+            pump = TunnelPump(f"http://127.0.0.1:{relay_tunnel.server_port}", "test-secret", local_server.port)
+            await asyncio.to_thread(pump.start, 10)
+            try:
+
+                def fetch_status() -> int:
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{relay_local.server_port}/huge", timeout=10
+                        ) as resp:
+                            return resp.status
+                    except urllib.error.HTTPError as err:
+                        return err.code
+
+                status = await asyncio.to_thread(fetch_status)
+                assert status == 502
+                deadline = time.monotonic() + 5.0
+                while seen_ids[0] not in pump.taken and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert seen_ids[0] in pump.taken
+                assert seen_ids[0] not in pump.unresolved
+            finally:
+                await asyncio.to_thread(pump.stop)
+                for server in (relay_local, relay_tunnel):
+                    server.shutdown()
+                    server.server_close()
 
     asyncio.run(exercise())

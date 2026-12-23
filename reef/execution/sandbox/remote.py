@@ -60,6 +60,7 @@ from reef.execution.sandbox.process import (
     SandboxProgram,
     SandboxUnavailableError,
 )
+from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,8 @@ HOP_BY_HOP = frozenset(
 RELAY_SECRET_HEADER = "x-relay-secret"
 #: Maximum number of recent request IDs retained in :attr:`TunnelPump.taken` for redelivery deduplication.
 MAX_TAKEN_REQUESTS = 1024
+#: How long an unconfirmed request ID stays in :attr:`TunnelPump.unresolved` before expiring past the relay lifetime.
+UNRESOLVED_RETENTION_S = ANSWER_SECONDS + REOFFER_SECONDS
 #: An HTTP header name: an RFC 9110 token.
 HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 #: A header value of the tunnel: visible ASCII characters, with spaces only between them.
@@ -504,8 +507,10 @@ class TunnelPump:
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
     names a header and never its value. ``taken`` is an ordered set-like mapping holding at most
-    :data:`MAX_TAKEN_REQUESTS` recent request IDs (oldest evicted first): the relay gives a request out again when
-    no reply header arrives in time, and the pump answers each ID once.
+    :data:`MAX_TAKEN_REQUESTS` confirmed request IDs (oldest evicted first). ``active`` holds IDs currently running
+    inside :meth:`serve`. ``unresolved`` maps IDs whose reply delivery ended without confirmation to their monotonic
+    expiry time (``UNRESOLVED_RETENTION_S`` beyond completion) so completed-request churn cannot evict them while the
+    relay may still reoffer them.
     Purpose: :meth:`RemoteSession.forward` makes one for each forwarded port. Each request to the relay (``/ready``,
     ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
     header reaches another address. Reply requests stream one JSON header line followed by raw bytes without
@@ -538,6 +543,7 @@ class TunnelPump:
         self.port = port
         self.pollers = pollers
         self.active: set[str] = set()
+        self.unresolved: dict[str, float] = {}
         self.taken: OrderedDict[str, None] = OrderedDict()
         self.headers = {**(tunnel_headers or {}), RELAY_SECRET_HEADER: secret}
         self.ready = threading.Event()
@@ -589,6 +595,15 @@ class TunnelPump:
             await asyncio.sleep(0.5)
         return False
 
+    def prune_unresolved(self) -> None:
+        """Drop unconfirmed request IDs older than the relay's answer lifetime."""
+        now = self.loop.time()
+        while self.unresolved:
+            oldest_id, expires_at = next(iter(self.unresolved.items()))
+            if expires_at > now:
+                break
+            self.unresolved.pop(oldest_id)
+
     async def poll(self, tunnel: ClientSession, local: ClientSession) -> None:
         while True:
             try:
@@ -607,22 +622,28 @@ class TunnelPump:
                 await asyncio.sleep(1)
                 continue
             request_id = request["id"]
-            if request_id in self.active:
+            self.prune_unresolved()
+            if request_id in self.active or request_id in self.unresolved:
                 continue
             if request_id in self.taken:
                 self.taken.move_to_end(request_id)
                 continue
+            settled = False
             self.active.add(request_id)
             try:
-                await self.serve(tunnel, local, request)
+                settled = await self.serve(tunnel, local, request)
             finally:
                 self.active.discard(request_id)
-                self.taken[request_id] = None
-                self.taken.move_to_end(request_id)
-                while len(self.taken) > MAX_TAKEN_REQUESTS:
-                    self.taken.popitem(last=False)
+                self.prune_unresolved()
+                if settled:
+                    self.taken[request_id] = None
+                    self.taken.move_to_end(request_id)
+                    while len(self.taken) > MAX_TAKEN_REQUESTS:
+                        self.taken.popitem(last=False)
+                else:
+                    self.unresolved[request_id] = self.loop.time() + UNRESOLVED_RETENTION_S
 
-    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> None:
+    async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> bool:
         reply = f"{self.url}/reply/{request['id']}"
         stream_timeout = ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=3600)
 
@@ -672,7 +693,7 @@ class TunnelPump:
                 url = loopback_url(self.port, request.get("path") or "/")
             except ValueError as refused:
                 await send_buffered(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8"))
-                return
+                return True
             async with local.request(
                 str(request.get("method") or "GET"),
                 url,
@@ -713,7 +734,7 @@ class TunnelPump:
                         ) as relay_response:
                             if relay_response.status == 410:
                                 relay_response.close()
-                                return
+                                return True
                             if relay_response.status >= 300:
                                 relay_response.close()
                                 raise ClientResponseError(
@@ -724,7 +745,7 @@ class TunnelPump:
                                     headers=relay_response.headers,
                                 )
                             await relay_response.read()
-                        return
+                        return True
                     except ClientResponseError as exc:
                         if (exc.status < 500 and exc.status != 429) or body_started or attempt == 2:
                             raise
@@ -734,7 +755,7 @@ class TunnelPump:
                         if stream_finished:
                             # The full stream was handed to the transport before the trailing 200 ACK failed.
                             logger.debug("the sandbox tunnel lost the trailing reply acknowledgement: %s", exc)
-                            return
+                            return False
                         if body_started or attempt == 2:
                             raise
                     await asyncio.sleep(0.25 * (attempt + 1))
@@ -744,14 +765,17 @@ class TunnelPump:
             logger.warning("the sandbox tunnel response was interrupted: %s", exc)
             redirected = isinstance(exc, ClientResponseError) and 300 <= exc.status < 400
             if upstream_failed or (body_started and not redirected):
-                return
-            if isinstance(exc, ClientResponseError) and exc.status in (400, 410):
-                return
+                return False
+            if isinstance(exc, ClientResponseError) and exc.status == 410:
+                return True
             try:
                 error_body = f"the Reef host did not answer: {exc}".encode()
                 await send_buffered(502, {"Content-Type": "text/plain"}, error_body)
+                return True
             except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
                 logger.debug("the sandbox tunnel lost a reply: %s", failure)
+                return False
+        return True
 
 
 __all__ = [
