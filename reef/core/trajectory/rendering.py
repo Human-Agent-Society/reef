@@ -366,7 +366,10 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
         if rendered is None:
             left_out.append(index)
         else:
-            samples.extend(replace(segment, group_id=sample.group_id) for segment in rendered)
+            records = sample.source_agent_record_ids
+            samples.extend(
+                replace(segment, group_id=sample.group_id, source_agent_record_ids=records) for segment in rendered
+            )
     return JobData(data.data_id, tuple(samples), request=data.request), tuple(left_out)
 
 

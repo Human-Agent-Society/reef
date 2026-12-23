@@ -320,9 +320,15 @@ def test_the_times_that_one_trajectory_trains_render_once() -> None:
     rendered_job_data(once, CountingTemplate())
     calls = CountingTemplate.calls
     assert calls > 0
-    copies = tuple(TrajectorySample(document, group_id=group) for group in ("g", "g#2", "g#3"))
+    copies = tuple(
+        TrajectorySample(document, group_id=group, source_agent_record_ids=(f"record of {group}",))
+        for group in ("g", "g#2", "g#3")
+    )
     data, left_out = rendered_job_data(JobData("d", copies), CountingTemplate())
     assert CountingTemplate.calls == 2 * calls
     assert left_out == ()
     assert [sample.group_id for sample in data.samples] == ["g", "g#2", "g#3"]
+    assert [sample.source_agent_record_ids for sample in data.samples] == [
+        sample.source_agent_record_ids for sample in copies
+    ]
     assert data.samples[0].training["tokens"] == data.samples[2].training["tokens"]
