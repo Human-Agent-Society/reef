@@ -541,7 +541,8 @@ refuses ``artifact_evaluation``, so a Slime recipe uses a class that reads no sc
      http://127.0.0.1:8900/reef/scenarios/demo/update
 
 The keys of ``artifact_evaluation`` are those of an evaluation request without ``artifact_id``
-(`POST .../evaluations <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__).
+and ``benchmark`` (`POST .../evaluations
+<../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__), and ``supersede_older``.
 
 This class accepts a version whose mean score is at
 least a half (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):

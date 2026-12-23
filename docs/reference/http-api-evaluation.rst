@@ -132,6 +132,9 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
        IDs that start with ``recipe:`` are reserved for recipes.
 
+``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
+
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
 
