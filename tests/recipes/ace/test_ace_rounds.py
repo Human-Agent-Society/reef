@@ -9,6 +9,7 @@ cover what only a round has: a failed attempt, a version that does not serve, an
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -602,20 +603,20 @@ def stopping(tmp_path: Path, module: str, **environ: object) -> dict[str, str]:
     return {"PYTHONPATH": path, **{name: str(value) for name, value in environ.items()}}
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("lost_after", "lost_call", "runs_kept"),
-    # The writes of the state: the served playbook, the job, then the playbook and the job after each of the two runs,
-    # and the finished job. The next attempt asks the model again for the runs that the state does not hold.
-    [
-        *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
-        ("import_artifact", 1, 2),
-        ("propose", 1, 2),
-        ("resume_when", 1, 2),
-    ],
+#: Each call after which an attempt is lost, its number, and the runs that the state holds then. The writes of the state
+#: are the served playbook, the job, then the playbook and the job after each of the two runs, and the finished job. The
+#: next attempt asks the model again for the runs that the state does not hold.
+LOST_CALLS = (
+    *(("set", call, runs_kept) for call, runs_kept in enumerate((0, 0, 0, 1, 1, 2, 2), 1)),
+    ("import_artifact", 1, 2),
+    ("propose", 1, 2),
+    ("resume_when", 1, 2),
 )
+
+
+@pytest.mark.integration
 def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
-    rounds: Callable[..., AceRounds], tmp_path: Path, lost_after: str, lost_call: int, runs_kept: int
+    rounds: Callable[..., AceRounds], model: ScriptedModel, tmp_path: Path
 ) -> None:
     sessions = [*session("a", "First."), *session("b", "Second.")]
     first = [reflection(), curation("From a.", "Also from a.", section="Common mistakes to avoid")]
@@ -624,19 +625,23 @@ def test_an_attempt_after_a_lost_one_serves_what_one_attempt_does(
     whole.accept(*sessions)
     whole.passed(*first, *second)
 
-    ace = rounds(job_samples=2, base_rules=BASE_RULES)
-    ace.accept(*sessions)
-    environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
-    lost = ace.round(*first, *second, environ=environ)
-    assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, ace.output.stderr
-    again = ace.passed(*[*first, *second][2 * runs_kept :])
-    assert ace.tree() == whole.tree() and ace.notes() == whole.notes()
-    imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
-    assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1
-    # The next round starts after the runs.
-    ace.accept(*session("c", "Third."), *session("d", "Fourth."))
-    ace.passed(reflection(), curation("From c."), reflection(), curation())
-    assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules()
+    for number, (lost_after, lost_call, runs_kept) in enumerate(LOST_CALLS):
+        case = (lost_after, lost_call)
+        environ = stopping(tmp_path, LOST, LOST_AFTER=lost_after, LOST_CALL=lost_call)
+        with contextlib.closing(
+            AceRounds(tmp_path / f"lost-{number}", model, job_samples=2, base_rules=BASE_RULES)
+        ) as ace:
+            ace.accept(*sessions)
+            lost = ace.round(*first, *second, environ=environ)
+            assert ace.output.returncode == 9 and lost is not None and lost.attempt == 2, (case, ace.output.stderr)
+            again = ace.passed(*[*first, *second][2 * runs_kept :])
+            assert ace.tree() == whole.tree() and ace.notes() == whole.notes(), case
+            imported = [row for row in ace.current.artifact_catalog.artifacts() if row["operation"] == "import"]
+            assert again.candidates == (ace.serving(),) == (imported[0]["artifact_id"],) and len(imported) == 1, case
+            # The next round starts after the runs.
+            ace.accept(*session("c", "Third."), *session("d", "Fourth."))
+            ace.passed(reflection(), curation("From c."), reflection(), curation())
+            assert "[ace-00003] helpful=0 harmful=0 :: From c." in ace.rules(), case
 
 
 @pytest.mark.integration
@@ -928,7 +933,8 @@ def test_the_config_can_name_a_model_outside_reef(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+# urllib's own handler follows the first one of a POST, and refuses the second one.
+@pytest.mark.parametrize("status", [302, 308])
 def test_a_model_call_follows_no_redirect(rounds: Callable[..., AceRounds], model: ScriptedModel, status: int) -> None:
     other = ScriptedModel()
     thread = threading.Thread(target=other.serve_forever, daemon=True)
