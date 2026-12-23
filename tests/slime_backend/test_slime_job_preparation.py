@@ -126,39 +126,25 @@ def test_preparation_rejects_unsupported_objective_batch_pairs(batch, objective,
         prepare_slime_job(batch, objective, {}, StepScheduling(), step_size=1)
 
 
-def test_slime_backend_preparation_emits_framework_agnostic_rows() -> None:
-    prepared = prepare_slime_job(policy_batch(), "sft", {}, StepScheduling(), step_size=1)
-    assert prepared.payload is not None
-    payload = prepared.payload
-
-    assert payload["loss"] == "sft"
-    assert "advantages" not in payload
-    assert payload["samples"] == [
-        ["i1", [1, 2], [0, 1], [-0.2, -0.15], 1.0],
-        ["i2", [3, 4], [1, 1], [-0.1, -0.05], 0.5],
-    ]
-
-
-def test_slime_backend_preparation_emits_sao_rows_with_action_mask_and_source_fields() -> None:
-    # SAO ships an 8-element row: the action mask (for skip-observation GAE)
-    # and rollout source fields (producing artifact ID, creation time) have no
-    # slot in the policy 5-tuple. Each sample is its own rollout (no grouping)
-    # and advantages are never shipped — the critic computes them in-backend.
-    batch = JobData(
-        "math:sao:1",
-        (
-            policy_trajectory(
-                source_agent_record_id="i1",
-                tokens=(5, 1, 2, 3),
-                loss_mask=(1, 0, 1),
-                action_mask=(1, 0, 1),
-                rollout_log_probs=(-0.1, -0.2, -0.3),
-                reward=0.9,
-                artifact_id="artifact-3",
-                rollout_created_at=1234.5,
-            ),
+def test_preparation_keeps_sao_samples_separate_and_ships_their_action_mask_and_source_fields() -> None:
+    # SAO ships an 8-element row: the action mask (for skip-observation GAE) and the rollout's source fields (the
+    # artifact that produced it, its creation time) have no slot in the policy 5-tuple. A sample without recorded
+    # source fields still ships, with None. Each sample is its own rollout, also in a group, and the payload has no
+    # advantages: the critic computes them in the backend.
+    samples = (
+        policy_trajectory(
+            source_agent_record_id="i1",
+            tokens=(5, 1, 2, 3),
+            loss_mask=(1, 0, 1),
+            action_mask=(1, 0, 1),
+            rollout_log_probs=(-0.1, -0.2, -0.3),
+            reward=0.9,
+            artifact_id="artifact-3",
+            rollout_created_at=1234.5,
         ),
+        policy_trajectory("i2", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),
     )
+    batch = JobData("math:sao:1", tuple(replace(sample, group_id="shared") for sample in samples))
 
     prepared = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
     assert prepared.payload is not None
@@ -166,56 +152,24 @@ def test_slime_backend_preparation_emits_sao_rows_with_action_mask_and_source_fi
 
     assert payload["loss"] == "sao"
     assert "advantages" not in payload
-    assert payload["rollout_ids"] == [0]
+    assert payload["rollout_ids"] == [0, 1]
     assert payload["samples"] == [
-        [
-            "i1",
-            [5, 1, 2, 3],
-            [1, 0, 1],
-            [-0.1, -0.2, -0.3],
-            0.9,
-            [1, 0, 1],
-            "artifact-3",
-            1234.5,
-        ]
+        ["i1", [5, 1, 2, 3], [1, 0, 1], [-0.1, -0.2, -0.3], 0.9, [1, 0, 1], "artifact-3", 1234.5],
+        ["i2", [5, 1], [1], [-0.1], 0.5, [1], None, None],
     ]
 
 
-def test_slime_backend_preparation_sao_rows_tolerate_missing_source_fields() -> None:
-    batch = JobData(
-        "math:sao:1",
-        (
-            policy_trajectory(
-                source_agent_record_id="i1",
-                tokens=(5, 1),
-                loss_mask=(1,),
-                action_mask=(1,),
-                rollout_log_probs=(-0.1,),
-                reward=0.5,
-            ),
-        ),
-    )
-
-    prepared = prepare_slime_job(batch, SLIME_ALGORITHMS["sao"], {}, StepScheduling(), step_size=1)
-    assert prepared.payload is not None
-    payload = prepared.payload
-
-    # A rollout without a recorded artifact still ships; the last two
-    # slots carry None rather than dropping the row.
-    assert payload["samples"][0][-2:] == [None, None]
-
-
 def test_preparation_repeats_every_row_for_each_scheduled_epoch() -> None:
-    batch = JobData(
-        "batch-epochs",
-        (
-            policy_trajectory("g1", (1, 2), (1,), (-0.1,), 0.2, artifact_id="v0"),
-            policy_trajectory("g2", (3, 4), (1,), (-0.2,), 0.8, artifact_id="v1"),
-        ),
+    samples = (
+        policy_trajectory("g1", (1, 2), (1,), (-0.1,), 0.2, artifact_id="v0"),
+        policy_trajectory("g2", (3, 4), (1,), (-0.2,), 0.8, artifact_id="v1"),
     )
+    batch = JobData("batch-epochs", tuple(replace(sample, group_id="shared") for sample in samples))
     prepared = prepare_slime_job(batch, TWO_EPOCH_OBJECTIVE, {}, StepScheduling(epochs=2), step_size=1)
     assert prepared.payload is not None
     assert [row[0] for row in prepared.payload["samples"]] == ["g1", "g2", "g1", "g2"]
+    # An algorithm that names no rollout unit trains each sample as its own rollout, also in a group.
+    assert prepared.payload["rollout_ids"] == [0, 1, 2, 3]
     # Each wire row carries the producing artifact of the batch sample it repeats.
     assert prepared.payload["producing_artifact_ids"] == ["v0", "v1", "v0", "v1"]
     assert prepared.metrics["epochs"] == 2

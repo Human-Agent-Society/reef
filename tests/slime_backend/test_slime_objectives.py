@@ -188,11 +188,6 @@ def test_a_job_checks_its_schedule_against_its_objective():
     TttdAlgorithm().validate_scheduling(StepScheduling(shuffle=True))
 
 
-def test_algorithms_keep_each_sample_its_own_rollout_by_default():
-    assert SlimeAlgorithm.rollout_unit == "sample"
-    assert SaoAlgorithm.rollout_unit == TttdAlgorithm.rollout_unit == "sample"
-
-
 def test_a_skipped_job_keeps_the_proposed_state_without_resolving_a_loss():
     state = {"steps": 7}
     prepared = prepare_slime_job(

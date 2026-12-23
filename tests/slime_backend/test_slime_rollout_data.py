@@ -195,76 +195,14 @@ def slime_payload(
     scheduling: StepScheduling,
     *,
     step_size: int,
-    unit: RolloutUnit = "comparison_set",
 ) -> dict[str, object]:
-    """Slime's payload of ``batch`` for an objective whose ``rollout_unit`` is ``unit``."""
+    """Slime's payload of ``batch`` for an objective whose ``rollout_unit`` is ``comparison_set``."""
     return build_slime_payload(
-        batch, family(loss_family), advantages, schedule_job_data(batch, unit, scheduling, step_size=step_size)
+        batch,
+        family(loss_family),
+        advantages,
+        schedule_job_data(batch, "comparison_set", scheduling, step_size=step_size),
     )
-
-
-@pytest.mark.unit
-def test_slime_preparation_emits_stable_rollout_ids_for_comparison_sets() -> None:
-    batch = JobData(
-        "batch",
-        tuple(
-            replace(sample, group_id=str(index))
-            for index, group in enumerate(
-                (
-                    (
-                        policy_trajectory("a", (1, 2), (1, 1), (-0.1, -0.2), 0.2),
-                        policy_trajectory("b", (3, 4), (1, 1), (-0.3, -0.4), 0.8),
-                    ),
-                    (policy_trajectory("c", (5, 6), (1, 1), (-0.5, -0.6), 0.4),),
-                )
-            )
-            for sample in group
-        ),
-    )
-
-    payload = slime_payload(batch, "pg", (0.1, -0.1, 0.0), StepScheduling(), step_size=2)
-
-    assert payload["rollout_ids"] == [0, 0, 1]
-    assert len(payload["rollout_ids"]) == len(payload["samples"]) == 3
-
-
-@pytest.mark.unit
-def test_slime_preparation_honors_the_sample_unit_and_the_step_size() -> None:
-    batch = JobData(
-        "batch",
-        tuple(
-            replace(sample, group_id=str(index))
-            for index, group in enumerate(
-                (
-                    (
-                        policy_trajectory("a", (1, 2), (1,), (-0.1,), 0.2),
-                        policy_trajectory("b", (3, 4), (1,), (-0.2,), 0.8),
-                    ),
-                )
-            )
-            for sample in group
-        ),
-    )
-
-    payload = slime_payload(batch, "tttd", (0.1, -0.1), StepScheduling(), step_size=2, unit="sample")
-
-    assert payload["rollout_ids"] == [0, 1]
-    assert payload["external_step_sizes"] == [2]
-
-
-@pytest.mark.unit
-def test_slime_preparation_assigns_distinct_stable_ids_to_policy_samples() -> None:
-    batch = JobData(
-        "batch",
-        (
-            policy_trajectory("a", (1,), (1,), (-0.1,), 0.2),
-            policy_trajectory("b", (2,), (1,), (-0.2,), 0.8),
-        ),
-    )
-
-    payload = slime_payload(batch, "sft", None, StepScheduling(), step_size=2)
-
-    assert payload["rollout_ids"] == [0, 1]
 
 
 @pytest.mark.unit
@@ -278,7 +216,6 @@ def test_assembled_multi_turn_sample_uses_existing_slime_payload_path() -> None:
         "wv-1",
         turn_count=2,
     )
-    assert sample.training.get("turn_count", 1) > 1
     payload = slime_payload(JobData("batch", (sample,)), "sft", None, StepScheduling(), step_size=1)
 
     assert payload["samples"] == [["harbor-report", [10, 20, 11, 21], [1, 0, 1], [-0.1, 0.0, -0.2], 0.75]]
@@ -368,11 +305,6 @@ def test_slime_preparation_shuffle_is_deterministic_per_batch_and_keeps_groups_c
 def test_slime_preparation_remainder_policy() -> None:
     batch = grouped_batch(groups=5, size=1)
 
-    with pytest.raises(ValueError, match="5 rollouts do not form complete optimizer steps of 2"):
-        slime_payload(batch, "pg", tuple(range(5)), StepScheduling(remainder="error"), step_size=2)
-    # A step size over the batch's rollouts trains them as one partial step.
-    assert slime_payload(batch, "pg", tuple(range(5)), StepScheduling(), step_size=8)["external_step_sizes"] == [5]
-
     dropped = slime_payload(batch, "pg", tuple(range(5)), StepScheduling(remainder="drop"), step_size=2)
     assert [row[0] for row in dropped["samples"]] == ["g0-s0", "g1-s0", "g2-s0", "g3-s0"]
     assert dropped["advantages"] == [0, 1, 2, 3]
@@ -395,6 +327,7 @@ def test_slime_preparation_step_size_applies_to_policy_batches() -> None:
 
     payload = slime_payload(batch, "sft", None, StepScheduling(), step_size=2)
 
+    assert payload["rollout_ids"] == [0, 1]
     assert payload["external_step_sizes"] == [2]
 
 

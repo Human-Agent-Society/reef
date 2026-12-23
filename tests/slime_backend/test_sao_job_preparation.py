@@ -78,20 +78,6 @@ def test_backend_rejects_malformed_rollout_tensors(training: dict[str, Any]) -> 
 
 
 @pytest.mark.unit
-def test_backend_declares_sao_and_defers_model_dependent_advantages() -> None:
-    batch = JobData(
-        "math:data:1",
-        (policy_trajectory("i1", (5, 1), (1,), (-0.1,), 0.5, action_mask=(1,)),),
-    )
-
-    result = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
-
-    assert result.payload is not None and result.payload["loss"] == "sao"
-    assert "advantages" not in result.payload
-    assert result.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
-
-
-@pytest.mark.unit
 def test_backend_preparation_advances_step_state() -> None:
     batch = JobData(
         "math:data:1",
@@ -101,5 +87,6 @@ def test_backend_preparation_advances_step_state() -> None:
     first = prepare_slime_job(batch, SAO, {}, StepScheduling(), step_size=1)
     second = prepare_slime_job(batch, SAO, first.next_algorithm_state, StepScheduling(), step_size=1)
 
+    assert first.metrics == {"steps": 1, "rollouts": 1, "optimizer_steps": 1}
     assert first.next_algorithm_state == {"steps": 1}
     assert second.next_algorithm_state == {"steps": 2}
