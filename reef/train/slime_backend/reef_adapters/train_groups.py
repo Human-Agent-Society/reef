@@ -191,12 +191,20 @@ class SlimeTrainGroup:
         return self.executor.collective_rpc("pop_metrics", non_block=True)
 
 
+def role_arguments(args: SlimeArguments, role: str) -> SlimeArguments:
+    """The arguments of the ``role`` workers, ``actor`` or ``critic``: ``args`` with the overrides that the file of
+    ``--megatron-config-path`` gives the role, or ``args`` itself without the file. Each call reads the file."""
+    if args.megatron_config_path is None:
+        return args
+    from slime.utils.arguments import parse_megatron_role_args
+
+    return SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role=role)))
+
+
 def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
     """Derive a critic namespace and apply Reef's role-specific policy."""
     if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        critic_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="critic")))
+        critic_args = role_arguments(args, "critic")
     else:
         critic_args = copy.deepcopy(args)
         critic_args.disable_param_buffers_cpu_backup = False
@@ -288,11 +296,7 @@ def create_train_groups(
     ``args.start_rollout_id`` when that is unset. A failure releases every
     started group.
     """
-    actor_args = args
-    if args.megatron_config_path is not None:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        actor_args = SlimeArguments(**vars(parse_megatron_role_args(args, args.megatron_config_path, role="actor")))
+    actor_args = role_arguments(args, "actor")
     actor_group = SlimeTrainGroup(
         args=actor_args,
         num_nodes=args.actor_num_nodes,
@@ -336,4 +340,4 @@ def create_train_groups(
         raise
 
 
-__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args"]
+__all__ = ["SlimeTrainGroup", "create_train_groups", "merge_rank_metrics", "prepare_critic_args", "role_arguments"]

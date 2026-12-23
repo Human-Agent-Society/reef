@@ -109,8 +109,8 @@ Recipe (`config` of `recipe/recipe.yml`, which `--config` of `reef recipe run` c
   - `algorithm_options`: the options of the `sdft` algorithm and its
     [distillation base](../../reef/train/slime_backend/objectives/distill/algorithm.py). Each is the Slime flag
     `sdft-<name>`. `divergence: forward` is SDFT's own loss, KL(teacher || student).
-  - `algorithm_options.teacher-update-rate`: how far the self-teacher moves toward the student before each step
-    (0.01). The same workers keep the teacher across jobs.
+  - `algorithm_options.teacher-update-rate`: how far the self-teacher moves toward the student before each training
+    call (default 0.01). One call can span several optimizer steps. The same workers keep the teacher across jobs.
   - `algorithm_options.teacher` and `top-k`: SDFT's method is `teacher: self` with `top-k: 0`. With
     `teacher: separate` or a `top-k` above 0, the workers run the general functions of the distillation base.
   - `algorithm_options.importance-sampling-cap`: the importance weight compares the trainer with the sampler when
@@ -176,7 +176,7 @@ The algorithm ships with Reef, one file for each service that runs a part:
 - [`reef/train/slime_backend/objectives/sdft/algorithm.py`](../../reef/train/slime_backend/objectives/sdft/algorithm.py):
   training service: every job trains; SDFT's settings; a sample's row holds its teacher sequence.
 - [`reef/train/slime_backend/objectives/sdft/worker.py`](../../reef/train/slime_backend/objectives/sdft/worker.py):
-  GPU workers: the self-teacher's pass before each step, and the KL loss of each step.
+  GPU workers: one teacher pass per training call and a KL loss at each optimizer step.
 
 The tests are in [`tests/slime_backend/test_sdft_pipeline.py`](../../tests/slime_backend/test_sdft_pipeline.py),
 [`tests/slime_backend/test_sdft_worker.py`](../../tests/slime_backend/test_sdft_worker.py) and

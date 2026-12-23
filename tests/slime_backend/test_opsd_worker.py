@@ -233,6 +233,20 @@ def test_the_self_teacher_of_the_next_job_goes_on_from_the_kept_copy(tmp_path) -
     assert teacher_weight(worker.KeptCopy(0.5, path), third_job) == 2.25
 
 
+def three_warm_jobs(path: Path) -> list[float]:
+    """The self-teacher's weight in each job of one worker, which trains the rollouts 0, 1 and 2, each as a job, from
+    the startup weights. The kept copy at ``path`` is then that of rollout 2."""
+    copy = worker.KeptCopy(0.5, path)
+    actor = JobActor(weight=1.0, trained_samples=0)
+    weights = []
+    for rollout_id in range(3):
+        actor.model["w"].fill_(1.0 + rollout_id)
+        actor.opt_param_scheduler.num_steps = 8 * rollout_id
+        actor.training_rollout_id = rollout_id
+        weights.append(teacher_weight(copy, actor))
+    return weights
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("loaded_rollout", "trained_samples", "expected"),
@@ -252,16 +266,7 @@ def test_a_new_worker_takes_the_kept_copy_of_a_worker_that_trained_several_jobs(
     tmp_path, loaded_rollout: int, trained_samples: int, expected: float
 ) -> None:
     path = tmp_path / "rank-0.pt"
-    # One worker trains the rollouts 0, 1 and 2, each as a job, from the startup weights.
-    copy = worker.KeptCopy(0.5, path)
-    actor = JobActor(weight=1.0, trained_samples=0)
-    weights = []
-    for rollout_id in range(3):
-        actor.model["w"].fill_(1.0 + rollout_id)
-        actor.opt_param_scheduler.num_steps = 8 * rollout_id
-        actor.training_rollout_id = rollout_id
-        weights.append(teacher_weight(copy, actor))
-    assert weights == [1.0, 1.5, 2.25]
+    assert three_warm_jobs(path) == [1.0, 1.5, 2.25]
 
     # A checkpoint holds the weights after its rollout: rollout 1 holds 3.0, and rollout 2 holds 4.0.
     new = JobActor(
@@ -293,6 +298,37 @@ def test_a_new_worker_reads_the_kept_copy_of_an_earlier_version(
     torch.save({**kept, "weights": {"w": torch.full((3,), 9.0), "steps": torch.tensor([0])}}, path)
     new = JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=4)
     assert teacher_weight(worker.KeptCopy(0.5, path), new) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("loaded_rollout", "trained_samples", "is_taken"),
+    [
+        # The third job ended after its pass and before its checkpoint, so it runs again from rollout 1.
+        (1, 16, True),
+        (2, 24, True),
+        # The copy moved toward later weights than those of the start and of rollout 0.
+        (None, 0, False),
+        (0, 8, False),
+        # Another branch, with more samples.
+        (7, 64, False),
+    ],
+)
+def test_an_earlier_version_reads_the_kept_copy_of_a_worker_that_trained_several_jobs(
+    tmp_path, loaded_rollout: int | None, trained_samples: int, is_taken: bool
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    three_warm_jobs(path)
+
+    # The rule of the version before ``held_rollout``, for a worker that loaded ``loaded_rollout``.
+    kept = torch.load(path, map_location="cpu", weights_only=True)
+    goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
+    runs_again = (
+        "loaded_rollout" in kept and kept["loaded_rollout"] == loaded_rollout and kept["moved_at"] <= trained_samples
+    )
+    assert (goes_on or runs_again) is is_taken
+    # That version moves the copy again unless its worker counts the samples of ``moved_at``.
+    assert (kept["moved_at"], float(kept["weights"]["w"][0])) == (16, 2.25)
 
 
 @pytest.mark.unit

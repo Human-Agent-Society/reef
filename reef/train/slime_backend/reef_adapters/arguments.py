@@ -61,7 +61,7 @@ class SlimeArguments(Namespace):
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str
-    megatron_config_path: str | None
+    megatron_config_path: str | None = None
     disable_grad_buffers_cpu_backup: bool
     disable_param_buffers_cpu_backup: bool
     override_opt_param_scheduler: bool

@@ -82,6 +82,7 @@ from reef.train.slime_backend.jobs import (
     DRIVER_FILE,
     DRIVER_LOG,
     DRIVER_RESULT_FILE,
+    ROLE_CONFIG_FILE,
     ROLLOUT_FILE,
     SlimeJobs,
     continued_rollout_id,
@@ -99,6 +100,7 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
 )
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, prepare_slime_arguments
+from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.single_job import STARTS_DIRECTORY
@@ -423,13 +425,15 @@ class SlimeTrainingComponent(SlimeJobs):
 
         They can when such a job trains as the next rollout of ``job`` would. Some workers keep weights that would
         make a difference: Slime's old actor, a reference model that Slime updates from the trained weights, and what
-        the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment or the algorithm
-        (``configure_backend_args``) selects the first two, so the check reads the arguments of the job's workers.
-        Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm can name these functions or
-        none; with any other function, each job needs new workers.
+        the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment, the algorithm
+        (``configure_backend_args``) or the actor's overrides (``role_arguments``) select the first two, so the check
+        reads the arguments that the job's actor workers get. Reef knows what the functions of
+        ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm can name these functions or none; with any other function,
+        each job needs new workers.
         """
         family = objective_loss_family(job.parameters["objective"])
-        args = self.loss_family_args(family, SlimeJobParameters.from_parameters(job.parameters))
+        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        args = role_arguments(self.loss_family_args(family, parameters), "actor")
         known_functions: set[str | None] = {None}
         for name in CONTINUING_LOSS_FAMILIES:
             built_in = resolve_loss_family(name)
@@ -447,7 +451,9 @@ class SlimeTrainingComponent(SlimeJobs):
         ``job`` must not have started a rollout and must name ``previous`` as its previous job and the last checkpoint
         of ``previous`` as its start. Both jobs must have the same scenario, component, parameters and driver settings,
         which name the save root and the model. Only the value of ``dataset`` can differ: the data source reads it for
-        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers.
+        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers. So does a job when
+        the file of ``--megatron-config-path`` changed after ``previous`` started (``ROLE_CONFIG_FILE``): the live
+        workers keep the overrides that they started with.
         """
         previous_directory, directory = self.job_directory(previous.job_id), self.job_directory(job.job_id)
         status = self.status(previous.job_id)
@@ -463,7 +469,10 @@ class SlimeTrainingComponent(SlimeJobs):
             and job.start == status.checkpoints[-1].path
             and (job.scenario, job.component) == (previous.scenario, previous.component)
             and parameters == previous_parameters
-            and read_json(directory / DRIVER_FILE) == read_json(previous_directory / DRIVER_FILE)
+            and all(
+                read_json(directory / name) == read_json(previous_directory / name)
+                for name in (DRIVER_FILE, ROLE_CONFIG_FILE)
+            )
             and not (directory / ROLLOUT_FILE).exists()
         )
 
@@ -562,6 +571,9 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
+        if self.args.megatron_config_path is not None:
+            role_config = Path(self.args.megatron_config_path).read_bytes()
+            write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
         (directory / DRIVER_LOG).touch()

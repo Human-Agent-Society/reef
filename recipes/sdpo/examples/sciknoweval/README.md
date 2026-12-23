@@ -65,8 +65,8 @@ took 100 steps.
 
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
-One run of 100 steps with seed 42. The actor and the serving engines ran on
-separate GPUs.
+The recorded run used 100 steps with seed 42 and separate GPUs for the actor and serving engines.
+It predates worker reuse, so each one-step job reset the teacher to the student.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
 It stays between 72% and 74% from step 40 on and ends at 71.7%.

@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
-from tests.support.slime_component import finished
+from tests.support.slime_component import finished, install_slime_parser_stubs
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
 from reef.artifact.artifact import Artifact
@@ -120,6 +121,9 @@ def parsed(tmp_path, monkeypatch):
         args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots)
         args.keep_old_actor = "--keep-old-actor" in arguments
         args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
+        for argument in arguments:
+            if argument.startswith("--megatron-config-path="):
+                args.megatron_config_path = argument.split("=", 1)[1]
         return args, None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
@@ -1064,6 +1068,66 @@ def test_a_driver_that_holds_a_serving_session_can_train_the_next_job(tmp_path, 
 def test_a_driver_whose_workers_replace_a_second_copy_of_the_weights_trains_one_job(tmp_path, parsed, option):
     component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, option)))
     assert not component.can_keep_workers(sft_job(component))
+
+
+def write_actor_overrides(path: Path, overrides: dict[str, object]) -> None:
+    """Write the file of ``--megatron-config-path`` with ``overrides`` for the actor role."""
+    path.write_text(yaml.safe_dump({"megatron": [{"name": "actor", "role": "actor", "overrides": overrides}]}))
+
+
+@pytest.fixture
+def role_config(tmp_path, parsed) -> Path:
+    """The file of ``--megatron-config-path``, which Slime's own parser reads. It overrides nothing yet."""
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    path = tmp_path / "megatron.yaml"
+    write_actor_overrides(path, {})
+    return path
+
+
+@pytest.mark.unit
+def test_the_actors_overrides_decide_whether_a_driver_trains_one_job(role_config):
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    job = sft_job(component)
+    # One component reads each change of the file, though it parsed the deployment's arguments before.
+    for overrides, keeps in (
+        ({}, True),
+        ({"keep_old_actor": True}, False),
+        ({"lr": 1e-6}, True),
+        ({"ref_update_interval": 4}, False),
+    ):
+        write_actor_overrides(role_config, overrides)
+        assert component.can_keep_workers(job) is keeps, overrides
+    # The deployment's own arguments select neither copy.
+    assert not component.args.keep_old_actor and component.args.ref_update_interval is None
+
+
+@pytest.mark.unit
+def test_an_actors_override_that_changed_in_place_needs_new_workers(role_config):
+    settings = replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}"))
+    component = Component(settings)
+    component.script = REUSABLE_DRIVER
+    write_actor_overrides(role_config, {"lr": 1e-6})
+    try:
+        for number in range(4):
+            if number == 2:
+                # The path stays the same, and the live workers keep the learning rate that they started with.
+                write_actor_overrides(role_config, {"lr": 2e-6})
+            previous = f"job-{number - 1}"
+            job = continuing_job(component, previous, f"job-{number}") if number else sft_job(component)
+            status = ran(component, job)
+            assert status.state == "finished", status.error
+        assert [event for _, event in driver_events(component)] == [
+            "start",
+            "train job-0",
+            "train job-1",
+            "close",
+            "start",
+            "train job-2",
+            "train job-3",
+        ]
+    finally:
+        component.close()
 
 
 @dataclass(frozen=True)

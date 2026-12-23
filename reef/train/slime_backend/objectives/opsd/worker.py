@@ -220,6 +220,8 @@ class KeptCopy(TeacherWeights):
         kept = {
             "moved_at": self.moved_at,
             "held_rollout": self.held_rollout,
+            # An earlier version reads the rollout of its checkpoint here, so it also takes the copy after a rollback.
+            "loaded_rollout": self.held_rollout,
             "trained_rollout": self.trained_rollout,
             "weights": self.weights,
         }

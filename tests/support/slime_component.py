@@ -1,11 +1,14 @@
-"""Fakes of the Slime job runner's worker groups and storage, for CPU tests of ``SlimeJobRunner``."""
+"""Fakes of the Slime job runner's worker groups and storage, for CPU tests of ``SlimeJobRunner``, and the stubs with
+which Slime's argument module imports on a CPU host."""
 
 from __future__ import annotations
 
+import importlib.machinery
 import json
+import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -118,6 +121,38 @@ def checkpoint_storage(
         critic_save_interval=critic_save_interval,
         saves_optimizer=saves_optimizer,
     )
+
+
+def install_slime_parser_stubs() -> None:
+    """Stub the GPU-only modules that ``slime.utils.arguments`` imports at module scope.
+
+    Only genuinely missing modules are stubbed (mirrors
+    ``test_sao_configs._install_slime_parser_stubs``); inside the full Slime
+    image the real modules win.
+    """
+    stubs: dict[str, dict[str, object]] = {
+        "sglang": {},
+        "sglang.srt": {},
+        "sglang.srt.server_args": {"ServerArgs": type("ServerArgs", (), {})},
+        "sglang_router": {},
+        "sglang_router.launch_router": {"RouterArgs": type("RouterArgs", (), {})},
+        "wandb": {},
+    }
+    for name, attrs in stubs.items():
+        if name in sys.modules:
+            continue
+        try:
+            __import__(name)
+        except ImportError:
+            module = ModuleType(name)
+            # A bare ModuleType has __spec__ set to None, and these stubs
+            # stay in sys.modules after the test that installed them. Later
+            # code that asks the import system about the name then fails:
+            # importing peft reaches accelerate, which looks up wandb this way.
+            module.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)
+            for attr, value in attrs.items():
+                setattr(module, attr, value)
+            sys.modules[name] = module
 
 
 def finished(component: TrainingComponent, job_id: str) -> JobStatus:
