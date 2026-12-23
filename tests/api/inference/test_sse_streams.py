@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from reef_client.provider_protocol import SSEFrameDecoder
+import asyncio
+
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.inference.api.streaming import (
+    SSERelay,
     aggregate_sse_text,
-    chat_completion_chunk_identity,
-    is_terminal_sse_event,
+    chat_completion_chunk_identity_from_payload,
+    is_terminal_sse_payload,
+    parse_sse_payload,
     receipt_sse_events,
     stream_record,
 )
@@ -74,8 +78,9 @@ def test_sse_frame_decoder_finds_split_openai_terminator_and_builds_receipt_chun
     frames.extend(decoder.feed(b"NE]\n\n"))
 
     assert len(frames) == 2
-    assert is_terminal_sse_event("/v1/chat/completions", frames[-1])
-    identity = chat_completion_chunk_identity(frames[0])
+    terminal_data = frame_data(frames[-1])
+    assert is_terminal_sse_payload("/v1/chat/completions", terminal_data, parse_sse_payload(terminal_data))
+    identity = chat_completion_chunk_identity_from_payload(parse_sse_payload(frame_data(frames[0])))
     metadata, terminal = receipt_sse_events("/v1/chat/completions", identity, frames[-1], "record-1")
     payload = __import__("json").loads(metadata.removeprefix(b"data: "))
     assert payload == {
@@ -128,10 +133,14 @@ def test_sse_frame_decoder_preserves_multiple_frames_and_unfinished_bytes() -> N
 def test_responses_receipt_is_attached_to_the_terminal_event() -> None:
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
-    assert not is_terminal_sse_event("/v1/responses", delta)
-    assert is_terminal_sse_event("/v1/responses", terminal)
-    assert is_terminal_sse_event("/v1/responses", b'data: {"type":"response.incomplete"}\n\n')
-    assert not is_terminal_sse_event("/v1/responses", b'data: {"type":"response.failed"}\n\n')
+    delta_data = frame_data(delta)
+    terminal_data = frame_data(terminal)
+    incomplete_data = frame_data(b'data: {"type":"response.incomplete"}\n\n')
+    failed_data = frame_data(b'data: {"type":"response.failed"}\n\n')
+    assert not is_terminal_sse_payload("/v1/responses", delta_data, parse_sse_payload(delta_data))
+    assert is_terminal_sse_payload("/v1/responses", terminal_data, parse_sse_payload(terminal_data))
+    assert is_terminal_sse_payload("/v1/responses", incomplete_data, parse_sse_payload(incomplete_data))
+    assert not is_terminal_sse_payload("/v1/responses", failed_data, parse_sse_payload(failed_data))
     (with_receipt,) = receipt_sse_events("/v1/responses", {}, terminal, "record-3")
     assert with_receipt == (
         b"event: response.completed\n"
@@ -153,7 +162,8 @@ def test_responses_stream_text_is_aggregated_unless_the_turn_calls_a_tool() -> N
 
 def test_anthropic_receipt_is_attached_to_message_stop() -> None:
     terminal = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-    assert is_terminal_sse_event("/v1/messages", terminal)
+    terminal_data = frame_data(terminal)
+    assert is_terminal_sse_payload("/v1/messages", terminal_data, parse_sse_payload(terminal_data))
     (with_receipt,) = receipt_sse_events("/v1/messages", {}, terminal, "record-2")
     assert with_receipt == (
         b'event: message_stop\ndata: {"type":"message_stop","reef":{"agent_record_id":"record-2"}}\n\n'
@@ -173,3 +183,39 @@ def test_sse_frame_decoder_gives_the_same_frames_for_every_chunking_of_a_stream(
     assert b"".join(whole[0]) + whole[1] == stream
     for size in (1, 2, 3, 7, 64, 4999):
         assert frames_of([stream[start : start + size] for start in range(0, len(stream), size)]) == whole
+
+
+def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() -> None:
+    class SinkResponse:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        async def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+    responses_sse = (
+        'data: {"type":"response.output_item.added","item":{"type":"message"}}\n\n'
+        'data: {"type":"response.output_text.delta","delta":"hel"}\n\n'
+        'data: {"type":"response.output_text.delta","delta":"lo"}\n\n'
+        'data: {"type":"response.completed"}\n\n'
+    )
+    openai_tools = (
+        'data: {"choices":[{"index":0,"delta":{"content":"Let me check."}}]}\n\n'
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    for path, body in (
+        ("/v1/chat/completions", OPENAI_SSE),
+        ("/v1/messages", ANTHROPIC_SSE),
+        ("/v1/responses", responses_sse),
+        ("/v1/chat/completions", openai_tools),
+    ):
+        relay = SSERelay(path, SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+        asyncio.run(relay.feed(body.encode("utf-8")))
+        asyncio.run(relay.finish())
+        assert relay.aggregated_text == aggregate_sse_text(body)
+
+    reused = stream_record(FakeStream(), b"not sse", complete=True, aggregated_text="precomputed")
+    assert reused["message"] == {"role": "assistant", "content": "precomputed"}
+    skipped = stream_record(FakeStream(), OPENAI_SSE.encode("utf-8"), complete=True, aggregated_text=None)
+    assert "message" not in skipped

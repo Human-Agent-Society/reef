@@ -15,7 +15,10 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
 
-def sse_failure(frame: bytes) -> str | None:
+UNSET_SSE_PAYLOAD = object()
+
+
+def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UNSET_SSE_PAYLOAD) -> str | None:
     """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
 
     A failure is an ``error`` event, a JSON object that carries an error or a failed response, or an engine abort,
@@ -24,18 +27,21 @@ def sse_failure(frame: bytes) -> str | None:
     """
     if any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines()):
         return "the provider reported a stream error"
-    try:
-        payload = json.loads(frame_data(frame))
-    except ValueError:
+    if payload is UNSET_SSE_PAYLOAD:
+        try:
+            parsed: object = json.loads(frame_data(frame))
+        except ValueError:
+            return None
+    else:
+        parsed = payload
+    if not isinstance(parsed, Mapping):
         return None
-    if not isinstance(payload, dict):
-        return None
-    if inference_aborted(payload):
+    if inference_aborted(parsed):
         return INFERENCE_ABORT_ERROR
-    nested = payload.get("response")
+    nested = parsed.get("response")
     if (
-        payload.get("error") is not None
-        or payload.get("type") in ("error", "response.failed")
+        parsed.get("error") is not None
+        or parsed.get("type") in ("error", "response.failed")
         or (isinstance(nested, dict) and (nested.get("error") is not None or nested.get("status") == "failed"))
     ):
         return "the provider reported a stream error"

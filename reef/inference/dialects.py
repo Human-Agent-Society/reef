@@ -14,6 +14,8 @@ the event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib
 import json
 import time
 from abc import ABC, abstractmethod
@@ -131,6 +133,13 @@ def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
     litellm.suppress_debug_info = True
     # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
     litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
+    # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
+    for module_name in (
+        "litellm.llms.anthropic.messages.deferred_tool_emulation",
+        "litellm.llms.anthropic.messages.native.streaming_iterator",
+    ):
+        with contextlib.suppress(ImportError):
+            importlib.import_module(module_name)
     return litellm, is_internal_call
 
 
@@ -381,6 +390,7 @@ class ChatExchange(httpx.AsyncBaseTransport):
         self.answered = False
         self.failure: Exception | None = None
         self.stream: InferenceStream | None = None
+        self.http_client: httpx.AsyncClient | None = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
@@ -446,7 +456,7 @@ class ChatExchange(httpx.AsyncBaseTransport):
                     if data == SSE_DONE:
                         yield frame
                         return
-                    problem = sse_failure(frame)
+                    problem = sse_failure(frame, payload=event)
                     if problem is not None:
                         status = 409 if problem == INFERENCE_ABORT_ERROR else 502
                         raise UpstreamStatusError(problem, status=status)
@@ -476,8 +486,13 @@ class ChatExchange(httpx.AsyncBaseTransport):
                 kept.setdefault("token_ids", []).extend(choice["token_ids"])
 
     async def close(self) -> None:
-        if self.stream is not None:
-            await self.stream.close()
+        try:
+            if self.stream is not None:
+                await self.stream.close()
+        finally:
+            if self.http_client is not None:
+                await self.http_client.aclose()
+                self.http_client = None
 
 
 def text_delta(chunk: Mapping[str, Any]) -> tuple[tuple[str, int], str] | None:
@@ -761,9 +776,11 @@ def litellm_settings(payload: Mapping[str, Any], exchange: ChatExchange) -> dict
     """The arguments of one LiteLLM call that send it to ``exchange``, once, whatever the client's model is called."""
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
+    http_client = httpx.AsyncClient(transport=exchange, follow_redirects=True)
+    exchange.http_client = http_client
     return {
         "model": f"hosted_vllm/{payload.get('model') or 'active'}",
-        "client": AsyncHTTPHandler(transport=exchange),
+        "client": AsyncHTTPHandler(transport=exchange, client=http_client),
         # The transport reads neither value. LiteLLM looks in the environment for a missing one.
         "api_base": "http://reef.invalid/v1",
         "api_key": "unused",

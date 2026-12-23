@@ -8,6 +8,7 @@ stream so clients see tokens as they are produced.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -389,7 +390,11 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
                         yield frame
                 if wants_logprobs and capture.last_output_logprobs:
                     token_ids, log_probs = output_tensors({"output_token_logprobs": capture.last_output_logprobs})
-                    for frame in relay.writer.logprobs(self._openai_logprobs(token_ids, log_probs)):
+                    if self._token_logprob_cache_ready(token_ids):
+                        decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
+                    else:
+                        decoded_logprobs = await asyncio.to_thread(self._openai_logprobs, token_ids, log_probs)
+                    for frame in relay.writer.logprobs(decoded_logprobs):
                         yield frame
             for kind, value in reasoning.finish():
                 for frame in relay.piece(kind, value):

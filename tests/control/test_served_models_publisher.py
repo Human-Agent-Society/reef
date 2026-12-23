@@ -5,7 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Thread
+from contextlib import contextmanager
+from threading import Event, RLock, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +57,8 @@ class Runtime:
 class Registry:
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
+        self._locks_guard = RLock()
+        self._locks: dict[str, RLock] = {}
         self.scenario = SimpleNamespace(
             name="math",
             runtime=runtime,
@@ -74,6 +77,17 @@ class Registry:
             # The scenario uses the deployment's model.
             named_model=None,
         )
+
+    @contextmanager
+    def lock_for(self, scenario: str, *, blocking: bool = True) -> Iterator[bool]:
+        with self._locks_guard:
+            lock = self._locks.setdefault(scenario, RLock())
+        acquired = lock.acquire(blocking=blocking)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
 
     def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
         return (self.scenario,)
@@ -492,3 +506,35 @@ def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
         publisher.stop()
     finally:
         store.close()
+
+
+@pytest.mark.unit
+def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> None:
+    store = coordination()
+    registry = Registry(Runtime())
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control-1", stop_delay_seconds=60)
+    publisher.acquire(now=0.0)
+    entered_desired = Event()
+    release_desired = Event()
+    original_desired = publisher.desired
+
+    def blocked_desired(scenario: str):
+        entered_desired.set()
+        assert release_desired.wait(5.0)
+        return original_desired(scenario)
+
+    def publish_under_registry_lock() -> None:
+        with registry.lock_for("math"):
+            publisher.publish(registry.scenario, now=2.0)
+
+    publisher.desired = blocked_desired  # type: ignore[method-assign]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(publisher.publish, registry.scenario, now=1.0)
+        assert entered_desired.wait(5.0)
+        # Re-entering publish under registry.lock_for("math") completes instead of deadlocking on inverted lock order.
+        second = pool.submit(publish_under_registry_lock)
+        assert not second.done()
+        release_desired.set()
+        first.result(timeout=5.0)
+        second.result(timeout=5.0)
+    assert store.serving_requests.current_request("math") is not None

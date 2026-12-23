@@ -88,8 +88,9 @@ class ServedModelsPublisher(IntervalWorker):
     store. The thread of the rounds therefore only renews the lease and hands each scenario to one of
     ``PUBLISH_THREADS`` publish threads. It waits for none, so no scenario costs this instance its lease.
     ``publishing`` holds the running publish of a scenario by name, and a round hands over no scenario whose last
-    publish still runs. ``publish`` and ``withdraw`` hold a lock of their scenario, one in ``scenario_locks`` for each
-    name, so that the write of an older selection never follows that of a newer one; they wait for no other scenario.
+    publish still runs. ``publish`` and ``withdraw`` hold the scenario's registry lock before its ``scenario_locks``
+    entry, so that the write of an older selection never follows that of a newer one and callers that already hold
+    the registry lock (``scenario_committed``) cannot invert lock order; they wait for no other scenario.
     The store checks the lease number of each write, so a publish writes nothing once another instance took the lease.
     An expired lease that no instance took keeps its number, and the store accepts the write.
     """
@@ -233,7 +234,8 @@ class ServedModelsPublisher(IntervalWorker):
         request with the desired payload and a new ``redeploy`` number replaces the current one in any state. A
         scenario that serves nothing queues no request.
         """
-        with self.scenario_locks.setdefault(current.name, threading.Lock()):
+        # Lock order: registry.lock_for(scenario) before scenario_locks[scenario].
+        with self.registry.lock_for(current.name), self.scenario_locks.setdefault(current.name, threading.Lock()):
             if not self.held:
                 return
             desired = self.desired(current.name)
@@ -270,7 +272,8 @@ class ServedModelsPublisher(IntervalWorker):
     def withdraw(self, scenario: str, *, now: float | None = None) -> None:
         """Withdraw the scenario and its pending startup before archiving its files. Raise
         ``ControlLeaseConflictError`` when this instance does not hold the control lease: the holder withdraws it."""
-        with self.scenario_locks.setdefault(scenario, threading.Lock()):
+        # Lock order: registry.lock_for(scenario) before scenario_locks[scenario].
+        with self.registry.lock_for(scenario), self.scenario_locks.setdefault(scenario, threading.Lock()):
             if not self.held:
                 raise ControlLeaseConflictError(
                     f"this instance does not hold the control lease to withdraw {scenario!r}"

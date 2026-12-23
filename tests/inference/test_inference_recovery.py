@@ -30,7 +30,8 @@ class MemoryEngines(InferenceEngineGroup):
     def recover(self):
         self.event("recover_engines")
         # Replacement engines start without the previous controller's barrier.
-        self.paused = False
+        if self.dead_engines > 0:
+            self.paused = False
         replaced, self.dead_engines = self.dead_engines, 0
         return replaced
 
@@ -74,10 +75,13 @@ def test_partial_pause_failure_preserves_recovery_barrier(control):
 def test_recovery_failure_keeps_the_pause(control, failure):
     controller, engines, _ = control
     controller.pause()
+    if failure == "pause_engines":
+        engines.dead_engines = 1
     engines.failure = failure
     with pytest.raises(RuntimeError, match=f"failed {failure}"):
         controller.recover()
     assert controller.paused
+    assert not controller.pause_confirmed
 
 
 def test_failure_on_unpaused_recovery_latches_pause_for_retry(control):
@@ -121,3 +125,28 @@ def test_failed_resume_keeps_the_pause(control):
     with pytest.raises(RuntimeError, match="failed resume_engines"):
         controller.resume()
     assert controller.paused
+
+
+def test_recovery_skips_redundant_pause_only_when_confirmed_and_none_replaced(control):
+    controller, engines, events = control
+    controller.pause()
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines"]
+    assert controller.pause_confirmed
+
+    engines.dead_engines = 1
+    events.clear()
+    assert controller.recover() == 1
+    assert events == ["recover_engines", "pause_engines"]
+    assert controller.pause_confirmed
+
+    engines.failure = "pause_engines"
+    with pytest.raises(RuntimeError, match="failed pause_engines"):
+        controller.pause()
+    assert not controller.pause_confirmed
+    engines.failure = None
+    events.clear()
+    assert controller.recover() == 0
+    assert events == ["recover_engines", "pause_engines"]
+    assert controller.pause_confirmed

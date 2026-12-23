@@ -680,3 +680,16 @@ def test_native_anthropic_handlers_strip_billing_header_and_keep_recorded_body(
             assert only_header_count == {"input_tokens": len(received_prompt_ids[-1])}
 
     asyncio.run(run())
+
+
+def test_chat_exchange_close_closes_its_http_client() -> None:
+    call = prepared(ChatBackend(), MESSAGES_PATH)
+    exchange = dialects.ChatExchange(call, artifact())  # type: ignore[arg-type]
+    settings = dialects.litellm_settings(BODIES[MESSAGES_PATH], exchange)
+    http_client = exchange.http_client
+    assert http_client is not None
+    assert settings["client"]._client is http_client
+    assert not http_client.is_closed
+    asyncio.run(exchange.close())
+    assert http_client.is_closed
+    assert exchange.http_client is None
