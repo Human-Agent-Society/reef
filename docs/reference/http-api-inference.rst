@@ -346,7 +346,8 @@ Read inference startup status
 
    **Served by:** `inference <services.rst#inference>`__
 
-Reads the startup state of a served artifact. The read starts nothing.
+Reads the startup state of a served artifact. The read starts nothing. A scenario that exists but serves nothing
+answers 200 with the state ``not_serving``; an unknown scenario answers 404.
 
 **Request:** query ``model``: ``active`` (default), or a served artifact ID or alias.
 
@@ -354,13 +355,25 @@ Reads the startup state of a served artifact. The read starts nothing.
 
 .. container:: config
 
-   ``artifact_id`` : string
-       The artifact.
+   ``artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``; the same as ``requested_artifact_id``.
+
+   ``requested_artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``. Null for ``not_serving``.
+
+   ``served_artifact_id`` : string or null
+       The artifact that the published route of ``model`` serves now. While a new artifact starts, this is still the
+       old one. Null when no route serves ``model``.
+
+   ``generation`` : integer or null
+       Grows each time the scenario asks for another serving: a new artifact, mapping, withdrawal or retry. Use it to
+       tell a new request from the one that you saw. Null when the scenario has never asked.
 
    ``state`` : string
-       ``pending``, ``starting``, ``ready`` or ``failed``. A published route stays ``ready`` while others start. A
-       failed start runs again after 60 seconds, doubling to one hour; the same ``served`` mapping, an activation, a
-       restore or a redeploy retries at once.
+       ``pending``, ``starting``, ``ready``, ``failed`` or ``not_serving``. A published route stays ``ready`` while
+       others start. A failed start runs again after 60 seconds, doubling to one hour; the same ``served`` mapping, an
+       activation, a restore or a redeploy retries at once. ``not_serving``: the scenario asked for no serving yet,
+       or it serves nothing (``serves: false``, or an empty ``served`` mapping).
 
    ``error`` : string or null
        Why the start failed.
@@ -384,7 +397,7 @@ Reads the startup state of a served artifact. The read starts nothing.
 .. container:: errors
 
    404
-       An unknown scenario, or a model that it does not serve.
+       ``scenario_not_found``: an unknown scenario. ``not_found``: a model that the scenario does not serve.
    503
        Unreadable startup state.
 

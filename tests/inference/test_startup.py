@@ -58,6 +58,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
+from reef.inference.api.service import RegisteredScenarios
 from reef.inference.contracts import (
     FixedEngineClients,
     InferenceHandler,
@@ -187,7 +188,9 @@ def startup(tmp_path):
     worker = ServingWorker(
         live, backends, coordination, worker_id="inference", local_artifact_dir=tmp_path / "inference"
     )
-    inference = build_inference_app(coordination, storage, FixedEngineClients(Answer()), tokens=None)
+    inference = build_inference_app(
+        coordination, storage, FixedEngineClients(Answer()), tokens=None, scenarios=RegisteredScenarios(backends)
+    )
     try:
         yield control, worker, runtime, inference
     finally:
@@ -477,7 +480,9 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
             try:
                 assert await asyncio.to_thread(runtime.entered.wait, 30)
                 await asyncio.wait_for(asyncio.to_thread(control.lifecycle.delete_scenario, "math"), 2)
-                assert (await client.get(STATUS)).status == 404
+                deleted = await client.get(STATUS)
+                assert deleted.status == 404
+                assert (await deleted.json())["error"]["code"] == "scenario_not_found"
                 with pytest.raises(ScenarioDeletedError):
                     control.lifecycle.create_scenario("math")
             finally:
@@ -1011,7 +1016,9 @@ def served_scenarios(tmp_path, recipe, live, *scenarios, models=None):
             )
         while worker.run_once():
             pass
-        inference = build_inference_app(coordination, storage, FixedEngineClients(Answer()), tokens=None)
+        inference = build_inference_app(
+            coordination, storage, FixedEngineClients(Answer()), tokens=None, scenarios=RegisteredScenarios(backends)
+        )
         yield coordination, storage, inference
     finally:
         worker.stop()

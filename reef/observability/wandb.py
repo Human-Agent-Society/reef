@@ -488,6 +488,7 @@ class WandbExperimentTracker(ExperimentTracker):
             if client is None:
                 import wandb
 
+                release_console_writes()
                 client = wandb
                 self._client = client
             directory = None
@@ -505,6 +506,7 @@ class WandbExperimentTracker(ExperimentTracker):
                 dir=directory,
                 resume="allow",
                 reinit="create_new",
+                settings={"console": "off"},
                 config={
                     **self.config_values(run_id, context),
                     "training": dict(self._training_config),

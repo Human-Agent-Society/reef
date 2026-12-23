@@ -112,6 +112,12 @@ How a scenario learns: which feedback to use, how to turn it into training data,
 new version serves. A scenario that mounts no recipe keeps its records and trains nothing. See `The recipe file
 <../user-guide/recipes/recipe-file.rst>`__.
 
+Recipe directory
+----------------
+
+A recipe as a directory: a manifest, ``recipe.yml``, an image and the scripts of its rounds. ``reef recipe run`` starts
+it on a scenario. See `The recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
+
 Recipe file
 -----------
 

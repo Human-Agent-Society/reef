@@ -3,15 +3,16 @@ Write a recipe
 
 A recipe decides how a scenario learns: which runs train, when a job starts, and which version serves. This page
 builds the ``minimal`` recipe, which fine-tunes a model on the runs that pass your own check. You will write its
-manifest, its image and the script of its rounds, test it, and run it on a scenario.
+manifest, its image and the script of its rounds, test it, and run it on a scenario. `The recipe directory
+<../user-guide/recipes/recipe-directory.rst>`__ defines the format: every file, key, path and variable.
 
 Reef runs a recipe in one of two forms:
 
 - **A recipe directory** (`RFC #2370 <https://github.com/Human-Agent-Society/reef/issues/2370>`__): a manifest, an
   image and a script. Reef runs it on a scenario in rounds, and the script calls Reef's round API. ``minimal`` is a
   recipe directory. Write a new recipe in this form.
-- **A recipe class**: Python classes that control loads when a scenario mounts a recipe file. The other recipes of
-  the cookbook still use this form, until they move to recipe directories. `Recipe classes`_ describes it.
+- **A recipe class**: Python classes that control loads when a scenario mounts a recipe file. A few recipes, such as
+  Reefine, still use this form. `Recipe classes`_ describes it.
 
 Start with a `development checkout <../contributing/development.rst#setup>`__. Run the example tests from the
 repository root:
@@ -103,9 +104,8 @@ The manifest
 - ``permissions.actions`` lists the actions of the round API that ``src`` may take, and ``permissions.objectives``
   the built-in objectives that it may train. The action ``evaluate`` holds for the tests too. Reef refuses any other action or objective (403).
 
-Optional keys add ``tests`` (``entry`` below ``tests/`` and ``timeout_sec``), the resources of the container
-(``environment``), files that a round carries to the next one (``carry``), more hosts and secrets for ``src``
-(``src.egress`` and ``src.secrets``), and limits after which the run ends (``budget``).
+`recipe.yml <../user-guide/recipes/recipe-directory.rst#recipe-yml>`__ lists every key with its default, such as the
+tests, the resources of the container, and the hosts and secrets of ``src``.
 
 When a run starts, Reef checks the manifest against the deployment, and imports nothing from the directory. The
 target must be a component of the deployment, and each objective a built-in of the backend that trains the target.
@@ -284,7 +284,7 @@ Start the deployment (`Use Reef <../user-guide/use-reef.rst>`__). Then start the
 
 ``reef recipe run`` checks ``recipe.yml``, uploads the directory, creates the scenario with the model of
 ``--model`` when it does not exist, and starts a run. It prints the run: its ``run_id``, its ``config``, and the
-state ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and replaces the keys of the
+state ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and merges into the
 manifest's ``config``, key by key. Here it gives the Slime job parameters
 (`config.json <../../recipes/minimal/examples/slime/config.json>`__).
 
