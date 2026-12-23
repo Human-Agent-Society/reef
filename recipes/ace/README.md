@@ -3,80 +3,78 @@
 ACE grows a playbook of short lessons in the agent's `rules.md` from its live sessions. After each reported session, a
 Reflector model tags the playbook's lessons as helpful or harmful, and a Curator model writes new ones. The method
 follows ACE, [Agentic Context Engineering](https://arxiv.org/abs/2510.04618) (Zhang et al.), with its own prompts;
-[ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only. The method is Reef's
-built-in harness method `ace`; this directory holds its example, and a recipe directory, `recipe/`, that runs the same
-method in rounds.
+[ace-agent/ace](https://github.com/ace-agent/ace) is the upstream code, for reference only. It is a recipe directory,
+`recipe/`, whose script runs the method in rounds. Reef's earlier built-in method `ace` is gone
+([Move from the built-in method](#move-from-the-built-in-method)).
 
 - **You will:** serve a pi agent whose `rules.md` gains a `## Playbook` block after each reported session.
 - **You need:**
-  - a Reef checkout for the example's files (`recipes/` is not in the wheel) and an OpenAI-compatible model
-    endpoint, no GPU;
-  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The method
-    refuses codex and python. The example runs no task, so Reef installs no pi: it installs its pinned pi only for
-    the task runs of a recipe that sets `evolution.evaluation.scorer`.
+  - a Reef checkout (`recipes/` is not in the wheel), an OpenAI-compatible model endpoint, and Docker on the host of
+    Reef for the rounds, no GPU;
+  - a harness whose tree has `rules.md`: pi (the example), opencode, claude, dsh, hermes or native. The rounds fail on
+    codex and python. The recipe runs no task, so Reef installs no pi.
 
 ## Run the example
 
-From the repository root, start Reef with the deployment file:
+The recipe directory runs the method as a script in rounds, each in a Docker container. From the repository root, start
+Reef with a token:
 
 ```bash
-export REEF_UPSTREAM_URL=http://127.0.0.1:8000 ACE_MODEL=qwen3-8b
-reef serve -c recipes/ace/examples/serve.yaml
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_URL=http://127.0.0.1:8000
+reef serve -c recipes/ace/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-In another terminal, mount the recipe file on a scenario, here `ace`:
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
+
+In another terminal, run the directory on a scenario that mounts no recipe file, here `ace`:
 
 ```bash
-reef scenario mount ace recipes/ace/examples/recipe.yaml
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef recipe run ace recipes/ace/recipe --model qwen3-8b
 ```
 
 Then:
 
-1. Connect pi to that scenario as [Evolve your harness](../../docs/user-guide/connect-an-agent.rst#a-coding-agent)
-   describes.
-2. After each session, post a report (`POST /reef/report`) with a `score` and the receipt of the session's last model
-   call. Each report starts one job.
+1. Connect pi to that scenario as [Connect an agent](../../docs/user-guide/connect-an-agent.rst#a-coding-agent) describes.
+2. After each session, post [a report](#the-report) with the receipt of the session's last model call.
 
-The new `rules.md` has a `## Playbook` block below the seed's base rules. The job's record is under
-`recipes/ace/work/harness/<scenario>/harness/steps/<step>/`.
-
-### Run the recipe directory
-
-The recipe directory runs the method as a script in rounds, each in a Docker container. Start Reef with a token, and
-run the directory on a scenario that mounts no recipe file:
-
-```bash
-export REEF_TOKEN=reef-local REEF_UPSTREAM_URL=http://127.0.0.1:8000
-reef serve -c recipes/ace/examples/serve.yaml
-```
-
-```bash
-export REEF_TOKEN=reef-local
-reef recipe run ace-rounds recipes/ace/recipe --model qwen3-8b
-```
-
-Then connect pi to the scenario `ace-rounds` and report its sessions, as above. The first round gives the harness the
-base rules. Each later round learns from the next `job_samples` reports, imports the new `rules.md` as a new version of
-the harness, and serves it. `reef recipe status ace-rounds` shows the runs, and `reef recipe stop ace-rounds RUN_ID`
-stops one. On Linux, change `reef.host` and `reef.recipe-api-url` in a copy of the deployment file, so that a container
-reaches Reef, and start Reef with this copy and a long random token ([Run the
-example](../minimal/README.md#run-the-example) of `minimal`).
+The first round gives the harness the base rules. Each later round learns from the next `job_samples` reports, imports
+the new `rules.md`, with its `## Playbook` block below the base rules, as a new version of the harness, and serves it.
+`reef recipe status ace` shows the runs, and `reef recipe stop ace RUN_ID` stops one.
 
 ## What it trains
 
 The harness, and of its tree only the `rules` part: one marked block of the file `rules.md` holds the playbook. The
 method keeps the text outside the block, and it writes no skill, command, extension or config file.
 
-Each job reads the job's runs: the traces with a score or a reply. A score or feedback helps, but no correct answer is
-needed.
+Each round learns from the reported runs that wait, those with a score or a reply. A score or feedback helps, but no
+correct answer is needed.
 
 1. For each run, the Reflector analyses the run and tags the playbook's lessons (bullets) as helpful or harmful.
 2. The Curator writes new bullets.
 3. Code merges them: it counts the tags, adds the new bullets, and removes harmful bullets and the bullets past the
    cap.
 
-[`algorithm.py`](../../reef/train/harness_backend/methods/ace/algorithm.py) describes the job and the job's notes, and [`playbook.py`](../../reef/train/harness_backend/methods/ace/playbook.py) the
-playbook.
+### The report
+
+`POST /reef/report`, with the header `x-reef-scenario: ace`:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `references` | list of strings | yes | The receipt of the last model call of each conversation of the session. The method learns from each call only once |
+| `score` | number | no | How well the session went, such as 1 or 0. Without a score, the session must end with a reply of the model |
+| `feedback` | string or object | no | What a person or a check says about the session. The Reflector reads it |
+
+```json
+{"references": ["<receipt>"], "score": 0, "feedback": "The test suite fails."}
+```
+
+[Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole route.
 
 ## When to use it
 
@@ -86,56 +84,50 @@ playbook.
 To keep each lesson as a separate skill that the agent opens on demand, use [ReasoningBank](../reasoning_bank/README.md).
 To improve harness text on fixed tasks with a scorer, use [GEPA](../gepa/README.md).
 
-For the native benchmark runner and a no-learning baseline, see the
-[ServeLearnBench example](examples/servelearnbench/README.md).
-
 ## Configuration
-
-`recipe.implementation: reef.plugins.recipe_host:HarnessEvolutionRecipe` selects Reef's harness recipe, and
-`recipe.config.evolution.method.module: ace` the built-in method. The report, the samples and the jobs are the harness
-recipe's defaults. The method refuses an adapter whose tree takes no `rules.md`. The
-[settings reference](../../docs/reference/configuration-settings.rst#harness-evolution) describes the
-`recipe.config.evolution` keys.
-
-Recipe file ([`recipe.yaml`](examples/recipe.yaml),
-[mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
-
-- `recipe.config.evolution.method.config`: the fields of `ACESettings` in [`algorithm.py`](../../reef/train/harness_backend/methods/ace/algorithm.py):
-  - `model`: the Reflector's and the Curator's model, `served` (the default, as in the paper) or a name in the
-    deployment file's `harness.models`.
-  - `sections`: the playbook's sections.
-  - `max_bullets`: the most bullets that the playbook keeps (100).
-  - `prune_margin`: remove a bullet when its harmful count exceeds its helpful count by this many or more (2).
-  - `max_traces_per_step`: the most runs that one job reads; each costs up to two model calls (0, no limit).
-- `recipe.config.evolution.evaluation.policy`: `none` in the example (publish each valid playbook). `floor` keeps a health
-  check; `compare` publishes only a playbook that scores better on fixed tasks. Both need `tasks` and a `scorer`. A
-  rejected job keeps its playbook in `state/`.
-- `recipe.jobs.job-samples`: the reported runs of one job (1).
-- `pipeline.samples.module: reef.plugins.samples:InferenceSamples`: learn from recorded traffic without reports.
 
 Recipe directory (`config` of [`recipe.yml`](recipe/recipe.yml), which `--config` of `reef recipe run` changes key by
 key):
 
-- `job_samples` (1), `max_traces_per_step`, `sections`, `max_bullets` and `prune_margin`: as above.
-- `base_rules`: the rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them
-  again with the next version of the run that serves.
-- `model`: the model of the Reflector and the Curator, `served` or a name of `models`. `served_api` is the API of the
-  served model: `openai`, `responses` or `anthropic`.
-- `models`: models outside Reef, such as `{"strong": {"url": "https://api.example.com", "model": "big", "api_key_env":
-  "STRONG_API_KEY"}}`. Copy the directory and add the host to `src.egress` and the key's name to `src.secrets` of its
-  `recipe.yml`. `timeout_s`, the seconds of one call, is at most 750, so that the two calls of a run end before Reef
-  stops the round. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you
-  trust.
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `job_samples` | integer | 1 | The reported runs of one round, 1 to 1000 |
+| `max_traces_per_step` | integer | 0 | The most runs that one round learns from; each costs up to two model calls. 0 sets no limit. No later round reads the runs past it |
+| `sections` | list of strings | four names | The playbook's sections: `Strategies and insights`, `Code and commands`, `Common mistakes to avoid` and `Others` |
+| `max_bullets` | integer | 100 | The most bullets that the playbook keeps |
+| `prune_margin` | integer | 2 | Remove a bullet when its harmful count exceeds its helpful count by this many or more |
+| `base_rules` | string | one line of rules | The rules of a harness that has none; empty adds none. A harness whose rules a person removed gets them again with the next version of the run that serves |
+| `model` | string | `served` | The model of the Reflector and the Curator: `served`, as in the paper, or a name of `models` |
+| `served_api` | string | `openai` | The API of the served model: `openai`, `responses` or `anthropic` |
+| `models` | object | `{}` | Models outside Reef, by name |
+
+Each entry of `models` names one model outside Reef:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `url` | string | required | The address without `/v1`. An `http://` address sends the key and the prompts unencrypted: use one only in a network that you trust |
+| `model` | string | required | The name of the model |
+| `api_key_env` | string | no key | The variable of the key. It cannot start with `REEF_` |
+| `api` | string | `openai` | `openai`, `responses` or `anthropic` |
+| `timeout_s` | number | 600 | The seconds of one call, at most 750, so that the two calls of a run end before Reef stops the round |
+
+To use one, copy the directory. In `src` of the copy's `recipe.yml`, add the host to `egress` and the key's name to
+`secrets`. Set the variable in the environment of `reef serve`. For example, with `--config`:
+
+```json
+{"model": "strong", "models": {"strong": {"url": "https://api.example.com", "model": "big", "api_key_env": "STRONG_API_KEY"}}}
+```
 
 Deployment file ([`serve.yaml`](examples/serve.yaml), [the deployment file](../../docs/reference/configuration.rst)):
-
-- `harness.models`: a model for the Reflector and the Curator other than the served one, named in `model`.
+`harness.adapter`, and `reef.recipe-sources` and `reef.recipe-api-url`, which run recipe directories.
 
 ## Results
 
-One historical Qwen3-32B run on the first `banking_l1` window scored ACE **24/41** and Blind **27/41**.
-The [results page](examples/servelearnbench/RESULTS.md) records the exact setup and limits; this is no improvement
-or paper-reproduction claim. The [reproduction audit](AUDIT.md) tracks the remaining comparison work.
+No measured results of the recipe directory. The built-in method that it replaces ran once with Qwen3-32B on the first
+`banking_l1` window of ServeLearnBench: 24 of 41 held-out tasks, against 27 of 41 without learning. One run shows no
+effect either way. The
+[record of that run](https://github.com/Human-Agent-Society/reef/blob/4f14e4653619b491477bdb95900e107a9ed45f0a/recipes/ace/examples/servelearnbench/RESULTS.md)
+has its setup and limits.
 
 ## Differences from the paper
 
@@ -143,16 +135,13 @@ or paper-reproduction claim. The [reproduction audit](AUDIT.md) tracks the remai
 - The Reflector answers once per run. Reef does not run the agent again.
 - Only a bullet with the text of another bullet, compared without case and spacing, is dropped (no embedding
   de-duplication). Counts and `max_bullets`, not a token budget, limit the playbook.
-- Each playbook that passes the tree check is published. A recipe file that sets an evaluation policy selects the
-  published playbook on its own tasks; no offline epochs run.
+- Each playbook that passes the tree check serves. No task runs and no offline epochs run, so there is no evaluation
+  policy.
 - Bullets with the shape of a credential or of an instruction override are refused.
 
-## Differences of the recipe directory
+## How a run goes on
 
-The recipe directory has the prompts, the limits and the merge of the built-in method. It differs in these points:
-
-- The playbook is that of the served `rules.md`. The built-in method keeps it in `state/playbook.json`, also when its
-  version does not serve, and writes over a person's edit of the block.
+- The playbook is that of the served `rules.md`, with a person's edits of the block.
 - When a person activates another harness while a round learns from a job, that harness goes on serving, and the lessons
   of the job are lost. The next round learns from the next reports.
 - A model that does not answer loses no run: the next round tries again after five minutes. After 12 rounds in a row
@@ -161,16 +150,48 @@ The recipe directory has the prompts, the limits and the merge of the built-in m
   reply is empty or not the asked JSON.
 - A model call follows no redirect, so its key goes to no other host. A redirect fails the round, with the reason.
 - Reef imports a harness of at most 16 MiB. The lessons past that go as those past `max_bullets` do.
-- A lesson with a credential across two lines is refused alone. The built-in method keeps the last playbook then, and
-  loses the other lessons of the job.
 - The Reflector reads each message once, as the last call of the session sent it, and no mark for an image.
 - Settings that cannot run, such as an adapter without `rules.md`, fail the rounds and then the run, with the reason.
-  The built-in method refuses them when the recipe file is mounted.
-- A bullet does not keep the number of the job that added it. The built-in method keeps the number and does not read it.
-- No task runs, so there is no evaluation policy.
 - A report needs no score. A second report on a conversation teaches nothing more; the script remembers the last 2000
   model calls for this.
 - A new run of the recipe reads every report that the scenario still keeps, also those that an earlier run learned from.
+
+## Move from the built-in method
+
+Reef's built-in harness method `ace` is gone. A scenario whose recipe file names it does not load after the upgrade:
+each request to the scenario returns 400 with `unknown evolution.method 'ace'`. The other scenarios of the deployment
+are not affected. A training request with the objective `ace`, and a job of the method that waited for the upgrade,
+fail with the same error.
+
+1. Unmount the recipe from each such scenario, before or after the upgrade. The scenario keeps its records and its
+   artifacts, and serves the same harness:
+
+   ```bash
+   export REEF_URL=http://127.0.0.1:8900    # the address of the deployment
+   export REEF_TOKEN=reef-local             # its token
+   curl -sS -f -X POST -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+     -d '{"recipe": null}' "$REEF_URL/reef/scenarios/SCENARIO/update"
+   ```
+
+2. Give the deployment file a token, `reef.recipe-sources` and `reef.recipe-api-url`, as in
+   [`serve.yaml`](examples/serve.yaml), and Docker on the host of Reef. Keep its `harness` section.
+3. Move the settings to `config` of the recipe directory, and start it on the same scenario:
+
+   | Recipe file and deployment file | Recipe directory |
+   |---|---|
+   | `evolution.method.config.sections`, `max_bullets`, `prune_margin`, `max_traces_per_step` | the same names, with the same defaults |
+   | `evolution.method.config.model`, and its `harness.models` entry | `model` and an entry of `models` |
+   | `recipe.jobs.job-samples` | `job_samples` |
+   | `evolution.seed` with a `rules.md` | `base_rules`, for a harness that has no rules |
+   | `evolution.evaluation` with the policy `compare` or `floor` | no setting: each new playbook serves |
+   | `pipeline.samples.module: reef.plugins.samples:InferenceSamples` | no setting: report each run, without a score if you have none |
+
+The first round goes on from the playbook in the served `rules.md`, with its counts. A playbook that the built-in method
+kept in its state, but did not serve, is lost. The run reads the reports that the scenario still keeps, so it learns
+again from those that the built-in method learned from.
+
+**ServeLearnBench has no replacement.** The example that ran this benchmark asked the built-in method for a job after
+each block, and is gone with it.
 
 ## Files
 
@@ -185,26 +206,8 @@ ace/
     src/algorithm.py     the Reflector and the Curator
     src/playbook.py      the playbook, the merge, and its block in rules.md
     src/models.py        the served model, or one outside Reef
-    src/prompts/         the Reflector's and the Curator's prompts, the same as the built-in method's
+    src/prompts/         the Reflector's and the Curator's prompts
   examples/serve.yaml    an online deployment on pi
-  examples/recipe.yaml   its recipe file, which a scenario mounts: the method ace and the none policy
-  examples/seed/rules.md the first tree: base rules
-  examples/servelearnbench/ native benchmark driver and finite Volt campaign
-  AUDIT.md               reproduction scope and component ownership
 ```
 
-The method is in [`reef/train/harness_backend/methods/ace/`](../../reef/train/harness_backend/methods/ace/):
-
-```text
-ace/
-  __init__.py            exports ACE and ACESettings
-  algorithm.py           ACE.run, the steps of one job; the Reflector's and the Curator's calls; the recipe check
-  playbook.py            the playbook, the merge, and its block in rules.md
-  traces.py              which traces of a job are runs, and what the Reflector reads of one run
-  prompts/reflector.md   the Reflector's instructions
-  prompts/curator.md     the Curator's instructions
-```
-
-The method's tests are in [`tests/train/harness_backend/methods/ace/`](../../tests/train/harness_backend/methods/ace/),
-and those of the recipe directory and the example in [`tests/recipes/ace/`](../../tests/recipes/ace/). The benchmark HTTP contract is in
-[`test_servelearnbench_ace.py`](../../tests/api/harness/test_servelearnbench_ace.py).
+The tests are in [`tests/recipes/ace/`](../../tests/recipes/ace/).

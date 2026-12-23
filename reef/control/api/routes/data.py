@@ -37,6 +37,7 @@ from reef.control.operations.data import (
     create_task_references,
     create_trajectory_items,
     delete_item,
+    delete_items,
     deleted_listing,
     group_items,
     jsonl_trajectories,
@@ -293,6 +294,10 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         receipt = await asyncio.to_thread(update_item_lists, data, request.match_info["owner"], body)
         return web.json_response(receipt)
 
+    async def delete_many(request: web.Request) -> web.Response:
+        body = await read_object(request)
+        return web.json_response(await asyncio.to_thread(delete_items, data, request.match_info["owner"], body))
+
     add_public_route(app, "data.post_create", create)
     add_public_route(app, "data.get_query", query)
     add_public_route(app, "data.post_read", read)
@@ -302,6 +307,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
     add_public_route(app, "data.put_replace_task", replace_task)
     add_public_route(app, "data.post_update", update)
     add_public_route(app, "data.post_update_lists", update_lists)
+    add_public_route(app, "data.post_delete", delete_many)
 
 
 def register_transfer_routes(app: web.Application, data: DataAccess) -> None:

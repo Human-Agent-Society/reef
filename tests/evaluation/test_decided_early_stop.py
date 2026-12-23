@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from tests.support.coordination import memory_coordination
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.data_access import DataAccess
@@ -41,7 +42,6 @@ from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, EvaluationStateConflictError, StoredEvaluation
-from reef.storage.sql.coordination.store import memory_coordination
 
 
 @pytest.mark.unit

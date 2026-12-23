@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from tests.support.artifact_versions import inference, report
+from tests.support.coordination import memory_coordination
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
@@ -24,7 +25,6 @@ from reef.control.trainers.job_loop import JobLoopState
 from reef.core.training_jobs import JobStatus
 from reef.core.trajectory.atif import source_record_id
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 POLICY = "tests.support.policy_recipe:TestPolicyRecipe"

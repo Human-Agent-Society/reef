@@ -64,7 +64,6 @@ async def finished(client: TestClient, location: str) -> dict[str, Any]:
 
     return await async_wait_for_value(
         read_status,
-        timeout_seconds=10.0,
         interval_seconds=0.05,
         message=f"{location} did not end",
     )

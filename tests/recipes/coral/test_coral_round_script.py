@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
+from tests.support.stale_samples import StaleSampleTests
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
@@ -334,3 +335,14 @@ def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("tttd",)
     assert (manifest.config["group_size"], manifest.config["job_samples"]) == (4, 4)
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "beta/coral"
+    config = {"group_size": 3, "job_samples": 3}
+    size = 3
+    # The group of a parent is left as a whole: the job needs a new group.
+    missing_after_a_stale_one = 3
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"coral": {"commit_hash": f"{batch}-{place}", "parent_hash": f"parent-{batch}"}}

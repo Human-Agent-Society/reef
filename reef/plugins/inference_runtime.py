@@ -35,6 +35,19 @@ from reef.core.errors import (
     UpstreamStatusError,
 )
 from reef.core.evaluation.policy import PolicyModel
+from reef.core.http.wire import (
+    ARTIFACT_HEADER,
+    ATTEMPT_HEADER,
+    BINDING_HEADER,
+    CLIENT_RECORDS_CUT_HEADER,
+    PARENT_HEADER,
+    RECORD_HEADER,
+    ROLLOUT_HEADER,
+    SCENARIO_HEADER,
+    SERVED_MODEL_HEADER,
+    SESSION_KEY_HEADER,
+    TAG_HEADER_PREFIX,
+)
 from reef.core.messages import Message
 from reef.core.plugins import Plugin, PluginConfigError, PluginReference
 from reef.core.serving import ServedArtifact
@@ -86,10 +99,21 @@ from reef.inference.startup import (
 )
 
 __all__ = [
+    "ARTIFACT_HEADER",
+    "ATTEMPT_HEADER",
+    "BINDING_HEADER",
+    "CLIENT_RECORDS_CUT_HEADER",
     "CONTEXT_WINDOW_ENV",
     "INFERENCE_ABORT_ERROR",
     "MAX_OUTPUT_TOKENS_ENV",
+    "PARENT_HEADER",
+    "RECORD_HEADER",
     "REQUEST_SESSION_KEY",
+    "ROLLOUT_HEADER",
+    "SCENARIO_HEADER",
+    "SERVED_MODEL_HEADER",
+    "SESSION_KEY_HEADER",
+    "TAG_HEADER_PREFIX",
     "Artifact",
     "ArtifactConflictError",
     "ArtifactError",

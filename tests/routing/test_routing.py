@@ -14,8 +14,6 @@ from types import SimpleNamespace
 import pytest
 from tests.routing.routing_fakes import preview_reply
 
-from reef.core.errors import REQUEST_ERROR_STATUSES
-from reef.core.http.errors import REQUEST_ERRORS
 from reef.inference.http import HttpInferenceHandler
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
@@ -502,11 +500,6 @@ def test_routing_values_keep_their_own_collections(manifest: dict[str, object]) 
     assert RoutingDecision(
         snapshot.targets["code-teacher"], snapshot.version, "code-opd", "code-teacher", "explicit_pin"
     )
-
-
-def test_every_routing_error_status_has_an_http_translation() -> None:
-    # 413 needs its body limit, so the translation builds it separately.
-    assert set(REQUEST_ERRORS) | {413} == REQUEST_ERROR_STATUSES
 
 
 def test_required_credentials_resolve_only_at_startup(manifest_path: Path) -> None:

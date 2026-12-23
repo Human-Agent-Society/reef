@@ -6,68 +6,125 @@ Choose a recipe by the feedback you have and what you want to improve.
 - A **recipe** decides which runs become examples, when to start a job and which version to serve.
 - An **algorithm** decides how a job changes the model weights or the harness.
 
-Start with a recipe below or `choose an algorithm <#algorithms>`__ and use its example.
-`The recipe file <recipes/recipe-file.rst>`__ selects the recipe and its settings for one scenario. ``minimal`` and
-the SDFT recipe are recipe directories instead: ``reef recipe run`` starts one on a scenario
-(`Write a recipe <../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
-A weight recipe can set ``recipe.config.job-parameters.objective``.
-A harness recipe can set ``recipe.config.evolution.method``. A recipe class can also select the algorithm.
+Start with a recipe below, or `choose an algorithm <#algorithms>`__ and use its example. A recipe has one of two forms:
+
+- `The recipe directory <recipes/recipe-directory.rst>`__: a manifest, an image and a script, which Reef runs in
+  rounds. ``reef recipe run`` starts it on a scenario. Most recipes below have this form. Use it for a new recipe.
+- `The recipe file <recipes/recipe-file.rst>`__: YAML that names recipe classes and an algorithm. ``reef scenario
+  mount`` mounts it on a scenario.
 
 To build your own, `write a recipe <../developer-guide/write-a-recipe.rst>`__ or
 `write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
-See `Python protocols <../reference/python-protocols.rst>`__ for the types they share.
+See `Python protocols <../reference/python-protocols.rst>`__ for the types that recipes and algorithms share.
 
 Recipes
 -------
 
+The last column says what the deployment file, ``serve.yaml``, declares:
+
+- **Slime** or **Tinker**: ``training.backend``.
+- **A harness**: a ``harness`` section, and a model endpoint.
+- Every recipe directory also needs ``reef.recipe-sources``, ``reef.recipe-api-url`` and a sandbox provider for its
+  rounds, such as Docker.
+
 .. list-table::
    :header-rows: 1
-   :widths: 18 42 14 26
+   :widths: 17 39 12 17 15
 
    * - Recipe
-     - What the recipe decides
+     - What it learns from, and what it decides
+     - Form
      - Algorithm
-     - Needs in ``serve.yaml``
+     - Needs
    * - `minimal <../../recipes/minimal/README.md>`__
-     - A recipe directory. A round trains on the reported runs that pass your check, and the next round serves the
-       new version. The template for a new recipe.
+     - Trains on the reported runs that pass your check. The template for a new recipe.
+     - Directory
      - ``sft``
-     - ``training.backend``: Slime or Tinker; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+     - Slime or Tinker
+   * - `SAO <../../recipes/sao/README.md>`__
+     - Trains on scored rollouts, one for each prompt, with a critic beside the policy.
+     - Directory; its examples use a file
+     - ``sao``
+     - Slime
+   * - `SDFT <../../recipes/sdft/README.md>`__
+     - Trains on reports that carry a demonstration. The model that reads the demonstration teaches the model that does
+       not.
+     - Directory; one example uses a file
+     - ``sdft``
+     - Slime
+   * - `SDPO <../../recipes/sdpo/README.md>`__
+     - Trains on several scored attempts at each question. A correct attempt teaches the others.
+     - Directory
+     - ``sdpo``
+     - Slime
+   * - `OPD <../../recipes/opd/README.md>`__
+     - Trains on reported calls. A frozen teacher model scores each token of the model's own reply.
+     - Directory
+     - ``opd``
+     - Slime, and a teacher: the ``teacher`` section or a checkpoint
    * - `TTT-Discover <../../recipes/tttd/README.md>`__
-     - The scored attempts at one hard problem form a grid of groups. One complete grid is one job. In the
+     - Trains on groups of scored attempts at one hard problem. One complete grid of groups is one job. In the
        Guidance-TTT example, a guide model trains and the executor stays frozen.
+     - Directory
      - ``tttd``
-     - ``training.backend``: Slime or Tinker
+     - Slime or Tinker
    * - `OpenClaw-RL <../../recipes/openclawrl/README.md>`__
      - A judge model scores each turn of a conversation from the next user turn. Each judged turn is one sample.
+     - Directory
      - ``openclawrl``
-     - ``training.backend``: Slime
+     - Slime
    * - `Meta-Harness <../../recipes/meta_harness/README.md>`__
-     - A recipe directory for a harness. In each iteration, a proposer model reads the whole search so far and writes
-       one new harness tree, code included. The tree serves when its mean score on a benchmark is higher.
+     - In each iteration, a proposer model reads the whole search so far and writes one new harness, code included.
+       The harness serves when its mean score on a benchmark is higher.
+     - Directory
      - None: its script runs the search
-     - ``harness``, with a model endpoint; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+     - A harness
+   * - `GEPA <../../recipes/gepa/README.md>`__
+     - In each iteration, a model rewrites one text of an earlier harness from its runs on a few tasks. The new harness
+       serves when its mean score on a benchmark is higher.
+     - Directory
+     - None: its script runs the search
+     - A harness
+   * - `ACE <../../recipes/ace/README.md>`__
+     - Learns from reported sessions, with or without a score, and writes short lessons into a playbook in the harness
+       rules.
+     - Directory
+     - None: its script learns
+     - A harness
+   * - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
+     - Labels the agent's finished runs by a score or a judge model, and writes memory items from them, served as
+       skills.
+     - Directory
+     - None: its script learns
+     - A harness
    * - `CORAL TTT <../../recipes/beta/coral/README.md>`__ (beta)
-     - A recipe directory. The graded sibling attempts of one parent commit of CORAL agents form one group, and each
-       round trains on complete groups.
+     - Trains on groups of graded attempts of CORAL agents. The attempts that share a parent commit form one group.
+     - Directory
      - ``tttd``
-     - ``training.backend``: Slime; ``reef.recipe-sources`` and ``reef.recipe-api-url``, and Docker
+     - Slime
    * - `Reefine <../../recipes/beta/reefine/README.md>`__ (beta)
-     - Each request in plain language starts one job. A person activates a tree that changes an extension.
+     - Each request in plain language starts one job, which changes the harness. A person activates a version that
+       changes an extension.
+     - File
      - ``reefine``
-     - ``harness``, with a model endpoint and pi
+     - A harness
    * - `AutoEnvScaling <../../recipes/beta/autoenvscaling/README.md>`__ (beta)
-     - Generates tasks from recorded coding-agent sessions, and trains on their verifier scores.
-     - ``slime_dataset`` on Slime; its own algorithm on Tinker
-     - ``training.backend`` (Slime or Tinker), and ``generator``
+     - Makes new tasks from seed tasks, or, with the recipe file, from recorded coding-agent sessions. Trains on their
+       verifier scores.
+     - Both
+     - ``group_mean_baseline`` (directory, by default); ``slime_dataset`` or its own Tinker algorithm (file)
+     - Slime or Tinker; ``generator`` for the file
    * - `Continual environments <../../recipes/beta/continual_envs/README.md>`__ (beta)
-     - Generates tasks from the failed sessions of live traffic, and trains on their verifier scores.
+     - Makes tasks from the failed sessions of live traffic, and trains on their verifier scores.
+     - Both
      - ``slime_dataset``
-     - ``training.backend``: Slime, and ``generator``
+     - Slime; ``generator`` for the file
    * - `SPADE <../../recipes/beta/spade/README.md>`__ (beta)
-     - The same policy writes tasks and learns in them, on their verifier scores.
-     - A Tinker algorithm of your own
-     - ``training.backend``: Tinker, and ``generator``
+     - A designer model, by default the served model itself, writes tasks. The served model trains on their verifier
+       scores.
+     - Both
+     - ``group_mean_baseline`` (directory); a Tinker algorithm of your own (file)
+     - Tinker; ``generator`` for the file
 
 Beta recipes have no complete learning results yet.
 
@@ -108,6 +165,11 @@ Algorithms
      - Weights
      - Prompts, and a frozen teacher model
      - `OPD <../../recipes/opd/README.md>`__
+   * - ``opsd``
+     - Slime
+     - Weights
+     - Scored attempts, each with an optional hint that the teacher reads
+     - `Algorithm <recipes/recipe-classes.rst#algorithm>`__
    * - ``tttd``
      - Slime, Tinker
      - Weights (LoRA)
@@ -117,7 +179,7 @@ Algorithms
      - Tinker
      - Weights (LoRA)
      - Groups of scored attempts, such as the rollouts of each task of a task job
-     - `Algorithm <recipes/recipe-classes.rst#algorithm>`__
+     - `SPADE <../../recipes/beta/spade/README.md>`__
    * - ``openclawrl``
      - Slime
      - Weights
@@ -128,21 +190,6 @@ Algorithms
      - Weights
      - Slime's own rollouts on a prompt dataset, or on generated tasks
      - `Task jobs on Slime <../reference/configuration-training.rst#task-jobs-on-slime>`__
-   * - ``gepa``
-     - Harness
-     - Harness text: rules, skills and agent commands
-     - Fixed tasks with a scorer
-     - `GEPA <../../recipes/gepa/README.md>`__
-   * - ``ace``
-     - Harness
-     - A playbook in the harness rules
-     - Usage traces
-     - `ACE <../../recipes/ace/README.md>`__
-   * - ``reasoning_bank``
-     - Harness
-     - Memory items, served as harness skills
-     - Agent runs, scored or judged by a model
-     - `ReasoningBank <../../recipes/reasoning_bank/README.md>`__
    * - ``reefine`` (beta)
      - Harness
      - Harness tree
@@ -155,40 +202,54 @@ the deployment file sets ``training.backend``. A harness method needs a ``harnes
 Use a recipe
 ------------
 
-Start a recipe directory, such as minimal, Meta-Harness and CORAL TTT, with ``reef recipe run``, as its README says.
-For another recipe, copy the recipe file, ``recipe.yaml``, of its example, and mount it on a scenario while Reef runs:
+Each README gives the model, the config and the commands of its recipe. `Use Reef <use-reef.rst>`__ runs one from start
+to finish. Each scenario runs its own recipe, so the scenarios of one deployment can use different recipes.
+
+**A recipe directory.** Run it on a scenario while Reef runs:
+
+.. code:: bash
+
+   reef recipe run SCENARIO recipes/minimal/recipe --model MODEL
+
+**A recipe file.** Copy ``recipe.yaml`` of its example, and mount it:
 
 .. code:: bash
 
    reef scenario mount SCENARIO recipe.yaml
 
-Reef refuses with 400 a recipe that trains a part that the deployment file does not declare: weights need
-``training.backend``, and a harness needs a ``harness`` section. Reef also refuses an algorithm name that the
-training backend does not have, such as ``openclawrl`` on Tinker. Each scenario mounts its own recipe, so the
-scenarios of one deployment can use different recipes. `Use Reef <use-reef.rst>`__ runs one from start to finish,
-and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ gives every key.
+``recipe.implementation`` in that file names the recipe class
+(`The recipe file <recipes/recipe-file.rst#choose-the-implementation>`__):
 
-``recipe.implementation`` in the recipe file names the recipe class:
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
 
-- A recipe with a class of its own (TTT-Discover, OpenClaw-RL, Reefine) names it, such as
-  ``recipes.tttd.recipe:TTTDRecipe``.
-- A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
-  names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
-  skill stream, and the OPD, SDPO and SAO examples do.
-- A harness method names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
-  ``recipe.config.evolution.method``: a built-in method by its name, such as ``gepa``, with the method's own settings
-  in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
-  ``recipes.beta.reefine.recipe:ReefineRecipe``.
-- A task generator (AutoEnvScaling, continual environments, SPADE) names
-  ``reef.plugins.samples:WeightTrainingRecipe`` with the generated-task classes
-  (`Generated tasks <recipes/generated-tasks.rst>`__), and the generator in
-  ``recipe.samples.generator``. The ``generator`` section of the deployment file starts the generator process that
-  the recipe calls.
+   * - To use
+     - Name
+   * - Reefine
+     - ``recipes.beta.reefine.recipe:ReefineRecipe``
+   * - A built-in weight algorithm
+     - ``reef.plugins.samples:WeightTrainingRecipe``. The file also names the report type, the samples and jobs classes
+       and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's skill stream and the SAO examples do.
+   * - A task generator (AutoEnvScaling, continual environments, SPADE)
+     - ``reef.plugins.samples:WeightTrainingRecipe``, with the generated-task classes and the generator in
+       ``recipe.samples.generator`` (`Generated tasks <recipes/generated-tasks.rst>`__). The ``generator`` section of
+       the deployment file starts the generator process.
+   * - A harness method of your own
+     - ``reef.plugins.recipe_host:HarnessEvolutionRecipe``, with the method in
+       ``recipe.config.evolution.method.module`` and its settings in ``recipe.config.evolution.method.config``
+       (`Harness evolution <recipes/recipe-file.rst#harness-evolution>`__).
 
-The algorithms of the table of algorithms, the generic recipe classes and the classes that their recipe files name
-ship in the wheel. The recipe classes, the task generators and every example are in ``recipes/`` of a checkout.
+The built-in algorithms and the ``reef.plugins`` classes ship in the wheel. The recipe directories, the ``recipes``
+classes and every example are in ``recipes/`` of a checkout.
+
+Reef refuses both forms with 400 when:
+
+- the recipe trains a part that the deployment file does not declare: weights need ``training.backend``, and a
+  harness needs a ``harness`` section;
+- the training backend does not have the algorithm, such as ``openclawrl`` on Tinker.
 
 .. warning::
 
    Do not share an artifact repository between deployments. The scenarios of one deployment share its repository,
-   whatever recipes they mount.
+   whatever recipes they run.

@@ -1,9 +1,7 @@
 """The PRM judge of the OpenClaw-RL recipe: its prompts, its vote rules, and one call of its SGLang server.
 
-The prompts, the parsers and the vote rules are those of the method's reference servers (``openclaw_api_server.py``
-and ``openclaw_opd_api_server.py``), as ``recipes/openclawrl/prm.py`` ports them; this file copies them, because a
-recipe directory runs with its own files and ``reef-client`` only. Each request to the PRM's ``/generate`` has the
-body that ``recipes/openclawrl/prm.py`` sends, byte for byte.
+The prompts, the parsers, the vote rules and the body of a request are those of the method's reference servers
+(``openclaw_api_server.py`` and ``openclaw_opd_api_server.py``).
 
 A failed or timed-out generation is a failed vote, which the same tie rules count: a PRM that fails gives the score
 0 and no hint, and the turn does not train.

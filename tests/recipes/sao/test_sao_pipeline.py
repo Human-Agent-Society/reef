@@ -20,10 +20,12 @@ from tests.support.chat_templates import CharTemplate
 from tests.support.component_trainers import advance_job
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.polling import became_true
 from tests.support.records import report
 from tests.support.runtime_stubs import STUB_ROOT, StubInferenceRuntime, StubTrainingComponent, live_objects
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.samples_service import make_samples
 from tests.support.serving import wait_for_serving
 from tests.support.stored_checkpoints import store_checkpoints
@@ -37,7 +39,6 @@ from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.config import stage_config_in_pipeline
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoop, JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
@@ -56,7 +57,6 @@ from reef.samples.context import PipelineContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.distill import DistillJobData
 from reef.train.slime_backend.preparation import prepare_slime_job
@@ -473,7 +473,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
             samples=sample_store(storage, "math", session).for_trainer(""),
         )
 
-    first_storage = data_storage(tmp_path / "records")
+    first_storage = SQLiteScenarioStorage(tmp_path / "records")
     first_session = first_storage.open("math")
     for item in (
         _sao_inference("i1"),
@@ -510,7 +510,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     first_session.close()
     first_storage.close()
 
-    second_storage = data_storage(tmp_path / "records")
+    second_storage = SQLiteScenarioStorage(tmp_path / "records")
     second_session = second_storage.open("math")
     try:
         second = _trainer(second_storage, second_session, prepared.algorithm_state)

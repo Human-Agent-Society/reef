@@ -8,6 +8,8 @@ import time
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
 from tests.support.conversations import conversation
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
@@ -16,7 +18,6 @@ from tests.support.sse_streams import FakeStream
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.inference.api.streaming import stream_record
@@ -24,9 +25,8 @@ from reef.observability.factory import build_record_observer
 from reef.observability.tracing import TracingSettings
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.observer import ObservedScenarioStorage, RecordObserver
+from reef.storage.scenario.observer import RecordObserver
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 # -- configuration -----------------------------------------------------------
@@ -402,12 +402,10 @@ class _FailingObserver(_CapturingObserver):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("observer_type", [_CapturingObserver, _FailingObserver])
-def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(
-    tmp_path, observer_type
-) -> None:
+def test_storage_reports_first_inserts_and_landed_commits_and_isolates_failures(tmp_path, observer_type) -> None:
     observer = observer_type()
     second = _CapturingObserver()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer, second)
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(observer, second))
     store = storage.open("math")
     try:
         first = store.records.append_result(token_inference("i1"))
@@ -442,7 +440,7 @@ def test_observed_storage_reports_first_inserts_and_landed_commits_and_isolates_
 
 @pytest.mark.unit
 def test_observed_records_preserve_the_trajectory_used_to_validate_reports(tmp_path) -> None:
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), _CapturingObserver())
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(_CapturingObserver(),))
     store = storage.open("math")
     try:
         store.records.append_many([conversation("first", 1), conversation("last", 2)])
@@ -460,7 +458,7 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
         live=live_objects(component, component.inference),
         local_artifact_dir=tmp_path / "staged",
-        scenario_storage=ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), observer),
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records", observers=(observer,)),
         coordination=memory_coordination(),
         recipes=FixedRecipe(TestPolicyRecipe()),
     ).start()

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.evaluation.scores import TRIAL_EXCEPTION_CAUSES
+from reef.core.evaluation.scores import CAUSE_ACTIONS, OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
     EVALUATIONS_QUEUE,
@@ -20,7 +20,7 @@ from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.workers import ItemAttemptFailedError, ItemDeferredError, ItemFailedError
-from reef.harness.harbor.rollouts import TaskRolloutRunner
+from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error
 from reef.protocol.base import ReefError
 from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkQueue
@@ -93,55 +93,81 @@ class RolloutRecords:
                 )
 
 
-def failed_attempt(error: Exception, attempt: int, cause: str) -> ItemAttemptFailedError:
-    """``error``, which fails attempt ``attempt`` of a rollout, with the record that the attempt has no score for
-    ``cause``, a name of ``ROLLOUT_FAILURE_CAUSES`` (``FAILURE_CAUSE_METADATA``). The change that fails the attempt
-    sets the record, so an attempt that does not end the item records nothing."""
+def failed_attempt(message: str, attempt: int, cause: str, *, retry: bool | None = None) -> ItemAttemptFailedError:
+    """The error that fails attempt ``attempt`` of a rollout with ``message`` for ``cause``, a name of
+    ``ROLLOUT_FAILURE_CAUSES``, with the record of the cause (``FAILURE_CAUSE_METADATA``). The change that fails the
+    attempt sets the record, so an attempt that does not end the item records nothing.
+
+    The action of the cause (``CAUSE_ACTIONS``) decides whether the rollout runs again unless ``retry`` overrides it.
+    A retryable attempt fails with ``ReefError``, so the queue runs the rollout again while it has attempts left.
+    Otherwise the attempt fails the rollout for good with ``ItemFailedError``."""
+    should_retry = CAUSE_ACTIONS[cause] == "retry" if retry is None else retry
+    error = ReefError(message) if should_retry else ItemFailedError(message)
     return ItemAttemptFailedError(error, {FAILURE_CAUSE_METADATA: {"attempt": attempt, "cause": cause}})
 
 
 def trial_result(
     attempt: int, runner: TaskRolloutRunner, result: TaskRollout, calls: RolloutCalls, exception_type: str | None
 ) -> RolloutResult:
-    """Score the trial or classify its failure for retry, deferral or permanent refusal."""
+    """Score the trial, or fail its attempt with a cause, or defer it for want of sandbox capacity.
+
+    A failed attempt has a name of ``ROLLOUT_FAILURE_CAUSES``, and the action of the cause decides whether the rollout
+    runs again (``failed_attempt``). A trial that ended with no error and no reward, or with multiple verifier rewards
+    and no primary ``reward`` entry, gets no score: its attempt fails with the cause ``verifier_failed``, and never
+    scores 0 or retries as a harness error. A trial that called the model and failed with no reward has the cause of
+    its error (``TRIAL_EXCEPTION_CAUSES``). When that cause is a ``retry`` cause, the attempt fails and the rollout
+    runs again. Else the rollout finishes with a failed score, and the result keeps the error.
+    """
     if exception_type in SANDBOX_CAPACITY_ERRORS:
         raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
     if exception_type in SANDBOX_REQUEST_ERRORS:
+        # An invalid sandbox request fails the same way again, so do not retry it.
         raise failed_attempt(
-            ItemFailedError(f"the sandbox service refused the sandbox: {result.error}"),
-            attempt,
-            "sandbox_start_failed",
+            f"the sandbox service refused the sandbox: {result.error}", attempt, "sandbox_start_failed", retry=False
         )
     # A required tool-less agent step (such as a native sub-agent with ``tools: []``) fails the trial
     # with ``result.error``, so a refusal of the last call counts then.
     refusal = calls.refusal_and_cause(trial_failed=bool(result.error))
     if refusal is not None:
-        # The agent met a provider refusal, so a score, 0 above all, would judge the provider, and a new
-        # sandbox at once would meet the same refusal.
+        # The agent met a provider refusal, so a score, 0 above all, would judge the provider.
         refusal_error, refusal_cause = refusal
-        raise failed_attempt(ItemFailedError(refusal_error), attempt, refusal_cause)
+        raise failed_attempt(refusal_error, attempt, refusal_cause)
     service_failure = calls.service_failure()
     if service_failure is not None:
         # The agent stopped on a failed call or lost much of its time to them, so a score, 0 above all, would
-        # judge the service. Another attempt can find the service well again.
-        raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
-    unscored = None
+        # judge the service.
+        raise failed_attempt(service_failure, attempt, "provider_unavailable")
+    trial_cause = TRIAL_EXCEPTION_CAUSES.get(exception_type or "", OTHER_FAILURE_CAUSE)
+    missing_reward = missing_reward_error(result.rewards)
+    missing_primary_reward = (
+        result.reward is None
+        and exception_type is None
+        and missing_reward is not None
+        and result.error == missing_reward
+    )
     if runner.policy_model is None:
-        # The agent calls no model, so no call can be missing. A trial without a reward did not reach the end of its
-        # verifier: the attempt fails with the reason, and the rollout is retried as any other failed attempt.
-        if result.reward is None:
-            unscored = ReefError(f"the trial gave no reward: {result.error or 'its verifier wrote none'}")
+        # The agent calls no model, so no call can be missing. A trial that failed with no reward did not reach the
+        # end of its verifier.
+        if missing_primary_reward and missing_reward is not None:
+            raise failed_attempt(missing_reward, attempt, "verifier_failed")
+        if result.reward is None and result.error:
+            raise failed_attempt(f"the trial gave no reward: {result.error}", attempt, trial_cause)
     elif not calls.answered:
         # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
-        # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
-        # the rollout is retried as any other failed attempt.
-        unscored = ReefError(f"the rollout reached no model: {result.error or 'the agent made no model call'}")
-    if unscored is not None:
-        if exception_type in TRIAL_EXCEPTION_CAUSES:
-            raise failed_attempt(unscored, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
-        raise unscored
+        # trial whose sandbox did not start makes no call either.
+        error = result.error or "the agent made no model call"
+        raise failed_attempt(f"the rollout reached no model: {error}", attempt, trial_cause)
+    # A trial that ended with no error ran its verifier. The runner gives no reward when the verifier wrote none,
+    # wrote multiple entries without a primary reward, or wrote a non-finite reward (``rollout_reward``). A score of
+    # 0 would judge the candidate for a fault of the verifier.
+    if missing_primary_reward and missing_reward is not None:
+        raise failed_attempt(missing_reward, attempt, "verifier_failed")
+    if result.reward is None and not result.error:
+        raise failed_attempt(f"the verifier gave no finite reward: {dict(result.rewards)}", attempt, "verifier_failed")
     score = runner.rollout_score(result)
     if score.is_failed:
+        if CAUSE_ACTIONS[trial_cause] == "retry":
+            raise failed_attempt(f"the trial gave no reward: {result.error}", attempt, trial_cause)
         # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.
         return RolloutResult(score, None, result.error, exception_type, calls.truncated, result.extra_instructions)
     # A trial that ended with an error can still have a score: the verifier scores what an agent left when

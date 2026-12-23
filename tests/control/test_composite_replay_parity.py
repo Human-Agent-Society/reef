@@ -40,10 +40,10 @@ from tests.support.record_stages import JudgedTurns
 from tests.support.records import report, token_inference
 from tests.support.samples_service import make_samples, without_samples_worker
 from tests.support.serving import wait_for_serving
+from tests.support.step_recipe import StepJobData, StepReport, StepSamples
 from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trajectories import policy_trajectory
 
-from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSettings
 from reef.control.scenario.scenario import Scenario
@@ -59,7 +59,7 @@ from reef.train.harness_backend.settings import EvolutionSettings
 
 
 class _SessionSamples(JudgedTurns):
-    """OpenClawRL's tagged path, with one-token stub samples: the next turn of a session completes the one before it,
+    """A judged path of tagged sessions, with one-token stub samples: the next turn of a session completes the one before it,
     and the judge judges it as its sample is made; a turn equal to its session's last request is a client retry and
     ends untrained, as do reports. A turn marked declined is unusable."""
 
@@ -140,29 +140,24 @@ class _StepSamples(ThresholdSamples):
 
 
 def step_stages() -> PipelineSettings:
-    """TTTD's shape: a step is one group of two (step, slot) reports, sources are exclusive, a step with a report
+    """A step is one group of two (step, slot) reports, sources are exclusive, a step with a report
     marked mixed is discarded once complete, and a report that names no step is another role's and released."""
     return component_stages(samples=_StepSamples)
 
 
-def tttd_stages() -> PipelineSettings:
-    """The TTTD recipe's stages, one group of three rollouts per step."""
+def rollout_step_stages() -> PipelineSettings:
+    """The stages of ``StepRecipe``, one group of three rollouts per step."""
     config = {"groups_per_step": 1, "rollouts_per_group": 3, "max_artifact_lag": MAX_ARTIFACT_LAG}
-    return component_stages(LaggingTTTDSamples, TTTDJobData, samples_config=config)
-
-
-class LaggingTTTDSamples(TTTDSamples):
-    """The TTTD stage; its trainer's samples train up to ``MAX_ARTIFACT_LAG`` artifacts behind the served one
-    (``tttd_stages``), as the other stages of these tests do."""
+    return component_stages(StepSamples, StepJobData, samples_config=config)
 
 
 @dataclass(frozen=True)
-class _TTTDHarnessRecipe(TextHarnessRecipe):
-    """The text harness recipe whose trainer parses each report as a TTTD rollout report."""
+class _StepHarnessRecipe(TextHarnessRecipe):
+    """The text harness recipe whose trainer parses each report as a ``StepReport``."""
 
     @property
     def report_type(self) -> type[Report]:  # type: ignore[override]
-        return TTTDGroupedRolloutReport
+        return StepReport
 
 
 def composite_dispatcher(
@@ -379,7 +374,7 @@ def test_a_retry_at_a_step_a_reported_processor_discarded_stays_terminal_after_a
     assert live[1] is None and rebuilt == live
 
 
-def tttd_inference(record_id: str, artifact_id: str | None = None) -> AgentRecord:
+def rollout_call(record_id: str, artifact_id: str | None = None) -> AgentRecord:
     return AgentRecord.create(
         scenario="agent",
         request_type=RequestType.INFERENCE,
@@ -389,16 +384,8 @@ def tttd_inference(record_id: str, artifact_id: str | None = None) -> AgentRecor
     )
 
 
-def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> AgentRecord:
-    metadata = {
-        "algorithm": "ttt-discover",
-        "comparison_set": "tttd-step-0-group-0",
-        "step": 0,
-        "group": 0,
-        "rollout": rollout,
-        "groups_per_step": 1,
-        "rollouts_per_group": 3,
-    }
+def rollout_report(record_id: str, reference: str, rollout: int, score: float) -> AgentRecord:
+    metadata = {"step": 0, "group": 0, "rollout": rollout}
     return AgentRecord.create(
         scenario="agent",
         request_type=RequestType.REPORT,
@@ -408,27 +395,27 @@ def tttd_report(record_id: str, reference: str, rollout: int, score: float) -> A
     )
 
 
-def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
-    harness = _TTTDHarnessRecipe(
+def failed_rollout_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
+    harness = _StepHarnessRecipe(
         evolution=EvolutionSettings(method=TEST_METHOD),
         evaluation_settings=EvaluationSettings(policy="none"),
-        pipeline_stages=tttd_stages(),
+        pipeline_stages=rollout_step_stages(),
         start=seeded_start(HARNESS),
     )
     dispatcher = composite_dispatcher(tmp_path, harness=harness)
     try:
         scenario = opened_scenario(dispatcher)
         served = scenario.serving_artifact_id()
-        # Step 0 spans two snapshots, ``rel-1`` and the one that serves: TTTD fails it.
+        # Step 0 spans two snapshots, ``rel-1`` and the one that serves, so it fails.
         append_records(
             scenario,
             (
-                tttd_inference("i0", "rel-1"),
-                tttd_report("r0", "i0", 0, 1.0),
-                tttd_inference("i1"),
-                tttd_report("r1", "i1", 1, 0.0),
-                tttd_inference("i2"),
-                tttd_report("r2", "i2", 2, 0.0),
+                rollout_call("i0", "rel-1"),
+                rollout_report("r0", "i0", 0, 1.0),
+                rollout_call("i1"),
+                rollout_report("r1", "i1", 1, 0.0),
+                rollout_call("i2"),
+                rollout_report("r2", "i2", 2, 0.0),
             ),
         )
         first = step(scenario, HARNESS)
@@ -438,12 +425,12 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
         append_records(
             scenario,
             (
-                tttd_inference("j0"),
-                tttd_report("s0", "j0", 0, 1.0),
-                tttd_inference("j1"),
-                tttd_report("s1", "j1", 1, 0.0),
-                tttd_inference("j2"),
-                tttd_report("s2", "j2", 2, 0.0),
+                rollout_call("j0"),
+                rollout_report("s0", "j0", 0, 1.0),
+                rollout_call("j1"),
+                rollout_report("s1", "j1", 1, 0.0),
+                rollout_call("j2"),
+                rollout_report("s2", "j2", 2, 0.0),
             ),
         )
         resampled = step(scenario, HARNESS)
@@ -453,12 +440,12 @@ def tttd_failed_step(tmp_path: Path, reload: bool) -> tuple[Any, ...]:
 
 
 @pytest.mark.unit
-def test_a_tttd_step_failed_on_two_artifacts_stays_failed_after_a_reload(tmp_path: Path) -> None:
-    """A rebuilt TTTD harness reads step 0 again, reports it failed with its snapshots, and never trains a resample
+def test_a_step_failed_on_two_artifacts_stays_failed_after_a_reload(tmp_path: Path) -> None:
+    """A rebuilt harness reads step 0 again, reports it failed with its snapshots, and never trains a resample
     of it."""
-    live = tttd_failed_step(tmp_path / "live", reload=False)
-    rebuilt = tttd_failed_step(tmp_path / "rebuilt", reload=True)
+    live = failed_rollout_step(tmp_path / "live", reload=False)
+    rebuilt = failed_rollout_step(tmp_path / "rebuilt", reload=True)
     # Each run's scenario has its own artifact IDs.
     for run in (live, rebuilt):
-        assert run[1] == [{"step": 0, "reason": "mixed_artifact_ids", "artifact_ids": sorted(["rel-1", run[3]])}]
+        assert run[1] == [{"step": 0, "artifact_ids": sorted(["rel-1", run[3]])}]
     assert live[2] is None and (rebuilt[0], rebuilt[2]) == (live[0], live[2])

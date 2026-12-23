@@ -144,7 +144,6 @@ class HarborAgent(BaseAgent):
                 poll_interval_s=TRAIN_POLL_S,
             ),
             state_store=state_store,
-            checkpoint_root=STATE_DIR / "checkpoints" / "megatron",
             resume_extra={"executor_backend": backend.safe_dict(), "prompt_mode": "summary_only"},
             emit=lambda event: self.logger.info("Guidance-TTT event: %s", event),
         )

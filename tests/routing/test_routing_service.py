@@ -28,6 +28,7 @@ from tests.routing.routing_fakes import (
     routing_headers,
     running_router,
 )
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import DeclaredFacts
 
 from reef.artifact.memory import InMemoryRepositoryBackend
@@ -48,7 +49,6 @@ from reef.routing.adapter import RoutingDecision
 from reef.routing.preview import PreviewSettings
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.records import AppendResult
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

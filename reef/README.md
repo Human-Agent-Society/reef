@@ -49,8 +49,9 @@ Manages the scenarios and runs their training in the background.
     job, and each job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
   - `operations/`: client operations, evaluation settlement and retry planning. Control applies evaluation decisions under the scenario lock.
-  - `recipe/`: the recipe that control runs on a scenario: the recipe contract, its loading, and the decision
-    interface between control and a recipe.
+  - `recipe/`: the recipes that control runs on a scenario. For a recipe directory: its uploaded source, its runs,
+    and the loop that opens and decides their rounds. For a recipe class: the contract, its loading, and the decision
+    interface between control and the recipe.
 
 ### Domain
 
@@ -68,7 +69,7 @@ The features: samples, training, evaluation, serving and agents.
   - `slime_backend/`: validates Slime jobs and runs each job in its own driver process.
   - `tinker_backend/`: trains LoRA weights on Tinker.
   - `spindle_backend/`: trains all the weights on Spindle, with Tinker's job loop.
-  - `harness_backend/`: evolves a harness, with the built-in methods that make each new tree (GEPA, ACE and others).
+  - `harness_backend/`: evolves a harness, with the built-in method that makes each new tree (Reefine).
   - `types/`: data types for the result and the commit of a job.
 - **`evaluation/`**: scores candidate versions and decides which version serves.
   - `service/`: runs rollouts, renders harness trees and builds sandbox templates.

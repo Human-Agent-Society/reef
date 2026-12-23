@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent
 from tests.support.serving import serve_payload
@@ -37,7 +38,6 @@ from reef.protocol.training.job_data import JobData
 from reef.samples.service.worker import request_selection
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import JobCheckPendingError
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
@@ -259,7 +259,7 @@ def test_standalone_workers_receive_remote_queue_and_app_cleanup_closes_it(
                         headers={"Authorization": "Bearer public-service-token"},
                     )
                     assert response.status == 503
-                    assert await response.text() == "Inference startup status is unavailable."
+                    assert (await response.json())["error"]["message"] == "Inference startup status is unavailable."
 
     asyncio.run(run())
     assert isinstance(coordination.database, QueueTransportResources)

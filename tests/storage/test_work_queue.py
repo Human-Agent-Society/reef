@@ -516,7 +516,7 @@ def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
         queue.append(job("a"))
         taken = queue.take("jobs", "w1", ["training_job:tinker"])
         with LeaseExtender(queue, taken, "w1") as extender:
-            wait_until(lambda: queue.success_count >= 1, timeout_seconds=5)
+            wait_until(lambda: queue.success_count >= 1)
             refreshed = queue.read("jobs", "a")
             assert not extender.lease_lost.is_set()
             assert queue.call_count >= 2
@@ -778,12 +778,10 @@ def test_a_worker_runs_at_most_its_slots_of_items_at_once(tmp_path):
         worker = WaitingWorker(queue, slots=3)
         worker.start()
         try:
-            wait_until(lambda: len(worker.running) == 3, timeout_seconds=5)
+            wait_until(lambda: len(worker.running) == 3)
             assert [queue.read("jobs", item_id).state for item_id in "de"] == ["queued", "queued"]
             worker.release.set()
-            wait_until(
-                lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"), timeout_seconds=5
-            )
+            wait_until(lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"))
         finally:
             worker.stop()
         assert worker.most_running == 3
@@ -797,7 +795,7 @@ def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
             queue.append(job(item_id, serial_key=None))
         worker = WaitingWorker(queue, slots=2)
         worker.start()
-        wait_until(lambda: len(worker.running) == 2, timeout_seconds=5)
+        wait_until(lambda: len(worker.running) == 2)
         worker.stop()
         assert worker.item_threads == []
         assert [queue.read("jobs", item_id).state for item_id in "ab"] == ["queued", "queued"]
@@ -1503,6 +1501,27 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
     assert queue.logs.read("jobs", "a", 1) == ()
 
 
+@pytest.mark.unit
+def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
+    from reef.core.work.queue import WorkLogLine
+
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    assert claim is not None
+    first = WorkLogLine(0, 1.0, "INFO", "reef.test", "line 0")
+    second = WorkLogLine(1, 2.0, "INFO", "reef.test", "line 1")
+    queue.logs.append("jobs", "a", 1, [first], created_sequence=claim.created_sequence)
+    queue.logs.append(
+        "jobs",
+        "a",
+        1,
+        [WorkLogLine(0, 9.0, "ERROR", "reef.test", "replacement"), second],
+        created_sequence=claim.created_sequence,
+    )
+    assert queue.logs.read("jobs", "a", 1) == (first, second)
+
+
 def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 1}).queue
     queue.append(job("a"), now=0)
@@ -1921,6 +1940,151 @@ def test_take_fair_group_prefers_group_with_fewest_active_items(open_coordinatio
     assert a1 is not None and a1.id == "s1-0"
     b1 = queue.take("jobs", "w2", ["job"], now=14, fair_group="scenario")
     assert b1 is not None and b1.id == "s2-0"
+
+
+def test_take_fair_group_handles_empty_active_set_prefixes_states_and_queue_isolation(open_coordination):
+    queue = open_coordination().queue
+    # With no active items, both fair_group modes order by sequence.
+    queue.append(NewWork("jobs", "plain", "s1", "job", {}), now=0)
+    queue.append(NewWork("jobs", ":leading0", "s2", "job", {}), now=1)
+    queue.append(NewWork("jobs", ":leading1", "s2", "job", {}), now=2)
+    queue.append(NewWork("jobs", "alpha:sub:0", "s3", "job", {}), now=3)
+    queue.append(NewWork("jobs", "alpha:sub:1", "s3", "job", {}), now=4)
+    queue.append(NewWork("jobs", "plain2", "s1", "job", {}), now=5)
+
+    # Final and other-queue held items must not affect active counts in "jobs".
+    queue.append(NewWork("jobs", "plain:done", "s1", "job", {}), now=6)
+    done_item = queue.take(
+        "jobs",
+        "wf",
+        ["job"],
+        now=7,
+        exclude_item_ids=("plain", ":leading0", ":leading1", "alpha:sub:0", "alpha:sub:1", "plain2"),
+    )
+    assert done_item is not None and done_item.id == "plain:done"
+    queue.finish("jobs", done_item.id, "wf", {}, now=8)
+    queue.append(NewWork("other", "alpha:other", "s3", "job", {}), now=9)
+    other_item = queue.take("other", "wo", ["job"], now=10)
+    assert other_item is not None and other_item.id == "alpha:other"
+
+    # Empty active set in "jobs": "plain" wins by sequence.
+    first = queue.take("jobs", "w1", ["job"], now=11, fair_group="id_prefix")
+    assert first is not None and first.id == "plain"
+    # Move "plain" to running so both assigned and running items are counted.
+    queue.start("jobs", first.id, "w1", now=12)
+    # Next zero-active prefix is "" (":leading0"), then "alpha" ("alpha:sub:0"), then "plain2".
+    second = queue.take("jobs", "w1", ["job"], now=13, fair_group="id_prefix")
+    assert second is not None and second.id == ":leading0"
+    third = queue.take("jobs", "w1", ["job"], now=14, fair_group="id_prefix")
+    assert third is not None and third.id == "alpha:sub:0"
+    fourth = queue.take("jobs", "w1", ["job"], now=15, fair_group="id_prefix")
+    assert fourth is not None and fourth.id == "plain2"
+    # Both "" and "alpha" have 1 active item; tie breaks by order_sequence (":leading1" before "alpha:sub:1").
+    fifth = queue.take("jobs", "w1", ["job"], now=16, fair_group="id_prefix")
+    assert fifth is not None and fifth.id == ":leading1"
+    sixth = queue.take("jobs", "w1", ["job"], now=17, fair_group="id_prefix")
+    assert sixth is not None and sixth.id == "alpha:sub:1"
+
+    # Verify scenario fairness with running + assigned active items and an unheld scenario.
+    queue.append(NewWork("scen", "a0", "sA", "job", {}), now=20)
+    queue.append(NewWork("scen", "a1", "sA", "job", {}), now=21)
+    queue.append(NewWork("scen", "a2", "sA", "job", {}), now=22)
+    queue.append(NewWork("scen", "b0", "sB", "job", {}), now=23)
+    queue.append(NewWork("scen", "c0", "sC", "job", {}), now=24)
+    taken_a0 = queue.take("scen", "w2", ["job"], now=25, fair_group="scenario")
+    assert taken_a0 is not None and taken_a0.id == "a0"
+    queue.start("scen", taken_a0.id, "w2", now=26)
+    taken_b0 = queue.take("scen", "w2", ["job"], now=27, fair_group="scenario")
+    assert taken_b0 is not None and taken_b0.id == "b0"
+    taken_c0 = queue.take("scen", "w2", ["job"], now=28, fair_group="scenario")
+    assert taken_c0 is not None and taken_c0.id == "c0"
+    taken_a1 = queue.take("scen", "w2", ["job"], now=29, fair_group="scenario")
+    assert taken_a1 is not None and taken_a1.id == "a1"
+
+
+def test_take_fair_group_scale_fairness_and_query_plan():
+    final_count = 5000
+    active_count = 100
+    queued_count = 5000
+    group_count = 50
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        works = [
+            NewWork("jobs", f"g{index % group_count}:{index}", f"s{index % group_count}", "job", {"index": index})
+            for index in range(final_count + active_count + queued_count)
+        ]
+        queue.append_many(works, now=0.0)
+        table = database.tables.work_item
+        with database.connection(write=True) as connection:
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.created_sequence <= final_count)
+                .values(state="finished", ended_at=1.0)
+            )
+            # Leave groups 0..9 with 0 active items, 10..29 with 1 active, and 30..49 with 4 active (100 total).
+            active_ids: list[str] = []
+            for group in range(10, 30):
+                active_ids.append(f"g{group}:{final_count + group}")
+            for group in range(30, 50):
+                for offset in range(4):
+                    active_ids.append(f"g{group}:{final_count + group + offset * group_count}")
+            assert len(active_ids) == active_count
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.item_id.in_(active_ids[:50]))
+                .values(state="assigned", worker_id="w-init", lease_expires_at=99999.0, attempt_count=1)
+            )
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.item_id.in_(active_ids[50:]))
+                .values(state="running", worker_id="w-init", lease_expires_at=99999.0, attempt_count=1)
+            )
+
+        captured: list[tuple[str, tuple[object, ...]]] = []
+
+        def record_statement(conn, cursor, statement, parameters, context, executemany):
+            if "WITH active_counts" in statement:
+                captured.append((statement, tuple(parameters)))
+
+        sqlalchemy.event.listen(database.engine, "before_cursor_execute", record_statement)
+        try:
+            for fair_group in ("id_prefix", "scenario"):
+                captured.clear()
+                taken_items: list[WorkItem] = []
+                elapsed_ms: list[float] = []
+                # First 10 takes must hit groups 0..9 (0 active), then group 0 again (tied at 1 active).
+                for step in range(11):
+                    started = time.perf_counter()
+                    taken = queue.take("jobs", f"bench-{fair_group}-{step}", ["job"], now=4.0, fair_group=fair_group)
+                    elapsed_ms.append((time.perf_counter() - started) * 1000.0)
+                    assert taken is not None
+                    taken_items.append(taken)
+                if fair_group == "id_prefix":
+                    assert [item.id.split(":", 1)[0] for item in taken_items] == [
+                        *(f"g{group}" for group in range(10)),
+                        "g0",
+                    ]
+                else:
+                    assert [item.scenario for item in taken_items] == [
+                        *(f"s{group}" for group in range(10)),
+                        "s0",
+                    ]
+                assert sorted(elapsed_ms)[len(elapsed_ms) // 2] < 100.0
+                # Return the 11 items so both fair_group modes observe the same starting state.
+                for step, taken in enumerate(taken_items):
+                    queue.give_back("jobs", taken.id, f"bench-{fair_group}-{step}", now=4.0)
+                assert captured
+                statement, parameters = captured[0]
+                with database.read() as connection:
+                    plan_rows = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plan_text = "\n".join(str(row) for row in plan_rows)
+                assert "MATERIALIZE active_counts" in plan_text
+                assert "work_item_by_queue_order (queue=? AND state=?)" in plan_text
+                assert "work_item_by_scenario" not in plan_text
+                assert "SCAN active_counts" not in plan_text
+                assert "AUTOMATIC COVERING INDEX (group_key=?) LEFT-JOIN" in plan_text
+        finally:
+            sqlalchemy.event.remove(database.engine, "before_cursor_execute", record_statement)
 
 
 def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordination):

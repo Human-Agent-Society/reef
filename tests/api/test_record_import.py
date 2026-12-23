@@ -51,7 +51,6 @@ async def wait_for_training(scenario, recipe, count):
 
     await async_wait_until(
         lambda: trained() >= count and ended() >= len(recipe.batches),
-        timeout_seconds=20.0,
         interval_seconds=0.01,
         message="imported records did not finish training",
     )

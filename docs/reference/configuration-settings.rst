@@ -52,7 +52,7 @@ The Reef server: its address, authentication and scenario limits.
        Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names: a RecipeSources plugin reference, such as module directory with config path. Unset uses the sources of reef.recipe_host, if it sets them, else the deployment keeps none.
 
    ``reef.recipe-api-url`` : string : unset
-       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
+       The http or https URL at which the scripts of a recipe run reach control's recipe API from their sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. Unset fails every round of a recipe run with an error that names this setting.
 
    ``reef.recipe-harbor`` : string : harbor
        The Harbor program that the evaluation service runs each round of a recipe run with: a name on PATH or a path. Each round runs in the sandbox provider of sandbox.tasks.provider.
@@ -519,7 +519,7 @@ The harness that every scenario of the deployment evolves: the adapter, the mode
        URL at which clients reach the inference service: a client's harness layer sends its model calls there (default: the address the client gave). Set it when the inference service has its own address.
 
    ``harness`` : object : unset
-       The harness section as a JSON/YAML object on the command line; its keys are listed below.
+       The harness section as a JSON or YAML object on the command line.
 
 **harness.**
 
@@ -934,7 +934,7 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 .. container:: config
 
    ``recipe.config.evolution.method`` : plugin : unset
-       The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
+       The HarnessAlgorithm that evolves the tree, with its config: the name of a built-in method (reefine) or a package.module:ClassName. Required: a harness recipe without one refuses to load.
 
    ``recipe.config.evolution.seed`` : string : unset
        The directory of the first tree, relative to Reef's working directory; none starts empty. Loading refuses a tree that fails the adapter's validation, a symbolic link, and a file that is not UTF-8 text.
@@ -1018,75 +1018,3 @@ The keys of ``recipe.config.evolution`` for ``reef.plugins.recipe_host:HarnessEv
 
    ``recipe.config.evolution.method.config.model`` : string : served
        The model the agent runs on: served, or an harness.models name.
-
-**recipe.config.evolution.method.config.** With the built-in ``method.module: ace``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.model`` : string : served
-       The model binding of the Reflector and the Curator.
-
-   ``recipe.config.evolution.method.config.sections`` : list : ["Strategies and insights", "Code and commands", "Common mistakes to avoid", "Others"]
-       The playbook's sections; each new bullet goes in one.
-
-   ``recipe.config.evolution.method.config.max-bullets`` : integer : 100
-       The most bullets that the playbook keeps.
-
-   ``recipe.config.evolution.method.config.prune-margin`` : integer : 2
-       Remove a bullet when its harmful count exceeds its helpful count by this many or more.
-
-   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
-       The most runs (traces with a score or a reply) that one job reads. 0 sets no limit.
-
-**recipe.config.evolution.method.config.** With the built-in ``method.module: gepa``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.minibatch-size`` : integer : 3
-       The examples a parent and its child are compared on.
-
-   ``recipe.config.evolution.method.config.seed`` : integer : 0
-       The seed of the random generator that draws parents and minibatches.
-
-   ``recipe.config.evolution.method.config.skip-perfect-score`` : boolean : true
-       Skip an iteration whose parent scored perfect_score on every example.
-
-   ``recipe.config.evolution.method.config.perfect-score`` : number : 1
-       The score that counts as perfect.
-
-   ``recipe.config.evolution.method.config.max-metric-calls`` : integer : unset
-       The metric-call budget. None sets no budget.
-
-   ``recipe.config.evolution.method.config.components`` : list : ["rules", "skill"]
-       The parts of the tree GEPA may rewrite.
-
-   ``recipe.config.evolution.method.config.trainset-size`` : integer : unset
-       Plan each iteration over a training set of this size, in GEPA's order.
-
-   ``recipe.config.evolution.method.config.reflection-model`` : string : reflection
-       The model that reflects. The served model reflects when none has this name.
-
-   ``recipe.config.evolution.method.config.feedback`` : plugin : unset
-       The Feedback that explains each example to the reflection model. None restates the score.
-
-**recipe.config.evolution.method.config.** With the built-in ``method.module: reasoning_bank``.
-
-.. container:: config
-
-   ``recipe.config.evolution.method.config.judge-model`` : string : served
-       The model that labels a run without a score.
-
-   ``recipe.config.evolution.method.config.extract-model`` : string : served
-       The model that writes the memory items of a run.
-
-   ``recipe.config.evolution.method.config.success-score`` : number : 1
-       A run scored at least this is a success, and a run with a lower score is a failure.
-
-   ``recipe.config.evolution.method.config.max-items-per-trace`` : integer : 3
-       The most memory items that one run adds.
-
-   ``recipe.config.evolution.method.config.max-items`` : integer : 50
-       The most items the bank keeps; the oldest go first. 0 sets no limit.
-
-   ``recipe.config.evolution.method.config.max-traces-per-step`` : integer : 0
-       The most runs that one job learns from, in trace order. 0 sets no limit.

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -109,37 +111,60 @@ def test_a_run_whose_command_failed_scores_0(tasks: Path, tmp_path: Path, exit_c
 
 
 @pytest.mark.parametrize("score", [0.0, 1.0])
-def test_the_feedback_has_the_words_of_the_example_of_the_built_in_method(tasks: Path, score: float) -> None:
+def test_the_feedback_has_the_words_of_upstreams_evaluator(tasks: Path, score: float) -> None:
     code = """
 import json, pathlib, sys
-sys.path[:0] = sys.argv[1:4]
+sys.path[:0] = sys.argv[1:3]
 from example import Example
 from feedback import feedback
-from harness import aime
 
-problems, score = json.loads(sys.argv[5]), float(sys.argv[6])
-aime.register(problems)
-for directory in sorted(pathlib.Path(sys.argv[4]).iterdir()):
-    problem = (directory / "instruction.md").read_text()
-    example = Example(directory.name, directory.name, problem, directory, "a reply", score)
-    assert feedback(example) == aime.feedback(problem, "a reply", score)
-    print(feedback(example))
+print(json.dumps([
+    feedback(Example(task.name, task.name, (task / "instruction.md").read_text(), task, "a reply", float(sys.argv[4])))
+    for task in sorted(pathlib.Path(sys.argv[3]).iterdir())
+]))
 """
     read = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            code,
-            str(AIME / "rounds"),
-            str(AIME),
-            str(RECIPE_SOURCE),
-            str(tasks),
-            json.dumps(PROBLEMS),
-            str(score),
-        ],
+        [sys.executable, "-B", "-c", code, str(AIME / "rounds"), str(RECIPE_SOURCE), str(tasks), str(score)],
         capture_output=True,
         text=True,
     )
     assert read.returncode == 0, read.stderr
-    assert ("solution: Multiply." in read.stdout) == (score == 0.0)
+    correct = "The generated response is correct. The response include the correct answer '{}'"
+    incorrect = (
+        "The generated response is incorrect. The correct answer is '{}'. "
+        "Ensure that the correct answer is included in the response exactly as it is."
+    )
+    solution = " Here is some additional context that might be helpful:\nsolution: Multiply."
+    if score:
+        assert json.loads(read.stdout) == [correct.format("### 42"), correct.format("### 2")]
+    else:
+        assert json.loads(read.stdout) == [incorrect.format("### 42") + solution, incorrect.format("### 2")]
+
+
+def test_the_loader_refuses_splits_whose_content_or_size_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = importlib.util.spec_from_file_location("aime_tasks", AIME / "rounds" / "tasks.py")
+    assert spec is not None and spec.loader is not None
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    rows = {
+        "AI-MO/aimo-validation-aime": [{"problem": f"p{n}", "solution": "s", "answer": n} for n in range(90)],
+        "MathArena/aime_2025": [{"problem": f"t{n}", "answer": n} for n in range(30)],
+    }
+    revisions = {}
+
+    def load_dataset(name: str, config: str, split: str, revision: str) -> list[dict]:
+        revisions[name] = revision
+        return rows[name]
+
+    datasets = ModuleType("datasets")
+    datasets.load_dataset = load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+    with pytest.raises(RuntimeError, match="the content of the AIME splits changed"):
+        loader.load_aime_splits()
+    assert revisions == {
+        "AI-MO/aimo-validation-aime": loader.TRAIN_REVISION,
+        "MathArena/aime_2025": loader.TEST_REVISION,
+    }
+    rows["MathArena/aime_2025"].pop()
+    with pytest.raises(RuntimeError, match="the sizes of the AIME splits changed"):
+        loader.load_aime_splits()

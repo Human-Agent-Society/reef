@@ -15,6 +15,7 @@ from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, Rec
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
+from reef.core.http.errors import error_response
 from reef.core.http.payload import read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
@@ -35,7 +36,9 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
     """The reads of what each scenario stores, which every service with the scenarios' stores answers."""
 
     async def list_scenarios(request: web.Request) -> web.Response:
-        return web.json_response({"scenarios": list(request_handling.dispatcher.scenarios.list())})
+        owner = request.query.get("owner") or None
+        scenarios = await asyncio.to_thread(request_handling.dispatcher.scenarios.list, owner=owner)
+        return web.json_response({"scenarios": list(scenarios)})
 
     async def scenario_settings(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -86,9 +89,11 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
             request.match_info["record_id"],
         )
         if result is None:
-            return web.json_response(
-                {"error": "Trace body is unavailable. It may have expired or never been retained."},
-                status=404,
+            return error_response(
+                404,
+                "record_not_found",
+                "Trace body is unavailable. It may have expired or never been retained.",
+                retryable=False,
                 headers={"Cache-Control": "no-store"},
             )
         return web.json_response(result, headers={"Cache-Control": "no-store"})

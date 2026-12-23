@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
+from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.training_deployment import LocalFacts
@@ -48,7 +49,6 @@ from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination import work_queue as sql_work_queue
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.component import JobCheckPendingError, ScenarioRoot, SnapshotStart
 from reef.train.local_jobs import LocalJobComponent
@@ -948,6 +948,39 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
             assert queue.read(JOBS_QUEUE, "j1").state == "finished"
         finally:
             replacement.stop()
+
+
+@pytest.mark.integration
+def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    backends = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    backends("s").register(Artifact.local(root), metadata={})
+    backends.archive_registration("s")
+
+    def fails(contents: GitLFSContents) -> None:
+        raise ArtifactPublicationError("command failed: git push")
+
+    monkeypatch.setattr(GitLFSContents, "discard_all", fails)
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    worker = TrainingJobWorker(
+        StepComponent(tmp_path / "jobs"), queue, data_store, backends, checks=ACCEPT_ALL, worker_id="training-1"
+    )
+    item = queue.take(JOBS_QUEUE, "training-1", [job_kind("steps")])
+    assert item is not None
+    with pytest.raises(ArtifactPublicationError, match="git push"):
+        worker.refuses_deleted_scenario(item)
+    worker.stop()
+    assert backends.local_scenarios() == ()
 
 
 @pytest.mark.integration

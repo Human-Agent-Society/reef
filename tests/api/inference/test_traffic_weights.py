@@ -4,6 +4,7 @@ artifact answers it."""
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections import Counter
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import wait_for_serving
 
@@ -24,7 +26,6 @@ from reef.inference.api.served_models import conversation_bucket
 from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.protocol.records import AgentRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "math"}
@@ -124,6 +125,70 @@ def test_a_session_key_keeps_a_conversation_on_one_bucket() -> None:
     # Without a key, a later turn holds only its new input, so Reef cannot identify the conversation.
     assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}) is None
     assert conversation_bucket("math", chat("first"), "") == conversation_bucket("math", chat("first"))
+
+
+@pytest.mark.unit
+def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload() -> None:
+    first = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=aaaa1111;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    second = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=bbbb2222;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    original = copy.deepcopy(first)
+    expected = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
+    assert conversation_bucket("math", first) == conversation_bucket("math", second) == expected
+    assert first == original
+
+    only_header = {
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", only_header) == conversation_bucket("math", chat("hi"))
+
+    with_fallback = {
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
+        "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", with_fallback) == conversation_bucket(
+        "math", {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}
+    )
+
+    mixed = {
+        "system": [
+            "ignored",
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", mixed) == expected
+
+    # Match dialects.py: exact case, no whitespace trimming, string system untouched.
+    for kept in (
+        [{"type": "text", "text": " x-anthropic-billing-header: cch=1;"}],
+        [{"type": "text", "text": "X-ANTHROPIC-BILLING-HEADER: cch=1;"}],
+        "x-anthropic-billing-header: cch=1;",
+    ):
+        assert conversation_bucket(
+            "math", {"system": kept, "messages": chat("hi")["messages"]}
+        ) != conversation_bucket("math", chat("hi"))
+
+    instructions_list = [
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=1;"},
+        {"type": "text", "text": "be brief"},
+    ]
+    assert conversation_bucket("math", {"instructions": instructions_list, "input": "hi"}) != conversation_bucket(
+        "math", {"instructions": "be brief", "input": "hi"}
+    )
 
 
 @pytest.mark.unit

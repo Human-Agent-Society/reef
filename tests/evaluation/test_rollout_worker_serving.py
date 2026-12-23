@@ -14,6 +14,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.rollout_worker import (
     PREPARED_ENTRY,
@@ -86,7 +87,6 @@ from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 

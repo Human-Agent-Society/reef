@@ -177,6 +177,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     assert init["mode"] == "offline"
     assert init["resume"] == "allow"
     assert init["reinit"] == "create_new"
+    assert init["settings"] == {"console": "off"}
     assert init["group"] == "pg/math"
     assert init["name"] == "smoke-segment-0"
     assert init["config"] == {
@@ -581,3 +582,44 @@ def test_the_run_of_a_context_is_named_with_its_page_while_the_run_is_open() -> 
     failed = _tracker(_StubClient(fail_init=True))
     failed.record(_event())
     assert failed.experiment_run(_context()) is None
+
+
+@pytest.mark.unit
+def test_initialize_run_releases_console_writes_and_disables_wandb_console(monkeypatch) -> None:
+    import io
+    import sys
+
+    wandb = pytest.importorskip("wandb")
+    console_capture = pytest.importorskip("wandb.sdk.lib.console_capture")
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    original_stdout_write = stdout.write
+    original_stderr_write = stderr.write
+    console_capture._patch(stdout, {})
+    console_capture._patch(stderr, {})
+    assert stdout.write.__code__.co_name == "write_with_callbacks"
+    assert stderr.write.__code__.co_name == "write_with_callbacks"
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    init_calls: list[dict[str, object]] = []
+    writes_during_init: list[tuple[object, object]] = []
+
+    def fake_init(**kwargs):
+        writes_during_init.append((sys.stdout.write, sys.stderr.write))
+        init_calls.append(kwargs)
+        return _StubRun(config=kwargs.get("config"))
+
+    monkeypatch.setattr(wandb, "init", fake_init)
+    tracker = WandbExperimentTracker(
+        WandbSettings(enabled=True, project="reef-tests", mode="offline"),
+        model="Qwen/test",
+        training_config={},
+    )
+    tracker.record(_event())
+
+    assert writes_during_init == [(original_stdout_write, original_stderr_write)]
+    assert stdout.write == original_stdout_write
+    assert stderr.write == original_stderr_write
+    assert init_calls[0]["settings"] == {"console": "off"}

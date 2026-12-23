@@ -13,7 +13,6 @@ from typing import Any
 
 from reef.inference.chat import (
     CapturedGeneration,
-    EngineAnswerError,
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
@@ -21,6 +20,7 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
 )
+from reef.inference.contracts import EngineAnswerError
 from reef.inference.http import UpstreamRequestHeaders
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"

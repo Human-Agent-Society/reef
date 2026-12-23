@@ -6,16 +6,35 @@ and usage. They do not render prompts or manage inference and stream state.
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef_client.provider_protocol import usage_of
+
+from reef.inference.contracts import EngineAnswerError
 
 #: Provider fields forwarded unchanged to native engines.
 NATIVE_REQUEST_KEYS = ("lora_path", "rid", "sglang_sampling_params", "vllm_sampling_params")
 #: Reef's extension of Anthropic Messages: the request fields that ask for the sampled tokens' log probabilities and
 #: token IDs, as Chat Completions names them. A buffered response then carries them at its top level.
 TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
+#: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
+#: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
+BILLING_HEADER = "x-anthropic-billing-header:"
+
+
+def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
+    """Return ``blocks`` without mapping entries whose ``text`` starts with ``BILLING_HEADER``.
+
+    Input: ``blocks`` is any sequence of block values; it is not mutated. Output: a new list containing the kept
+    elements in their original order. Matching checks ``str(block.get("text")).startswith(BILLING_HEADER)`` with exact
+    case and no whitespace trimming.
+    """
+    return [
+        block
+        for block in blocks
+        if not (isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER))
+    ]
 
 
 def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -34,7 +53,12 @@ def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Anthropic messages max_tokens must be a positive integer")
 
     messages: list[dict[str, Any]] = []
-    system = anthropic_text_content(payload.get("system"), "system", allow_missing=True)
+    system = anthropic_text_content(
+        payload.get("system"),
+        "system",
+        allow_missing=True,
+        strip_billing_header=True,
+    )
     if system:
         messages.append({"role": "system", "content": system})
 
@@ -193,19 +217,24 @@ def anthropic_assistant_message(content: Any, message_index: int) -> dict[str, A
     return message
 
 
-def anthropic_text_content(content: Any, label: str, *, allow_missing: bool = False) -> str:
+def anthropic_text_content(
+    content: Any,
+    label: str,
+    *,
+    allow_missing: bool = False,
+    strip_billing_header: bool = False,
+) -> str:
     if content is None and allow_missing:
         return ""
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
         raise ValueError(f"Anthropic {label} content must be text or text blocks")
-    texts: list[str] = []
     for block in content:
         if not isinstance(block, Mapping) or block.get("type") != "text" or not isinstance(block.get("text"), str):
             raise ValueError(f"Anthropic {label} supports only text blocks")
-        texts.append(block["text"])
-    return "\n".join(texts)
+    blocks = strip_billing_header_blocks(content) if strip_billing_header else content
+    return "\n".join(block["text"] for block in blocks)
 
 
 def anthropic_tools(value: Any) -> list[dict[str, Any]] | None:
@@ -272,16 +301,16 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         content.append({"type": "text", "text": text})
     for call in message.get("tool_calls") or []:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
-            raise ValueError("internal assistant tool call is malformed")
+            raise EngineAnswerError("internal assistant tool call is malformed")
         function = call["function"]
         arguments = function.get("arguments", "{}")
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except json.JSONDecodeError as exc:
-                raise ValueError("sampled tool-call arguments are not valid JSON") from exc
+                raise EngineAnswerError("sampled tool-call arguments are not valid JSON") from exc
         if not isinstance(arguments, Mapping):
-            raise ValueError("sampled tool-call arguments must decode to an object")
+            raise EngineAnswerError("sampled tool-call arguments must decode to an object")
         content.append(
             {
                 "type": "tool_use",
