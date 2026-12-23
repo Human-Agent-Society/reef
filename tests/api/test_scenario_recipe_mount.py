@@ -50,6 +50,7 @@ class TinkerOnlyAlgorithm(TinkerAlgorithm):
     """An algorithm with a class for Tinker only."""
 
     name = "tinker-only"
+    loss_fn = "importance_sampling"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
         return {}
