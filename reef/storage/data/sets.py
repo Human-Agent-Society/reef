@@ -121,6 +121,68 @@ class StoredSet:
         }
 
 
+@dataclass(frozen=True)
+class ListedSet:
+    """One set of the set listing (``DataStore.sets``): a set that has an item, or a stored set, or both.
+
+    Values: ``kind`` is a key of ``HOLD_ITEM_KINDS`` and ``name`` a non-empty string, the set's name. ``item_count`` is
+    a non-negative int, the number of the set's items that the listing counts. When it is at least 1,
+    ``first_sequence`` and ``last_sequence`` are the smallest and the largest sequence of these items, positive ints
+    with ``first_sequence <= last_sequence``, and ``metadata`` is the metadata of the item at ``first_sequence``. When
+    it is 0, the three are None, and ``stored`` is not None: only a stored set can have no item. ``stored`` is the
+    set's ``StoredSet``, of the same kind and name, or None for a set that only the metadata of its items names.
+
+    Purpose: ``DataStore.sets`` returns it, and the set listing route gives it to a client, so that a client sees
+    each set of a kind in one listing, also a stored set without an item.
+    """
+
+    kind: str
+    name: str
+    item_count: int
+    first_sequence: int | None
+    last_sequence: int | None
+    metadata: Mapping[str, Any] | None
+    stored: StoredSet | None
+
+    def __post_init__(self) -> None:
+        check_set_key(self.kind, self.name, None)
+        if not isinstance(self.name, str):
+            raise ValueError("a set's name is a non-empty string")
+        if isinstance(self.item_count, bool) or not isinstance(self.item_count, int) or self.item_count < 0:
+            raise ValueError("a listed set's item_count is a non-negative int")
+        if self.stored is not None and (self.stored.kind, self.stored.name) != (self.kind, self.name):
+            raise ValueError("a listed set and its stored set have one kind and one name")
+        if self.item_count == 0:
+            if (self.first_sequence, self.last_sequence, self.metadata) != (None, None, None):
+                raise ValueError("a listed set without an item has no sequences and no metadata")
+            if self.stored is None:
+                raise ValueError("a listed set without an item is a stored set")
+            return
+        first, last = self.first_sequence, self.last_sequence
+        if any(isinstance(number, bool) or not isinstance(number, int) or number < 1 for number in (first, last)):
+            raise ValueError("a listed set's first_sequence and last_sequence are positive ints")
+        if not isinstance(first, int) or not isinstance(last, int) or first > last:
+            raise ValueError("a listed set's first_sequence is at most its last_sequence")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("a listed set with items has the metadata of its first item")
+
+    def to_json(self) -> dict[str, Any]:
+        """``{kind, name, item_count, first_sequence, last_sequence, metadata, source_key, attributes, created_at}``.
+        The last three are those of ``stored``, or null without it."""
+        stored = self.stored
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "item_count": self.item_count,
+            "first_sequence": self.first_sequence,
+            "last_sequence": self.last_sequence,
+            "metadata": None if self.metadata is None else dict(self.metadata),
+            "source_key": None if stored is None else stored.source_key,
+            "attributes": None if stored is None else dict(stored.attributes),
+            "created_at": None if stored is None else stored.created_at,
+        }
+
+
 def existing_set(named: StoredSet | None, keyed: StoredSet | None) -> StoredSet | None:
     """The stored set that a create finds: ``named`` has the create's name and ``keyed`` its ``source_key``, each
     None when the owner has no such set. Raise ``ValueError`` when they are two different sets."""

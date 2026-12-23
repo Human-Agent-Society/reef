@@ -54,7 +54,15 @@ from reef.storage.data.segments import (
     directory_key,
     segment_lines,
 )
-from reef.storage.data.sets import ScenarioHold, ScenarioHolds, SetNotFoundError, StoredSet, StoredSets, held_sets
+from reef.storage.data.sets import (
+    ListedSet,
+    ScenarioHold,
+    ScenarioHolds,
+    SetNotFoundError,
+    StoredSet,
+    StoredSets,
+    held_sets,
+)
 from reef.storage.data.store import DataStore
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
@@ -106,6 +114,7 @@ __all__ = [
     "JobPayload",
     "JobRequestSummary",
     "JobSource",
+    "ListedSet",
     "LocalJobData",
     "LocalTaskFileStore",
     "Message",

@@ -1115,7 +1115,7 @@ def test_a_deleted_item_leaves_every_read_until_a_restore_brings_it_back(store):
     assert restored == replace(kept, inserted=False)
     assert store.read("acme", "t1").content["steps"][0]["message"] == "one"
     assert [item.item_id for item in store.query("acme")] == ["t0", "t1"]
-    assert [group.value for group in store.sets("acme", "trajectory_set")] == ["week-1"]
+    assert [group.name for group in store.sets("acme", "trajectory_set")] == ["week-1"]
     # Each use comes back with a new sequence, so a trainer reads the item again.
     assert uses_of(store, "coding", after=last_use, kind="trajectory") == [("t1", "train", None)]
     assert uses_of(store, "review", kind="trajectory") == [("t1", "train", "week-1")]
@@ -1284,7 +1284,7 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(tmp_path):
         assert [item.item_id for item in store.read_many("acme", ids)] == ids
         patch = {"scenarios": {"math": "train"}, "trajectory_sets": ["large"]}
         assert len(store.update("acme", ids, patch)) == len(ids)
-        assert [(found.value, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
+        assert [(found.name, found.item_count) for found in store.sets("acme", "trajectory_set")] == [("large", 6100)]
 
 
 def test_a_create_bounds_its_statements_by_the_variables_of_a_row(tmp_path):
@@ -2544,17 +2544,13 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     store.create("other", [trajectory("o1", trajectory_sets=["a"])])
 
     def listed(kind, **page):
-        return [(group.value, group.item_count) for group in store.sets("acme", kind, **page)]
+        return [(found.name, found.item_count) for found in store.sets("acme", kind, **page)]
 
-    # Newest first by the first item of each set. set_id is no set: it is metadata like any other key.
-    assert listed("trajectory_set") == [("b", 1), ("a", 2)]
-    # Both benchmarks begin with the one task, so their order is not defined.
-    assert sorted(listed("benchmark")) == [("full", 1), ("lite", 1)]
-    (newest,) = store.sets("acme", "trajectory_set", limit=1)
-    assert (newest.metadata["trajectory_sets"], listed("trajectory_set", before=newest.first_sequence)) == (
-        ["a", "b"],
-        [("a", 2)],
-    )
+    # In name order. set_id is no set: it is metadata like any other key.
+    assert listed("trajectory_set") == [("a", 2), ("b", 1)]
+    assert listed("benchmark") == [("full", 1), ("lite", 1)]
+    (first,) = store.sets("acme", "trajectory_set", limit=1)
+    assert (first.metadata["trajectory_sets"], listed("trajectory_set", after_name=first.name)) == (["a"], [("b", 1)])
     assert [item.item_id for item in store.query("acme", trajectory_set="a")] == ["t0", "t1"]
     assert [item.item_id for item in store.query("acme", benchmark="full")] == ["add"]
 
@@ -2568,7 +2564,7 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
     ]
     # A listing for a scenario counts only the items that it uses, each once; a set without one is left out.
     store.update("acme", ["t2"], {"scenarios": {"writing": "train"}, "trajectory_sets": ["a"]})
-    assert listed("trajectory_set", scenario="coding") == [("b", 1), ("a", 3)]
+    assert listed("trajectory_set", scenario="coding") == [("a", 3), ("b", 1)]
     assert listed("trajectory_set", scenario="writing") == [("a", 1)]
     assert listed("trajectory_set", scenario="unused") == []
     store.update("acme", ["t2"], {"scenarios": {"writing": None}, "trajectory_sets": None})
@@ -2588,27 +2584,50 @@ def test_a_trajectory_is_in_each_of_its_sets_as_a_task_in_each_of_its_benchmarks
         store.sets("acme", "trajectory")
 
 
-def test_a_listing_of_sets_with_one_first_item_gives_each_set_once(store):
+def test_a_listing_of_sets_gives_each_set_and_each_stored_set_once_in_name_order(store):
     store.create("acme", [trajectory("old", trajectory_sets=["older"])])
-    # One trajectory is the first item of six sets, so the six have one first sequence. "é" follows "z" by code point.
+    # One trajectory is the first item of six sets. "é" follows "z" by code point.
     tied = ["b", "a", "é", "B", "z", "c"]
     store.create("acme", [trajectory("shared", trajectory_sets=tied)])
-    in_order = [*sorted(tied), "older"]
-    assert [group.value for group in store.sets("acme", "trajectory_set")] == in_order
+    # Stored sets without an item are in the listing too, between the others, and a stored set with items is once.
+    for name in ("aa", "y", "older"):
+        store.stored_sets.create("acme", "trajectory_set", name=name, source_key=f"source-{name}")
+    in_order = sorted([*tied, "older", "aa", "y"])
+    listed = store.sets("acme", "trajectory_set")
+    assert [found.name for found in listed] == in_order
+    empty = listed[in_order.index("aa")]
+    assert (empty.item_count, empty.first_sequence, empty.metadata, empty.stored.source_key) == (
+        0,
+        None,
+        None,
+        "source-aa",
+    )
+    older = listed[in_order.index("older")]
+    assert (older.item_count, older.stored.source_key) == (1, "source-older")
+    assert listed[in_order.index("a")].stored is None
 
-    for limit in (1, 2, 6, 7):
-        listed, before, before_name = [], None, None
-        while page := store.sets("acme", "trajectory_set", before=before, before_name=before_name, limit=limit):
-            listed += [group.value for group in page]
-            before, before_name = page[-1].first_sequence, page[-1].value
-        assert listed == in_order, limit
+    for limit in (1, 2, 6, 9):
+        names, after_name = [], None
+        while page := store.sets("acme", "trajectory_set", after_name=after_name, limit=limit):
+            names += [found.name for found in page]
+            after_name = page[-1].name
+        assert names == in_order, limit
 
-    # Without the name of the last set, the next page leaves out each set with that first sequence, as before.
-    (first,) = store.sets("acme", "trajectory_set", limit=1)
-    assert [group.value for group in store.sets("acme", "trajectory_set", before=first.first_sequence)] == ["older"]
-    for bad in ({"before_name": "a"}, {"before": 1, "before_name": ""}, {"before": 1, "before_name": 1}):
-        with pytest.raises(ValueError, match="before_name"):
+    # The filters keep sets by name, by source key, and by the items of a scenario.
+    named = store.sets("acme", "trajectory_set", names=["y", "a", "unknown"])
+    assert [(found.name, found.item_count) for found in named] == [("a", 1), ("y", 0)]
+    assert [found.name for found in store.sets("acme", "trajectory_set", source_key="source-older")] == ["older"]
+    assert store.sets("acme", "trajectory_set", source_key="source-older", names=["a"]) == ()
+    assert store.sets("acme", "trajectory_set", source_key="unknown") == ()
+    store.holds.hold("acme", "coding", "trajectory_set", "older", "train")
+    store.holds.hold("acme", "coding", "trajectory_set", "y", "train")
+    assert [found.name for found in store.sets("acme", "trajectory_set", scenario="coding")] == ["older"]
+    assert store.sets("acme", "benchmark") == ()
+    for bad in ({"after_name": ""}, {"names": "a"}, {"names": [""]}, {"source_key": ""}, {"limit": 0}):
+        with pytest.raises(ValueError):
             store.sets("acme", "trajectory_set", **bad)
+    with pytest.raises(ValueError, match="at most"):
+        store.sets("acme", "trajectory_set", names=[f"n{index}" for index in range(1001)])
 
 
 def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open_durable_store):
@@ -2677,9 +2696,11 @@ def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
     )
     assert created and len(made.name) == 36 and made.source_key is None
     assert made.attributes == {"title": "Week 43", "source": {"kind": "upload"}}
-    # The set exists with no item, and the listing of the sets that have items does not show it.
+    # The set exists with no item, and the listing shows it with no item.
     assert store.stored_sets.read("acme", "trajectory_set") == (made,)
-    assert store.sets("acme", "trajectory_set") == ()
+    assert [(found.name, found.item_count, found.stored) for found in store.sets("acme", "trajectory_set")] == [
+        (made.name, 0, made)
+    ]
     # Another owner and another kind have their own sets.
     assert (
         store.stored_sets.read("other", "trajectory_set") == () and store.stored_sets.read("acme", "benchmark") == ()
@@ -2687,7 +2708,7 @@ def test_a_stored_set_has_its_own_id_and_needs_no_item(store):
 
     # An item joins the set by its name, as it joins a set that has no stored object.
     store.create("acme", [trajectory("t1", trajectory_sets=[made.name]), trajectory("t2", trajectory_sets=["day-1"])])
-    assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1", made.name]
+    assert [found.name for found in store.sets("acme", "trajectory_set")] == sorted(["day-1", made.name])
     assert store.stored_sets.read("acme", "trajectory_set", names=["day-1", made.name]) == (made,)
 
     # A create with a name that exists writes nothing and gives the set that exists.
@@ -2803,7 +2824,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
             connection.exec_driver_sql(f"DROP TABLE {prefix}data_set")
     with closing(open_durable_store()) as store:
         # The set of the item stays a name, with no stored object, and a new set gets its row.
-        assert [group.value for group in store.sets("acme", "trajectory_set")] == ["day-1"]
+        assert [group.name for group in store.sets("acme", "trajectory_set")] == ["day-1"]
         assert store.stored_sets.read("acme", "trajectory_set") == ()
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
@@ -2861,11 +2882,11 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
             }
             assert store.read("acme", "t3").metadata["set_id"] == 7
             assert store.read("acme", "t4").metadata["trajectory_sets"] == ["samples:coding"]
-            assert [(group.value, group.item_count) for group in store.sets("acme", "trajectory_set")] == [
-                ("samples:coding", 1),
+            assert [(group.name, group.item_count) for group in store.sets("acme", "trajectory_set")] == [
                 ("day-1", 2),
+                ("samples:coding", 1),
             ]
-            assert [(group.value, group.item_count) for group in store.sets("acme", "benchmark")] == [("lite", 1)]
+            assert [(group.name, group.item_count) for group in store.sets("acme", "benchmark")] == [("lite", 1)]
             with store.transaction(read_only=True) as connection:
                 tables = sqlalchemy.inspect(connection)
                 assert not tables.has_table("data_item_scenario", schema=schema)
