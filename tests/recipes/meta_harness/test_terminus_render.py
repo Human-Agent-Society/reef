@@ -1,4 +1,4 @@
-"""The Terminal-Bench campaign's terminus adapter renders a tree as Terminus 2 reads it."""
+"""The terminus adapter renders a tree as Terminus 2 reads it."""
 
 from __future__ import annotations
 

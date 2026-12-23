@@ -250,7 +250,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Functions**
 
-``new_runtime_load_id_incarnation``, ``payload_provider``, ``redeploying``, ``report_startup``, ``reporting_startup``, ``serving_evaluation``, ``serving_work``, ``sse_failure``, ``stopping``, ``upstream_limit``.
+``converted_apis``, ``new_runtime_load_id_incarnation``, ``payload_provider``, ``redeploying``, ``report_startup``, ``reporting_startup``, ``serving_evaluation``, ``serving_work``, ``sse_failure``, ``stopping``, ``upstream_limit``.
 
 **Other classes and values**
 
@@ -333,7 +333,7 @@ Import from ``reef.plugins.samples``.
 
 **Built-in classes to build on or to select**
 
-``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``StudentSequenceSamples``, ``TrainTaskJobData``.
+``DatasetJobData``, ``DemonstrationSamples``, ``DistillJobData``, ``FinishedRunSamples``, ``GeneratedTaskJobData``, ``GeneratedTaskSamples``, ``InferenceSamples``, ``NoJobData``, ``NoSamples``, ``ReportSamples``, ``SFTJobData``, ``SFTSamples``, ``ScoredRolloutSamples``, ``TrainTaskJobData``.
 
 **Functions**
 

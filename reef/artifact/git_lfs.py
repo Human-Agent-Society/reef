@@ -48,6 +48,7 @@ from reef.artifact.git_lfs_workspace import (
     RefLayout,
     encoded_scenario,
     local_directory,
+    remove_workspace,
     write_fresh,
 )
 from reef.core.config import config_option
@@ -659,8 +660,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
                 client.run((*git_dir, "update-ref", "-d", ref_name, sha), source_error=True)
                 archived.append(archived_ref)
         work_dir = self._work_dir / encoded
-        if work_dir.exists():
-            shutil.rmtree(work_dir, ignore_errors=True)
+        if remove_workspace(work_dir):
             archived.append(str(work_dir))
         return tuple(archived)
 
@@ -688,7 +688,7 @@ class GitLFSArtifactBackend(ArtifactBackend):
         if local is not None and self._cache_dir.is_dir():
             self.forget_cached_snapshots(local, encoded)
         # The clone goes last: a process that stops before lists the scenario again when it starts.
-        shutil.rmtree(self._work_dir / encoded, ignore_errors=True)
+        remove_workspace(self._work_dir / encoded)
 
     def forget_cached_snapshots(self, local: Path, encoded: str) -> None:
         """Remove the cache entries of the snapshots of the scenario ``encoded`` in the local repository ``local``

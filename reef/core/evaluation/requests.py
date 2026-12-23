@@ -21,6 +21,17 @@ from reef.protocol.samples import FILES_DIGEST_PATTERN
 LEGACY_SANDBOX_KEY = "environment"
 
 
+def rename_legacy_sandbox_key(value: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of ``value``, a stored mapping, with its ``LEGACY_SANDBOX_KEY`` renamed to ``sandbox``.
+
+    A mapping that names ``sandbox`` already, or that does not name ``LEGACY_SANDBOX_KEY``, is copied unchanged. So a
+    mapping that holds both keys keeps both, and its reader refuses it.
+    """
+    if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
+        return {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+    return dict(value)
+
+
 def refuse_legacy_sandbox_key(value: object) -> None:
     """Raise ``ValueError`` when ``value``, a client's evaluation request or settings, names ``LEGACY_SANDBOX_KEY``.
     Return None for any other value, which ``ArtifactEvaluationSettings.from_json`` then checks."""
@@ -69,17 +80,23 @@ class ArtifactEvaluationRequest:
     """A client's request to evaluate one artifact: a component of a snapshot, with the other side of its policy.
 
     Values: ``artifact_id`` is the non-empty ID of one of the scenario's artifacts, and ``component`` a
-    non-empty name of one of its components: the evaluated artifact. Both are None for an evaluation of the tasks
-    alone, with no artifact and no model: its ``harness`` calls no model (``calls_no_model``), and ``log_probs`` and
-    ``stop_when_decided`` are False. Exactly one of ``harness`` and ``model`` is set: ``harness``, the
-    harness that runs a model artifact: a Harbor agent (an object with a non-empty ``name`` or ``import_path``, as
-    ``TaskRolloutRunner``'s ``agent``), or an artifact item of a harness tree of the scenario's owner (an object
-    with a non-empty ``item``, and optionally ``env``, which maps variable names to the values that the agent's
-    commands get, where a value holds no ``${``, which Harbor would fill from Reef's own environment, and
-    ``config``, which maps the name of each of the adapter's config targets to a JSON object that merges into the
-    tree's ``config/<target>.json``); or ``model``, the
-    non-empty name of the model that a harness artifact runs on. A client names ``active``, the model that the scenario
-    serves now, and the stored request holds the name that the scenario served it under. ``task_names`` names distinct eval tasks, or is empty for every eval task.
+    non-empty name of one of its components: the evaluated artifact. Exactly one of ``harness`` and ``model`` is then
+    set. Both ``artifact_id`` and ``component`` are None for an evaluation without an artifact, one of two:
+
+    - an evaluation of the tasks alone, with no model: ``harness`` calls no model (``calls_no_model``), ``model`` is
+      None, and ``log_probs`` and ``stop_when_decided`` are False.
+    - an evaluation of the model that the scenario serves: ``model`` names it, ``harness`` is one that calls a model,
+      and ``stop_when_decided`` is False.
+
+    ``harness`` is the harness that runs a model artifact or the served model: a Harbor agent (an object with a
+    non-empty ``name`` or ``import_path``, as ``TaskRolloutRunner``'s ``agent``), or an artifact item of a harness tree
+    of the scenario's owner (an object with a non-empty ``item``, and optionally ``env``, which maps variable names to
+    the values that the agent's commands get, where a value holds no ``${``, which Harbor would fill from Reef's own
+    environment, and ``config``, which maps the name of each of the adapter's config targets to a JSON object that
+    merges into the tree's ``config/<target>.json``). ``model`` is the non-empty name of the model that a harness
+    artifact, or ``harness`` without an artifact, runs on. A client names ``active``, the model that the scenario
+    serves now, and the stored request holds the name that the scenario served it under. ``task_names`` names distinct
+    eval tasks, or is empty for every eval task.
     ``benchmark`` is None, or the non-empty name of the benchmark of the scenario's owner whose tasks the evaluation
     runs in place of the scenario's eval tasks. Such an evaluation never activates its artifact, because its tasks can
     be tasks that the scenario trains on. It has no ``collection``.
@@ -121,25 +138,28 @@ class ArtifactEvaluationRequest:
     benchmark: str | None = None
 
     def __post_init__(self) -> None:
+        if self.harness is not None and not isinstance(self.harness, Mapping):
+            raise ValueError("an artifact evaluation's harness is a JSON object")
         if self.artifact_id is None and self.component is None:
-            if self.model is not None or not calls_no_model(self.harness):
+            if self.harness is None or calls_no_model(self.harness) != (self.model is None):
                 raise ValueError(
-                    "an evaluation without an artifact runs a harness that calls no model: "
+                    "an evaluation without an artifact runs a harness that calls no model, "
                     + " or ".join(json.dumps({"name": agent}) for agent in MODEL_FREE_AGENTS)
+                    + ", or another harness beside the model that the scenario serves"
                 )
-            if self.log_probs or self.stop_when_decided:
-                raise ValueError("an evaluation without an artifact takes no log_probs and no stop_when_decided")
+            if self.stop_when_decided or (self.log_probs and self.model is None):
+                raise ValueError(
+                    "an evaluation without an artifact takes no stop_when_decided, and without a model no log_probs"
+                )
             names: tuple[tuple[str, object], ...] = (("sandbox", self.sandbox),)
         else:
+            if (self.harness is None) == (self.model is None):
+                raise ValueError("an artifact evaluation configures exactly one of harness and model")
             names = (("artifact_id", self.artifact_id), ("component", self.component), ("sandbox", self.sandbox))
         for name, value in names:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"an artifact evaluation's {name} must be a non-empty string")
-        if (self.harness is None) == (self.model is None):
-            raise ValueError("an artifact evaluation configures exactly one of harness and model")
         if self.harness is not None:
-            if not isinstance(self.harness, Mapping):
-                raise ValueError("an artifact evaluation's harness is a JSON object")
             if "item" in self.harness:
                 if (
                     not set(self.harness) <= {"item", "env", "config"}
@@ -216,7 +236,7 @@ class ArtifactEvaluationRequest:
         """The ID and the component of the evaluated artifact; ``ValueError`` for an evaluation without an artifact.
         The activation of an evaluated artifact reads them here."""
         if self.artifact_id is None or self.component is None:
-            raise ValueError("this evaluation evaluates tasks, not an artifact")
+            raise ValueError("this evaluation evaluates tasks or the served model, not an artifact")
         return self.artifact_id, self.component
 
     def task_digest(self, index: int) -> str | None:
@@ -253,8 +273,8 @@ class ArtifactEvaluationRequest:
         ``benchmark``. A
         request stored before the rename to ``sandbox`` holds it as ``environment`` (``LEGACY_SANDBOX_KEY``)."""
         keys = {"artifact_id", "component", "harness", "model", "task_names", "rollouts_per_task", "sandbox"}
-        if isinstance(value, Mapping) and LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+        if isinstance(value, Mapping):
+            value = rename_legacy_sandbox_key(value)
         if (
             not isinstance(value, Mapping)
             or set(value)
@@ -352,15 +372,18 @@ class ArtifactEvaluationSettings:
             raise ValueError("an artifact evaluation's supersede_older is a boolean")
         if not isinstance(self.stop_when_decided, bool):
             raise ValueError("an artifact evaluation's stop_when_decided is a boolean")
-        # The request of any snapshot checks every other field.
-        checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
+        # The request of any snapshot checks every other field. Settings with both sides of the policy name no artifact.
+        if self.harness is not None and self.model is not None:
+            checked = self.request(None, self.component, task_sandbox_provider="docker")
+        else:
+            checked = self.request("any", self.component or "any", task_sandbox_provider="docker")
         object.__setattr__(self, "harness", checked.harness)
 
     def request(
         self, artifact_id: str | None, component: str | None, *, task_sandbox_provider: str
     ) -> ArtifactEvaluationRequest:
         """The request to evaluate ``component`` of the artifact ``artifact_id`` with these settings, or the tasks
-        alone when both are None, in ``sandbox``
+        alone or the served model when both are None, in ``sandbox``
         or, when it is None, in ``task_sandbox_provider``, the deployment's ``sandbox.tasks.provider``.
         It has no collection: the evaluation service adds the tasks of ``collection`` when it accepts the request,
         and then keeps the tasks that ``sampled_task_names`` gives."""
@@ -435,8 +458,7 @@ class ArtifactEvaluationSettings:
         """
         if not isinstance(value, Mapping):
             raise ValueError("artifact evaluation settings are a JSON object")
-        if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-            value = {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
+        value = rename_legacy_sandbox_key(value)
         known = {
             "component",
             "harness",
@@ -481,7 +503,8 @@ class ArtifactEvaluationSettings:
 
 def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettings]:
     """The artifact ID and the settings of a client's evaluation request ``body``. The artifact ID is None when the
-    body names none and its harness calls no model (``calls_no_model``): it asks for an evaluation of the tasks alone.
+    body names none and its harness calls no model (``calls_no_model``), which asks for an evaluation of the tasks
+    alone, or has a ``model`` beside it, which asks for one of the model that the scenario serves.
 
     Raise ``ValueError`` for a body that is not an object, has no non-empty ``artifact_id`` otherwise, names the old key
     ``environment`` (``refuse_legacy_sandbox_key``), or has settings that ``ArtifactEvaluationSettings.from_json``
@@ -491,11 +514,12 @@ def request_settings(body: object) -> tuple[str | None, ArtifactEvaluationSettin
         raise ValueError("an evaluation request is a JSON object")
     artifact_id = body.get("artifact_id")
     harness = body.get("harness")
-    tasks_alone = artifact_id is None and isinstance(harness, Mapping) and calls_no_model(harness)
-    if not tasks_alone and (not isinstance(artifact_id, str) or not artifact_id):
+    needs_no_artifact = isinstance(harness, Mapping) and (calls_no_model(harness) or body.get("model") is not None)
+    if not (artifact_id is None and needs_no_artifact) and (not isinstance(artifact_id, str) or not artifact_id):
         raise ValueError(
             "an evaluation request names a non-empty artifact_id; only the harness "
-            f"{' or '.join(MODEL_FREE_AGENTS)} runs without an artifact"
+            f"{' or '.join(MODEL_FREE_AGENTS)}, or a harness beside the model that the scenario serves, runs without "
+            "an artifact"
         )
     refuse_legacy_sandbox_key(body)
     return artifact_id, ArtifactEvaluationSettings.from_json(
@@ -513,5 +537,6 @@ __all__ = [
     "harness_item_config",
     "harness_item_env",
     "refuse_legacy_sandbox_key",
+    "rename_legacy_sandbox_key",
     "request_settings",
 ]

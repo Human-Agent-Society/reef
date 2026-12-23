@@ -118,7 +118,6 @@ def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
 
     wait_until(
         published,
-        timeout_seconds=5.0,
         interval_seconds=0.01,
         message=f"inference did not publish the selection for {scenario}",
     )

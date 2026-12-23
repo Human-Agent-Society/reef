@@ -43,7 +43,7 @@ from reef.core.trajectory.atif_calls import payload_provider
 from reef.core.weight_layout import WeightFiles
 from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
-from reef.inference.api.streaming import sse_failure
+from reef.inference.chat_streaming import sse_failure
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
     REQUEST_SESSION_KEY,
@@ -59,6 +59,7 @@ from reef.inference.contracts import (
     RuntimeContractError,
     RuntimeLoadId,
     RuntimeLoadMismatchError,
+    converted_apis,
     new_runtime_load_id_incarnation,
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
@@ -141,6 +142,7 @@ __all__ = [
     "UpstreamRequestHeaders",
     "UpstreamStatusError",
     "WeightFiles",
+    "converted_apis",
     "new_runtime_load_id_incarnation",
     "payload_provider",
     "redeploying",

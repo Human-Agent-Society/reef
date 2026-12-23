@@ -315,6 +315,11 @@
     "path": "/reef/scenarios/{scenario}/rounds/v1/sets"
   },
   {
+    "operation": "recipe_rounds.get_set",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/sets/{key}"
+  },
+  {
     "operation": "recipe_rounds.post_tasks",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"
@@ -348,6 +353,21 @@
     "operation": "recipe_rounds.post_artifact",
     "method": "POST",
     "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts"
+  },
+  {
+    "operation": "recipe_rounds.post_evaluation",
+    "method": "POST",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations"
+  },
+  {
+    "operation": "recipe_rounds.get_evaluation",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}"
+  },
+  {
+    "operation": "recipe_rounds.get_evaluation_rollout",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat}"
   },
   {
     "operation": "recipe_rounds.post_resume",

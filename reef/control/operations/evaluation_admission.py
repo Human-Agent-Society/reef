@@ -6,7 +6,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal, cast
 
@@ -20,6 +20,7 @@ from reef.control.operations import evaluation_scheduling
 from reef.control.operations.collections import benchmark_task_items, collection_tasks
 from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
+from reef.core.errors import RequestStatusError
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import (
@@ -47,8 +48,9 @@ from reef.harness.sync import HarnessFiles
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.validate import validate_tree
 from reef.inference.contracts import InferenceRuntime
+from reef.inference.startup import startup_error
 from reef.protocol.base import JsonValue, ReefError
-from reef.storage.coordination.served_models import ServedModels
+from reef.storage.coordination.served_models import ServedModels, ServingStatus
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
@@ -63,32 +65,51 @@ logger = logging.getLogger(__name__)
 QUEUE_OWNER = "evaluations-queue"
 
 
+class ModelNotReadyError(RequestStatusError):
+    """The scenario will serve a model that it does not serve yet: its active version, or the active version with its
+    serving config. An evaluation of the model that serves now would run on a route that is about to go. The same
+    request passes once inference has loaded the model."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="model_not_ready", status=409)
+
+
 @dataclass(frozen=True)
 class CheckedEvaluation:
     """A request that the scenario can run, with the policy that its rollouts run.
 
-    Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names, ``api``
-    the API dialect of its calls, and ``serving_config`` the serving fields of its engine; ``model`` and
-    ``serving_config`` are None for an evaluation without an artifact. For a harness artifact, ``served`` is the route
-    of the model that the scenario serves, ``adapter`` the adapter of the harness, and ``harness_artifact`` the
-    artifact, whose files may still be remote; else the three are None.
+    Values: ``request`` is the request, before its tasks are known. ``model`` is the model that the agent names,
+    ``apis`` are the API dialects in which the harness can call the runtime, in preference order (first entry is the primary ``api``), and
+    ``serving_config`` the serving fields of its engine; ``model`` and ``serving_config`` are None for an evaluation
+    of the tasks alone. ``served`` is the route of the model that the scenario serves, for a harness artifact and for
+    an evaluation of that model; else None. For a harness artifact, ``adapter`` is the adapter of the harness, and
+    ``harness_artifact`` the artifact, whose files may still be remote; else the two are None.
     """
 
     request: ArtifactEvaluationRequest
     model: PolicyModel | None = None
-    api: str = "openai"
+    apis: tuple[str, ...] = ("openai",)
     serving_config: Mapping[str, JsonValue] | None = None
     served: ServedArtifact | None = None
     adapter: AdapterDescriptor | None = None
     harness_artifact: Artifact | None = None
 
+    @property
+    def api(self) -> str:
+        """The primary API dialect of this evaluation."""
+        return self.apis[0]
 
-def check_adapter(descriptor: AdapterDescriptor, api: str) -> None:
-    """Raise ``ValueError`` unless the agent of ``descriptor`` runs in a task's container and calls ``api``."""
+
+def select_adapter_api(descriptor: AdapterDescriptor, apis: str | Sequence[str]) -> str:
+    """Return the first dialect in ``apis`` that ``descriptor`` calls; raise ``ValueError`` otherwise."""
     if not can_run_in_task_container(descriptor):
         raise ValueError(f"adapter {descriptor.name!r} cannot run in a task's container")
-    if api not in descriptor.model_binding:
-        raise ValueError(f"adapter {descriptor.name!r} cannot call this runtime's API dialect {api!r}")
+    supported = (apis,) if isinstance(apis, str) else tuple(apis)
+    for dialect in supported:
+        if dialect in descriptor.model_binding:
+            return dialect
+    dialects = repr(supported[0]) if len(supported) == 1 else ", ".join(repr(dialect) for dialect in supported)
+    raise ValueError(f"adapter {descriptor.name!r} cannot call this runtime's API dialect {dialects}")
 
 
 def tree_harness(
@@ -140,7 +161,8 @@ class EvaluationAdmission:
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
     on e2b runs a trial only from its task's prepared templates (``EvaluationRollout.requires_prepared_templates``).
-    ``served_models`` gives the model that a scenario serves now, which answers the evaluation of a harness artifact.
+    ``served_models`` gives the model that a scenario serves now, which answers the evaluation of a harness artifact and
+    of the served model. ``serving_status`` says why the model that it will serve did not load.
     If ``pin_task_files`` is true, Reef stores the task files digests when it accepts an evaluation. It always stores
     those of an evaluation of a named benchmark, because its workers can find a task that the scenario does not use
     only by its digest.
@@ -155,6 +177,7 @@ class EvaluationAdmission:
         task_sandbox_provider: str,
         sources: ArtifactSources,
         served_models: ServedModels,
+        serving_status: ServingStatus,
         requires_prepared_templates: bool,
         pin_task_files: bool,
     ) -> None:
@@ -166,6 +189,7 @@ class EvaluationAdmission:
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
         self.served_models = served_models
+        self.serving_status = serving_status
         self.requires_prepared_templates = requires_prepared_templates
         self.pin_task_files = pin_task_files
 
@@ -218,7 +242,7 @@ class EvaluationAdmission:
             runtime.serving_config(fields)
         serving_config = dict(runtime.evaluation_serving_config(artifact, fields))
         model = runtime.evaluation_model(artifact, serving_config=serving_config)
-        return CheckedEvaluation(request, model, runtime.api, serving_config)
+        return CheckedEvaluation(request, model, runtime.client_apis, serving_config)
 
     def checked_harness(
         self,
@@ -236,7 +260,23 @@ class EvaluationAdmission:
         files = current.components.components[component].files
         if not isinstance(files, HarnessFiles):
             raise ValueError(f"component {component!r} names no harness adapter")
-        check_adapter(files.descriptor, runtime.api)
+        selected_api = select_adapter_api(files.descriptor, runtime.client_apis)
+        checked = self.checked_served(current, runtime, request)
+        _, snapshot = current.resolve_artifact(artifact_id, component)
+        return replace(
+            checked,
+            apis=(selected_api,),
+            adapter=files.descriptor,
+            harness_artifact=current.components.component_artifact(snapshot, component),
+        )
+
+    def checked_served(
+        self, current: Scenario, runtime: InferenceRuntime | None, request: ArtifactEvaluationRequest
+    ) -> CheckedEvaluation:
+        """``request``, which names a model, with the model that ``current`` serves now: its ``active`` route, and the
+        serving fields of that route. ``runtime`` is the runtime of ``current``. ``ModelNotReadyError`` when the
+        scenario has no route yet, ``ReefError`` when it serves no model that its runtime reaches, and ``ValueError``
+        when ``request`` names another model."""
         # The route and its serving fields are two reads: a model published between them changes the sequence.
         while True:
             sequence = self.served_models.changed_sequence()
@@ -244,7 +284,9 @@ class EvaluationAdmission:
             serving_config = self.served_models.read_serving_config(current.name)
             if self.served_models.changed_sequence() == sequence:
                 break
-        if served is None:
+        if served is None and runtime is not None and runtime.serves_requests and current.serves:
+            raise self.model_not_ready(current)
+        if served is None or runtime is None:
             raise ReefError(f"scenario {current.name!r} serves no model now, so none can answer the harness")
         if request.model not in (ACTIVE, served.model_name):
             raise ValueError(
@@ -253,16 +295,39 @@ class EvaluationAdmission:
             )
         if runtime.handler_for(served.url) is None:
             raise ReefError(f"the runtime of scenario {current.name!r} reaches no model at the route that it serves")
-        _, snapshot = current.resolve_artifact(artifact_id, component)
         return CheckedEvaluation(
             replace(request, model=served.model_name),
             PolicyModel(served.model_name),
-            runtime.api,
+            runtime.client_apis,
             serving_config,
             served,
-            files.descriptor,
-            current.components.component_artifact(snapshot, component),
         )
+
+    def check_model_stays(
+        self, current: Scenario, served: ServedArtifact, serving_config: Mapping[str, JsonValue] | None
+    ) -> None:
+        """Raise ``ModelNotReadyError`` when ``current`` is about to replace ``served``, its ``active`` route with the
+        serving fields ``serving_config``: rollouts that start after the change would fail, and the others would run on
+        the version before it.
+
+        A route with weights stays while it has the active artifact of the weight component. Another traffic split of
+        the same active artifact, or an artifact that loads beside it, changes nothing. Without a weight component, the
+        scenario has one model, and its route stays when another artifact, such as a harness, becomes active. In both
+        cases the route stays only with the serving config that the scenario has now."""
+        replaces = (
+            current.components.loaded_component is not None and served.artifact_id != current.serving_artifact_id()
+        )
+        if replaces or dict(serving_config or {}) != current.served_serving_config():
+            raise self.model_not_ready(current)
+
+    def model_not_ready(self, current: Scenario) -> ModelNotReadyError:
+        """The refusal of an evaluation while inference has not loaded what ``current`` will serve. When the
+        last load failed, it says what the startup status says about it."""
+        message = f"scenario {current.name!r} does not serve its active artifact {current.serving_artifact_id()} yet"
+        request = self.serving_status.current_request(current.name)
+        if request is not None and request.state == "failed":
+            message += f": its last start failed, and Reef tries it again: {startup_error(request.error)}"
+        return ModelNotReadyError(message)
 
     def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
         """The files digest of each task of ``benchmark`` of the owner of ``scenario``, by task name, in the order
@@ -306,7 +371,7 @@ class EvaluationAdmission:
         self,
         scenario: str,
         item_id: str,
-        api: str,
+        apis: str | Sequence[str],
         env: Mapping[str, str],
         config: Mapping[str, Mapping[str, Any]],
         sandbox: str,
@@ -317,6 +382,7 @@ class EvaluationAdmission:
         with optional environment variables and config overlays. Reject unsupported settings before
         starting the model. Each worker still checks its own task against the selected harness.
         """
+        supported = (apis,) if isinstance(apis, str) else tuple(apis)
         owner = self.data.scenarios.scenario_owner(scenario)
         if owner is None:
             raise ValueError(f"scenario {scenario!r} has no owner, so it can use no artifact item")
@@ -334,7 +400,7 @@ class EvaluationAdmission:
                 f"artifact item {item_id!r} has no source_uri: only a published artifact can be evaluated"
             )
         if "harbor_package" in item.metadata:
-            if adapter not in (None, "harbor") or env or config or api != "openai":
+            if adapter not in (None, "harbor") or env or config or "openai" not in supported:
                 raise ValueError("a Harbor package requires openai and no overrides")
             package = item.metadata["harbor_package"]
             has_manifest = package.get("deps_manifest", False) if isinstance(package, Mapping) else False
@@ -350,7 +416,7 @@ class EvaluationAdmission:
         if adapter == "harbor":
             if env or config:
                 raise ValueError("a Harbor agent item takes no env or config overrides")
-            if api != "openai":
+            if "openai" not in supported:
                 raise ValueError("a Harbor agent item requires the openai API")
             files = self.sources.open(uri)
             paths = set(files.paths())
@@ -362,10 +428,10 @@ class EvaluationAdmission:
             descriptor = get_adapter(adapter)
         except DescriptorError as exc:
             raise ValueError(str(exc)) from exc
-        check_adapter(descriptor, api)
+        selected_api = select_adapter_api(descriptor, supported)
         files = self.sources.open(uri)
         contents = {path: files.read_bytes(path).decode("utf-8") for path in files.paths()}
-        return tree_harness(descriptor, api, contents, f"item {item_id!r}", env, config)
+        return tree_harness(descriptor, selected_api, contents, f"item {item_id!r}", env, config)
 
     def accept(
         self,
@@ -379,10 +445,12 @@ class EvaluationAdmission:
         override: Mapping[str, JsonValue] | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
-        (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the tasks alone,
-        with a harness that calls no model, so it works whatever the scenario's runtime and artifacts are.
+        (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
+        ``settings`` with the model that the scenario serves (``settings.model``), whatever the scenario's artifacts
+        are. Without a model, it runs the tasks alone, with a harness that calls none, whatever the runtime is.
 
-        A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
+        An evaluation on the model that the scenario serves raises ``ModelNotReadyError`` while that model is about to
+        be replaced (``check_model_stays``). A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
@@ -393,15 +461,23 @@ class EvaluationAdmission:
             if artifact_id is None:
                 if override:
                     raise ValueError("an evaluation without an artifact takes no serving_config")
-                checked = CheckedEvaluation(
-                    settings.request(None, settings.component, task_sandbox_provider=self.task_sandbox_provider)
-                )
+                request = settings.request(None, settings.component, task_sandbox_provider=self.task_sandbox_provider)
+                if request.model is None:
+                    checked = CheckedEvaluation(request)
+                else:
+                    checked = self.checked_served(current, current.runtime, request)
             else:
                 checked = self.checked(current, artifact_id, settings, override)
                 evaluated_id, component = checked.request.evaluated_artifact()
                 selection = cast(
                     dict[str, JsonValue], {**current.artifact_selection().to_dict(), component: evaluated_id}
                 )
+            if checked.served is not None:
+                self.check_model_stays(current, checked.served, checked.serving_config)
+            served_artifact_id = None
+            if checked.served is not None and current.components.loaded_component is not None:
+                # Without a weight component, the artifact of the route is no model.
+                served_artifact_id = checked.served.artifact_id
             request = checked.request
             owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
             samples = (
@@ -429,7 +505,7 @@ class EvaluationAdmission:
             harness = self.item_harness(
                 scenario,
                 item,
-                checked.api,
+                checked.apis,
                 harness_item_env(request.harness),
                 harness_item_config(request.harness),
                 request.sandbox,
@@ -483,11 +559,18 @@ class EvaluationAdmission:
                 first,
                 state=state,
                 recipe_call=recipe_call,
+                served_artifact_id=served_artifact_id,
                 start=start,
                 dedicated=dedicated,
             )
         return self.store_after_initial_work(
-            scenario, evaluation_id, request, [first, *planned_rollouts], state=state, recipe_call=recipe_call
+            scenario,
+            evaluation_id,
+            request,
+            [first, *planned_rollouts],
+            state=state,
+            recipe_call=recipe_call,
+            served_artifact_id=served_artifact_id,
         )
 
     def evaluated_tasks(
@@ -547,6 +630,7 @@ class EvaluationAdmission:
         *,
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
+        served_artifact_id: str | None,
         start: tuple[str, str] | None,
         dedicated: bool,
     ) -> StoredEvaluation:
@@ -577,6 +661,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                 )
                 try:
                     self.queue.append(first_work)
@@ -595,6 +680,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                     start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
                 )
                 self.queue.append(first_work)
@@ -612,6 +698,7 @@ class EvaluationAdmission:
         *,
         state: Literal["queued", "running"],
         recipe_call: EvaluationRecipeCall | None,
+        served_artifact_id: str | None,
     ) -> StoredEvaluation:
         """Queue the initial work of the planned ``rollouts`` of ``request``, then store the evaluation
         ``evaluation_id`` and return it.
@@ -643,6 +730,7 @@ class EvaluationAdmission:
                     created_at=time.time(),
                     state=state,
                     recipe_call=recipe_call,
+                    served_artifact_id=served_artifact_id,
                 )
         except BaseException as exc:
             error = f"the evaluation was not stored: {type(exc).__name__}: {exc}"

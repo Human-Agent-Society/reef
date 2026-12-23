@@ -93,9 +93,17 @@ Point the client at Reef with four settings:
 
 The body of each request is the body of the provider's API. Reef answers ``POST /v1/chat/completions`` (OpenAI Chat
 Completions), ``POST /v1/responses`` (OpenAI Responses), and ``POST /v1/messages`` and
-``POST /v1/messages/count_tokens`` (Anthropic Messages). Reef sends the body to the same route of the model behind it,
-so that model must answer the route: SGLang and vLLM answer Chat Completions and Messages, and Tinker answers Chat
-Completions only.
+``POST /v1/messages/count_tokens`` (Anthropic Messages).
+
+An engine that Reef runs, and Tinker, answer all three APIs. Reef sends a call that the engine does not take itself as
+Chat Completions, and converts the answer back. Reef answers 400, and names the field, for a request that Chat
+Completions cannot express: a tool that the provider runs, such as web search, a document block, or
+``previous_response_id``. The engine does not enforce the grammar of a custom tool: the model reads it in the tool's
+description. A reasoning effort that the deployment does not name gives the deployment's default.
+``/v1/messages/count_tokens`` is not converted.
+
+Reef sends each call to an external provider unchanged, so the provider must answer the route. To convert the other
+calls, list the APIs that the provider answers in ``inference.upstream-apis``, with ``openai`` among them.
 
 You get back the provider's response, with two more headers. ``x-reef-agent-record-id`` is the receipt, and
 ``x-reef-artifact-id`` is the version that answered. A stream has no such header: its receipt is
@@ -369,7 +377,7 @@ because other processes can read a command line.
 
 To use the adapter, ship ``adapter.yaml`` as package data, and register an entry point of the group
 ``reef.harness_adapters`` that names an ``AdapterDescriptor``, or a function without arguments that returns one
-(`reef_terminus <../../recipes/meta_harness/examples/terminal_bench/reef_terminus/__init__.py>`__):
+(`reef_terminus <../../recipes/meta_harness/terminus/reef_terminus/__init__.py>`__):
 
 .. code:: toml
 

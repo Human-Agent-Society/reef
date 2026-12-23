@@ -8,8 +8,22 @@ has it); a model artifact of a scenario with a harness returns 400. Reads send `
 
 An evaluation of a harness artifact runs the artifact's tree in each task's container, on the model that the scenario
 serves now. No candidate starts, so any runtime that serves the scenario can answer. The adapter must install with npm,
-uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with: when the
-scenario stops serving that model, the remaining rollouts fail.
+uv or git and speak the runtime's dialect. The evaluation keeps the route of the model that it started with. Reef
+checks it when a rollout starts: when the scenario serves that model no more, or at another route, the rollout fails. A
+rollout that runs goes on for as long as the model answers.
+
+An evaluation of the served model names no artifact: a ``harness`` runs the tasks on the model that the scenario
+serves now. It keeps and checks the route of that model in the same way, and any runtime that serves the scenario can answer. It
+never activates an artifact. Upgrade every evaluation worker before you start such an evaluation: an older worker
+refuses its rollouts.
+
+Both evaluations run on the version that is active, or not at all. After an activation, or a change of the serving
+config, inference can take some time to load the model, and the earlier version serves meanwhile. Reef then refuses the
+evaluation with 409 ``model_not_ready``. The same request passes once the active version serves. When its start failed,
+the message has the ``error`` of the startup status; Reef starts it again by itself, or a person activates another
+version. An artifact that loads beside the active one in a traffic split refuses nothing, and neither does another
+harness on the same model. An automatic evaluation waits by itself. When control stops during that wait, the evaluation
+does not start, and control logs the artifact: start its evaluation by hand.
 
 An evaluation can also run tasks without an artifact and a model, to check the tasks: the harness ``oracle`` runs each
 task's own solution, and ``nop`` does nothing. A sound task scores 1 with ``oracle`` and 0 with ``nop``. It works on
@@ -32,9 +46,10 @@ Starts an evaluation.
 .. container:: config
 
    ``artifact_id`` : string
-       An artifact of the scenario. Required, except with the harness ``{"name": "oracle"}`` or ``{"name": "nop"}``,
-       which takes none. Such an evaluation refuses ``component``, ``serving_config``, ``log_probs`` and
-       ``stop_when_decided``.
+       An artifact of the scenario. Required, except in two cases, which take none. The harness
+       ``{"name": "oracle"}`` or ``{"name": "nop"}`` checks the tasks without a model. Another harness beside
+       ``model`` evaluates the model that the scenario serves. Both cases refuse ``component``, ``serving_config`` and
+       ``stop_when_decided``; the first one also refuses ``log_probs``.
 
    ``component`` : string
        Its component, when more than one component has an artifact kind.
@@ -46,11 +61,13 @@ Starts an evaluation.
        The evaluation does not change the saved settings or the live routes.
 
    ``model`` : string
-       For a harness artifact, in place of ``harness``: ``active``, the model that the scenario serves now. The stored
-       request holds the name of that model.
+       ``active``, the model that the scenario serves now. A harness artifact takes it in place of ``harness``.
+       Without an artifact, it goes beside ``harness``. The stored request holds the name of that model.
 
    ``harness`` : object
-       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``; a Harbor agent configuration with ``{model}``, ``{base_url}`` and
+       Required, except for a harness artifact. The agent: ``{"name": "terminus-2"}``, with optional ``kwargs``
+       (`Options of terminus-2`_); a whole Harbor agent
+       configuration with ``{model}``, ``{base_url}`` and
        ``{api_key}`` placeholders and its variables in ``env``; or ``{"item": "<id>"}``, a ``harness`` artifact of
        the owner with a source and an adapter.
 
@@ -72,8 +89,8 @@ Starts an evaluation.
        For a profile with ``metadata.adapter`` set to ``harbor``, supply ``agent.json`` (up to 16 KiB).
        The only other file allowed is ``reef-deps.json``.
        Supply a Harbor trial agent configuration such as ``{"name":"terminus-2","kwargs":{"max_turns":8}}``.
-       The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` accept ``max_turns``
-       (integer 1–1000), ``temperature`` (number 0–2) and ``enable_summarize`` (boolean). Reef supplies the
+       The supported agent is ``terminus-2`` with the OpenAI API. Its optional ``kwargs`` are the
+       `Options of terminus-2`_. Reef supplies the
        model and endpoint and stores the resolved agent in each rollout. Omit ``env`` and ``config``.
        Alternatively, mark a Harbor item with ``metadata.harbor_package`` (an object). Submit the same
        ``{"harness":{"item":"..."}}`` request. The source is a directory or one ZIP with an optional
@@ -209,11 +226,12 @@ Starts an evaluation.
 
    ``start_id`` : string
        An idempotency key of at most 256 characters: the same body returns the same evaluation, also after a
-       restart.
+       restart. A new ID that starts with ``recipe:`` is refused: recipes use these IDs.
 
 **Response:** 202 with ``{evaluation_id, state, request, created_at, finished_at, policy_evaluation, mean_score,
 benchmark_scores, error, recipe_call}``; a repeated ``start_id`` returns it in its current state. Without an artifact,
-``request.artifact_id``, ``request.component`` and ``policy_evaluation.model`` are null. ``request.benchmark`` is
+``request.artifact_id`` and ``request.component`` are null. For an evaluation of the tasks alone,
+``policy_evaluation.model`` is null too. ``request.benchmark`` is
 present only when the request named one.
 
 **Errors:**
@@ -222,9 +240,10 @@ present only when the request named one.
 
    400
        An invalid field, an unknown or empty task selection, benchmark or collection, a harness that does not fit, a
-       runtime that cannot serve the artifact, or a harness artifact of a scenario that serves no model.
+       runtime that cannot serve the artifact, or ``model`` in a scenario that serves no model.
    409
-       A known ``start_id`` with another body.
+       A known ``start_id`` with another body. Or ``model_not_ready``: the evaluation needs the model that the
+       scenario serves, and inference has not loaded the active version yet. Try the same request again later.
    501
        ``start_id`` on a store without keyed starts.
 
@@ -243,6 +262,42 @@ present only when the request named one.
       {"evaluation_id": "e1a2...", "state": "running", "request": {"artifact_id": "8f3c...", "...": "..."},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
        "benchmark_scores": [], "error": null}
+
+Options of terminus-2
+~~~~~~~~~~~~~~~~~~~~~
+
+The ``kwargs`` of ``{"name": "terminus-2"}``, of an ``agent.json`` profile and of the ``evaluate`` action of a recipe
+round take these keys and no others:
+
+.. container:: config
+
+   ``max_turns`` : integer
+       The most turns of the agent, 1 to 1000.
+
+   ``temperature`` : number
+       The sampling temperature, 0 to 2. The runtime's own without it.
+
+   ``max_reply_tokens`` : integer
+       The most tokens of the reply to one model call, 1 to 131072: ``max_tokens`` of the call. The runtime's limit
+       without it.
+
+   ``enable_thinking`` : boolean
+       Whether the model thinks before it replies. Each call then has ``chat_template_kwargs`` with
+       ``enable_thinking``, also when the deployment sets another value. It works on Tinker, SGLang and vLLM for a model
+       whose chat template has this switch. Another provider can refuse or ignore the field. Without this key, the
+       deployment and the model decide.
+
+   ``enable_summarize`` : boolean : true
+       Whether the agent writes a summary of its history when its context is full, and goes on.
+
+   ``score_full_context`` : boolean : false
+       What happens when the context is full and ``enable_summarize`` is false. By default the run fails, and the rollout
+       has no score. With true, the run ends, and the verifier scores what the agent left. It needs ``enable_summarize``
+       false (else 400).
+
+An evaluation measures the policy of a training job only with the agent of the job. A Slime task job without an agent of
+its own runs ``{"enable_summarize": false, "score_full_context": true}``. When the job also sets the thinking or the
+length of a reply, set ``enable_thinking`` and ``max_reply_tokens`` to the same values.
 
 Read evaluation capabilities
 ----------------------------
@@ -324,7 +379,8 @@ Reads one evaluation.
    ``recipe_call`` : object or null
        ``{trainer, call_id}`` when a recipe started the evaluation (``StartEvaluation``): ``trainer`` is the key of
        the trainer whose recipe asked for it (empty for the only trainer of a scenario), and ``call_id`` is the
-       decision's ``call_id``. Null for an evaluation that a client or the automatic evaluation started. A client
+       decision's ``call_id``. For an evaluation that a script of a recipe round started, ``trainer`` is
+       ``round/<component>``. Null for an evaluation that a client or the automatic evaluation started. A client
        cannot set it.
 
    ``progress`` : object or null

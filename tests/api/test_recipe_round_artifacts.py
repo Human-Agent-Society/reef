@@ -21,17 +21,22 @@ from tests.support.harness_service import harness_dispatcher, report_records, wa
 from tests.support.recipe_sources import tar_gz
 from tests.support.trajectory_uploads import dispatcher_for
 
+from reef.artifact.artifact import Artifact
 from reef.artifact.components import ComponentSpec
+from reef.artifact.sources import DirectorySource
 from reef.control import serving
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_artifacts
+from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.round_access import RoundClosedError
 from reef.control.recipe.round_loop import RoundLoop
 from reef.control.recipe.round_store import RecipeRun, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import Scenario
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.plugins import PluginReference
 from reef.core.recipe_rounds.round_values import RoundCheckResult
@@ -41,7 +46,8 @@ from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE,
 from reef.evaluation.activation import activation_reference
 from reef.harness.adapters import get_adapter
 from reef.harness.sync import HarnessFiles, HarnessLayout
-from reef.harness.tree.tree import TreePatch
+from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 
 TOKEN = "service-token"
 SKILL = {"skills/notes/SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nWrite it down.\n"}
@@ -328,7 +334,7 @@ def test_an_import_keeps_the_other_components_and_needs_the_recipes_target_and_p
             return
         record = scenario.store.history()[-1]
         assert record.components == {HARNESS: answer["artifact_id"], WEIGHTS: before[WEIGHTS]["active"]}
-        dispatcher.serving.activate_round_artifact("s", answer["artifact_id"], HARNESS)
+        dispatcher.serving.activate_round_artifact("s", answer["artifact_id"], HARNESS, before[HARNESS]["active"])
         assert scenario.artifact_status()[WEIGHTS]["active"] == before[WEIGHTS]["active"]
         assert scenario.artifact_status()[HARNESS]["active"] == answer["artifact_id"]
     finally:
@@ -493,6 +499,46 @@ def test_a_proposal_checks_the_round_and_what_serves_after_it_read_the_files(
 
 
 @pytest.mark.integration
+def test_an_evaluation_activates_no_artifact_that_a_round_imported(tmp_path: Path) -> None:
+    rule = activation_reference({"module": "evaluated", "config": {"min_mean_score": 0.5}})
+    dispatcher = pi_dispatcher(tmp_path, activation=rule)
+    run = open_run(dispatcher)
+    (creation,) = rows(dispatcher)
+    files = {**PI_SEED.files, "rules.md": "Be brief.\n"}
+    given, stored = tmp_path / "given", tmp_path / "stored"
+    HarnessTree(files).write(given)
+    stored.mkdir()
+    try:
+        body = {"key": "k", "files": files, "parent_artifact_id": creation["artifact_id"]}
+        of_round = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
+        # A person's import of the same files still follows the rule.
+        of_person = dispatcher.artifacts.import_artifact(
+            "s",
+            DirectorySource(given, source_version="", link=False),
+            None,
+            source={"uri": given.as_uri(), "version": ""},
+            directory=stored,
+        ).artifact_id
+        results = EvaluationResults(dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, 3600)
+        passed = PolicyEvaluation(
+            harness=PolicyHarness("pi"),
+            model=PolicyModel("served"),
+            scores=RolloutScores.by_task(["task-1"], [RolloutScore(1.0)]),
+        )
+        activates = {}
+        for artifact_id in (of_round, of_person):
+            request = ArtifactEvaluationRequest(artifact_id, "harness", model="served")
+            with dispatcher.lifecycle.access.locked("s") as current:
+                current.store.evaluations.create(
+                    evaluation_id=f"evaluation-{artifact_id}", owner="test", request=request, created_at=time.time()
+                )
+                activates[artifact_id] = results.end(current, f"evaluation-{artifact_id}", request, passed)
+        assert activates == {of_round: False, of_person: True}
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("manifest", [MANIFEST, SRC_ONLY], ids=["tests", "src-only"])
 def test_a_decision_compares_the_choice_with_what_a_person_activated_meanwhile(
     tmp_path: Path, manifest: bytes
@@ -534,6 +580,43 @@ def test_a_decision_compares_the_choice_with_what_a_person_activated_meanwhile(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("component", [HARNESS, WEIGHTS])
+def test_a_choice_replaces_no_harness_that_a_person_activated_meanwhile(tmp_path: Path, component: str) -> None:
+    pi = get_adapter("pi")
+    spec = ComponentSpec(files=HarnessFiles(pi), kind="harness", layout=HarnessLayout(pi))
+    dispatcher, _ = two_trainer_dispatcher(tmp_path, harness_spec=spec)
+    dispatcher.lifecycle.round_loop.stop()
+    try:
+        scenario = dispatcher.lifecycle.registry.get_or_create("s")
+        assert scenario is not None
+        loop, run = loop_run(dispatcher, tmp_path, SRC_ONLY)
+        loop.step_scenario("s")
+        roots = {name: str(status["active"]) for name, status in scenario.artifact_status().items()}
+        body = {"key": "k", "files": {"rules.md": "Be brief.\n"}, "parent_artifact_id": roots[HARNESS]}
+        choice = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
+        recipe_artifacts.propose(dispatcher, src_credential(run), choice)
+        edited = tmp_path / "edited"
+        edited.mkdir()
+        (edited / ("rules.md" if component == HARNESS else "weights.txt")).write_text("A person's change.\n")
+        source = {"uri": "file:edited", "version": "1"}
+        person = dispatcher.artifacts.publish_import(
+            "s", Artifact.local(edited), component, source=source, parent_artifact_id=roots[component]
+        ).artifact_id
+        dispatcher.serving.activate("s", person, component)
+        finish_trial(dispatcher, None)
+        loop.step_scenario("s")
+        # The choice was made from the harness that served before. Other weights change nothing of that.
+        active = {name: status["active"] for name, status in scenario.artifact_status().items()}
+        assert active == {HARNESS: choice, WEIGHTS: roots[WEIGHTS], component: person}
+        loop.step_scenario("s")
+        (summary,) = finish_trial(dispatcher, None).history
+        assert summary.outcome == ("kept" if component == HARNESS else "served")
+        assert (f"another artifact, {person}, was activated" in summary.reason) == (component == HARNESS)
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_a_choice_without_a_reviewed_change_serves_and_no_activation_comes_between(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -556,7 +639,7 @@ def test_a_choice_without_a_reviewed_change_serves_and_no_activation_comes_betwe
         body = {"key": "k", "files": {**PI_SEED.files, "rules.md": "Be brief.\n"}, "parent_artifact_id": root}
         choice = str(recipe_artifacts.import_artifact(dispatcher, src_credential(run), body)["artifact_id"])
         monkeypatch.setattr(serving, "unreviewed_changes", compared)
-        dispatcher.serving.activate_round_artifact("s", choice, None)
+        dispatcher.serving.activate_round_artifact("s", choice, None, root)
         person.join(30)
         # The person's activation waited for the scenario's lock, so it came after the round's.
         assert scenario.artifact_status()[HARNESS]["active"] == root

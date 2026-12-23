@@ -8,6 +8,8 @@ scenario's records, read where a training stands, and set when the next round op
 registers trajectory sets and trains (``reef.control.operations.recipe_actions``), and registers tasks, which both
 read (``reef.control.operations.recipe_tasks``). Both read the files of an artifact. ``src`` alone imports edited
 files as a new one and proposes candidates (``reef.control.operations.recipe_artifacts``).
+Both start evaluations; the tests read those of both scripts, and ``src`` its own
+(``reef.control.operations.recipe_evaluations``).
 """
 
 from __future__ import annotations
@@ -19,10 +21,12 @@ from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import archive_response, query_int
-from reef.control.operations import recipe_actions, recipe_artifacts, recipe_tasks
+from reef.control.evaluation_reads import EvaluationReads
+from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_tasks
+from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_rounds import RoundPermissionError, open_round, start_recipe_run, stop_recipe_run
-from reef.control.recipe.round_store import StateNamespace, scenario_recipe_runs
-from reef.core.http.auth import RoundCredential, holds_service_token, round_credential
+from reef.control.recipe.round_store import StateNamespace, round_phase_of, scenario_recipe_runs
+from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
@@ -36,8 +40,15 @@ MAX_RECORD_PAGE = 100
 NAMESPACES: dict[str, StateNamespace] = {"src": "state", "tests": "tests_state"}
 
 
-def register_recipe_round_routes(app: web.Application, *, request_handling: RequestHandling) -> None:
-    """Install the recipe run routes and the round routes of control's app."""
+def register_recipe_round_routes(
+    app: web.Application,
+    *,
+    request_handling: RequestHandling,
+    evaluations: ArtifactEvaluations,
+    evaluation_reads: EvaluationReads,
+) -> None:
+    """Install the recipe run routes and the round routes of control's app. ``evaluations`` starts the evaluations of a
+    round, and ``evaluation_reads`` reads them."""
     dispatcher = request_handling.dispatcher
 
     def credential_of(request: web.Request) -> RoundCredential:
@@ -147,6 +158,13 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         body = await read_object(request, strict=True)
         return web.json_response(await asyncio.to_thread(recipe_actions.register_set, dispatcher, credential, body))
 
+    async def get_set(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        made = await asyncio.to_thread(
+            recipe_actions.registered_set, dispatcher, credential, request.match_info["key"]
+        )
+        return web.json_response(made, headers={"Cache-Control": "no-store"})
+
     async def post_tasks(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
@@ -190,6 +208,57 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
         return web.json_response(
             await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body)
         )
+
+    def script_of(request: web.Request, credential: RoundCredential) -> RoundPhase:
+        # A script names its own evaluations unless it asks for the other script's.
+        return round_phase_of(request.query.get("script", credential.phase))
+
+    async def post_evaluation(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(
+            await asyncio.to_thread(recipe_evaluations.evaluate, dispatcher, evaluations, credential, body)
+        )
+
+    async def get_evaluation(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        page_size = recipe_evaluations.MAX_TASK_PAGE
+        after, limit = query_int(request, "after", 0), query_int(request, "limit", page_size)
+        if after < 0 or not 1 <= limit <= page_size:
+            raise ValueError(f"after is an integer from 0, and limit one from 1 to {page_size}")
+        read = await asyncio.to_thread(
+            recipe_evaluations.evaluation,
+            dispatcher,
+            evaluation_reads,
+            credential,
+            script_of(request, credential),
+            request.match_info["key"],
+            after=after,
+            limit=limit,
+        )
+        return web.json_response(read, headers={"Cache-Control": "no-store"})
+
+    async def get_evaluation_rollout(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        try:
+            task_index, repeat = int(request.match_info["task_index"]), int(request.match_info["repeat"])
+        except ValueError:
+            raise ValueError("the path names a rollout by its task_index and repeat, two integers") from None
+        messages = request.query.get("messages", "false")
+        if messages not in ("true", "false"):
+            raise ValueError("messages is true or false")
+        read = await asyncio.to_thread(
+            recipe_evaluations.rollout,
+            dispatcher,
+            evaluation_reads,
+            credential,
+            script_of(request, credential),
+            request.match_info["key"],
+            task_index,
+            repeat,
+            messages=messages == "true",
+        )
+        return web.json_response(read, headers={"Cache-Control": "no-store"})
 
     async def post_resume(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -247,6 +316,7 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
     add_public_route(app, "recipe_rounds.get_records", get_records)
     add_public_route(app, "recipe_rounds.get_record", get_record)
     add_public_route(app, "recipe_rounds.post_set", post_set)
+    add_public_route(app, "recipe_rounds.get_set", get_set)
     add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
     add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
     add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
@@ -254,5 +324,8 @@ def register_recipe_round_routes(app: web.Application, *, request_handling: Requ
     add_public_route(app, "recipe_rounds.get_training", get_training)
     add_public_route(app, "recipe_rounds.get_artifact_tree", get_artifact_tree)
     add_public_route(app, "recipe_rounds.post_artifact", post_artifact)
+    add_public_route(app, "recipe_rounds.post_evaluation", post_evaluation)
+    add_public_route(app, "recipe_rounds.get_evaluation", get_evaluation)
+    add_public_route(app, "recipe_rounds.get_evaluation_rollout", get_evaluation_rollout)
     add_public_route(app, "recipe_rounds.post_resume", post_resume)
     add_public_route(app, "recipe_rounds.post_finish", post_finish)

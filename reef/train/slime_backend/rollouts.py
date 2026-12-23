@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -38,7 +38,7 @@ from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner
 from reef.observability.wandb import release_console_writes
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
@@ -75,7 +75,7 @@ GROUP_BASELINE_ESTIMATORS = ("grpo", "gspo", "cispo", "reinforce_plus_plus_basel
 #: when its context is full. A summary rewrites the history, so the calls after it do not assemble into one linear
 #: sample with the calls before it, and Harbor's summary of a model that it does not know may not shorten the history.
 TRAINING_AGENT: Mapping[str, object] = {
-    "import_path": "reef.harness.harbor.terminus:ContextEndedTerminus2",
+    "import_path": CONTEXT_ENDED_TERMINUS,
     "model_name": "openai/{model}",
     "kwargs": {"api_base": "{base_url}/v1", "enable_summarize": False, "llm_kwargs": {"api_key": "{api_key}"}},
 }
@@ -193,13 +193,17 @@ class ThreadLoggingWorker(LoggingWorker):
         self.workers: dict[int, LoggingWorker] = {}
         self.guard = threading.Lock()
 
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
+    def ensure_initialized_and_enqueue(
+        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
+    ) -> None:
+        """Queue ``async_coroutine`` on the worker of the calling thread. litellm passes ``on_discard`` with a success
+        callback that holds a sync callback back; the worker calls it when it drops the coroutine unrun."""
         thread = threading.get_ident()
         with self.guard:
             if thread not in self.workers:
                 self.workers[thread] = LoggingWorker()  # each LoggingWorker registers a flush at exit
             worker = self.workers[thread]
-        worker.ensure_initialized_and_enqueue(async_coroutine)
+        worker.ensure_initialized_and_enqueue(async_coroutine, on_discard)
 
     def thread_worker(self) -> LoggingWorker | None:
         """The ``LoggingWorker`` of the calling thread, or None when the thread queued no callback."""

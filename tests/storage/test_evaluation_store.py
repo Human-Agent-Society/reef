@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy.schema import DropTable
 
 from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
@@ -144,8 +145,31 @@ def test_the_evaluation_list_can_omit_digests_without_changing_the_stored_reques
             evaluations.recipe_calls,
             evaluations.stop_reasons,
             evaluations.pending_activations_table,
+            evaluations.models,
         )
         assert legacy.newest_for_list(limit=1) == (created,)
+
+
+def test_an_evaluation_keeps_the_artifact_that_served_through_each_read_and_state(storage):
+    served = replace(REQUEST, artifact_id=None, component=None, model="base")
+    with closing(storage.open("math")) as session:
+        evaluations = session.evaluations
+        started = evaluations.create(
+            evaluation_id="e1", owner="service-a", request=served, created_at=10.0, served_artifact_id="weights-1"
+        )
+        # A provider's model, and an older Reef's evaluation, name none.
+        unnamed = evaluations.create(evaluation_id="e2", owner="service-a", request=served, created_at=11.0)
+        assert (started.model_artifact_id, unnamed.model_artifact_id) == ("weights-1", None)
+        finished = evaluations.finish("e1", result=RESULT, finished_at=12.0)
+        assert finished.model_artifact_id == "weights-1" and evaluations.read("e1") == finished
+        assert evaluations.reopen("e1").model_artifact_id == "weights-1"
+        for listed in (evaluations.newest_for_list(limit=2), evaluations.newest(limit=2)):
+            assert [stored.model_artifact_id for stored in listed] == [None, "weights-1"]
+        # The evaluated artifact is the model of its own evaluation.
+        own = evaluations.create(evaluation_id="e3", owner="service-a", request=REQUEST, created_at=13.0)
+        assert own.model_artifact_id == REQUEST.artifact_id
+        with pytest.raises(ValueError, match="only when it calls the served model"):
+            replace(own, served_artifact_id="weights-1")
 
 
 def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_and_state(storage):
@@ -165,6 +189,12 @@ def test_an_evaluation_keeps_the_recipe_call_that_started_it_through_each_read_a
         assert [stored.recipe_call for stored in evaluations.read_for_list(["e1", "e2"])] == [call, None]
     with pytest.raises(ValueError, match="call_id is a non-empty string"):
         EvaluationRecipeCall("", "")
+    # A recipe chooses its call IDs: only the trainer says that a round made the call.
+    made = EvaluationRecipeCall.of_round("weights", "0" * 32, "src", "k")
+    assert made.from_round and not EvaluationRecipeCall("weights", made.call_id).from_round
+    assert EvaluationRecipeCall(made.trainer, made.call_id) == made
+    with pytest.raises(ValueError, match="plain directory name"):
+        validate_component_name(made.trainer)
 
 
 def test_a_request_and_settings_stored_before_the_sandbox_rename_still_read():

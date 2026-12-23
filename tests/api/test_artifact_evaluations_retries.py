@@ -735,6 +735,57 @@ def test_an_artifact_item_that_cannot_run_is_refused_before_any_rollout(
 
 
 @pytest.mark.integration
+def test_evaluation_admission_selects_adapter_dialect_from_multi_protocol_runtime(
+    dispatcher_stack, tmp_path: Path
+) -> None:
+    from reef.control.operations.evaluation_admission import select_adapter_api
+    from reef.harness.adapters import get_adapter
+
+    assert select_adapter_api(get_adapter("pi"), ("openai", "responses", "anthropic")) == "openai"
+    assert select_adapter_api(get_adapter("claude"), ("openai", "responses", "anthropic")) == "anthropic"
+    assert select_adapter_api(get_adapter("codex"), ("openai", "responses", "anthropic")) == "responses"
+    with pytest.raises(ValueError, match="cannot call this runtime's API dialect"):
+        select_adapter_api(get_adapter("claude"), ("openai", "responses"))
+
+    class MultiApiArtifactRuntime(ArtifactRuntime):
+        @property
+        def apis(self) -> tuple[str, ...]:
+            return ("openai", "responses", "anthropic")
+
+    dispatcher = dispatcher_stack.enter_context(
+        dispatcher_for(tmp_path, Recipe(), live=served_weights_live(MultiApiArtifactRuntime()))
+    )
+    evaluations = assemble_evaluations(dispatcher)
+
+    async def run() -> None:
+        server, _ = evaluating_server(dispatcher, TreeCallingLab(tmp_path / "logs"))
+        async with TestClient(server) as client:
+            await created(client, tmp_path, "add")
+            await client.post("/reef/scenarios", headers=AUTH, json={"name": "other", "owner": "s"})
+
+            claude_dir = tmp_path / "claude-tree"
+            claude_dir.mkdir()
+            (claude_dir / "rules.md").write_text("Follow the task.\n", encoding="utf-8")
+            codex_dir = tmp_path / "codex-tree"
+            (codex_dir / "skills" / "demo").mkdir(parents=True)
+            (codex_dir / "skills" / "demo" / "SKILL.md").write_text("# Demo\nFollow the task.\n", encoding="utf-8")
+
+            claude_item = tree_item(dispatcher, f"file://{claude_dir}/", adapter="claude")
+            codex_item = tree_item(dispatcher, f"file://{codex_dir}/", adapter="codex")
+            pi_item = tree_item(dispatcher, harness_tree(tmp_path / "pi-tree"), adapter="pi")
+
+            supported = ("openai", "responses", "anthropic")
+            claude_harness = evaluations.admission.item_harness("s", claude_item, supported, {}, {}, "docker")
+            codex_harness = evaluations.admission.item_harness("s", codex_item, supported, {}, {}, "docker")
+            pi_harness = evaluations.admission.item_harness("s", pi_item, supported, {}, {}, "docker")
+            assert claude_harness.api == "anthropic"
+            assert codex_harness.api == "responses"
+            assert pi_harness.api == "openai"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 def test_an_item_of_another_owner_and_automatic_settings_are_refused(dispatcher_stack, tmp_path: Path) -> None:
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))

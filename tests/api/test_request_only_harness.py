@@ -133,7 +133,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
             headers = {**AUTH, "x-reef-scenario": "s"}
             body = {"text": "evolve", "session": "", "artifact_id": "", "sets": [{"name": "pick"}]}
             response = await client.post(
-                "/reef/train", headers=headers, json={**body, "parameters": {"objective": "meta_harness"}}
+                "/reef/train", headers=headers, json={**body, "parameters": {"objective": "reasoning_bank"}}
             )
             assert response.status == 200, await response.text()
             # A request with no samples gives its method too: the job reads the request beside no traces.
@@ -144,7 +144,7 @@ def test_a_scenario_without_a_recipe_evolves_its_harness_with_the_method_a_reque
                 while len(component.jobs) < 2:
                     await asyncio.sleep(0.02)
             first, second = component.jobs
-            assert (first.component, first.parameters["objective"]) == ("harness", "meta_harness")
+            assert (first.component, first.parameters["objective"]) == ("harness", "reasoning_bank")
             assert [sample.trajectory["session_id"] for sample in first.data.read().samples] == ["t1"]
             assert second.parameters["objective"] == "ace" and second.parameters["request"] is not None
             settings = await (await client.get("/reef/scenarios/s/settings", headers=AUTH)).json()

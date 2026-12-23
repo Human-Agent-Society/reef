@@ -367,6 +367,7 @@ def assemble_dispatcher(
     lifecycle = DispatcherLifecycle(
         factory,
         queue=queue,
+        served_models=coordination.served_models,
         data_store=data_store,
         admission=scenario_admission,
         allow_implicit_creation=allow_implicit_creation,
@@ -438,7 +439,6 @@ def assemble_dispatcher(
         scenarios=registry.directory,
         data=DataAccess(data_store, queue, settings, refuses_images(live)),
         evaluation_reads=EvaluationReads(settings, queue, data_store),
-        stage_environ=stage_environ,
         serving=serving,
         records=records,
         artifacts=artifacts,

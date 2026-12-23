@@ -6,7 +6,6 @@ import asyncio
 import os
 import socket
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
@@ -1074,8 +1073,11 @@ def test_the_data_service_maintains_its_data_store_on_one_thread_that_answers_no
     maintenance_threads: list[int] = []
     monkeypatch.setattr(dispatcher.data.store, "maintain", lambda: maintenance_threads.append(threading.get_ident()))
 
+    at_once = threading.Barrier(4)
+
     def route_work() -> int:
-        time.sleep(0.05)
+        # A thread waits here until all four calls run, so no thread runs two of them.
+        at_once.wait(20)
         return threading.get_ident()
 
     async def run() -> set[int]:

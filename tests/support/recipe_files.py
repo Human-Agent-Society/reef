@@ -51,7 +51,7 @@ OPD_MOUNT: Mapping[str, Any] = {
     "implementation": WEIGHT_TRAINING_RECIPE,
     "report": "reef.plugins.samples:TeacherContextReport",
     "config": {"job_parameters": {"objective": "opd"}},
-    "pipeline": {"samples": {"module": "reef.samples.distill:StudentSequenceSamples"}},
+    "pipeline": {"samples": {"module": "recipes.opd.samples:StudentSequenceSamples"}},
 }
 
 #: The recipe file of the built-in ``sdpo`` algorithm: a sampling grid, with a correct sibling's reply as each

@@ -101,7 +101,7 @@ The manifest
 - ``src.entry`` is the script below ``src/``. Harbor stops it after ``src.timeout_sec`` seconds.
 - ``config`` is a JSON object that the script reads. A run can replace its keys (`Run the recipe`_).
 - ``permissions.actions`` lists the actions of the round API that ``src`` may take, and ``permissions.objectives``
-  the built-in objectives that it may train. Reef refuses any other action or objective (403).
+  the built-in objectives that it may train. The action ``evaluate`` holds for the tests too. Reef refuses any other action or objective (403).
 
 Optional keys add ``tests`` (``entry`` below ``tests/`` and ``timeout_sec``), the resources of the container
 (``environment``), files that a round carries to the next one (``carry``), more hosts and secrets for ``src``
@@ -123,8 +123,9 @@ for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the sc
    FROM python:3.12-slim
    RUN pip install --no-cache-dir "reef-client>=0.9"
 
-Install every package of the script in the image. While a round runs, the script reaches only Reef's round API, the
-model that its scenario serves and the hosts of ``src.egress``. To call the served model, use an OpenAI or Anthropic
+Install every package of the script in the image. While a round runs, the script needs only Reef's round API, the model
+that its scenario serves and the hosts of ``src.egress``. An environment that can enforce it blocks every other host.
+Docker cannot: a script in Docker reaches the whole network. To call the served model, use an OpenAI or Anthropic
 client with ``REEF_MODEL_GATEWAY_URL`` and the round's token
 (`Call the served model <../reference/http-api-recipe-runs.rst#call-the-served-model>`__).
 

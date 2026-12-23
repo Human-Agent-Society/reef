@@ -1,0 +1,46 @@
+# The GEPA recipe: reflective prompt evolution (arXiv:2507.19457). The run searches for harness texts that score higher
+# on tasks. One iteration takes a parent from the Pareto front of the archive and evaluates it on a minibatch of the
+# train benchmark, a model rewrites one of the parent's files from what the runs show, and the child must beat its
+# parent on the same minibatch. A child that does is evaluated on the validation benchmark, and serves when its mean
+# score is above that of the harness that serves. A round ends whenever it waits for an evaluation. See ../README.md.
+schema: reef.recipe/1
+name: gepa
+version: "1"
+target: harness
+src:
+  entry: src/run.py
+  # A round makes one model call, which can take ten minutes, and repeats it when the model is busy.
+  timeout_sec: 3600
+  # To call a model outside Reef (model_url), add its host to egress and the variable of its key to secrets:
+  # egress: [api.example.com]
+  # secrets: [GEPA_API_KEY]
+config:
+  # The benchmark of the minibatches and the one of the validation pass, which has at most 1000 tasks. The scenario must
+  # use both for training only: the script reads their tasks, and Reef keeps held-out tasks from it.
+  train_benchmark: ""
+  validation_benchmark: ""
+  # The tasks on which a parent and its child are compared.
+  minibatch_size: 3
+  # The rollouts of each validation task. A task's score is their mean.
+  validation_rollouts: 1
+  # The run ends when it spent this many metric calls: one for each rollout that GEPA scores, also those of a parent
+  # that scored before. 0 sets no limit. The search of GEPA's AIME quickstart takes 150.
+  max_metric_calls: 150
+  # The seed of the draws of parents and minibatches.
+  seed: 0
+  # Skip an iteration whose parent scored at least perfect_score on each task of the minibatch.
+  skip_perfect_score: true
+  perfect_score: 1.0
+  # The parts of the harness that GEPA rewrites, each of text: rules, skill or command.
+  components: [rules, skill]
+  # The rules of a harness that has no file of these parts when the run starts. Empty adds none.
+  base_rules: ""
+  # The model that reflects: the one that the scenario serves. For another one, set model_url to its address without
+  # /v1, model to its name, and model_api_key_env to the variable of its key.
+  model: active
+  model_url: ""
+  model_api_key_env: ""
+  # The API of the model: openai (Chat Completions) or anthropic (Messages).
+  model_api: openai
+permissions:
+  actions: [import_artifact, evaluate]

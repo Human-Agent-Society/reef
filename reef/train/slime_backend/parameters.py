@@ -10,19 +10,7 @@ from reef.protocol.samples import SampleKind
 from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import HarborSettings, harbor_values
-
-
-def harbor_settings(parameters: Mapping[str, Any]) -> HarborSettings:
-    """The ``harbor`` parameter of a task job. ``ValueError``: it is missing, malformed or has an unknown key."""
-    value = parameters.get("harbor")
-    if not isinstance(value, Mapping):
-        raise ValueError("a task job needs the harbor parameter as an object")
-    value = harbor_values(value)
-    unknown = set(value) - set(HarborSettings.__dataclass_fields__)
-    if unknown:
-        raise ValueError(f"the harbor parameter takes no {sorted(unknown)}")
-    return HarborSettings(**value)
+from reef.train.task_rollouts import HarborSettings, task_rollout_settings
 
 
 #: The Slime flags that a job's ``options`` set: the training hyperparameters. The deployment's ``training.options``
@@ -165,7 +153,7 @@ class SlimeJobParameters:
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
-            harbor_settings(parameters) if "harbor" in parameters else None,
+            task_rollout_settings(parameters, "harbor", HarborSettings) if "harbor" in parameters else None,
             parameters.get("load_optimizer_state"),
             parameters.get("algorithm_options", {}),
             parameters.get("options", {}),

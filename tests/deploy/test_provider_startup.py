@@ -264,6 +264,46 @@ def test_provider_probe_uses_a_reachable_bind_address(host, probe_host):
     assert services[0]["ready"][-1] == f"http://{probe_host}:8900/healthz"
 
 
+def test_provider_upstream_apis_config_validation_and_runtime_assembly():
+    from reef.deploy.server.startup_recipes import upstream_runtime
+
+    config = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_api": "openai",
+            "upstream_apis": ["openai", "responses", "anthropic"],
+        }
+    }
+    assemble_provider_processes(config)
+    settings = service_config_from_mapping(config)
+    runtime = upstream_runtime(settings)
+    assert runtime is not None
+    assert runtime.api == "openai"
+    assert runtime.apis == ("openai", "responses", "anthropic")
+
+    mismatch = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_api": "anthropic",
+            "upstream_apis": ["openai", "responses"],
+        }
+    }
+    with pytest.raises(DeployConfigError, match="must appear in"):
+        assemble_provider_processes(mismatch)
+
+    invalid = {
+        "reef": {
+            "host": "127.0.0.1",
+            "upstream_url": "http://localhost:8000",
+            "upstream_apis": ["openai", "grpc"],
+        }
+    }
+    with pytest.raises(DeployConfigError, match="entries must be in"):
+        assemble_provider_processes(invalid)
+
+
 def provider_config(**reef):
     return {"reef": {"upstream_url": "http://localhost:8000", **reef}}
 

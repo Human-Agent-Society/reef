@@ -219,6 +219,9 @@ if plan["propose"] is not None:
     reef.propose(plan["propose"])
 made = None
 if plan["train"] is not None:
+    # An attempt that stopped after the registration left the set, also when retention removed a report since.
+    made = reef.registered_set(f"round-{number}-step")
+if plan["train"] is not None and made is None:
     attempts = {}
     for report_id in plan["train"]:
         attempt = attempt_of(report_id)

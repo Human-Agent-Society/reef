@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
-from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundReviewError
+from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
@@ -52,42 +52,56 @@ class ScenarioServing(RoundActivation):
             return None
         return tuple(rows.values())
 
-    def activate_round_artifact(self, scenario: str, artifact_id: str, component: str | None) -> None:
+    def activate_round_artifact(
+        self, scenario: str, artifact_id: str, component: str | None, replaces: str | None
+    ) -> None:
         """Serve the candidate that a round of the scenario's recipe run chose (``RoundLoop``).
 
         The errors of ``Scenario.resolve_artifact``, for the choice or for the active artifact that it is compared
-        with, become ``RoundChoiceError``. For an artifact of files, ``unreviewed_changes`` compares it with the one
-        that is active now, which a person can have activated after ``propose`` compared them; a part that it names
-        raises ``RoundReviewError``. The comparison and the activation are in one hold of the scenario's lock.
+        with, become ``RoundChoiceError``. For an artifact of files, ``unreviewed_changes`` compares it with the active
+        one: ``propose`` compared it with the one that was active then, which can be another one. The checks and the
+        activation are in one hold of the scenario's lock and of its operation lock, so neither a person nor a
+        training commit activates an artifact in between.
         """
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            before = None
-            try:
-                selected, after = current.resolve_artifact(artifact_id, component)
-                active = current.artifact_status()[selected.component]["active"]
-                has_files = selected.component == current.components.files_component
-                if has_files and active is not None:
-                    before = current.resolve_artifact(active, selected.component)[1]
-            except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
-                raise RoundChoiceError(str(exc)) from exc
-            waiting = unreviewed_changes(current, selected.component, before, after) if has_files else []
-            if waiting:
-                raise RoundReviewError(
-                    f"it changes {', '.join(waiting)} of the artifact that is active now: such a change waits for a "
-                    "person's review"
-                )
-            self.activate(scenario, artifact_id, component)
+            with current.commits.lock:
+                status = current.artifact_status()
+                name = component if component is not None else next(iter(status))
+                active = status[name]["active"]
+                if active not in (replaces, artifact_id):
+                    raise RoundKeepsActiveError(f"another artifact, {active}, was activated while the round was open")
+                before = None
+                has_files = name == current.components.files_component
+                try:
+                    after = current.resolve_artifact(artifact_id, name)[1]
+                    if has_files and active is not None:
+                        before = current.resolve_artifact(active, name)[1]
+                except (ValueError, ArtifactNotFoundError, SnapshotNotRestorableError) as exc:
+                    raise RoundChoiceError(str(exc)) from exc
+                waiting = unreviewed_changes(current, name, before, after) if has_files else []
+                if waiting:
+                    raise RoundKeepsActiveError(
+                        f"it changes {', '.join(waiting)} of the artifact that is active now: such a change waits for "
+                        "a person's review"
+                    )
+                current.artifact_changes.activate(artifact_id, name)
+            self.publish_selection(current)
 
     def activate(self, scenario: str, artifact_id: str, component: str | None = None) -> ComponentArtifact:
         """Make ``artifact_id`` the active artifact of ``component`` in ``scenario``; no training start moves."""
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
             changed = current.artifact_changes.activate(artifact_id, component)
-            if self.publisher is not None:
-                self.publisher.publish(current, retry_failed=True)
-            self.registry.lifecycle.scenario_committed(current)
+            self.publish_selection(current)
             return changed
+
+    def publish_selection(self, current: Scenario) -> None:
+        """Publish the active selection of ``current`` after a commit that can have changed it, while the caller holds
+        the scenario's lock."""
+        if self.publisher is not None:
+            self.publisher.publish(current, retry_failed=True)
+        self.registry.lifecycle.scenario_committed(current)
 
     def redeploy(self, scenario: str) -> None:
         """Deploy the engines of what ``scenario`` serves again, also when they run its current settings (RFC #1299):
@@ -151,6 +165,8 @@ class ScenarioServing(RoundActivation):
             name = current.artifact_snapshot(active_id, component)[0]
             for artifact_id in served:
                 current.artifact_snapshot(artifact_id, name)
+            if name != "weights" and current.missing_weights():
+                raise ReefError("select weights before serving another component")
             self.require_served_capacity(current, name, sorted(served))
             beside = {
                 artifact_id
@@ -209,14 +225,15 @@ class ScenarioServing(RoundActivation):
         requests. A scenario that serves nothing (``ScenarioSettings.serves`` is false) has an empty mapping for
         each component.
         """
-        if not self.registry.storage.read_settings(current.name).serves:
-            return {name: {} for name, status in current.artifact_status().items() if status["active"] is not None}
+        if not self.registry.storage.read_settings(current.name).serves or current.missing_weights():
+            return {name: {} for name in current.artifact_status()}
         weights = dict(self.routes.read_traffic_weights(current.name))
         beside = current.artifact_catalog.served_beside()
         mapping: dict[str, dict[str, int]] = {}
         for name, status in current.artifact_status().items():
             active_id = status["active"]
             if active_id is None:
+                mapping[name] = {}
                 continue
             served = {active_id, *(artifact_id for artifact_id, entry in beside.items() if entry.component == name)}
             if set(weights) & served:
@@ -232,9 +249,7 @@ class ScenarioServing(RoundActivation):
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
             selection = current.artifact_changes.restore(commit_number)
-            if self.publisher is not None:
-                self.publisher.publish(current, retry_failed=True)
-            self.registry.lifecycle.scenario_committed(current)
+            self.publish_selection(current)
             return selection
 
 

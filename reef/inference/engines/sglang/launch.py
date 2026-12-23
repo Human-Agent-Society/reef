@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import random
 from typing import Any
 
@@ -25,33 +24,9 @@ from reef.inference.engines.process import (
 from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.sglang.option_types import coerce_option_values, option_field_types
-from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
 from reef.inference.engines.sglang.process import launch_router
 
 logger = logging.getLogger(__name__)
-
-SGLANG_PLUGIN_NAME = "reef"
-
-
-def engine_environment(config: SGLangSettings) -> dict[str, str]:
-    configured = config.env_vars.get("SGLANG_PLUGINS", os.environ.get("SGLANG_PLUGINS", ""))
-    plugins = [name.strip() for name in configured.split(",") if name.strip()]
-    return {
-        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_ROCR_VISIBLE_DEVICES": "1",
-        "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
-        "RAY_USE_UVLOOP": "0",
-        "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
-        "SGLANG_JIT_DEEPGEMM_FAST_WARMUP": "true",
-        "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-        "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-        "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
-        "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
-        "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-        **config.env_vars,
-        REEF_SGLANG_PLUGIN_ENV: "1",
-        "SGLANG_PLUGINS": ",".join(dict.fromkeys((*plugins, SGLANG_PLUGIN_NAME))),
-    }
 
 
 class SGLangEngineGroup(EngineGroup):
@@ -114,7 +89,7 @@ class SGLangEngineGroup(EngineGroup):
             .options(
                 num_cpus=0.2,
                 num_gpus=0.2,
-                runtime_env={"env_vars": engine_environment(self.config)},
+                runtime_env={"env_vars": self.config.engine_environment()},
                 scheduling_strategy=strategy,
             )
             .remote(self.config, rank=index, base_gpu_id=base_gpu)

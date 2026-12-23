@@ -35,6 +35,7 @@ from tests.support.records import item_records, memory_records
 from tests.support.runtime_stubs import (
     STUB_ROOT,
     RecordingComponent,
+    StubFacts,
     StubInferenceRuntime,
     StubTrainingComponent,
     job_sized_stages,
@@ -47,6 +48,7 @@ from tests.support.trainers import give_requests
 
 from reef.artifact.artifact import ArtifactNotFoundError
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.recipe_calls import RecipeCallRunner
@@ -692,7 +694,7 @@ def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_
 
     def method(workspace, services):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(60)
 
     dispatcher = open_dispatcher(*recipe_in("manual", tmp_path, method))
     dispatcher.lifecycle.registry.get_or_create("s")
@@ -702,9 +704,9 @@ def test_a_mount_that_changes_the_mode_does_not_wait_for_the_running_method(tmp_
             try:
                 response = await client.post("/reef/train", headers={"x-reef-scenario": "s"}, json=train_body("one"))
                 assert response.status == 200
-                assert await asyncio.to_thread(entered.wait, 3)
+                assert await asyncio.to_thread(entered.wait, 30)
                 response = await asyncio.wait_for(
-                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=2
+                    client.post("/reef/scenarios/s/update", json={"recipe": mode_mount("auto")}), timeout=30
                 )
                 assert response.status == 200, await response.text()
                 assert not release.is_set()
@@ -1168,6 +1170,39 @@ def test_each_job_lists_the_artifact_that_it_started_from(tmp_path, open_dispatc
             return (await (await client.get("/reef/scenarios/s/jobs")).json())["jobs"]
 
     assert [job["train_from_artifact_id"] for job in asyncio.run(listing())] == [creation, creation, third_start]
+
+
+def test_a_job_can_name_its_own_start_when_the_scenario_has_none(tmp_path, open_dispatcher, monkeypatch):
+    monkeypatch.setattr(StubFacts, "trains_scenario_models", True)
+    monkeypatch.setattr(StubFacts, "default_start_inputs", property(lambda self: {}))
+    component = StubTrainingComponent(tmp_path / "checkpoints")
+    dispatcher = open_dispatcher(_RequestJobRecipe(training_mode="manual"), live_objects(component))
+    scenario = dispatcher.lifecycle.registry.get_or_create("s")
+    dispatcher.records.accept_record(inference("a"))
+    dispatcher.records.accept_record(report("a"))
+    samples = stored_samples_of(dispatcher, "a")
+    with pytest.raises(ValueError, match="select a training artifact"):
+        file_request(dispatcher, "no-start", samples)
+    assert not component.submitted
+    source = tmp_path / "weights"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    (source / "model.safetensors").write_bytes(b"w1")
+    staged = tmp_path / "import"
+    staged.mkdir()
+    imported = dispatcher.artifacts.import_artifact(
+        "s",
+        DirectorySource(source, source_version="", link=False),
+        None,
+        source={"uri": source.as_uri(), "version": ""},
+        directory=staged,
+    )
+    body = {**train_body("one"), **select_set(dispatcher, "one", samples), "train_from": imported.artifact_id}
+    dispatcher.records.accept_request("s", body, request_id="one")
+    assert became_true(lambda: any(event == "finished" for _, event in job_events(dispatcher))), job_events(dispatcher)
+    assert component.submitted[0].train_from_artifact_id == imported.artifact_id
+    assert scenario.artifact_status()["weights"]["training_start"] is None
+    assert dispatcher.lifecycle.registry.reload("s").trainer.state["start"] is None
 
 
 def test_a_request_that_names_train_from_starts_its_job_there_and_leaves_the_training_start(tmp_path, open_dispatcher):

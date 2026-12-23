@@ -8,8 +8,8 @@ training start.
 ``propose`` adds an artifact to the candidates of the round, and the round loop serves only a candidate. A round cannot
 ask a person for a review. So ``propose`` refuses an artifact whose reviewed parts differ from those of the active
 artifact (``unreviewed_changes``). What made the artifact does not matter: an import, or a training that the
-activation rule held back. A person can activate another artifact before the round is decided, so the decision compares
-again (``ScenarioServing.activate_round_artifact``).
+activation rule held back. The artifact that is active when the round is decided can be another one than ``propose``
+compared, so the decision compares again (``ScenarioServing.activate_round_artifact``).
 
 An import has a ``key``. The new artifact's ID follows from the run and the key, and its
 ``"import"`` commit keeps the fingerprint of the request as the ``version`` of the files' source. The one commit makes
@@ -34,6 +34,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.http.records import ROUND_SOURCE_PREFIX
 from reef.harness.tree.tree import HarnessTree
 from reef.harness.tree.tree import require_text as require_file_text
 from reef.harness.tree.validate import validate_tree
@@ -104,7 +105,7 @@ def import_artifact(
         )
     tree = HarnessTree(texts)
     fingerprint = fingerprint_of({"key": key, "files": dict(tree.files), "parent_artifact_id": parent})
-    source = f"recipe-round:{credential.run_id}:{key}"
+    source = f"{ROUND_SOURCE_PREFIX}{credential.run_id}:{key}"
     # The form of every new artifact's ID. The run ID is unique, so no other run gives this ID.
     artifact_id = f"artifact:{hashlib.sha256(source.encode()).hexdigest()[:32]}"
 

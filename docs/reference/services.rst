@@ -435,7 +435,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
    ``samples`` : list of string
        the distinct non-empty IDs of the samples that the request's job trains; not empty when present. Left out when empty; missing reads as none.
    ``sources`` : list of object
-       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and non-empty ``positions`` (distinct zero-based indices in ``samples``). Sources can overlap. Missing on old requests.
+       control's snapshot. Each entry gives the source ``kind`` (set or benchmark), its ``name``, optional set ``scenario`` and ``repeat`` (``TrainingSource``, left out when 1) and non-empty ``positions`` (distinct zero-based indices in ``samples``). ``positions`` holds only the members that train, so a source with a fraction as ``repeat`` lists that share. Sources can overlap. Missing on old requests.
    ``train_from`` : string
        the non-empty ID of the artifact that the request's job starts from. Left out when null; when it is missing, the job starts from the scenario's training start.
    ``isolated`` : boolean
@@ -609,7 +609,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``served`` : object
-       for a rollout of a harness artifact, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
@@ -672,7 +672,7 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
    ``served`` : object
-       for a rollout of a harness artifact, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
    ``task_digest`` : string
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 

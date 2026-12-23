@@ -18,7 +18,6 @@ from reef.train.harness_backend.methods import BUILTIN_METHODS, build_method, me
 from reef.train.harness_backend.methods.ace.algorithm import ACE
 from reef.train.harness_backend.methods.gepa.algorithm import GEPA
 from reef.train.harness_backend.methods.gepa.feedback import ScoreFeedback
-from reef.train.harness_backend.methods.meta_harness.algorithm import MetaHarness
 from reef.train.harness_backend.methods.reasoning_bank.algorithm import ReasoningBank
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.settings import HarnessJobSettings
@@ -32,7 +31,6 @@ METHODS = REPO_ROOT / "reef" / "train" / "harness_backend" / "methods"
     [
         ("ace", ACE),
         ("gepa", GEPA),
-        ("meta_harness", MetaHarness),
         ("reasoning_bank", ReasoningBank),
         ("reefine", ReefineMethod),
     ],
@@ -78,13 +76,13 @@ def test_queued_harness_jobs_resolve_retired_references_without_changing_the_pay
 
 
 def test_the_table_names_every_method_and_a_job_builds_a_method_by_its_name() -> None:
-    assert sorted(BUILTIN_METHODS) == ["ace", "gepa", "meta_harness", "reasoning_bank", "reefine"]
+    assert sorted(BUILTIN_METHODS) == ["ace", "gepa", "reasoning_bank", "reefine"]
     built = build_method({"module": "gepa", "config": {"minibatch_size": 2}}, setting="evolution.method")
     assert type(built) is GEPA and built.settings.minibatch_size == 2
     # A built method passes through, as a Python caller may give one.
     assert build_method(built, setting="evolution.method") is built
-    with pytest.raises(PluginConfigError, match=r"unknown evolution\.method 'meta-harness'; use one of: ace, gepa"):
-        method_reference("meta-harness", setting="evolution.method")
+    with pytest.raises(PluginConfigError, match=r"unknown evolution\.method 'reasoning-bank'; use one of: ace, gepa"):
+        method_reference("reasoning-bank", setting="evolution.method")
 
 
 def test_a_recipe_class_names_a_built_in_method_by_its_name() -> None:
@@ -103,7 +101,7 @@ def test_a_recipe_that_names_no_built_in_method_is_refused_when_it_loads() -> No
         algorithm = "gepaa"
 
     # A scenario loads the recipe when it mounts it, so the mount answers this error.
-    unknown = r"unknown evolution\.method 'gepaa'; use one of: ace, gepa, meta_harness, reasoning_bank, reefine"
+    unknown = r"unknown evolution\.method 'gepaa'; use one of: ace, gepa, reasoning_bank, reefine"
     for recipe_class, method in ((Misspelled, {}), (HarnessEvolutionRecipe, {"method": "gepaa"})):
         with pytest.raises(RecipeConfigError, match=unknown):
             load_recipe(recipe_class, {"evolution": {**method, "evaluation": {"policy": "none"}}}, {})

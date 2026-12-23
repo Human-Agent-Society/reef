@@ -118,7 +118,7 @@ class ScenarioDirectory:
             current = loaded.get(name)
             row: dict[str, Any] = {"scenario": name, "loaded": current is not None}
             if current is not None:
-                row["components"] = current.artifact_selection().artifact_ids
+                row["components"] = current.active_artifact_ids()
             if adapter is not None:
                 row["adapter"] = adapter
             rows.append(row)
@@ -242,7 +242,9 @@ class ScenarioRegistry:
         ``ReefError`` when another scenario holds the training."""
         for component_trainer in current.trainers:
             trainer = component_trainer.trainer
-            if trainer.trains and (trainer.has_trained or trainer.pipeline.context.training_mode == "auto"):
+            if trainer.has_trained or (
+                trainer.pipeline.context.training_mode == "auto" and trainer.has_training_start
+            ):
                 trainer.job_loop_required().bind_training()
 
     def get_or_create(
@@ -670,7 +672,7 @@ class ScenarioRegistry:
                     # A recipe that fails the first load is not kept: the scenario loads with no recipe of its own.
                     self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), recipe=None))
                 raise
-            if created and not serves:
+            if created and (not serves or current.snapshot_queries.root_source.empty_weights):
                 # The setting is stored before control can see the instance, so control never asks for its engine.
                 self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), serves=False))
             self.apply_stored_settings(current)

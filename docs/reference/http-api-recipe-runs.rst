@@ -18,16 +18,24 @@ Control's round loop runs each running run, one round at a time:
    reach these routes at ``reef.recipe-api-url``, which the deployment must set.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
-#. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe
-   without tests serves the last candidate of the round. A choice that waits for a person's review does not serve
-   (`Propose a candidate`_). An artifact that a round trained (`Train`_) serves only in this way, or when a person
-   activates it: the scenario's activation rule does not apply to it.
+#. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe without
+   tests serves the last candidate of the round. In two cases, described below the steps, the active artifact stays. An
+   artifact that a round trained (`Train`_) or imported (`Import an artifact`_) serves only in this way, or when a
+   person activates it: the scenario's activation rule does not apply to it.
 #. The next round reads each decided round in ``round.json`` (its outcome, candidates and feedback; the tests also
    see its metrics and reason), and gets the files that the last round carried (``carry`` in ``recipe.yml``). The
    carried files travel as a gzip tar in base64 text of at most 1 MiB (1,048,576 characters), so the compressed tar
    holds at most 768 KiB.
 #. The next round opens once the round is decided, unless a script of the round set a condition (`Set when the next
    round opens`_) or finished the run (`Finish the run`_).
+
+The decision of a round keeps the active artifact in two cases. The outcome of the round is then ``kept``, its reason
+says why, and the next round starts from the active artifact:
+
+- At the decision, the active artifact of the recipe's ``target`` is neither the choice nor the one that was active
+  when the attempt of the round opened, for example because a person activated it. When the person went back to the
+  first artifact before the decision, the choice serves. A choice that is active already counts as served.
+- The choice waits for a person's review (`Propose a candidate`_).
 
 A round that fails (``src`` exits with an error, Harbor runs no trial, or the scenario cannot serve the chosen
 artifact) runs again as its next attempt, up to three attempts; then the run fails. A run also ends when its budget's
@@ -101,7 +109,10 @@ Stop a recipe run
 **Request:** No body. Only the service token stops a run.
 
 **Response:** 200 with the run, now ``stopped``. A run that does not run returns 409 ``run_conflict``. The tokens of
-its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round.
+its rounds open nothing from then on. Within a few seconds, control cancels the trial of its current round. A
+training or an evaluation that the run started goes on: they belong to the scenario. The scenario's evaluation routes
+list and cancel an evaluation (`Cancel an evaluation
+<http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations-evaluation-id-cancel>`__).
 
 The round routes
 ----------------
@@ -118,15 +129,16 @@ stage that ended gets 403 ``round_closed``.
 ``state/tests``, which ``src`` cannot see. Both states carry over from one round of a run to the next. A request that
 the token's script may not make gets 403 ``round_forbidden``; the service token is no round token and gets the same.
 
-Both scripts read the scenario's records, its tasks, the files of an artifact and where a training stands, and set
-when the next round opens. ``src`` alone registers trajectory sets (``register_set``) and tasks (``register_tasks``),
-trains (``train``) and imports artifacts (``import_artifact``), and only when ``permissions.actions`` of
-``recipe.yml`` lists the action (else 403 ``round_forbidden``). Each of these actions takes a ``key``, 1 to 128
-letters, digits, ``.``, ``_`` or ``-`` that starts with a letter or a digit. The key names what the action writes for
-the whole run: the trajectory set, the benchmark, the training request, or the imported artifact. The same key with
-the same request finds it and writes the same again, also in a later
+Both scripts read the scenario's records, its tasks, the files of an artifact and where a training stands, start
+evaluations (``evaluate``), and set when the next round opens. ``src`` alone registers trajectory sets
+(``register_set``) and tasks (``register_tasks``), trains (``train``) and imports artifacts (``import_artifact``).
+``permissions.actions`` of ``recipe.yml`` must list each of these actions (else 403 ``round_forbidden``). Each of them
+takes a ``key``, 1 to 128 letters, digits, ``.``, ``_`` or ``-`` that starts with a letter or a digit. The key names
+what the action writes for the whole run: the trajectory set, the benchmark, the training request, the imported
+artifact or the evaluation. The same key with the same request finds it and writes the same again, also in a later
 attempt or round, so a script that runs again after a failure can repeat its calls, and a call that stopped half way
 is finished. A repeat answers also after the records of a set or the queue item of a training request are gone. The
+evaluation keys of ``src`` and of the tests are separate. The
 same key with another request of the same action returns 409 ``action_conflict`` and writes nothing. A refused action
 writes nothing.
 
@@ -252,9 +264,8 @@ for a review yet. So a harness artifact that adds, changes or removes a file of 
 message names the parts. Reef compares the artifact with the active harness artifact. It does not matter how the
 artifact was made: by an import or by a training. Without an active one, Reef compares with an empty harness.
 
-Reef compares again when it decides the round, since a person can activate another artifact after the proposal. If the
-chosen artifact then changes such a part, it does not serve, and the artifact that the person activated stays active.
-The round's outcome is ``kept``, its reason names the parts, and the run goes on with the next round.
+Reef compares again when it decides the round, since the active artifact at the proposal can be another one. If the
+chosen artifact then changes such a part, it does not serve, and the round's reason names the parts.
 
 List the scenario's records
 ---------------------------
@@ -308,40 +319,24 @@ Register a trajectory set
 
    **Served by:** `control <services.rst#control>`__
 
-**Request:** ``{"key": "...", "records": [...], "title": "...", "samples": {...}}``. ``records`` lists 1 to 1000
-distinct records of the scenario, each its ID or ``{"record": "<ID>", "calls": [...], "group": "...", "teacher":
-{...}, "teachers": [...], "weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only
-``src`` registers a set.
+**Request:** ``{"key": "...", "records": [...], "title": "..."}``. ``records`` lists 1 to 1000 distinct records of the
+scenario, each its ID or ``{"record": "<ID>", "calls": [...], "group": "...", "teacher": {...}, "teachers": [...],
+"weight": ..., "reward": ...}``; ``title`` is optional, and is the key without one. Only ``src`` registers a set.
 
-Without ``samples``, an inference record gives the trajectory that it ends, and a report gives the trajectory of each
-inference record that it references, with the report's ``score`` as the reward. The reply of each call of a
-trajectory trains, except one that ended abnormally, such as at the token limit: it is context only. Each trajectory
-also has the time of its last call (``extra.reef.training.rollout_created_at``), from which the training service can
-report how long a rollout waited.
+An inference record gives the trajectory that it ends, and a report gives the trajectory of each inference record that
+it references, with the report's ``score`` as the reward. The reply of each call of a trajectory trains, except one
+that ended abnormally, such as at the token limit: it is context only. Each trajectory also has the time of its last
+call (``extra.reef.training.rollout_created_at``), from which the training service can report how long a rollout
+waited.
 
-With ``samples``, every record is a report, and a built-in samples class makes the samples of each report, as it
-makes them for a recipe file that names it in ``pipeline.samples``: the report's set holds the calls of the
-trajectories that it references, in reference order, then the report. ``samples`` is ``{"class": ..., "config":
-{...}, "report": ...}``:
-
-- ``class``: one of ``reef.plugins.samples:ReportSamples``, ``SFTSamples``, ``DemonstrationSamples`` (SDFT: the
-  teacher reads the report's demonstration), ``StudentSequenceSamples`` (on-policy distillation: the teacher reads the
-  student's own sequence) and ``ScoredRolloutSamples``, each as ``reef.plugins.samples:<Name>``.
-- ``config``: optional, the class's settings, as ``recipe.samples`` of a recipe file sets them, such as
-  ``{"max_teacher_tokens": 2048}``.
-- ``report``: optional, the report type that parses each report: ``reef.plugins.samples:TeacherContextReport`` or
-  ``ScoredRolloutReport``. ``SFTSamples``, ``DemonstrationSamples`` and ``StudentSequenceSamples`` need
-  ``TeacherContextReport``: without it, the request returns 400.
-
-Control runs no other class. A record object names, for each trajectory that the record gives, what a script
-decides of it, in place of what a samples class gives:
+A record object names what the script decides of each trajectory that the record gives:
 
 - ``calls``: for a report, one or more distinct inference record IDs. The report then gives one trajectory of exactly
   these calls, in this order. Their replies train as above; the messages that a call read before its reply are
   context. A script names, for example, the last call of a conversation to train its reply alone, or the calls of
   several conversations as one sample. The record of a call lists the calls of its conversation (``trajectory``,
   `Read one record`_). The calls of one sample have the same tools, else 400. The records of a request name at
-  most 10000 calls together. ``calls`` goes without ``samples``.
+  most 10000 calls together.
 - ``group``: a text of 1 to 200 characters, the trajectory's group: the comparison set of a grouped algorithm, such as
   ``tttd``, which compares the rewards within a group.
 - ``teacher``: the request that a distillation teacher reads before the student's reply, ``{"messages": [...],
@@ -351,36 +346,47 @@ decides of it, in place of what a samples class gives:
   ``max_prompt_tokens``, and a teacher sequence longer than ``max_tokens`` does not train. A script writes it from
   the call (`Read one record`_), such as SDPO's question with a correct sibling's reply. The request describes one
   call, so a record with a teacher gives the trajectory of each call that it ends alone, without the calls before
-  it, or of the one call in its ``calls``, and goes without ``samples``.
+  it, or of the one call in its ``calls``.
 - ``teachers``: 1 to 16 teacher candidates, for a teacher that reads one of several prompts, such as OpenClaw-RL's
   hints: each ``{"hint": "...", "messages": [...], ...}``, a ``teacher`` request with the text that it adds. A
-  record names ``teacher`` or ``teachers``, not both; ``teachers`` too gives each call alone, and goes without
-  ``samples``.
+  record names ``teacher`` or ``teachers``, not both; ``teachers`` too gives each call alone.
 - ``weight``: a finite number from 0, the sample's weight in a distillation loss. A sample of weight 0 adds nothing
   to the loss.
 - ``reward``: a finite number, the trajectory's reward, in place of a report's score: for a record that no report
-  scores, such as a call that the script judged itself. It goes without ``samples``: a samples class takes each
-  reward from its report.
+  scores, such as a call that the script judged itself.
 
 Each trajectory is in the scenario's train split, with its group when it has one. The calls, groups, teachers, weights
 and rewards are part of the request: another one with the key returns 409.
 
 **Response:** 200 with ``{"set": ..., "records": ..., "trajectory_count": ..., "skipped": [...]}``: the name of the
 new trajectory set of the scenario's owner, which `Train`_ takes, the counts, and ``skipped``, the records that give
-no trajectory:
-
-- a record that the scenario no longer keeps, or a record one of whose calls, also of those in ``calls``, it no
-  longer keeps. Retention removes the oldest records, so a record that a script read may be gone when it registers
-  the set. A record gives a whole trajectory or none.
-- with ``samples``, a report that the report type refuses, or of which the samples class makes no sample, such as
-  an OPD report whose ``teacher_context`` is not empty.
+no trajectory: a record that the scenario no longer keeps, or one of whose calls, also of those in ``calls``, it no
+longer keeps. Retention removes the oldest records, so a record that a script read may be gone when it registers the
+set. A record gives its whole trajectories or none.
 
 A set may so have no trajectory. The set gets all its trajectories at once or none of them, so a call that stopped
-leaves no half-written set: the same request then finishes it, also when retention removed its records since. When
-the call stopped before any item was written, the request makes the set again of the records that the scenario keeps
-then, and answers with what it wrote. A record that is no report when ``samples`` or its ``calls`` is given, a
-record of ``calls`` that is no inference record, a record object of another key or value, and a class or config that
-is not one of the above, return 400.
+leaves no half-written set: the same request then finishes it, also when retention removed its records since. When the
+call stopped before any item was written, the request makes the set again of the records that the scenario keeps then,
+and answers with what it wrote. A record with ``calls`` that is no report, a record of ``calls`` that is no inference
+record, and a record object of another key or value return 400.
+
+Read a trajectory set
+---------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/sets/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. Only ``src`` reads a set.
+
+An attempt that stopped during or after `Register a trajectory set`_ finds its set here, also when retention removed
+the records that the same request would need again. When the trajectories were written and the call stopped before it
+made the set, this makes the set.
+
+**Response:** 200 with the answer that the registration with ``key`` gave. A key with which the run wrote no
+set returns 404.
 
 Register tasks
 --------------
@@ -516,6 +522,127 @@ in success or failure, it is an object with what the training backend reported f
 The backend's other lists and objects are not in the answer, since nothing limits their size: for example the advantage
 of each sample or the token counts of each rollout.
 
+Evaluate
+--------
+
+.. container:: endpoint
+
+   ``POST /reef/scenarios/{scenario}/rounds/v1/evaluations``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** ``{"key": "...", "artifact_id": "...", "harness": {"name": "terminus-2"}, "benchmark": "..."}``. Both
+scripts evaluate. The action is ``evaluate``. The fields are those of `Start an evaluation
+<http-api-evaluation.rst#start-an-evaluation>`__, and no others:
+
+- ``artifact_id``, ``component``: the artifact to evaluate. Without an artifact, the evaluation runs ``terminus-2`` on
+  the model that the scenario serves (``"model": "active"``), or checks the tasks with ``oracle`` or ``nop``.
+- ``harness``: the agent, ``{"name": "terminus-2"}``, ``{"name": "oracle"}`` or ``{"name": "nop"}``. ``terminus-2``
+  also takes ``kwargs``, an object of the `Options of terminus-2
+  <http-api-evaluation.rst#options-of-terminus-2>`__: ``max_turns``, ``temperature``, ``max_reply_tokens``,
+  ``enable_thinking``, ``enable_summarize`` and ``score_full_context``. A script sets no other option of the agent.
+- ``model``: ``active``, the model that the scenario serves now. It goes beside ``terminus-2`` without an artifact, or
+  in place of ``harness`` for a harness artifact. When the scenario stops serving that model, each rollout that has
+  not started fails.
+- ``benchmark``, ``collection``, ``task_names``: the tasks. ``task_names`` lists item IDs. It picks tasks of the
+  benchmark, or without one, tasks of the ``eval`` split. An evaluation of a benchmark runs at most 1000 tasks.
+- ``rollouts_per_task`` (1 to 64), ``max_concurrent_rollouts`` and ``max_failed_fraction``.
+
+``src`` must not learn from held-out tasks. So it names a ``benchmark``, and no ``collection`` (else 400), and it must
+reach each task of that benchmark (`Download a task`_; else 404, which names no task), also when ``task_names`` picks some of them. The tests
+evaluate the scenario's ``eval`` split, a collection, or a benchmark whose tasks they reach.
+
+The evaluation runs while the round goes on, and goes on when the round fails or ends. The next attempt, or a later
+round, finds it with its key. It never activates an artifact, also when the scenario's activation rule would: only the
+round's decision does.
+
+**Response:** 200 with ``{"evaluation_id": "..."}``. A request that `Start an evaluation
+<http-api-evaluation.rst#start-an-evaluation>`__ refuses returns 400.
+
+A round can open before the version that the last round chose has loaded. A request with ``"model": "active"`` then
+returns 409 ``model_not_ready`` and uses no key. The script ends its round with ``{"at": ...}`` (`Set when the next round
+opens`_) and sends the same request in the next round. A version can also fail to load, so a script limits how often it
+waits. The message then has the error. An evaluation that a round started before its decision runs on the version
+before it: propose first, and evaluate the new version in the next round.
+
+Read an evaluation
+------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``key`` names an evaluation that the script started in this run. Query: ``script``, ``src`` or
+``tests``, the script that started it (default: the script that asks). The tests read the evaluations of both.
+``src`` reads its own alone: ``script=tests`` returns 403 for every key. ``after`` (from 0, default 0) and ``limit`` (1
+to 100, default 100) select a page of tasks.
+
+**Response:** 200 with ``evaluation_id``, ``state``, ``error``, ``mean_score``, ``model``, ``model_artifact_id``,
+``tasks`` and ``next``. ``state`` is ``running``, ``finished`` or ``failed``. ``error`` says why an evaluation failed.
+``mean_score`` is null until it finished. ``next`` is the ``after`` of the next page, or null after the last task.
+Each task is ``{"task": "<item ID>", "task_index": 0, "rollouts": [...]}``, and each rollout:
+
+- ``repeat``: its number among the rollouts of the task, from 0.
+- ``state``: ``waiting``, ``running``, ``scored`` or ``failed``.
+- ``score``: a number for a scored rollout, else null.
+- ``rewards``: all rewards that the task's verifier wrote, by name, at most 64. Null without a score.
+- ``error``: why a rollout failed, at most its last 2000 characters. Else null.
+
+``model_artifact_id`` and ``model`` say which model answered the calls. They stay the same for the whole evaluation, so
+a script knows from them whether two evaluations ran on the same model:
+
+- ``model_artifact_id``: the artifact with the weights. It is the evaluated artifact when that is a model, and else the
+  one that the scenario served when the evaluation started. It is null for a model that is no artifact of the scenario,
+  such as a provider's, and for ``oracle`` and ``nop``. When an older release started the evaluation, it is null too,
+  unless the evaluated artifact is the model.
+- ``model``: the name of the served model that the evaluation called. It is null for an evaluation that names no
+  ``"model": "active"``. The same weights can get another name when an engine starts again, so compare the names only
+  when neither evaluation has a ``model_artifact_id``.
+
+Neither shows a change of the serving config, or of what a provider serves under a name.
+
+Reef removes the rollouts of an ended evaluation after ``storage.work-retention-s``. A finished evaluation then still
+gives each ``score``, with ``rewards`` null. An unknown key returns 404.
+
+Read a rollout of an evaluation
+-------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat}``
+
+   **Served by:** `control <services.rst#control>`__
+
+**Request:** No body. ``key`` and ``script`` as in `Read an evaluation`_. Query: ``messages``, ``true`` for the
+conversation of the agent too (default ``false``).
+
+**Response:** 200 with the fields of the rollout, ``task``, ``task_index``, and the texts that Reef keeps of the last
+attempt that called a model. A script writes feedback from them:
+
+- ``reply``: the agent's last reply with text, or null. The call with which a harness titles its session is no reply of
+  the agent.
+- ``verifier_calls``: the first 16 model calls that the task's verifier wrote to
+  ``/logs/verifier/judge/calls.jsonl``, each ``{"label": "...", "reply": "..."}``.
+
+Reef replaces what looks like a credential, such as an API key or a private key, in each text of the answer with
+``[redacted credential]``. Each reply has at most its last 32,768 characters, and can arrive some seconds after the
+rollout ended. Reef does not keep the output that a verifier prints. A verifier that explains its reward writes a line to
+that file.
+
+With ``messages=true``, a script also reads what the agent did:
+
+- ``messages``: the conversation of the agent's last answered call in that attempt, oldest message first, or null
+  without such a call. These are the messages of its request, with text content and chat roles, and then its reply, each
+  with its tool calls. A harness that starts a new conversation, such as after it compacted a long one, shows the
+  last one alone.
+- ``messages_left_out``: how many of its oldest messages the answer leaves out.
+
+The answer has the newest messages that fit in 262,144 characters of JSON. Before that, Reef cuts each text in a message,
+also in the arguments of a tool call, to its last 8,192 characters. When retention or a person removed the last call,
+the answer has the newest one that Reef still keeps.
+
 Read the files of an artifact
 -----------------------------
 
@@ -561,8 +688,9 @@ not in the new artifact. The paths and the texts hold at most 16 MiB of UTF-8 in
 The artifacts of the other components stay.
 
 An import changes neither what serves nor the training start. ``src`` proposes the artifact (`Propose a candidate`_),
-and it serves when the round is decided for it. An imported artifact stays in the
-artifact list when the round keeps another one, when its attempt fails and when the run ends.
+and it serves when the round is decided for it. The scenario's activation rule does not apply to it, also after an
+evaluation of it. An imported artifact stays in the artifact list when the round keeps another one, when its attempt
+fails and when the run ends.
 
 An import may change a part that waits for a review, which ``src`` cannot propose: a person reads the artifact and
 activates it with ``served`` of `Update settings <http-api-scenarios.rst#update-settings>`__.
@@ -594,12 +722,16 @@ Set when the next round opens
   records after a recent cursor are the last that it removes. Without both, every record that comes after the call
   counts, also one that retention removes since.
 - ``{"at": T}``: the next round opens at or after the Unix time ``T`` in seconds.
-- ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key`` ended, in success or
-  failure.
+- ``{"done": "<key>"}``: the next round opens once the training of the `Train`_ action ``key``, or the evaluation that
+  this script started with ``key`` (`Evaluate`_), ended, in success or failure. When both have the key, the round waits
+  for both, also for a training that takes the key later. A key that names neither returns 400, and so does one whose
+  `Evaluate`_ call stopped before its answer: repeat that call first.
 
 A later call replaces the condition. An attempt that fails keeps no condition: the next attempt sets its own.
 
-**Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. Without a condition,
+**Response:** 200 with the round, as `Read the round`_ gives it, with ``resume``, the condition. A
+``done`` that names an evaluation reads back as ``{"evaluation": "<key>", "script": "src" | "tests", "at": T}``, where ``T`` is a time that never comes, for
+older releases. Without a condition,
 the next round opens once this round is decided.
 
 Finish the run

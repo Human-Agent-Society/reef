@@ -22,7 +22,8 @@ artifact on request (``InferenceRuntime.serves_any_artifact``), on the Harbor ta
 scenario's imported tasks (its samples). Its harness is a Harbor agent, or a harness tree that an artifact item of
 the scenario's owner names, also from another scenario. It refuses a model artifact on any other runtime. A harness
 artifact runs in the task's container and calls the model that the scenario serves now. An evaluation can name a benchmark of the owner in place of the eval split. An evaluation without an
-artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario.
+artifact runs the tasks with an agent that calls no model (``calls_no_model``), on any scenario, or with another
+harness on the model that the scenario serves now.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from reef.core.evaluation.requests import (
     refuse_legacy_sandbox_key,
     request_settings,
 )
+from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.work.evaluation import DECIDED_STOP_BYPASS_METADATA, EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
@@ -176,6 +178,12 @@ class ArtifactEvaluations:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
             if previous is None:
+                if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
+                    # A client that took the start ID of a recipe's call would block the call. An evaluation that a
+                    # client started so before this check still answers its repeat.
+                    raise ValueError(
+                        f"a new start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs"
+                    )
                 artifact_id, settings = request_settings(payload)
                 try:
                     stored = self.admission.accept(
@@ -193,6 +201,10 @@ class ArtifactEvaluations:
                         raise
             if previous is not None:
                 stored, first_work_json = previous
+                if stored.recipe_call != recipe_call:
+                    raise EvaluationStartConflictError(
+                        f"the start ID {start_id!r} names an evaluation of another caller"
+                    )
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)
