@@ -310,7 +310,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
      - The client's host
      - ``pip install reef-client``; it has no dependency
      - The token, as ``ReefClient(url, token=...)``
-     - Reef itself requires version 0.18 or later
+     - Reef itself requires version 0.19 or later
      - Fake: `test_reef_client.py <../../tests/reef_client/test_reef_client.py>`__ calls a stand-in HTTP server
    * - ``reef-client harness connect``
      - A person's machine, with Claude Code, Codex, OpenCode or pi
