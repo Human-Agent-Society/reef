@@ -14,7 +14,6 @@ time of a check to that many passes over the body, plus one.
 from __future__ import annotations
 
 import json
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -107,21 +106,10 @@ def check_report_body(body: Mapping[str, object], schema: Mapping[str, JsonValue
     except ReportCheckError as exc:
         raise ReportValidationError(str(exc)) from exc
     except OverflowError as exc:
-        # The check reads an integer as a float, and a larger one has none.
-        field = too_large_integer(body, "") or "an integer of the report"
-        raise ReportValidationError(f"{field} is too large") from exc
-
-
-def too_large_integer(value: object, path: str) -> str | None:
-    """The path of the first integer in ``value``, which stands at ``path``, that no float can hold; None without
-    one."""
-    if isinstance(value, Mapping):
-        children = [(f"{path}.{name}" if path else str(name), child) for name, child in value.items()]
-    elif isinstance(value, list):
-        children = [(f"{path}[{index}]", child) for index, child in enumerate(value)]
-    else:
-        return path if isinstance(value, int) and abs(value) > sys.float_info.max else None
-    return next((found for place, child in children if (found := too_large_integer(child, place))), None)
+        # The check reads an integer as a float, and a larger one has none. The error does not say which field it was.
+        raise ReportValidationError(
+            "a field that the schema calls an integer holds a number that is too large"
+        ) from exc
 
 
 def request_body_schema(schema: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
