@@ -580,12 +580,12 @@ So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``
        ``round_closed``: a round token whose round no longer runs ``src``.
    404
        A name that ``inference.models`` does not have; the message lists the names. Or another ``route``.
-   Another 4xx
-       The provider's own status and message. A key in the message shows as ``***``.
    502
        The provider answers 5xx, a redirect or no JSON object, or Reef cannot reach it.
    504
        The provider does not answer within ``timeout-s`` of the entry.
+
+Another status from 400 to 499 is the provider's own, with its message. A key in the message shows as ``***``.
 
 A stream that fails after its first event ends with a closed connection. The client reads a transport error.
 
