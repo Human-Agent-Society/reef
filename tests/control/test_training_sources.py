@@ -132,6 +132,13 @@ def test_equal_fractions_choose_equal_shares():
     assert len(shares) == 1
 
 
+def test_a_share_below_one_keeps_its_precision():
+    samples = trajectory_samples(long="abcdefghijklmno")
+    request = TrainingRequest("fit", "", "", id="fit")
+    # 15 * (1 / 6) is just below 2.5, and rounds to 2.
+    assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 1 / 6}]), samples).samples) == 2
+
+
 def test_a_caller_cannot_send_the_extra_positions():
     with pytest.raises(MessageError, match="with sets"):
         TrainingRequest.from_command({"text": "fit", "session": "", "artifact_id": "", "extra_positions": [0]})

@@ -224,7 +224,8 @@ def resolve_selection(
                 )
             repeats.update(dict.fromkeys(selected, source.repeat))
             # 2.3 % 1 is not 1.3 % 1 in binary, and equal fractions choose equal shares.
-            share = member_share(groups, round(source.repeat % 1, 9), request.id) if source.repeat % 1 else []
+            fraction = source.repeat if source.repeat < 1 else round(source.repeat % 1, 9)
+            share = member_share(groups, fraction, request.id) if source.repeat % 1 else []
             ids: Iterable[str] = share if source.repeat < 1 else groups
         else:
             ids, share = tasks[source], []
