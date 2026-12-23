@@ -167,7 +167,9 @@ class CampaignService:
         if path.endswith("/recipe-runs"):
             return {"runs": [{"run_id": "run", "state": "running"}]}
         if path.endswith("/recipe-runs/run"):
-            return {"rounds": [{"training": None}, {"training": {"state": self.job_state, "error": "out of memory"}}]}
+            asked = {"state": self.job_state, "error": "out of memory"}
+            played = [{"training": asked}] if self.reports or self.job_state == "queued" else []
+            return {"rounds": [{"training": None}, *played]}
         if "/records/" in path:
             return self.records[path.rsplit("/", 1)[-1]]
         if "/commits?" in path:
@@ -375,14 +377,19 @@ def test_a_failed_job_ends_the_campaign(monkeypatch, campaign_args):
         Campaign(campaign_args).run()
 
 
-@pytest.mark.parametrize("unserved_reads", [0, 1])
-def test_a_new_campaign_refuses_a_scenario_with_an_update(monkeypatch, campaign_args, unserved_reads):
+@pytest.mark.parametrize("training", ["serves", "waits to serve", "submitted", "asked for"])
+def test_a_new_campaign_refuses_a_scenario_that_trained(monkeypatch, campaign_args, training):
     from recipes.opd.examples.math import run
 
     service = CampaignService()
     service.created_scenarios.append(campaign_args.scenario)
-    # Another client's update, which serves already or waits for the next round.
-    service.updates, service.unserved_reads = 1, 2 * unserved_reads
+    # Another client's training, at each point from the round's request to the artifact that serves.
+    if training in ("serves", "waits to serve"):
+        service.updates, service.unserved_reads = 1, 2 if training == "waits to serve" else 0
+    elif training == "submitted":
+        service.commits.append({"metrics": {"training_job": {"event": "submitted", "job_id": "job-1"}}})
+    else:
+        service.job_state = "queued"
     monkeypatch.setattr(run, "ReefClient", lambda *args, **kwargs: service)
     with pytest.raises(RuntimeError, match="Use a fresh scenario"):
         Campaign(campaign_args).run()

@@ -414,6 +414,17 @@ class Campaign:
             yield from result["commits"]
             after = result.get("next_after_commit_number")
 
+    def has_training(self) -> bool:
+        """Whether a job was submitted for the scenario, or a round of a recipe run asked for one."""
+        if any("training_job" in (commit.get("metrics") or {}) for commit in self.commits()):
+            return True
+        path = f"/reef/scenarios/{quote(self.args.scenario, safe='')}/recipe-runs"
+        return any(
+            played["training"] is not None
+            for run in self.client.get(path)["runs"]
+            for played in self.client.get(f"{path}/{run['run_id']}")["rounds"]
+        )
+
     def verify_update(self, step: int, rows: list[dict[str, Any]], history: list[dict[str, Any]]) -> None:
         """Check that one job trained the artifact of ``step`` on this batch, from the artifact that sampled it, and
         save the job's commits. The driver reports each batch only after the one before it served."""
@@ -436,8 +447,9 @@ class Campaign:
     def run_locked(self) -> None:
         history = self.history()
         # run.sh makes the scenario when it starts the recipe, so a fresh scenario may have its first artifact.
-        # An update that does not serve yet is no part of the history, but it is one that this campaign did not make.
-        if len(self.artifacts()) > 1 and not self.args.resume:
+        # A job that has no artifact yet, or whose artifact does not serve yet, is no part of the history, but it is a
+        # training that this campaign did not make.
+        if history and not self.args.resume and (len(self.artifacts()) > 1 or self.has_training()):
             raise RuntimeError("Use a fresh scenario, or --resume with its original output directory")
         if len(history) > self.args.steps + 1:
             raise RuntimeError("Scenario has more updates than the declared campaign")
