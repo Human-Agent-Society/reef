@@ -14,13 +14,14 @@ time of a check to that many passes over the body, plus one.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
 from reef_client.client import SCHEMA_TYPE_WORDS, ReportCheckError, check_schema_value
 
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError
-from reef.protocol.base import JsonValue
+from reef.protocol.base import JsonValue, object_copy
 from reef.protocol.reports import ReportValidationError
 
 #: The keywords that ``check_schema_value`` checks.
@@ -56,7 +57,11 @@ def read_report_schema(directory: Path, manifest: RecipeManifest) -> dict[str, J
         raise RecipeManifestError(f"{label}: {exc}") from exc
     if options > MAX_ANY_OF_OPTIONS:
         raise RecipeManifestError(f"{label}: its anyOf lists hold {options} options, more than {MAX_ANY_OF_OPTIONS}")
-    return schema
+    try:
+        # Python reads NaN and 1e999, which JSON does not have, and the store of the run refuses them.
+        return object_copy(schema)
+    except ValueError as exc:
+        raise RecipeManifestError(f"{label}: {exc}") from exc
 
 
 def check_report_schema(schema: object, path: str, depth: int) -> int:
@@ -103,7 +108,20 @@ def check_report_body(body: Mapping[str, object], schema: Mapping[str, JsonValue
         raise ReportValidationError(str(exc)) from exc
     except OverflowError as exc:
         # The check reads an integer as a float, and a larger one has none.
-        raise ReportValidationError("an integer of the report is too large to check") from exc
+        field = too_large_integer(body, "") or "an integer of the report"
+        raise ReportValidationError(f"{field} is too large") from exc
+
+
+def too_large_integer(value: object, path: str) -> str | None:
+    """The path of the first integer in ``value``, which stands at ``path``, that no float can hold; None without
+    one."""
+    if isinstance(value, Mapping):
+        children = [(f"{path}.{name}" if path else str(name), child) for name, child in value.items()]
+    elif isinstance(value, list):
+        children = [(f"{path}[{index}]", child) for index, child in enumerate(value)]
+    else:
+        return path if isinstance(value, int) and abs(value) > sys.float_info.max else None
+    return next((found for place, child in children if (found := too_large_integer(child, place))), None)
 
 
 def request_body_schema(schema: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

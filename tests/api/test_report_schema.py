@@ -276,7 +276,7 @@ def test_the_recipes_that_train_on_a_score_require_it(tmp_path: Path, recipe: st
 def test_an_integer_that_has_no_float_is_a_refusal() -> None:
     schema = {"properties": {"metadata": {"properties": {"n": {"type": "integer"}}}}}
     check_report_body({"metadata": {"n": 10**300}}, schema)
-    with pytest.raises(ReportValidationError, match="too large"):
+    with pytest.raises(ReportValidationError, match=r"metadata\.n is too large"):
         check_report_body({"metadata": {"n": 10**309}}, schema)
 
 

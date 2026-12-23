@@ -108,6 +108,8 @@ def nested(levels: int) -> str:
         ('{"properties": {"a": {"anyOf": [' + ", ".join(["{}"] * 17) + "]}}}", "17 options, more than 16"),
         (nested(33), "a schema has at most 32 levels"),
         ("[" * 30_000, "is nested too deeply"),
+        ('{"default": NaN}', "finite"),
+        ('{"properties": {"score": {"default": 1e999}}}', "finite"),
         ('{"title": "%s"}' % ("a" * (64 * 1024)), "more than 65536 bytes"),
         ("{", "is not a JSON file"),
         ("[]", "the schema is an object"),
