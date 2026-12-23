@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import threading
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from tests.support.artifact_backend_plugin import TestArtifactBackend
 
-from reef.artifact.artifact import Artifact, ArtifactConflictError
+from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.backend import RepositoryBackend, RepositoryBackendContext
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
@@ -134,6 +138,122 @@ def test_repository_factory_caches_registration_misses() -> None:
     assert not uncached.has_registration("missing")
     assert not uncached.has_registration("missing")
     assert uncached.probes == 2
+
+
+class HeldBuilds(TestArtifactBackend):
+    """Builds in-memory backends. A build of ``held`` waits for ``release``, as a clone waits for an upload that runs
+    in the scenario's work directory; ``started`` is set once it waits. ``builds`` counts the builds by scenario."""
+
+    def __init__(self, held: str) -> None:
+        super().__init__()
+        self.held = held
+        self.started, self.release = threading.Event(), threading.Event()
+        self.builds: Counter[str] = Counter()
+        self.failures = 0
+        self.archived: set[str] = set()
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        self.builds[scenario] += 1
+        if scenario == self.held:
+            self.started.set()
+            assert self.release.wait(60)
+        if self.failures:
+            self.failures -= 1
+            raise ArtifactSourceError("the repository does not answer")
+        return InMemoryRepositoryBackend(scenario)
+
+    def archive_persisted_registration(self, scenario: str) -> tuple[str, ...]:
+        self.archived.add(scenario)
+        return ()
+
+    def has_archived_registration(self, scenario: str) -> bool:
+        return scenario in self.archived
+
+
+@pytest.fixture
+def pool() -> Iterator[ThreadPoolExecutor]:
+    with ThreadPoolExecutor(8) as threads:
+        yield threads
+
+
+@pytest.mark.unit
+def test_a_build_of_one_scenario_holds_up_no_call_for_another(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    waiting = pool.submit(factory, "held")
+    try:
+        assert factory.started.wait(60)
+        other = pool.submit(factory, "other").result(60)
+        assert pool.submit(factory, "other").result(60) is other
+        assert pool.submit(factory.has_registration, "other").result(60) is False
+        assert pool.submit(factory.list_registrations).result(60) == ()
+        assert set(pool.submit(factory.local_scenarios).result(60)) == {"held", "other"}
+        # A delete, of the scenario itself too, does not wait for the build.
+        assert pool.submit(factory.archive_registration, "held").result(60) == ()
+        pool.submit(factory.forget_scenario, "held").result(60)
+        assert not waiting.done()
+    finally:
+        factory.release.set()
+    # The call that waited gets its backend, and the factory keeps none of the deleted scenario.
+    assert waiting.result(60) is not other
+    assert factory.local_scenarios() == ("other",)
+
+
+@pytest.mark.unit
+def test_calls_at_once_for_one_scenario_share_one_build(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    calls = [pool.submit(factory, "held")]
+    assert factory.started.wait(60)
+    calls += [pool.submit(factory, "held") for _ in range(3)]
+    factory.release.set()
+    assert len({id(call.result(60)) for call in calls}) == 1
+    assert factory("held") is calls[0].result() and factory.builds["held"] == 1
+
+
+@pytest.mark.unit
+def test_a_build_that_fails_leaves_the_next_call_to_build_again(pool: ThreadPoolExecutor) -> None:
+    factory = HeldBuilds("held")
+    factory.failures = 1
+    first = pool.submit(factory, "held")
+    assert factory.started.wait(60)
+    second = pool.submit(factory, "held")
+    factory.release.set()
+    with pytest.raises(ArtifactSourceError):
+        first.result(60)
+    assert second.result(60) is factory("held") and factory.builds["held"] == 2
+
+
+@pytest.mark.unit
+def test_a_list_of_the_registrations_holds_up_no_call_for_a_scenario(pool: ThreadPoolExecutor) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    class SlowMetadata(InMemoryRepositoryBackend):
+        """Reads its metadata only once an operation in its work directory ended."""
+
+        def metadata(self) -> Mapping[str, object] | None:
+            started.set()
+            assert release.wait(60)
+            raise ArtifactPublicationError("the clone is gone")
+
+    class Backends(TestArtifactBackend):
+        def build_backend(self, scenario: str) -> RepositoryBackend:
+            return SlowMetadata(scenario) if scenario == "slow" else InMemoryRepositoryBackend(scenario)
+
+    factory = Backends()
+    factory("slow")
+    listed = pool.submit(factory.list_registrations)
+    try:
+        assert started.wait(60)
+        assert pool.submit(factory, "other").result(60) is factory("other")
+        # The scenario is deleted during its read, so its work directory goes under the read.
+        assert pool.submit(factory.archive_registration, "slow").result(60) == ()
+        assert not listed.done()
+    finally:
+        release.set()
+    assert listed.result(60) == ()
+    # The error of a scenario that exists is raised.
+    factory("slow")
+    with pytest.raises(ArtifactPublicationError, match="the clone is gone"):
+        factory.list_registrations()
 
 
 @pytest.mark.unit
