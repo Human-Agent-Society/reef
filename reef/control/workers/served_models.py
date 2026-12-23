@@ -90,7 +90,8 @@ class ServedModelsPublisher(IntervalWorker):
     ``publishing`` holds the running publish of a scenario by name, and a round hands over no scenario whose last
     publish still runs. ``publish`` and ``withdraw`` hold a lock of their scenario, one in ``scenario_locks`` for each
     name, so that the write of an older selection never follows that of a newer one; they wait for no other scenario.
-    The store checks the lease number of each write, so a publish that outlives the lease writes nothing.
+    The store checks the lease number of each write, so a publish writes nothing once another instance took the lease.
+    An expired lease that no instance took keeps its number, and the store accepts the write.
     """
 
     def __init__(

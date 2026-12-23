@@ -9,7 +9,7 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from tests.support.polling import became_true
+from tests.support.polling import became_true, wait_for_value
 from tests.support.serving import published_round
 
 from reef.control.workers.served_models import (
@@ -407,21 +407,25 @@ def test_a_scenario_whose_store_read_waits_does_not_stop_the_renewal_of_the_leas
         held, store, instance, instance_id="control-1", stop_delay_seconds=60, interval_seconds=0.05
     )
     publisher.start()
-    assert held.reading.wait(60)
-    expires_at = store.control_lease.current().expires_at
-    # Two renewals in a row: a round that ran before the read waited can give only the first.
-    for _ in range(2):
-        assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=60)
-    # A standby that comes after the first expiry does not get the lease.
-    assert store.control_lease.acquire("control-2", now=expires_at + 0.001) is None
-    # The rounds go on for the other scenario, and start no second read of this one.
-    first = store.serving_requests.current_request("code")
-    held.runtime.artifact_id = "artifact-2"
-    assert became_true(lambda: store.serving_requests.current_request("code").id != first.id, timeout_seconds=60)
-    assert store.serving_requests.current_request("math") is None and held.reads == 1
-    held.release.set()
-    assert became_true(lambda: store.serving_requests.current_request("math") is not None, timeout_seconds=60)
-    publisher.stop()
+    try:
+        assert held.reading.wait(60)
+        expires_at = store.control_lease.current().expires_at
+        # Two renewals in a row: a round that ran before the read waited can give only the first.
+        for _ in range(2):
+            assert became_true(renewed_after(store, store.control_lease.current().expires_at), timeout_seconds=60)
+        # A standby that comes after the first expiry does not get the lease.
+        assert store.control_lease.acquire("control-2", now=expires_at + 0.001) is None
+        # The rounds go on for the other scenario, and start no second read of this one.
+        first = wait_for_value(lambda: store.serving_requests.current_request("code"))
+        held.runtime.artifact_id = "artifact-2"
+        assert became_true(lambda: store.serving_requests.current_request("code").id != first.id, timeout_seconds=60)
+        assert store.serving_requests.current_request("math") is None and held.reads == 1
+        held.release.set()
+        assert became_true(lambda: store.serving_requests.current_request("math") is not None, timeout_seconds=60)
+    finally:
+        # The stop waits for the held read.
+        held.release.set()
+        publisher.stop()
     assert instance.lost == 0
 
 
