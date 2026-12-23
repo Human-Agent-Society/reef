@@ -624,7 +624,8 @@ class ServiceSettings:
             "Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only "
             "Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples "
             "service also makes each recipe's samples in a worker process of that host, not in its own process. "
-            "The host runs the uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names."
+            "Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: "
+            "in_process refuses it."
         ),
     )
     #: Unset, or a ``RecipeSources`` plugin reference: ``package.module:ClassName``, or module and config.

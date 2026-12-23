@@ -123,6 +123,8 @@ def load_config(config_path: str | Path, *, interpolate_env: bool = True) -> dic
             config, repeated = _load_yaml_document(handle)
     except yaml.YAMLError as exc:
         raise DeployConfigError(f"config {path} is not valid YAML: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise DeployConfigError(f"config {path} is not a text file: {exc}") from exc
     except OSError as exc:
         raise DeployConfigError(f"cannot read config {path}: {exc.strerror}") from exc
     if config is None:

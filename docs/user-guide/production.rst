@@ -318,6 +318,17 @@ A file that named the SQLite store by its class (``module: ...SQLiteDataStore``)
 ``data/`` if it does not exist, move the file (with its ``-wal`` and ``-shm`` files, if they exist) into it, and then
 start Reef with ``data-store: sqlite``.
 
+A recipe host now reads the uploaded recipe code from ``reef.recipe-sources``. It reads its own
+``reef.recipe-host.config.sources`` only when ``reef.recipe-sources`` is not set. If a deployment file names a different
+store in each, copy the sources of the host's store to the store of ``reef.recipe-sources`` before you start this
+version. For two directories, copy the ``<sha256>.tar.gz`` files.
+
+A missing source stops the whole scenario, not only its recipe: control does not load the scenario. The scenario does
+not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the start,
+``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair the
+scenario without a restart, `upload the source again
+<../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__.
+
 Train
 -----
 

@@ -141,7 +141,8 @@ directory on disk (`CLI <cli.rst>`__):
    409
        ``run_conflict``: the scenario runs a recipe. Stop that run first.
    501
-       The deployment sets no ``reef.recipe-sources`` or no ``reef.recipe-api-url``. The message names the setting.
+       The deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
+       ``reef.recipe-host.config.sources``. The message names the setting to add.
 
 **Example:**
 

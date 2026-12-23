@@ -164,6 +164,25 @@ def test_a_mix_up_of_the_two_forms_of_a_recipe_names_the_right_command(tmp_path:
 
 
 @pytest.mark.unit
+def test_a_binary_file_in_place_of_a_recipe_is_an_error(tmp_path: Path, capsys) -> None:
+    archive = tmp_path / "recipe.tar.gz"
+    directory = recipe_directory(tmp_path)
+    archive.write_bytes(pack_recipe_directory(directory))
+    (directory / "recipe.yml").write_bytes(archive.read_bytes())
+    renamed = tmp_path / "recipe.yaml"
+    renamed.write_bytes(archive.read_bytes())
+    for given, message in (
+        (archive, f"{archive} is a file: give the recipe directory, which holds recipe.yml"),
+        (renamed, f"{renamed.resolve()} is not a text file"),
+        (directory, "recipe.yml is not a text file in UTF-8"),
+    ):
+        with pytest.raises(SystemExit) as exited:
+            cli_main(["recipe", "run", "s", str(given), "--url", "http://127.0.0.1:9"])
+        assert exited.value.code == 2
+        assert message in capsys.readouterr().err
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("command", ["status", "stop"])
 def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, capsys) -> None:
     with pytest.raises(SystemExit):

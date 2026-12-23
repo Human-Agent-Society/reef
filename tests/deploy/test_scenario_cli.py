@@ -138,6 +138,13 @@ def test_mount_of_a_recipe_directory_names_the_command_that_runs_it(tmp_path: Pa
             read_recipe_file(given)
 
 
+def test_mount_of_a_binary_file_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "recipe.tar.gz"
+    path.write_bytes(b"\x1f\x8b\x08\x00")
+    with pytest.raises(DeployConfigError, match=r"recipe\.tar\.gz is not a text file"):
+        read_recipe_file(path)
+
+
 def test_an_unset_variable_of_a_recipe_file_is_named_without_another_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -46,7 +46,7 @@ The Reef server: its address, authentication and scenario limits.
        Path of the manifest that routes requests among external targets, for a deployment that trains nothing. Unset turns routing off; reef.routing-deployment holds the router's settings.
 
    ``reef.recipe-host`` : plugin : unset
-       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. The host runs the uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names.
+       Where control runs each trainer's recipe: in_process (unset), subprocess (a child process with only Python's variables), or a RecipeHost plugin reference. With a host other than in_process, the samples service also makes each recipe's samples in a worker process of that host, not in its own process. Uploaded recipe code of reef.recipe-sources, which a recipe's pipeline.source names, needs such a host: in_process refuses it.
 
    ``reef.recipe-sources`` : plugin : unset
        Where the deployment keeps uploaded recipe directories (PUT /reef/recipe-sources/{sha256}), which a recipe run names, and uploaded recipe code, which a recipe's pipeline.source names: a RecipeSources plugin reference, such as module directory with config path. Unset uses config.sources of reef.recipe-host, if it sets them, else the deployment keeps none and refuses a recipe run.

@@ -121,7 +121,8 @@ an existing scenario does not load with the new recipe, it keeps its old recipe 
        ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing scenario's, or a
        ``recipe_run`` on a scenario that runs a recipe.
    501
-       ``recipe_run``, when the deployment sets no ``reef.recipe-sources`` or no ``reef.recipe-api-url``.
+       ``recipe_run``, when the deployment sets no ``reef.recipe-api-url``, or neither ``reef.recipe-sources`` nor
+       ``reef.recipe-host.config.sources``.
    503
        ``reef.max-loaded-scenarios`` reached with no idle scenario to unload. Try again after ``Retry-After`` seconds.
 

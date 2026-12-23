@@ -86,6 +86,8 @@ def no_recipe_directory(path: Path) -> str:
     if not path.exists():
         return f"{path} does not exist: give the recipe directory, which holds recipe.yml"
     if path.is_file():
+        if path.suffix not in (".yml", ".yaml"):
+            return f"{path} is a file: give the recipe directory, which holds recipe.yml"
         if is_recipe_manifest(path):
             return f"{path} is the manifest of a recipe directory: give the directory, {path.parent}"
         return f"{path} is a file, and a recipe directory is needed. {mount_hint(path)}"

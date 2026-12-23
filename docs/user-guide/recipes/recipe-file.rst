@@ -482,6 +482,9 @@ control first, with the service token, then name it in ``pipeline.source``:
      reef:
        recipe-host: subprocess
        recipe-sources: {module: directory, config: {path: /mnt/reef/recipe-sources}}
+
+  If an older deployment file also sets ``reef.recipe-host.config.sources``, see `the upgrade note
+  <../production.rst#upgrade-from-a-reef-that-wrote-older-formats>`__.
 - Only a weight recipe names a source, and only for these two classes. The implementation, the report type, the
   activation rule and the objective are the deployment's own.
 - A mount starts the recipe once and checks what it reports: the classes import and take their config, a jobs class

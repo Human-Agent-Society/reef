@@ -63,8 +63,9 @@ from each of the commands:
    * - ``the address of Reef is '': ...``
      - Set ``REEF_URL`` or ``--url``. An unset variable in ``--url "$REEF_URL"`` gives an empty address.
    * - ``Reef at http://127.0.0.1:8900 did not answer POST ... in 120 seconds. ...``
-     - Read ``reef recipe status`` or the scenario first: Reef may still do what the command asked. Then run the command
-       again.
+     - Reef may still do what the command asked, so read the scenario first. After ``reef recipe run``, list the runs
+       with ``reef recipe status``. Run the command again only when the new run is not listed. A run that already ended
+       is listed too, and the command would start a second one.
    * - ``Reef refused ... (401): unauthenticated: invalid service token``
      - Set ``REEF_TOKEN`` or ``--token`` to a token of ``reef.tokens``.
    * - ``Reef refused ... (403): forbidden: ...``
