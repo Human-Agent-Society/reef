@@ -38,7 +38,8 @@ A round goes on until it has to wait, and the next round goes on there. One gene
 3. **Train.** Each job trains the built-in `group_mean_baseline` objective on `job_tasks` tasks. The recipe has no
    `tests/`, so the artifact of each job serves.
 4. **Play with the hint.** An evaluation runs each trained task `hint_plays` more times, with the Designer's hint after
-   the instruction. Nothing trains on these rollouts.
+   the instruction. Nothing trains on these rollouts. The plays start once the version of the last job has loaded. When
+   it has not loaded after 60 rounds, about an hour, the generation goes on without the plays, and the report says why.
 5. **Close.** The script keeps a report in its state. The regret of a task is its mean reward with the hint minus its
    mean reward without it. The Designer's score of a proposal is the regret, at least 0, and 0 for a refused proposal.
    A task without a reward with its hint has no regret and no score: the report holds null for them, and the next
@@ -69,8 +70,7 @@ The versions of the model differ, as with the recipe classes. The rewards withou
 the job trains from, and the plays with it run on the version that serves after the last job of the generation. So the
 regret also holds what the training changed. With several jobs in a generation, or a version that Reef did not put in
 service, the two can be further apart. `artifacts` of each proposal in the report names both versions: the training start
-of the job, and the version that was active when the round that started the plays opened. The report does not see a
-version that a person activates in the moment between.
+of the job, and the version that the plays ran on. Null means that Reef does not name the version.
 
 ## Run the example
 

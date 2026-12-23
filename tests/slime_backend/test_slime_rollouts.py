@@ -1497,3 +1497,27 @@ def test_a_session_gives_stdout_its_own_write_back_from_wandbs_capture(monkeypat
     assert stream.write == original
     stream.write("plain\n")
     assert stream.getvalue() == "plain\n"
+
+
+def test_the_thread_logging_worker_gives_litellms_discard_callback_to_the_worker_of_its_thread(monkeypatch) -> None:
+    from litellm.litellm_core_utils import logging_worker
+
+    # litellm passes ``on_discard`` with each success callback (from 1.115.0); a worker that dropped it raised
+    # TypeError at each logged model call.
+    queued: list[tuple[object, object]] = []
+    monkeypatch.setattr(
+        logging_worker.LoggingWorker,
+        "ensure_initialized_and_enqueue",
+        lambda self, coroutine, on_discard=None: queued.append((coroutine, on_discard)),
+    )
+
+    async def success_callback() -> None:
+        return None
+
+    def released() -> None:
+        return None
+
+    coroutine = success_callback()
+    slime_rollouts.ThreadLoggingWorker().ensure_initialized_and_enqueue(coroutine, on_discard=released)
+    coroutine.close()
+    assert queued == [(coroutine, released)]

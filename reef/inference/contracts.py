@@ -76,6 +76,15 @@ def normalize_provider_apis(
     return (api, *(entry for entry in ordered if entry != api))
 
 
+def converted_apis(native_apis: tuple[str, ...]) -> tuple[str, ...]:
+    """The dialects in which a client can call a backend that serves ``native_apis`` (``InferenceHandler.native_apis``),
+    in preference order: the native ones, then every other dialect of :data:`PROVIDER_APIS` when Chat Completions is
+    native, because Reef converts those calls to it."""
+    if "openai" not in native_apis:
+        return native_apis
+    return (*native_apis, *(api for api in PROVIDER_APIS if api not in native_apis))
+
+
 def new_runtime_load_id_incarnation() -> str:
     """Return a fresh namespace for Reef's serving-version sequence."""
     return uuid.uuid4().hex
@@ -336,6 +345,21 @@ class InferenceHandler(Plugin, ABC):
         """
         raise ValueError(f"{cls.__name__} does not support deployment configuration")
 
+    @property
+    def native_apis(self) -> tuple[str, ...] | None:
+        """The API dialects that the backend serves itself, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`, or None, the default, for a handler
+        that does not declare them. Reef sends a call in a native dialect to the handler unchanged. When ``openai``
+        (Chat Completions) is native, Reef converts a call in any other dialect to Chat Completions and converts the
+        answer back (``reef.inference.dialects``), so ``inference`` gets only calls of the native dialects. With
+        None, or without ``openai``, every call goes to the handler unchanged.
+
+        A handler of a self-hosted engine declares ``("openai",)``. A provider or a gateway declares each dialect that
+        it serves, because its own answer keeps what a conversion loses, such as signed thinking.
+        """
+        return None
+
     @abstractmethod
     async def inference(self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Return the provider response for one native request payload."""
@@ -429,6 +453,13 @@ class EngineClients(ABC):
     @abstractmethod
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler that calls the engine at ``served.url``; ``LookupError`` when no engine answers there."""
+
+    @property
+    def converts_calls(self) -> bool:
+        """Whether Reef converts calls in some dialect for these engines (``InferenceRuntime.client_apis``), so that the
+        inference service loads the converter when it starts. The default is False: the first converted call loads it.
+        """
+        return False
 
 
 class FixedEngineClients(EngineClients):
@@ -726,6 +757,16 @@ class InferenceRuntime(ABC):
         list every dialect it accepts, so each harness adapter selects the first dialect it supports.
         """
         return (self.api,)
+
+    @property
+    def client_apis(self) -> tuple[str, ...]:
+        """The API dialects in which a client can call this runtime through Reef, in preference order.
+
+        Values: a non-empty tuple of distinct names from :data:`PROVIDER_APIS`. The default is ``apis``. A runtime
+        whose handlers all declare ``native_apis`` (``InferenceHandler``) gives ``converted_apis`` of them: Reef's
+        model endpoints convert a call for them. A caller of ``base_url`` itself reads ``apis``.
+        """
+        return self.apis
 
     @property
     def provider_key(self) -> str | None:

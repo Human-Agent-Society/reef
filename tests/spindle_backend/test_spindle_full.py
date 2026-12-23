@@ -32,11 +32,12 @@ from reef.train.component import TrainingArtifactLayout
 from reef.train.objectives import TrainingSignal
 from reef.train.spindle_backend.component import SpindleFullTrainingComponent
 from reef.train.spindle_backend.export import checkpoint_directory, checkpoint_upload
-from reef.train.spindle_backend.launch import SpindleFullDeployment, spindle_full_settings
+from reef.train.spindle_backend.launch import SpindleFullDeployment
 from reef.train.spindle_backend.settings import SpindleFullSettings
 from reef.train.tinker_backend import client as client_module
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
 from reef.train.tinker_backend.client import TinkerSDKClient
+from reef.train.tinker_backend.launch import service_settings
 from reef.train.tinker_backend.objectives.base import TokenRow
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
@@ -303,7 +304,7 @@ def test_the_deployment_trains_on_spindle_and_serves_through_its_sampler() -> No
         "release-repo": RELEASES,
         "learning-rate": "1e-6",
     }
-    settings = spindle_full_settings(options)
+    settings = service_settings(options, SpindleFullSettings)
     assert (settings.base_revision, settings.learning_rate) == (HuggingFaceRevision(MODEL, COMMIT), 1e-6)
     serving = SpindleFullDeployment().trainer_serving_config({"training_backend_options": options})
     assert (serving["type"], serving["base_url"], serving["parameterization"]) == ("tinker", SPINDLE, "full")

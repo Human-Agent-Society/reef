@@ -29,7 +29,7 @@ from typing import Any
 from reef_client.sse import synthesize_sse_events
 
 from reef.core.evaluation.policy import RolloutRequest
-from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY
+from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.http.wire import parse_content_length
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner
@@ -48,15 +48,6 @@ ROLLOUT_SCENARIO = "task-rollout"
 REALIGN_THRESHOLD = 32768
 #: The OpenAI chat route that an agent's model calls take; the rollout chats answer it.
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
-
-
-def harbor_values(value: Mapping[str, Any]) -> dict[str, Any]:
-    """``value``, the Harbor settings of a job's parameters or of a stored record, with the old name ``environment``
-    (``LEGACY_SANDBOX_KEY``) of ``sandbox`` read as ``sandbox``: a job queued, or a record written, before the rename
-    still names it. A value that holds both keeps both, so ``HarborSettings`` refuses it."""
-    if LEGACY_SANDBOX_KEY in value and "sandbox" not in value:
-        return {("sandbox" if key == LEGACY_SANDBOX_KEY else key): item for key, item in value.items()}
-    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -174,6 +165,26 @@ class RolloutSettings(HarborSettings):
         ):
             raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
         super().__post_init__()
+
+
+def task_rollout_settings[T: HarborSettings](parameters: Mapping[str, Any], name: str, settings_type: type[T]) -> T:
+    """The ``name`` parameter of a task job's ``parameters``, as ``settings_type``.
+
+    A job queued before the rename of ``environment`` to ``sandbox`` names the old key; it reads as ``sandbox``
+    (``rename_legacy_sandbox_key``). Raise ``ValueError`` when the parameter is missing or no object, names a key
+    that ``settings_type`` has no field for, leaves out a required field, or has an invalid value.
+    """
+    value = parameters.get(name)
+    if not isinstance(value, Mapping):
+        raise ValueError(f"a task job needs the {name} parameter as an object")
+    value = rename_legacy_sandbox_key(value)
+    unknown = set(value) - set(settings_type.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"the {name} parameter takes no {sorted(unknown)}")
+    try:
+        return settings_type(**value)
+    except TypeError as exc:
+        raise ValueError(f"the {name} parameter is incomplete: {exc}") from exc
 
 
 class TooManyRolloutsFailedError(JobFailedWithMetricsError):

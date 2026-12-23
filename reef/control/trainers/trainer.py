@@ -122,7 +122,7 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         starts its first job from ``root``, its scenario's root snapshot
         (``TrainingComponent.root_start``); ``root`` is then required, and a
         root that the component cannot start from raises
-        ``TrainingStartRefusedError``.
+        ``TrainingStartRefusedError``. A root with no weights waits for a training artifact.
         """
         trains = job_loop is not None
         memory_store = None
@@ -198,6 +198,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
             return {}
         if root is None:
             raise ValueError(f"a new trainer of scenario {scenario!r} starts from the scenario's root: give root")
+        if root.source.empty_weights:
+            return JobLoopState(None).to_dict()
         try:
             start = job_loop.component.root_start(root)
         except ValueError as exc:
@@ -406,6 +408,12 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
         return self._job_loop
 
     @property
+    def has_training_start(self) -> bool:
+        """Whether this trainer can start a job without a per-job artifact."""
+        with self._lock:
+            return self.trains and JobLoopState.from_dict(self._state).start is not None
+
+    @property
     def has_trained(self) -> bool:
         """Whether the trainer's committed state names a job: one that runs, or one that ended."""
         with self._lock:
@@ -471,6 +479,8 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
     def check_request(self, request: TrainingRequest) -> None:
         """Raise ``ValueError`` unless this trainer can run ``request`` (``TrainingPipeline.check_request``)."""
         with self._lock:
+            if request.train_from is None and self.trains and JobLoopState.from_dict(self._state).start is None:
+                raise ValueError("select a training artifact or specify train_from before training")
             self._pipeline.sample_reads.check_request(request)
 
     def pipeline_status(self) -> Mapping[str, Any]:
