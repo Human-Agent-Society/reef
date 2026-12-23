@@ -1114,7 +1114,6 @@ def test_the_job_of_a_request_lists_the_requests_parameters_and_its_times(tmp_pa
 
             return await async_wait_for_value(
                 finished_job,
-                timeout_seconds=10.0,
                 interval_seconds=0.05,
                 message="the training job did not finish",
             )

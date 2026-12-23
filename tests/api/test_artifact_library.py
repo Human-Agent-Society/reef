@@ -103,7 +103,6 @@ async def library_item(client: TestClient, item_id: str) -> dict[str, Any]:
 
     return await async_wait_for_value(
         read_item,
-        timeout_seconds=10.0,
         interval_seconds=0.05,
         message=f"the data service did not copy {item_id}",
     )
@@ -352,7 +351,7 @@ def test_owner_retry_finishes_the_change_once(
 
         if interrupted == "copy":
             monkeypatch.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
-        wait_until(lambda: store.read("acme", item_id) is not None, timeout_seconds=5)
+        wait_until(lambda: store.read("acme", item_id) is not None)
         assert dispatcher.lifecycle.registry.require("s") is not current
         assert dispatcher.lifecycle.registry.storage.read_settings("s").owner_change_step is None
         # A completed change must not enqueue another copy or replace the loaded instance.
@@ -439,7 +438,7 @@ def test_interrupted_owner_copy_can_retry_after_control_restarts(tmp_path, monke
             second.lifecycle.registry.get_or_create("s")
             second.lifecycle.registry.reload("s")
             failure.undo()
-            wait_until(lambda: second.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+            wait_until(lambda: second.data.store.read("acme", item_id) is not None)
 
 
 @pytest.mark.integration
@@ -456,5 +455,5 @@ def test_copy_retry_reloads_the_owner_before_copying_after_a_failed_owner_change
             failure.setattr(dispatcher.lifecycle.registry, "reload", unavailable)
             with pytest.raises(OSError, match="owner unavailable"):
                 dispatcher.settings.set_scenario_owner("s", "acme")
-        wait_until(lambda: dispatcher.data.store.read("acme", item_id) is not None, timeout_seconds=3)
+        wait_until(lambda: dispatcher.data.store.read("acme", item_id) is not None)
         assert dispatcher.lifecycle.registry.require("s") is not original

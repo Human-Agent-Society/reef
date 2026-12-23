@@ -140,7 +140,6 @@ def test_requests_beyond_eight_are_accepted_and_pending_status_tracks_consumptio
 
             await async_wait_until(
                 lambda: scenario.pending_requests() == 9,
-                timeout_seconds=10.0,
                 interval_seconds=0.05,
                 message="the scenario did not hold nine pending requests",
             )

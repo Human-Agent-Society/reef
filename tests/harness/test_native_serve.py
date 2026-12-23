@@ -130,7 +130,7 @@ def test_a_poll_during_a_turn_moves_the_head_and_the_mount_lands_between_two_ste
     r2 = {**RULES, **tool_files("whisper", "    return 'quiet'"), **tool_files("shout", "    return 'LOUD'")}
     with running(dest) as server:
         # The head moves during the first model call, and a poll finds it before the answer returns.
-        wait_until(lambda: reef.polls >= 1, timeout_seconds=5)
+        wait_until(lambda: reef.polls >= 1)
         reef.head_move = HeadMove("r2", r2, server)
         result, _ = run_turn(server, "shout")
         assert result["exit"] == 0 and server.status()["artifact_id"] == "r2"
@@ -182,7 +182,6 @@ def test_the_poll_mounts_a_new_head_at_the_turn_boundary_and_the_next_turn_runs_
         log = server.sessions_dir / serve_types.SERVE_LOG
         wait_until(
             lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
-            timeout_seconds=5,
         )
         assert server.status()["artifact_id"] == "r2" and server.status()["pending_mount"] is None
         _, streamed = run_turn(server, "second", session=first["session"])
@@ -203,7 +202,7 @@ def test_a_failed_mount_keeps_the_previous_tree_serving(tmp_path: Path, reef: Fa
         # r2 changes good, drops spare and adds a file that cannot load: none of it may reach the host.
         reef.publish("r2", {**tool_files("good", "    return 'changed'"), **broken}, parent="r1")
         log = server.sessions_dir / serve_types.SERVE_LOG
-        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
+        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")))
         failed = typed(logged_events(log), "harness/mount-failed")[0]
         assert failed["artifact_id"] == "r2" and failed["source"] == "release"
         assert "no top level statement of broken.py binds run" in failed["error"]
@@ -227,7 +226,7 @@ def test_follow_pinned_announces_the_head_and_the_mount_control_applies_it(tmp_p
     with running(dest, follow="pinned", poll_interval_s=0.1) as server:
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
         log = server.sessions_dir / serve_types.SERVE_LOG
-        wait_until(lambda: bool(typed(logged_events(log), "artifact/available")), timeout_seconds=5)
+        wait_until(lambda: bool(typed(logged_events(log), "artifact/available")))
         assert typed(logged_events(log), "artifact/available") == [{"artifact_id": "r2"}]
         assert server.status()["artifact_id"] == "r1" and server.status()["follow"] == "pinned"
         reply = serve.request(server.socket_path, {"control": "mount", "artifact_id": "r2"})
@@ -246,14 +245,14 @@ def test_a_poll_failure_is_logged_with_backoff_and_the_process_keeps_serving(tmp
     reef.fail_artifacts = True
     with running(pulled_tree(tmp_path, reef, "r1"), poll_interval_s=0.1) as server:
         log = server.sessions_dir / serve_types.SERVE_LOG
-        wait_until(lambda: len(typed(logged_events(log), "artifact/poll-failed")) >= 2, timeout_seconds=5)
+        wait_until(lambda: len(typed(logged_events(log), "artifact/poll-failed")) >= 2)
         failures = typed(logged_events(log), "artifact/poll-failed")
         assert "500" in failures[0]["error"] and [f["retry_in_s"] for f in failures[:2]] == [0.1, 0.2]
         result, _ = run_turn(server, "go")
         assert result["text"] == "served"
         reef.fail_artifacts = False
         reef.publish("r2", {**tool_files("one"), **tool_files("two")}, parent="r1")
-        wait_until(lambda: server.status()["artifact_id"] == "r2", timeout_seconds=5)
+        wait_until(lambda: server.status()["artifact_id"] == "r2")
 
 
 def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_backs_off() -> None:
@@ -289,7 +288,7 @@ def test_a_poll_that_times_out_retries_at_the_interval_and_a_reef_that_is_down_b
     watch = HeadWatch(_Client([busy, busy, busy, down, down, "r2"]), artifact_listener, _Log(), 0.01, mounted="r1")  # type: ignore[arg-type]
     watch.start()
     try:
-        wait_until(lambda: artifact_listener.heads == [("r2", "poll")], timeout_seconds=5)
+        wait_until(lambda: artifact_listener.heads == [("r2", "poll")])
     finally:
         watch.stop()
     assert [event["type"] for event in events] == ["artifact/poll-failed"] * 5
@@ -307,7 +306,6 @@ def test_a_manifest_fetch_that_times_out_is_retried_by_the_next_poll(tmp_path: P
         # The artifact ID changes before installation and the mount log write finish.
         wait_until(
             lambda: any(m["artifact_id"] == "r2" for m in typed(logged_events(log), "harness/mount")),
-            timeout_seconds=10.0,
         )
         assert server.status()["artifact_id"] == "r2"
         failed = typed(logged_events(log), "harness/mount-failed")
@@ -450,7 +448,6 @@ def test_the_serve_status_turn_and_mount_subcommands_run_end_to_end(tmp_path: Pa
         # The wait reads the status over the socket, so it starts no process per poll.
         wait_until(
             lambda: serve.request(socket_path, {"control": "status"})["data"]["artifact_id"] == "r2",
-            timeout_seconds=10.0,
         )
         mounted = run("mount", "r1")
         assert mounted.returncode == 0 and json.loads(mounted.stdout)["mounted"] is True
@@ -603,7 +600,7 @@ def test_a_tree_tool_with_a_self_tools_name_does_not_mount(tmp_path: Path, reef:
     with running(dest, self_tools=True, poll_interval_s=0.1) as server:
         reef.publish("r2", {**tool_files("shout"), **tool_files(NATIVE_RESERVED_TOOL_NAMES[0])}, parent="r1")
         log = server.sessions_dir / serve_types.SERVE_LOG
-        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
+        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")))
         failed = typed(logged_events(log), "harness/mount-failed")[0]
         assert failed["artifact_id"] == "r2" and "'harness_inspect' is already installed" in failed["error"]
         assert server.status()["artifact_id"] == "r1" and "shout" in server.host.tools
@@ -685,7 +682,7 @@ def test_a_mount_that_orphans_the_pinned_graph_closes_the_turn_with_an_error(tmp
         model_reply("helper"),
     ]
     with running(dest) as server:
-        wait_until(lambda: reef.polls >= 1, timeout_seconds=5)
+        wait_until(lambda: reef.polls >= 1)
         tree = {**tool_files("shout", "    return 'LOUD'"), **main_graph(SEED_STAGES, SEED_EDGES)}
         reef.head_move = HeadMove("r2", tree, server)
         result, streamed = run_turn(server, "go")
@@ -718,7 +715,7 @@ def test_a_failed_mount_keeps_the_current_host_without_importing_it_again(
         assert [hook.name for hook in server.host.hooks["pre_step"]] == ["once"] and marker.exists()
         reef.publish("r2", native_tool("broken", "def helper(args, workdir):\n    return 1\n"), parent="r1")
         log = server.sessions_dir / serve_types.SERVE_LOG
-        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")), timeout_seconds=5)
+        wait_until(lambda: bool(typed(logged_events(log), "harness/mount-failed")))
         # The new tree was built beside the current one, so the current host stands as it was.
         assert server.status()["artifact_id"] == "r1" and sorted(server.host.tools) == ["other"]
         assert [hook.name for hook in server.host.hooks["pre_step"]] == ["once"]
@@ -726,7 +723,7 @@ def test_a_failed_mount_keeps_the_current_host_without_importing_it_again(
         # A mount of a tree with the hook imports it afresh in its own directory.
         marker.unlink()
         reef.publish("r3", {**once, **tool_files("other")}, parent="r1")
-        wait_until(lambda: server.status()["artifact_id"] == "r3", timeout_seconds=5)
+        wait_until(lambda: server.status()["artifact_id"] == "r3")
         assert [hook.name for hook in server.host.hooks["pre_step"]] == ["once"] and marker.exists()
 
 
