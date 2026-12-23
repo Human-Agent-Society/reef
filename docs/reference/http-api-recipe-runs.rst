@@ -34,7 +34,8 @@ Control runs each run one round at a time:
 
 #. It opens the next round and queues its trial. The evaluation service runs the trial with Harbor
    (``reef.recipe-harbor``) in the sandbox provider of the task sandboxes (``sandbox.tasks.provider``). The scripts
-   reach the round routes at ``reef.recipe-api-url``, which the deployment must set.
+   reach the round routes at ``reef.recipe-api-url``, with a token that Reef makes from ``reef.tokens``. The deployment
+   must set both.
 #. ``src`` runs and proposes candidates (`Propose a candidate`_). Then the tests run in a container of their own and
    write ``decision.json``.
 #. Control decides the round. The candidate that the tests activate serves, when ``src`` proposed it. A recipe without
@@ -428,8 +429,8 @@ the tests are separate.
 Round errors
 ~~~~~~~~~~~~
 
-Each round route can return these errors. The sections below list only the others. The body is ``<code>: <message>`` as
-plain text.
+Each round route can return these errors. The sections below list only the others. The body is the
+`JSON error body <http-api.rst#errors>`__, with the code that an entry names.
 
 .. container:: errors
 
@@ -1342,7 +1343,8 @@ Reads where a training of the run stands. Python: `training <recipe-script-api.r
 
    ``artifact_id`` : string or null
        The artifact of the job's newest committed checkpoint. When the state is ``finished``, this is the job's last
-       checkpoint: the candidate to propose. Null for a job that saved none.
+       checkpoint: the candidate to propose. A failed job can have one too, so read ``state`` first. Null for a job
+       that saved none.
 
    ``error`` : string or null
        Why the training failed.

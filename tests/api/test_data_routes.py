@@ -217,6 +217,40 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
     served(dispatcher, check)
 
 
+def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def samples(client: TestClient) -> list[str]:
+        page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
+        return sorted(sample["sample_id"] for sample in page["samples"])
+
+    async def check(client: TestClient) -> None:
+        response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert response.status == 201, await response.text()
+        base = "/reef/namespaces/acme/data"
+        await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario="math", base=base)
+        refusals = (
+            ({"ids": ["t1", "gone"]}, 404),
+            ({"ids": []}, 400),
+            ({"ids": [1]}, 400),
+            ({"ids": ["t1"], "x": 1}, 400),
+        )
+        for body, status in refusals:
+            assert (await client.post(f"{base}/delete", headers=AUTH, json=body)).status == status, body
+        assert await samples(client) == ["t1", "t2", "t3"]
+
+        gone = await client.post(f"{base}/delete", headers=AUTH, json={"ids": ["t1", "t2"]})
+        assert (gone.status, await gone.json()) == (200, {"owner": "acme", "deleted": 2, "synced": True})
+        assert await samples(client) == ["t3"]
+        restored = await client.post(
+            "/reef/namespaces/acme/deleted-items/restore", headers=AUTH, json={"ids": ["t1", "t2"]}
+        )
+        assert restored.status == 200, await restored.text()
+        assert await samples(client) == ["t1", "t2", "t3"]
+
+    served(dispatcher, check)
+
+
 def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 

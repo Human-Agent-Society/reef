@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
 from contextlib import ExitStack, suppress
@@ -32,6 +33,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from reef.artifact.backend import ArtifactBackend
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_harness_app, own_dispatcher
 from reef.control.scenario.live_objects import ServedEndpoint, close_runtimes, deployment_checks, harness_adapter
@@ -60,6 +62,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import KnownScenarios, RegisteredScenarios
 from reef.observability.factory import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
@@ -85,6 +88,29 @@ class ControlApp(ServiceApp):
         return build_app(settings, environ=environ, components=frozenset({"control"}))
 
 
+class LazyRegisteredScenarios(KnownScenarios):
+    """Registered scenarios backed by an ``ArtifactBackend`` initialized on the first lookup.
+
+    Values: ``settings`` configures the deployment's artifact backend. ``lock`` guards lazy initialization of
+    ``backend``, which starts as None and holds the opened ``ArtifactBackend`` after the first ``has`` call.
+
+    Purpose: standalone ``InferenceApp`` replicas that do not run a ``ServingWorker`` pass it to
+    ``deployment_replica`` so HTTP startup does not require initializing the artifact backend up front.
+    """
+
+    def __init__(self, settings: ServiceSettings) -> None:
+        self.settings = settings
+        self.lock = threading.Lock()
+        self.backend: ArtifactBackend | None = None
+
+    def has(self, scenario: str) -> bool:
+        with self.lock:
+            if self.backend is None:
+                self.backend = build_artifact_backend(self.settings)
+            backend = self.backend
+        return backend.has_registration(scenario, fresh=True)
+
+
 class InferenceApp(ServiceApp):
     """The inference service owns runtime startup and serves requests from published routes.
 
@@ -100,7 +126,13 @@ class InferenceApp(ServiceApp):
             coordination = open_service_coordination(settings)
             resources.callback(coordination.close)
             configure_queue_transport(coordination, environ, components=frozenset({"inference"}))
-            backends = build_artifact_backend(settings) if runtime is not None and runtime.serves_requests else None
+            scenarios: KnownScenarios
+            if runtime is not None and runtime.serves_requests:
+                backends = build_artifact_backend(settings)
+                scenarios = RegisteredScenarios(backends)
+            else:
+                backends = None
+                scenarios = LazyRegisteredScenarios(settings)
             # Records that this service appends are record items (RFC #1219), traced as the records that control
             # appends are.
             record_observer = build_record_observer(settings.tracing_config, environ=environ)
@@ -122,6 +154,7 @@ class InferenceApp(ServiceApp):
                     inference_timeout_s=settings.inference_timeout_s,
                     for_codex=deployment_adapter(settings) == "codex",
                     connection_limit=settings.inference_connection_limit,
+                    scenarios=scenarios,
                 ),
             )
             if settings.routing_manifest is not None:
@@ -136,7 +169,7 @@ class InferenceApp(ServiceApp):
                     for_codex=harness_adapter(live) == "codex",
                     environ=environ,
                 )
-            if backends is not None:
+            if runtime is not None and runtime.serves_requests and backends is not None:
                 worker = ServingWorker(
                     live,
                     backends,

@@ -8,8 +8,9 @@ sets ``owner``.
 `Data uploads <http-api-data-upload.rst>`__ creates items; this page reads, changes, groups and removes them. The
 headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__.
 
-**Sync.** Control reads the items of a scenario again after a write that changes what the scenario uses. Such a write
-returns ``synced``: whether control read them all within 30 seconds.
+**Sync.** Control reads the items of a loaded scenario again after a write that changes what the scenario uses. A
+scenario that is not loaded reads them when it opens. Such a write returns ``synced``: whether every sync that it asked
+for ended within 30 seconds. ``true`` does not say that each sync succeeded.
 
 Item metadata
 -------------
@@ -36,20 +37,19 @@ Reef reads these keys. Other keys are the caller's.
        What made the item. It cannot change.
 
        - A record or an artifact: ``{scenario, artifact_id}``. The scenario of a record stays in ``scenarios``.
+       - A call of a run: also ``source``, ``run`` and ``call`` (`Calls of a run`_).
        - A trajectory or a task that a trainer's stage made: ``{scenario, component, records}``.
 
    ``evaluation_id`` : string
        The evaluation of an evaluation call, or of a trajectory that the verifier of an evaluation wrote. It cannot
        change.
 
-   ``source``, ``run``, ``call`` : string, object
-       Only on a call of a run (`Calls of a run`_).
 
 Calls of a run
 ~~~~~~~~~~~~~~
 
 A record can be a model call of a run, such as an evaluation, and not the scenario's own traffic. Its ``scenarios`` is
-empty, so no trainer and no record route of the scenario reads it, and Reef does not prune it. It has:
+empty, so no trainer and no record route of the scenario reads it, and Reef does not prune it. Its ``origin`` also has:
 
 .. container:: config
 
@@ -66,9 +66,9 @@ empty, so no trainer and no record route of the scenario reads it, and Reef does
 The ID of such a call is ``<scenario>/<source>:<id>:<session>:<index>``.
 
 An evaluation call has the source ``evaluation`` and an ID without the source: ``<scenario>/<id>:<session>:<index>``.
-Its ``run`` has the evaluation ID and the session ``<task_index>:<repeat>:<attempt>``, with ``:verifier`` for a call of
-the verifier. An evaluation call that an earlier release stored has ``evaluation`` in place of ``run`` and ``call``,
-with the same values.
+Its ``origin.run`` has the evaluation ID and the session ``<task_index>:<repeat>:<attempt>``, with ``:verifier`` for a
+call of the verifier. An evaluation call that an earlier release stored has ``origin.evaluation`` in place of
+``origin.run`` and ``origin.call``, with the same values.
 
 Items
 -----
@@ -493,6 +493,30 @@ Deletes an item. It leaves queries, sets and scenarios. `Restore deleted items`_
 
       {"owner": "my-agent", "id": "sum-391", "deleted": true, "synced": true}
 
+Delete several items
+~~~~~~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/delete``
+
+   **Served by:** `data <services.rst#data>`__
+
+Deletes items as the delete of one item does, all or none. Each scenario that used one of them syncs once.
+
+**Request:** ``{ids}``, 1 to 1000 item IDs.
+
+**Response:** 200 with ``{owner, deleted, synced}``; ``deleted`` is the number of deleted items.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       Another body, or an artifact item whose origin scenario exists.
+   404
+       An unknown ID.
+
 Download an item
 ~~~~~~~~~~~~~~~~
 
@@ -516,7 +540,8 @@ content. ``<name>`` is the last segment of the ID.
        With ``signed=1``: the life of the URL, 1 to 86400 seconds.
 
 **Response:** 200 with the file, or with ``{"url": string, "expires_at": number}`` (Unix seconds). A ``GET`` of ``url``
-without ``Authorization`` opens the download until ``expires_at``.
+without ``Authorization`` opens the download until ``expires_at``. Reef does not check that the item exists when it
+makes the URL.
 
 **Errors:**
 
@@ -525,7 +550,7 @@ without ``Authorization`` opens the download until ``expires_at``.
    401
        A signed URL that expired or changed, or whose token was removed. Ask for a new one.
    404
-       An unknown item.
+       An unknown item. With ``signed=1``, only the returned URL gives this error.
 
 **Example:**
 
@@ -566,7 +591,7 @@ Groups the items of one kind by their text value of the metadata key ``key``, ne
    ``limit`` : integer : 1000
        1 to 1000 groups.
 
-**Response:** 200 with ``owner``, ``groups`` and ``next``. A group has:
+**Response:** 200 with ``owner``, ``groups`` and ``next``, which is null when the page is not full. A group has:
 
 .. container:: config
 
@@ -641,8 +666,8 @@ Lists the sets of a kind that have items, newest first. ``kind`` is ``benchmark`
    ``name`` : string, repeated
        Answer only the stored sets of these names, at most 1000. Not used with ``source_key``.
 
-**Response:** 200 with ``owner``, ``sets``, ``next`` and ``next_name``; the last two are null after the last set. A set
-has:
+**Response:** 200 with ``owner``, ``sets``, ``next`` and ``next_name``; the last two are null when the page has fewer
+than ``limit`` sets. A full page can be the last one: the page after it is then empty. A set has:
 
 .. container:: config
 
@@ -679,7 +704,7 @@ has all the sets. ``sets`` then has stored sets, also those without items, each 
 
    .. code:: bash
 
-      curl -sS "http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark?limit=1" \
+      curl -sS "http://127.0.0.1:8900/reef/namespaces/my-agent/data/sets/benchmark?limit=10" \
         -H "Authorization: Bearer $REEF_TOKEN"
 
    .. code:: json
@@ -1101,8 +1126,9 @@ Lists deleted items, newest first.
    ``limit`` : integer : 1000
        1 to 1000 items.
 
-**Response:** 200 with ``owner``, ``items`` and ``next``. An item is as in `List items`_ without content, with
-``deleted_at`` and ``purge_at``, when it was deleted and when Reef removes it for good (Unix seconds).
+**Response:** 200 with ``owner``, ``items`` and ``next``, which is null when the page is not full. An item is as in
+`List items`_ without content, with ``deleted_at`` and ``purge_at``, when it was deleted and when Reef removes it for
+good (Unix seconds).
 
 **Example:**
 

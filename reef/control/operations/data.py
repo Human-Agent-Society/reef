@@ -804,17 +804,49 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     exists: the next artifact copy would make the item again (``reef.storage.data.artifact_items``).
     """
     store = data.require_store()
-    (item,) = touched_items(store, owner, [item_id])
-    if item.kind == "artifact" and "origin" in item.metadata:
-        made_by = item.metadata["origin"]["scenario"]
-        if data.scenarios.scenario_owner(made_by) == owner:
-            raise ValueError(
-                f"artifact item {item_id!r} lists an artifact of scenario {made_by!r}, which still exists"
-            )
-    touched = using_scenarios(store, owner, [item.metadata])
+    items = touched_items(store, owner, [item_id])
+    check_deletes(data, owner, items)
+    touched = using_scenarios(store, owner, [item.metadata for item in items])
     store.delete(owner, item_id)
     synced = sync_touched(data, owner, touched)
     return {"owner": owner, "id": item_id, "deleted": True, "synced": synced}
+
+
+def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """Delete the items of ``{"ids": [...]}`` as ``delete_item`` does, all or none, and sync each scenario that used
+    one of them once. Return ``{owner, deleted, synced}``, with the number of deleted items.
+
+    Raise ``ItemNotFoundError`` for an unknown ID, and ``ValueError`` for another body or for an artifact item that
+    ``delete_item`` refuses.
+    """
+    check_owner(owner)
+    ids = body.get("ids")
+    if body.keys() != {"ids"} or not isinstance(ids, list):
+        raise ValueError("the body holds only 'ids', an array of item IDs")
+    if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
+        raise ValueError(f"a delete names 1 to {MAX_QUERY_LIMIT} items")
+    store = data.require_store()
+    items = touched_items(store, owner, ids)
+    check_deletes(data, owner, items)
+    # Read the holders before the write, so that a failed read leaves the items. Add those of the deleted metadata,
+    # which another writer can have changed.
+    touched = using_scenarios(store, owner, [item.metadata for item in items])
+    deleted = store.delete_many(owner, [item.item_id for item in items])
+    touched |= using_scenarios(store, owner, [item.metadata for item in deleted])
+    return {"owner": owner, "deleted": len(deleted), "synced": sync_touched(data, owner, touched)}
+
+
+def check_deletes(data: DataAccess, owner: str, items: Iterable[StoredItem]) -> None:
+    """Raise ``ValueError`` when ``items`` has the artifact item of an artifact that an existing scenario of
+    ``owner`` made."""
+    for item in items:
+        if item.kind != "artifact" or "origin" not in item.metadata:
+            continue
+        made_by = item.metadata["origin"]["scenario"]
+        if data.scenarios.scenario_owner(made_by) == owner:
+            raise ValueError(
+                f"artifact item {item.item_id!r} lists an artifact of scenario {made_by!r}, which still exists"
+            )
 
 
 def deleted_item_json(deleted: DeletedItem) -> dict[str, Any]:
@@ -926,6 +958,7 @@ __all__ = [
     "create_task_references",
     "create_trajectory_items",
     "delete_item",
+    "delete_items",
     "deleted_item_json",
     "deleted_listing",
     "item_json",

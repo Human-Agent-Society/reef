@@ -43,10 +43,10 @@ You need a Reef that runs, its address and a token. The examples use these varia
    export REEF_URL=http://127.0.0.1:8900
    export REEF_TOKEN=reef-local
 
-Any deployment works, such as the one of `Use Reef <use-reef.rst>`__. Without one, put Reef in front of a hosted
-model, as the `Quickstart <../getting-started/quickstart.rst>`__ does. This needs `Reef installed
-<../getting-started/installation.rst#install-reef-on-a-laptop>`__, and no GPU and no recipe. In its own terminal, with
-the environment active:
+Any deployment works, with its own token. The one of `Use Reef <use-reef.rst>`__ keeps its token in ``~/.reef-token``.
+Without one, put Reef in front of a hosted model, as the `Quickstart <../getting-started/quickstart.rst>`__ does. This
+needs `Reef installed <../getting-started/installation.rst#install-reef-on-a-laptop>`__, and no GPU and no recipe. In
+its own terminal, with the environment active:
 
 .. code:: bash
 
@@ -100,7 +100,8 @@ Point the client at Reef with four settings:
    * - Header ``x-reef-scenario``
      - The scenario, such as ``demo``
      - A client that cannot send a header puts the scenario in the base URL instead:
-       ``$REEF_URL/reef/scenarios/<scenario>/v1``
+       ``$REEF_URL/reef/scenarios/<scenario>/v1``, or ``$REEF_URL/reef/scenarios/<scenario>`` when the client adds
+       ``/v1`` itself
    * - ``model`` of each request
      - ``active``
      - The version that the scenario serves now. The ID of a served version selects that version
@@ -277,23 +278,21 @@ environment active:
 
 .. code:: bash
 
-   export REEF_TOKEN=reef-local REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
-   reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai
-
-On Linux, start Reef with an address that a container reaches. Other machines can then reach Reef too, so use a secret
-token on a shared network (`the note for Linux <../../recipes/minimal/README.md#run-the-example>`__):
-
-.. code:: bash
-
+   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   export REEF_TOKEN=$(cat ~/.reef-token) REEF_UPSTREAM_API_KEY=sk-...   # your OpenAI key
    reef serve -c recipes/reasoning_bank/examples/serve.yaml --provider openai \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
+
+The two flags are for Linux (`Run the example <../../recipes/minimal/README.md#run-the-example>`__ of ``minimal``
+explains them): with Docker Desktop, leave them out. With them, other machines can reach Reef, so the first line makes
+a random token, in a file that only you can read.
 
 In a second terminal, from the checkout root, with the environment active, start the recipe on ``demo`` and
 connect pi:
 
 .. code:: bash
 
-   export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=reef-local
+   export REEF_URL=http://127.0.0.1:8900 REEF_TOKEN=$(cat ~/.reef-token)
    reef recipe run demo recipes/reasoning_bank/recipe --model gpt-4o-mini --url "$REEF_URL"
    reef-client harness connect demo --reef "$REEF_URL"
    # Done. Open a new terminal and run pi.
@@ -540,7 +539,7 @@ adapter meets. The docstring of `descriptor.py <../../reef/harness/adapters/desc
 Limits
 ------
 
-- Every token opens every route. For per-user permissions, put a gateway in front of Reef.
+- Every token opens every route except the round routes. For per-user permissions, put a gateway in front of Reef.
 - Reef serves HTTP. Put a proxy that ends TLS in front of it.
 - A stream that fails after its first event gives no receipt, so its run cannot be reported.
 - In a split deployment, the model calls go to the inference service and the reports to control
