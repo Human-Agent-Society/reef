@@ -1,9 +1,8 @@
 """The coordination store of a deployment, as one process opens it.
 
 Every service of a deployment opens the same coordination store: the ``served_models`` table, the work queues, the
-control lease. ``reef.storage.sql.coordination.store.open_coordination`` opens it in a deployment's database;
-``memory_coordination`` opens it in an in-memory SQLite database of one process. This module loads no database
-adapter until ``memory_coordination`` runs, so a component that receives the store does not either.
+control lease. ``reef.storage.sql.coordination.store.open_coordination`` opens it in a deployment's database. This
+module loads no database adapter, so a component that receives the store does not either.
 """
 
 from __future__ import annotations

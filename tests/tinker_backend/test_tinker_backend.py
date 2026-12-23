@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.job_data import job_data_ref
 from tests.support.serving import wait_for_serving
 from tests.support.tinker_client import MODEL, UNTRAINED, ModelClients, ModelSamplers, RemoteClient, SameSampler
@@ -24,7 +26,7 @@ from reef.artifact.base_root import BASE_FILE, BaseRoot
 from reef.artifact.files import DirectoryFiles
 from reef.cli import main
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe, RecipeLoader
+from reef.control.scenario.factory import RecipeLoader
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import RuntimeConfigError, UpstreamStatusError
@@ -41,7 +43,6 @@ from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.component import ScenarioRoot, SnapshotStart, TrainingArtifactLayout
 from reef.train.learning_rate import LearningRateSchedule, LearningRateScheduleState
 from reef.train.local_jobs import CHECKPOINTS_FILE, RESULT_FILE

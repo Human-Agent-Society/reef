@@ -300,8 +300,8 @@ evaluation. Control gives these settings to each job of the recipe.
 The harness itself, with its adapter, models and executor, is in the deployment file's ``harness`` section (`The
 harness section <../../reference/configuration-harness.rst>`__).
 
-This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file of GEPA's example
-<../../../recipes/gepa/examples/aime/recipe.yaml>`__ is a complete model.
+This recipe file (``recipe.yaml``) evolves a harness with a method of your own. The `recipe file of Reefine's example
+<../../../recipes/beta/reefine/examples/configs/recipe.yaml>`__ is a complete model.
 
 .. code:: yaml
 
@@ -311,18 +311,18 @@ This recipe file (``recipe.yaml``) evolves a harness with GEPA. The `recipe file
        evolution:
          seed: seed
          method:
-           module: gepa
-           config: {minibatch_size: 3}
+           module: methods.add_tool:AddTool
+           config: {max_tools: 3}
          evaluation:
            tasks: []
-           scorer: harness.aime:AIMEAnswerScorer
+           scorer: methods.scoring:ExactAnswer
            policy: compare
            statistic: mean
 
 Set a seed directory, a method and one evaluation task source: ``tasks``, ``task-manifest`` with ``tasks-root``,
-or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name (``ace``, ``gepa``,
-``reasoning_bank`` or ``reefine``), or any ``HarnessAlgorithm`` by its ``package.module:ClassName``. The method checks the recipe file when it loads: GEPA, for example, refuses another
-policy than ``compare`` on the ``mean``.
+or ``imported-tasks``. ``evolution.method.module`` names a built-in method by its name
+(``reefine``), or any ``HarnessAlgorithm`` by its ``package.module:ClassName``. The method can check the recipe file when
+it loads, and refuse one that it cannot run.
 
 - A relative ``seed`` resolves against the working directory of the Reef process.
 - A seed change applies only to new scenarios.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.runtime_stubs import RecordedJob, RecordingComponent, StubInferenceRuntime, job_sized_stages
 from tests.support.samples import made_task
 
@@ -11,12 +13,10 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.base import WeightTrainingRecipe
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.protocol.training.job_data import JobData
 from reef.samples.reports import ReportSamples
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import Jobs
 

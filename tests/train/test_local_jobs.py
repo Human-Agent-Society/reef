@@ -368,10 +368,10 @@ def test_close_mid_job_leaves_it_to_resume_and_refuses_new_jobs(tmp_path, make_c
 def test_a_backend_that_trains_on_text_refuses_a_job_with_images(tmp_path, make_component):
     component = make_component(tmp_path)
     job = training_job("a")
-    with_images = replace(job, data=replace(job.data, holds_images=True))
-    with pytest.raises(ValueError, match="hold images, and the gated backend trains on text"):
+    with_images = replace(job, data=replace(job.data, modalities=frozenset({"text", "image"})))
+    with pytest.raises(ValueError, match=r"hold \['image'\], and the gated backend trains on \['text'\]"):
         component.submit(with_images)
     assert not component.job_directory("a").exists()
-    component.facts.trains_images = True
+    component.facts.modalities = frozenset({"text", "image"})
     component.submit(with_images)
     assert component.job_directory("a").exists()

@@ -21,6 +21,7 @@ import yaml
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
+from tests.support.coordination import memory_coordination
 from tests.support.grouped_pg import PgAlgorithm
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
@@ -40,7 +41,6 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train import local_jobs
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE

@@ -38,7 +38,7 @@ Add the algorithm to its backend as a built-in, with its tests beside the backen
 - Harness: `reef/train/harness_backend/methods/<name>/`, registered in `BUILTIN_METHODS` of
   `reef/train/harness_backend/methods/__init__.py`.
 
-Name a built-in in `snake_case`, such as `slime_dataset` or `reasoning_bank`. Then add `recipes/<name>/` with
+Name a built-in in `snake_case`, such as `slime_dataset` or `group_mean_baseline`. Then add `recipes/<name>/` with
 `README.md` and `examples/`. Each example's recipe file names Reef's generic recipe and the algorithm:
 `reef.plugins.samples:WeightTrainingRecipe` with `recipe.config.job-parameters.objective`, or
 `reef.plugins.recipe_host:HarnessEvolutionRecipe` with `recipe.config.evolution.method`. A control class that
@@ -50,7 +50,7 @@ the algorithm needs, such as a samples class, goes into core with a name that sa
 Give the `README.md` of every recipe and of every algorithm's examples these headings, in this order. Keep each
 section to a few lines, and link to the docs and docstrings instead of repeating them.
 [`minimal/README.md`](minimal/README.md) and [`sdft/README.md`](sdft/README.md) follow the template for a recipe,
-and [`gepa/README.md`](gepa/README.md) for an algorithm.
+and [`sdpo/README.md`](sdpo/README.md) for an algorithm.
 
 ```markdown
 # <Recipe or algorithm name>

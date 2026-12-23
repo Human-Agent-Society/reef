@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import wait_for_serving
 
@@ -24,7 +25,6 @@ from reef.inference.api.served_models import conversation_bucket
 from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.protocol.records import AgentRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "math"}

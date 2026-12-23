@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 from harbor.utils.import_path import import_class
 from sqlalchemy.exc import OperationalError
+from tests.support.coordination import memory_coordination
 from tests.support.polling import wait_until
 from tests.support.rollout_worker import (
     ACCESS,
@@ -78,7 +79,6 @@ from reef.protocol.evaluation.scores import FAILED, RolloutScore
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.train.slime_backend.rollouts import TRAINING_AGENT
 

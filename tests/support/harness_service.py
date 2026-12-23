@@ -23,6 +23,7 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples_service import make_samples
 
@@ -44,7 +45,6 @@ from reef.evaluation.harness.policy import ComparePolicy
 from reef.inference.contracts import InferenceHandler
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.backend import HarnessBackend

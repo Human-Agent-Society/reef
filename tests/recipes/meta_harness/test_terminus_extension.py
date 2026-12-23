@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 from tests.support.harness_jobs import configured_live, rebuilt_recipe
-from tests.support.harness_methods import served_runtime
 from tests.support.harness_service import drive_job, harness_dispatcher, report_once
 from tests.support.strategies import resolve_task_scorer
 
@@ -14,6 +13,7 @@ from reef.control.recipe.loading import build_recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.plugins import class_reference
 from reef.harness.tree.tree import HarnessTree
+from reef.inference.http import InferenceProxyRuntime
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 
 SEED = HarnessTree({"rules.md": "Answer carefully.\n"})
@@ -109,11 +109,14 @@ def test_terminus_extension_uses_shared_recipe_run_runner_and_publication(tmp_pa
     }
     environ = {"REEF_TERMINUS_ENVIRONMENT": "e2b", "E2B_API_KEY": "test-only"}
     recipe = build_recipe(config["implementation"], environ, config=config)
+    runtime = InferenceProxyRuntime(
+        model_path="served-model", base_url="http://127.0.0.1:9", api_key="dummy", api="openai"
+    )
     recipe, live = rebuilt_recipe(
         recipe,
         configured_live(
             recipe,
-            LiveObjects(runtime=served_runtime()),
+            LiveObjects(runtime=runtime),
             environ,
             config["harness"],
             sandbox={"harness_runs": run_sandbox},

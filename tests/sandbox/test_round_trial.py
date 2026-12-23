@@ -41,12 +41,12 @@ for relative, text in script.get("files", {{}}).items():
 '''
 
 
-def trial_result(*, rewards=None, error=None) -> str:
+def trial_result(*, rewards=None, error=None, error_type="AgentTimeoutError") -> str:
     """A Harbor trial result as JSON, with ``rewards`` and an exception of the message ``error``."""
     exception = None
     if error is not None:
         exception = ExceptionInfo(
-            exception_type="AgentTimeoutError",
+            exception_type=error_type,
             exception_message=error,
             exception_traceback="",
             occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
@@ -174,7 +174,9 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     assert trial.check is not None and trial.check.activate is None
 
     files = {"agent/exit-code.txt": "2\n", "agent/oracle.txt": "training\nKeyError: 'lr'\n"}
-    harbor, _ = fake_harbor(tmp_path / "second", result=trial_result(rewards={"reward": 0.0}), files=files)
+    # Harbor's own error of the exit names the code alone; the round names what the script printed last.
+    exited = trial_result(error="Oracle solution exited with code 2", error_type="NonZeroAgentExitCodeError")
+    harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
     trial = run_round_trial(
         task,
         manifest,

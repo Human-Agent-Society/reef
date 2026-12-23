@@ -648,11 +648,12 @@ same classes fill the same steps. Two of them work differently:
 The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
 starts one job. So a harness method often needs no recipe class of its own: a recipe file names it in
 ``recipe.config.evolution.method`` with ``reef.plugins.recipe_host:HarnessEvolutionRecipe``, a built-in method by
-its name, such as ``gepa``, or your class by its ``package.module:ClassName``. A new method that Reef ships is a
-built-in of the harness backend, in ``reef/train/harness_backend/methods/``. `Evolve a harness
-<../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
-<../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
-<../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
+its name, such as ``reefine``, or your class by its ``package.module:ClassName``. The rules of ``run`` are in
+`Recipe classes <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
+
+A recipe directory can also evolve a harness, with no training job: its script imports a new harness, asks Reef to
+evaluate it, and proposes it. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__ explains GEPA, which works
+so.
 
 Where to go next
 ----------------

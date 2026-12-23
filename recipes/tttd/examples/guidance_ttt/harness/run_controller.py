@@ -84,8 +84,8 @@ class TrainingPosition:
 
     ``commit_number`` is the number of the scenario's newest commit and ``finished_jobs``
     the number of training jobs that ended, both non-negative ints.
-    ``running_job_id`` is the running job's ID, a non-empty string, or ``None``
-    while no job runs. A scenario that the status does not list yet has not
+    ``running_job_id`` is the ID of a running job, the first when several run, or
+    ``None`` while no job runs. A scenario that the status does not list yet has not
     trained: ``TrainingPosition(0, 0, None)``. The controller reads it before
     a step and waits for the job after it.
     """
@@ -104,15 +104,15 @@ class TrainingPosition:
     @classmethod
     def from_status(cls, status: Mapping[str, Any]) -> TrainingPosition:
         """Read one scenario's status block; a block without job fields is not a job-loop trainer."""
-        if "training_job" not in status or "finished_jobs" not in status:
+        if "training_jobs" not in status or "finished_jobs" not in status:
             raise RuntimeError(f"Reef reports no training job state for the scenario: {status!r}")
-        job = status["training_job"]
-        if job is not None and not isinstance(job, Mapping):
-            raise RuntimeError(f"Reef returned an invalid training job: {job!r}")
+        jobs = status["training_jobs"]
+        if not isinstance(jobs, list) or not all(isinstance(job, Mapping) and job.get("job_id") for job in jobs):
+            raise RuntimeError(f"Reef returned invalid training jobs: {jobs!r}")
         return cls(
             commit_number=status.get("commit_number"),
             finished_jobs=status["finished_jobs"],
-            running_job_id=None if job is None else job.get("job_id"),
+            running_job_id=jobs[0]["job_id"] if jobs else None,
         )
 
 

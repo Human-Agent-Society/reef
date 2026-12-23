@@ -16,6 +16,7 @@ from tests.support.round_scripts import (
     run_round,
     set_plan_sizes,
 )
+from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_runs
 
@@ -181,3 +182,12 @@ def test_an_attempt_after_retention_removed_a_call_trains_the_registered_set(
     run_round(tmp_path, reef, "sdft", {"job_samples": 3}, run_id=run_id)
     resume = current_resume(reef, run_id)
     assert resume is not None and resume.done == "round-0-job"
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "sdft"
+    config = {"job_samples": 2}
+    size = 2
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"teacher_context": "Answer: 4"}

@@ -22,7 +22,7 @@ Algorithm
 
 The training algorithm that the training service runs for each job: a weight algorithm gives the loss of each
 optimizer step, and a harness evolution method (a ``HarnessAlgorithm``) edits the harness tree. Each algorithm that
-Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``gepa``. A recipe file names
+Reef has is a built-in of its training backend, with a short name, such as ``sft`` or ``reefine``. A recipe file names
 it in ``job-parameters.objective`` or ``evolution.method``, and a recipe class can name it. See `Recipes
 <../user-guide/recipes.rst>`__ and `Write an algorithm <../developer-guide/write-an-algorithm.rst>`__.
 

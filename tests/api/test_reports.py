@@ -12,6 +12,8 @@ from typing import Any
 
 import jsonschema
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 
 from recipes.sdpo.report import GridRolloutReport
 from recipes.tttd import TTTDGroupedRolloutReport, TTTDJobData, TTTDSamples, TTTDSettings
@@ -19,7 +21,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.http.records import normalize_request_payload
 from reef.core.reports.any_component import AnyComponentReport, any_component_report
@@ -28,7 +29,6 @@ from reef.core.reports.teacher_context import TeacherContextReport
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import JSON_SCHEMA_DIALECT, Report, ReportValidationError
 from reef.samples.context import PipelineContext
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
