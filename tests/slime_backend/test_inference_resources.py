@@ -147,9 +147,14 @@ def test_a_removal_that_ray_does_not_confirm_fails_after_the_rest_of_the_cleanup
 
 
 def test_a_ray_request_that_does_not_return_prevents_no_other_cleanup(ray_session, monkeypatch):
-    returned = threading.Event()
+    asked, returned = threading.Event(), threading.Event()
+
+    def hang(group):
+        asked.set()
+        returned.wait()
+
     monkeypatch.setattr(resources, "REMOVAL_TIMEOUT_S", 0)
-    monkeypatch.setattr(resources.ray.util, "placement_group_table", lambda group: returned.wait())
+    monkeypatch.setattr(resources.ray.util, "placement_group_table", hang)
     owned = component_resources()
     owned.start()
     owned._nodes = ["node"]
@@ -158,8 +163,15 @@ def test_a_ray_request_that_does_not_return_prevents_no_other_cleanup(ray_sessio
         with pytest.raises(RuntimeError, match="did not confirm the removal"):
             owned.close()
         assert ray_session.events == ["connect", "reserve", "release", "retire-processes", "disconnect"]
+        # The request started and did not return, also after the cleanup.
+        assert asked.wait(10)
     finally:
+        requests = [thread for thread in threading.enumerate() if thread.name == "reef-placement-group-removal"]
         returned.set()
+        # The thread calls what this test and its fixture replaced, so it must end before they restore it.
+        for thread in requests:
+            thread.join(10)
+    assert [thread.is_alive() for thread in requests] == [False]
 
 
 # SIGTERM raises SystemExit in the driver, for example while Slime waits for free GPUs.

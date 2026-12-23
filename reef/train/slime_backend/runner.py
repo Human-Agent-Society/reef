@@ -192,8 +192,8 @@ class SlimeJobRunner(SlimeJobs):
         session is unavailable.
 
         The workers keep their weights and optimizer state. The algorithm gets the state of a new run, as in a new
-        driver. ``ValueError``: the jobs ask for the optimizer state (``load_optimizer_state``), and the record of the
-        critic's latest checkpoint does not say that it holds one.
+        driver, and the last job's algorithm is closed. ``ValueError``: the jobs ask for the optimizer state
+        (``load_optimizer_state``), and the record of the critic's latest checkpoint does not say that it holds one.
         """
         critic_root = self.storage.critic_root
         if critic_root is not None:
@@ -207,7 +207,12 @@ class SlimeJobRunner(SlimeJobs):
                 group.check_health()
         if self.rollout_group is not None:
             self.rollout_group.check_health(self.train_timeout_s)
-        self.algorithm = self.bound_algorithm()
+        # ``close_resources`` closes only ``self.algorithm``. So a failed bind leaves the last algorithm to it, and a
+        # failed close below leaves the new one.
+        previous, self.algorithm = self.algorithm, self.bound_algorithm()
+        # ``bind`` can return the same object for each job.
+        if self.algorithm is not previous:
+            previous.close()
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """A task job rolls its tasks out on this runner's rollout engines, as the ``harbor`` parameter says."""

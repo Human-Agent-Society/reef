@@ -717,6 +717,28 @@ def test_the_idle_driver_of_a_dataset_job_trains_the_next_dataset(reusing):
 
 
 @pytest.mark.unit
+def test_a_restart_trains_an_unfinished_job_whose_parameters_a_new_job_cannot_have(stepped, monkeypatch):
+    harbor = {"step_deadline_seconds": 30}
+    job = replace(sft_job(stepped), parameters={**parameters("slime_dataset"), "harbor": harbor})
+    with pytest.raises(ValueError, match=r"takes no .*step_deadline_seconds"):
+        stepped.submit(job)
+    with monkeypatch.context() as patch:
+        # An earlier Reef accepted the job.
+        patch.setattr(stepped, "check_job", lambda job: None)
+        stepped.submit(job)
+
+    # The job thread finds the job in its directory, as after a restart.
+    stepped.start_jobs()
+    wait_until(lambda: stepped.status("job-0").state != "running")
+
+    status = stepped.status("job-0")
+    assert status.state == "finished", status.error
+    # Its driver can stay for the next job.
+    assert stepped.idle_driver.job.job_id == "job-0"
+    assert [event for _, event in driver_events(stepped)] == ["start", "train job-0"]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("cause", ["lost worker", "SIGTERM"])
 def test_a_new_driver_trains_the_job_when_the_idle_one_ended_and_released_its_workers(reusing, cause):
     ended(reusing, sft_job(reusing))
@@ -999,7 +1021,9 @@ def test_a_cancelled_job_stays_cancelled_when_its_driver_does_not_release_its_wo
         if moment == "during training":
             (directory / "hanging").touch()
             reusing.submit(sft_job(reusing))
-            wait_until((directory / ROLLOUT_FILE).exists)
+            events = reusing.root / "driver-events"
+            # The driver records this event after ROLLOUT_FILE, so a cancel at that file could come before it.
+            wait_until(lambda: events.exists() and "train job-0" in events.read_text())
             reusing.cancel("job-0")
         else:
             patch.setattr(reusing, "driver_metrics", keep_then_cancel)

@@ -474,7 +474,8 @@ class SlimeTrainingComponent(SlimeJobs):
         if "custom-config-path" in written_flags(self.settings.arguments):
             return False
         family = objective_loss_family(job.parameters["objective"])
-        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        # An earlier Reef can have accepted the job, so it parses as in its driver. ``check_job`` is strict.
+        parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
         args = copy.copy(self.loss_family_args(family, parameters))
         # The job only copies the deployment's file. An algorithm can choose another in configure_backend_args.
         if args.megatron_config_path != self.args.megatron_config_path:

@@ -70,6 +70,7 @@ from reef.train.slime_backend.jobs import ROLLOUT_FILE, continued_rollout_id
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm, TrainResult
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.opd.algorithm import OpdSettings
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
@@ -672,6 +673,78 @@ def test_the_next_job_on_the_same_workers_needs_all_of_them_and_a_new_run_of_the
         with pytest.raises(type(error), match=str(error)):
             stack.component.prepare_next_job()
         group.check_health = lambda: None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [None, "bind", "close"])
+def test_the_algorithm_of_each_job_is_closed_once(tmp_path, stacks, monkeypatch, failure) -> None:
+    bound: list[SftAlgorithm] = []
+
+    class ClientFamily(SftAlgorithm):
+        """Each bound object owns a client, as with a teacher engine."""
+
+        closes = 0
+
+        def bind(self, config=None, *, critic_steps_per_actor=None, critic_only_steps=0):
+            if failure == "bind" and bound:
+                raise RuntimeError("failed bind")
+            bound.append(ClientFamily())
+            return bound[-1]
+
+        def close(self):
+            self.closes += 1
+            if failure == "close" and self is bound[0]:
+                raise RuntimeError("failed close")
+
+    monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: ClientFamily())
+    stack = stacks(tmp_path)
+    stack.group.check_health = lambda: None
+    if failure is None:
+        stack.component.prepare_next_job()
+        assert [algorithm.closes for algorithm in bound] == [1, 0] and stack.component.algorithm is bound[1]
+    else:
+        with pytest.raises(RuntimeError, match=f"failed {failure}"):
+            stack.component.prepare_next_job()
+
+    # The driver closes the runner after its last job, and after an error above. It then has no other error.
+    stack.component.close()
+    assert [algorithm.closes for algorithm in bound] == ([1] if failure == "bind" else [1, 1])
+
+
+@pytest.mark.unit
+def test_an_algorithm_that_all_jobs_share_stays_open_until_the_runner_closes(tmp_path, stacks, monkeypatch) -> None:
+    closed: list[SlimeAlgorithm] = []
+
+    class SharedFamily(SftAlgorithm):
+        def close(self):
+            closed.append(self)
+
+    shared = SharedFamily()
+    monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: shared)
+    stack = stacks(tmp_path)
+    stack.group.check_health = lambda: None
+    for _ in range(2):
+        stack.component.prepare_next_job()
+        assert stack.component.algorithm is shared and not closed
+    stack.component.close()
+    assert closed == [shared]
+
+
+@pytest.mark.unit
+def test_the_next_job_replaces_the_client_of_the_teacher_engine(tmp_path, stacks) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "vocab_size": 8}))
+    stack = stacks(tmp_path, loss_family="opd")
+    stack.group.check_health = lambda: None
+    stack.component.loss_family_config = OpdSettings(
+        teacher_url="http://teacher:30001", teacher_model_path=str(tmp_path)
+    )
+    clients = []
+    for _ in range(2):
+        stack.component.prepare_next_job()
+        clients.append(stack.component.algorithm.teacher.client)
+    assert [client.is_closed for client in clients] == [True, False]
+    stack.component.close()
+    assert clients[1].is_closed
 
 
 @pytest.mark.unit

@@ -454,8 +454,8 @@ Rules
   ``algorithm_options`` set a flag that ``training.options`` also sets.
 - A ``loss-type`` in the job's ``options`` must agree with the algorithm's ``loss_type``, or the training service
   refuses the algorithm's jobs.
-- The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job's
-  driver starts the workers with the job's algorithm and ``algorithm_options``. The training service refuses a job
+- The jobs of one deployment can name different algorithms, one for each scenario's recipe. On Slime, each job
+  trains on workers that started with its algorithm and ``algorithm_options``. The training service refuses a job
   whose algorithm cannot run with the deployment's options, such as a critic when the deployment starts none.
 - An algorithm supports `score centering <../../reef/train/slime_backend/objectives/score_centering/__init__.py>`__ only
   when its ``policy_gradient_weight`` returns a weight.
