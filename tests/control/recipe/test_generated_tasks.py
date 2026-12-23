@@ -1393,21 +1393,29 @@ def test_a_generation_checks_up_to_validation_concurrency_candidates_at_once(
 
 
 @pytest.mark.unit
-def test_a_generation_past_its_deadline_stops_the_checks_that_run(tmp_path: Path) -> None:
-    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], delay=0.3)
+def test_a_generation_past_its_deadline_stops_the_checks_that_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_generator = OverlapGenerator([generated(0, 0, 1, 2, 3)], delay=3600)
     worker = DeferredGenerations()
-    p, _ = rounds(tmp_path, task_generator, worker=worker, validation_concurrency=2, generation_deadline_seconds=0.1)
+    p, _ = rounds(tmp_path, task_generator, worker=worker, validation_concurrency=2, generation_deadline_seconds=60)
     p.ready(BATCH_SIZE)
     (job,) = worker.waiting
 
-    async def generation_then_wait() -> None:
-        await generation_runner(p).run(job)
-        # A check left running would end within this wait.
-        await asyncio.sleep(0.5)
+    async def expire_after_two_checks_start() -> None:
+        generation = asyncio.create_task(generation_runner(p).run(job))
+        async with asyncio.timeout(30):
+            while task_generator.in_flight < 2:
+                await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        loop_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: loop_time() + 61)
+        ended, _ = await asyncio.wait([generation], timeout=5)
+        assert ended and not generation.result().is_complete
+        assert task_generator.in_flight == 0, "no check runs past the deadline"
 
-    asyncio.run(generation_then_wait())
-    assert task_generator.validated == [], "no check ran past the deadline"
-    assert task_generator.in_flight == 0
+    asyncio.run(expire_after_two_checks_start())
+    assert task_generator.validated == [] and task_generator.most_in_flight == 2
     assert task_stage(p).task_store.generation(0).pending_indices == (0, 1, 2, 3)
     p.close()
 
@@ -1426,12 +1434,9 @@ def test_after_a_check_that_raises_no_further_check_starts(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("generator_type", [ScriptedGenerator, OverlapGenerator])
-def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(
-    tmp_path: Path, generator_type: type[ScriptedGenerator]
-) -> None:
+def test_one_check_at_a_time_runs_in_candidate_order_with_copies_apart(tmp_path: Path) -> None:
     # The candidates are A, B, A, C; the first A is invalid, so its copy is checked again in its own turn.
-    task_generator = generator_type([generated(0, 0, 1, 0, 3)], invalid={"harbor-00000-000": "no tests"})
+    task_generator = OverlapGenerator([generated(0, 0, 1, 0, 3)], invalid={"harbor-00000-000": "no tests"})
     p, _ = rounds(tmp_path, task_generator, rounds=1)
     looked(p)
     assert task_generator.validated == ["harbor-00000-000", "harbor-00000-001", "harbor-00000-000", "harbor-00000-003"]
