@@ -421,7 +421,8 @@ class SlimeTrainingComponent(SlimeJobs):
         the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment, the algorithm
         (``configure_backend_args``) or the actor's overrides (``role_arguments``) select the first three, so the
         check reads the arguments that the job's actor workers get after clearing Slime's automatic startup-weight
-        ``no_load_optim`` value. Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm
+        ``no_load_optim`` value; ``no_save_optim`` must be off in both those and the base arguments, which the
+        checkpoint storage reads. Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm
         can name these functions or none; with any other function, each job needs new workers.
         """
         family = objective_loss_family(job.parameters["objective"])
@@ -439,6 +440,8 @@ class SlimeTrainingComponent(SlimeJobs):
             and not args.keep_old_actor
             and not args.no_load_optim
             # A checkpoint without optimizer state starts Adam again on new workers: the live workers keep theirs.
+            # The checkpoint storage records it from the base arguments, the actor's workers save from theirs.
+            and not base_args.no_save_optim
             and not args.no_save_optim
             and args.ref_update_interval is None
         )

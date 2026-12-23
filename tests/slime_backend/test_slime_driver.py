@@ -692,6 +692,16 @@ def test_can_keep_workers_distinguishes_startup_no_load_optim_from_actor_overrid
 
         monkeypatch.setattr(slime_component, "role_arguments", actor_saves_no_optimizer)
         assert component.can_keep_workers(job) is False
+
+        # The checkpoint storage reads no_save_optim from the base arguments, whatever the actor's override says.
+        def actor_saves_the_optimizer(args: Any, _role: str) -> Any:
+            override = types.SimpleNamespace(**vars(args))
+            override.no_save_optim = False
+            return override
+
+        family_args.no_save_optim = True
+        monkeypatch.setattr(slime_component, "role_arguments", actor_saves_the_optimizer)
+        assert component.can_keep_workers(job) is False
     finally:
         component.close()
 
