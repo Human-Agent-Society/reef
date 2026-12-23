@@ -399,6 +399,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         during open. Calls ``ensure_current()`` on a cache hit so in-place schema changes are still detected; evicts
         and closes the cached handle if ``ensure_current()`` raises or the file identity changes.
         """
+        identity: tuple[int, int] | None = None
         try:
             current_stat = database.stat()
         except FileNotFoundError:
@@ -426,12 +427,14 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 if not create and not database.exists():
                     return None
                 raise
-        try:
-            opened_stat = database.stat()
-        except BaseException:
-            opened.close()
-            raise
-        self.settings_databases[key] = ((opened_stat.st_dev, opened_stat.st_ino), opened)
+        if identity is None:
+            try:
+                opened_stat = database.stat()
+            except BaseException:
+                opened.close()
+                raise
+            identity = (opened_stat.st_dev, opened_stat.st_ino)
+        self.settings_databases[key] = (identity, opened)
         self.settings_databases.move_to_end(key)
         while len(self.settings_databases) > MAX_CACHED_SETTINGS_DATABASES:
             _, (_, evicted) = self.settings_databases.popitem(last=False)
