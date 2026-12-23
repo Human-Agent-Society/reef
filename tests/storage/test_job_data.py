@@ -393,3 +393,16 @@ def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_
     assert job_task_files(job) == (task.files,)
     with pytest.raises(ValueError, match="line 1 names no valid task"):
         job_tasks(job)
+    # A tampered header kind must fail verify_job_data instead of making readers silently return empty.
+    header = json.loads((job / JOB_FILE).read_text())
+    (job / JOB_FILE).write_text(json.dumps({**header, "kind": "trajectory"}))
+    with pytest.raises(ValueError, match="line 1 has kind 'task', and the header names 'trajectory'"):
+        verify_job_data(job)
+    (job / JOB_FILE).write_text(json.dumps(header))
+    # A tampered digest must be rejected by job_task_files so path lookup cannot escape the store.
+    line = json.loads((job / SAMPLES_FILE).read_text())
+    for bad_digest in ("../../escape", "digest"):
+        line["files"]["digest"] = bad_digest
+        (job / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
+        with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
+            job_task_files(job)

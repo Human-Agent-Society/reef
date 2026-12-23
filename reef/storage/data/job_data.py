@@ -461,8 +461,9 @@ def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
     """The name in the task file store of each task of the job data directory ``directory``, in job order.
 
     Reads only ``partition`` and ``digest`` from each line's ``files`` object, so store-backed reads still accept
-    existing task directory names that ``JobTask`` rejects (such as a POSIX name holding ``\\``). ``ValueError`` for
-    another format or for a line without valid ``partition`` and ``digest`` fields.
+    existing task directory names that ``JobTask`` rejects (such as a POSIX name holding ``\\``). ``digest`` must be
+    64 lowercase hexadecimal characters. ``ValueError`` for another format or for a line without valid ``partition``
+    and ``digest`` fields.
     """
     if job_header(directory).kind != "task":
         return ()
@@ -471,7 +472,10 @@ def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
         for number, line in enumerate(lines, start=1):
             try:
                 files = json.loads(line)["files"]
-                found.append(TaskFiles(files["partition"], files["digest"]))
+                digest = files["digest"]
+                if not isinstance(digest, str) or FILES_DIGEST_PATTERN.fullmatch(digest) is None:
+                    raise ValueError("digest must be 64 lowercase hexadecimal characters")
+                found.append(TaskFiles(files["partition"], digest))
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError(
                     f"{directory}/{SAMPLES_FILE} line {number} names no valid task files: {exc!r}"
@@ -482,9 +486,10 @@ def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
 def verify_job_data(directory: Path) -> WrittenJobData:
     """The header of the job data directory ``directory``, after a check that ``samples.jsonl`` agrees with it.
 
-    The check reads one line at a time. The number of lines must be the header's ``sample_count``, and the SHA-256
-    of the ``key_encoding`` of each line, in order, must be the header's ``key``. ``ValueError`` for another format,
-    for a line that is not a JSON object, or for a count or a key that differs.
+    The check reads one line at a time. The number of lines must be the header's ``sample_count``, each line's
+    ``kind`` must match the header's ``kind``, and the SHA-256 of the ``key_encoding`` of each line, in order, must
+    be the header's ``key``. ``ValueError`` for another format, for a line that is not a JSON object, or for a count,
+    a kind or a key that differs.
 
     A component calls it after it copies a directory across storage. Reef's own reads do not call it.
     """
@@ -500,6 +505,11 @@ def verify_job_data(directory: Path) -> WrittenJobData:
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not JSON: {exc}") from exc
             if not isinstance(entry, dict):
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not a JSON object")
+            if entry.get("kind") != header.kind:
+                raise ValueError(
+                    f"{directory}/{SAMPLES_FILE} line {sample_count} has kind {entry.get('kind')!r}, "
+                    f"and the header names {header.kind!r}"
+                )
             digest.update(key_encoding(entry))
     if sample_count != header.sample_count:
         raise ValueError(
