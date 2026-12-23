@@ -131,6 +131,7 @@ A refused request gets a JSON body that says what is wrong:
    HTTP/1.1 404 Not Found
    Content-Type: application/json; charset=utf-8
    X-Request-ID: 4f0c2a9e8d1b4c7e9a3f5b6d2e1c0a98
+   Cache-Control: no-store
 
    {"error": {"code": "scenario_not_found", "message": "unknown scenario 'missing'", "retryable": false,
               "details": {}},
@@ -154,6 +155,8 @@ A refused request gets a JSON body that says what is wrong:
 
    ``request_id`` : string
        The ID of the failure in Reef's log, also in the ``X-Request-ID`` header.
+
+The answer has ``Cache-Control: no-store``, so that no cache repeats it.
 
 **Model routes.** ``/v1/*`` and the routes below ``/reef/scenarios/{scenario}`` that end in ``/v1/...`` answer as a model
 provider does: with the message as text, or with a JSON body that the entry names. A read of the inference status is

@@ -214,7 +214,9 @@ def test_each_scenario_registers_its_own_root_snapshot_with_no_parent(tmp_path: 
 
 
 @pytest.mark.integration
-def test_configured_factory_registers_a_scenario_from_its_context(tmp_path: Path, fake_git_lfs: None) -> None:
+def test_configured_factory_registers_a_scenario_from_its_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_git_lfs: None
+) -> None:
     context = RepositoryBackendContext(work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
     factory = GitLFSArtifactBackend.from_config({"repository": str(tmp_path / "artifacts.git")}, context=context)
 
@@ -224,6 +226,11 @@ def test_configured_factory_registers_a_scenario_from_its_context(tmp_path: Path
     tree = backend.materialize(root).local_path
     assert tree is not None
     assert (tree / "agent" / "AGENTS.md").read_text(encoding="utf-8") == "seed rules\n"
+
+    def fetch_manifest(self: GitLFSRepositoryBackend) -> None:
+        raise AssertionError("the listing reads the manifest of a scenario that the repository lists")
+
+    monkeypatch.setattr(GitLFSRepositoryBackend, "metadata", fetch_manifest)
     assert factory.list_registrations() == ("math",)
 
 
