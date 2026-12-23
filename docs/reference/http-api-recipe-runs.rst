@@ -1,9 +1,9 @@
 HTTP API: recipe runs
 =====================
 
-A scenario runs a recipe directory (RFC #2370): a person starts a run with the service token. Each round of a run
-runs two scripts: ``src``, which makes the round's candidates, and the tests, which decide whether a candidate
-serves.
+A scenario runs a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__ (RFC #2370): a person starts a run
+with the service token. Each round of a run runs two scripts: ``src``, which makes the round's candidates, and the
+tests, which decide whether a candidate serves.
 
 A scenario runs at most one recipe at a time. Its rounds, and the state of its two scripts, belong to the run: a new
 run starts from empty states.

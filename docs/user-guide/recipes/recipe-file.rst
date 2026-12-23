@@ -7,7 +7,7 @@ minimal file, how to mount it, and each of its sections. The `settings reference
 <../../reference/configuration-settings.rst#recipe-file>`__ lists the keys and defaults.
 
 A recipe directory, such as the ``minimal`` recipe, has no recipe file: ``reef recipe run`` starts it on a scenario
-(`Write a recipe <../../developer-guide/write-a-recipe.rst#run-the-recipe>`__).
+(`The recipe directory <recipe-directory.rst>`__). Use that form for a new recipe.
 
 A minimal file
 --------------

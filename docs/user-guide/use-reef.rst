@@ -113,8 +113,8 @@ In a second terminal, from the checkout root, when ``/healthz`` answers:
    export REEF_TOKEN=reef-local
    reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
 
-`The deployment file <../reference/configuration.rst>`__ lists every key of ``serve.yaml``, and `Write a recipe
-<../developer-guide/write-a-recipe.rst>`__ every key of ``recipe.yml``.
+`The deployment file <../reference/configuration.rst>`__ lists every key of ``serve.yaml``, and `The recipe
+directory <recipes/recipe-directory.rst#recipe-yml>`__ every key of ``recipe.yml``.
 
 2. Call the model
 -----------------
@@ -246,8 +246,8 @@ artifact IDs to their share of the traffic, in percent. Each model response name
 header ``x-reef-artifact-id``.
 
 To hold new versions back instead of serving each one at once, give the recipe directory tests: a script that runs
-after each round's ``src`` and decides which candidate serves, or none (`Write a recipe
-<../developer-guide/write-a-recipe.rst#the-manifest>`__). A recipe class decides with its activation rule instead
+after each round's ``src`` and decides which candidate serves, or none (`The recipe directory
+<recipes/recipe-directory.rst#tests>`__). A recipe class decides with its activation rule instead
 (`Operate a deployment <operate.rst#hold-new-versions-back>`__).
 
 Use it for your own workload
@@ -298,10 +298,9 @@ lists every key.
 Your recipe
 ~~~~~~~~~~~
 
-Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. ``minimal``
-and ``sdft`` are recipe directories: run them with ``reef recipe run``, as in step 1. The other recipes are recipe
-classes: start from the ``recipe.yaml`` of the example, and mount it with ``reef scenario mount demo recipe.yaml``
-(`The recipe file <recipes/recipe-file.rst>`__). A running job finishes, and the next job uses the new recipe.
+Pick the recipe or the training algorithm that fits the feedback you have, and start from its example. Most recipes
+are recipe directories: run them with ``reef recipe run``, as in step 1. When the example has a ``recipe.yaml``
+instead, mount it with ``reef scenario mount demo recipe.yaml`` (`The recipe file <recipes/recipe-file.rst>`__). A running job finishes, and the next job uses the new recipe.
 
 .. list-table::
    :header-rows: 1

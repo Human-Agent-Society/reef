@@ -28,7 +28,8 @@ A scenario *mounts* a recipe file while Reef runs, with ``reef scenario mount``.
 time. A scenario that mounts no recipe keeps its records and trains nothing.
 
 A recipe can also be a **recipe directory**: a manifest, ``recipe.yml``, an image and a script. Reef runs it on a
-scenario in rounds, and the script decides what each round trains and serves. You start it with ``reef recipe run``.
+scenario in rounds, and the script decides what each round trains and serves. You start it with ``reef recipe run``
+(`The recipe directory <../user-guide/recipes/recipe-directory.rst>`__).
 
 **4. Records and reports.** Each model call through Reef is stored as a **record**. Reef returns its ID, the
 **receipt**, in the response header ``x-reef-agent-record-id``. Your code then sends a **report** on the run, with
