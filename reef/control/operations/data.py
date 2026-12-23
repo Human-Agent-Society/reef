@@ -20,7 +20,7 @@ import json
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,7 @@ from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_arch
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.trajectory.atif import has_image_content
 from reef.core.work.data import DATA_SYNC_QUEUE, ITEM_KINDS, MAX_QUERY_LIMIT, ItemKind, check_owner
+from reef.protocol.base import require_text
 from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
@@ -597,17 +598,19 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
     store = data.require_store()
     current = touched_items(store, owner, ids)
     uses: dict[str, list[Use]] = {}
+    preview: list[StoredItem] = []
     for item in current:
-        after = patched_metadata(item.metadata, patch)["scenarios"]
+        patched = patched_metadata(item.metadata, patch)
+        preview.append(replace(item, metadata=patched))
+        after = patched["scenarios"]
         for scenario, split in after.items():
             if item.scenarios.get(scenario) != split:
                 uses.setdefault(scenario, []).append(new_use(item.kind, split))
     check_uses(data, owner, uses)
-    # Named scenarios and sets always count as changed, so a concurrent removal between the read above and the write,
-    # or a retry after a failed sync enqueue, still syncs them (matching update_item_lists).
+    # Validate named scenarios before writing so an invalid key cannot commit metadata without syncing.
     scenarios_patch = patch.get("scenarios")
     named_scenarios = (
-        {scenario for scenario in scenarios_patch if isinstance(scenario, str)}
+        {require_text(scenario, "scenario") for scenario in scenarios_patch}
         if isinstance(scenarios_patch, Mapping)
         else set()
     )
@@ -616,8 +619,17 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         for set_kind, key in SET_KEYS.items()
         if isinstance(values := patch.get(key), list)
     }
+    # Look up holders before writing so a lookup failure leaves the write unapplied, and union any extra transition
+    # observed in the committed rows.
+    touched = changed_use_scenarios(store, owner, current, preview, named_sets, named_scenarios)
     updated = store.update(owner, ids, patch)
-    touched = changed_use_scenarios(store, owner, current, updated, named_sets, named_scenarios)
+    written = {item.item_id: item for item in updated}
+    if any(
+        item.scenarios != written[item.item_id].scenarios
+        or held_sets(item.metadata) != held_sets(written[item.item_id].metadata)
+        for item in preview
+    ):
+        touched |= changed_use_scenarios(store, owner, preview, updated)
     synced = sync_touched(data, owner, touched, wait=wait)
     return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
 

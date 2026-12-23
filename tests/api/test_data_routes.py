@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import tarfile
+import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -29,7 +30,9 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.data_access import DataAccess
 from reef.control.operations import data as data_operations
 from reef.control.recipe.base import Recipe
+from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.tasks.harbor import write_harbor_task
+from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
@@ -443,11 +446,21 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
 ) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     request_sync = data_operations.request_data_sync
+    run_sync = DataSyncWorker.run_item
     requested: list[str] = []
+    queued: list[WorkItem] = []
+    gate = threading.Event()
+    gate.set()
 
     def recorded_request(queue: WorkQueue, owner: str, scenario: str) -> WorkItem:
         requested.append(scenario)
-        return request_sync(queue, owner, scenario)
+        item = request_sync(queue, owner, scenario)
+        queued.append(item)
+        return item
+
+    def gated_run_item(self: DataSyncWorker, item: WorkItem, lease_lost: threading.Event):
+        gate.wait(timeout=10.0)
+        return run_sync(self, item, lease_lost)
 
     async def check(client: TestClient) -> None:
         base = "/reef/namespaces/acme/data"
@@ -485,18 +498,41 @@ def test_a_metadata_change_syncs_only_the_scenarios_whose_uses_change(
         assert await syncs_of("metadata", both) == ["math", "review"]
 
         # Without a wait, the response returns before the sync ends, and the sync is still requested.
-        requested.clear()
-        unassigned = {"ids": ["t1"], "patch": {"scenarios": {"math": None}}, "wait": False}
-        response = await client.post(f"{base}/metadata", headers=AUTH, json=unassigned)
-        assert response.status == 200, await response.text()
-        assert (await response.json())["synced"] is False
-        assert requested == ["math"]
-        requested.clear()
-        left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}, "wait": False}
-        response = await client.post(f"{base}/metadata/lists", headers=AUTH, json=left)
-        assert response.status == 200, await response.text()
-        assert (await response.json())["synced"] is False
-        assert requested == ["math"]
+        monkeypatch.setattr(DataSyncWorker, "run_item", gated_run_item)
+        queued.clear()
+        gate.clear()
+        try:
+            requested.clear()
+            unassigned = {"ids": ["t1"], "patch": {"scenarios": {"math": None}}, "wait": False}
+            response = await client.post(f"{base}/metadata", headers=AUTH, json=unassigned)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is False
+            assert requested == ["math"]
+            requested.clear()
+            left = {"ids": ["t1"], "lists": {"trajectory_sets": {"remove": ["day-1"]}}, "wait": False}
+            response = await client.post(f"{base}/metadata/lists", headers=AUTH, json=left)
+            assert response.status == 200, await response.text()
+            assert (await response.json())["synced"] is False
+            assert requested == ["math"]
+        finally:
+            gate.set()
+        assert queued
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while True:
+            pending = [
+                item
+                for item in queued
+                if (current := dispatcher.coordination.work_queue.read(DATA_SYNC_QUEUE, item.id)) is not None
+                and not current.final
+            ]
+            if not pending:
+                break
+            assert asyncio.get_running_loop().time() < deadline, pending
+            await asyncio.sleep(0.05)
+        # An empty scenario name is refused before committing any other metadata field.
+        bad_scenario = {"ids": ["t1"], "patch": {"scenarios": {"": None}, "tags": ["unwritten"]}}
+        assert (await client.post(f"{base}/metadata", headers=AUTH, json=bad_scenario)).status == 400
+        assert (await (await client.get(f"{base}/t1", headers=AUTH)).json())["metadata"]["tags"] == ["new"]
         for route, body in (("metadata", {**both, "wait": "no"}), ("metadata/lists", {**tagged, "wait": None})):
             assert (await client.post(f"{base}/{route}", headers=AUTH, json=body)).status == 400, body
 
