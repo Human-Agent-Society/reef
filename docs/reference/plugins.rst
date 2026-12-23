@@ -390,7 +390,7 @@ Import from ``reef.plugins.sandbox``.
   Abstract: ``move_requested``, ``record``, ``stop``.
 - ``SandboxHandoff``: Optional provider interface for tracking a rollout's sandboxes and recovering them after a worker exits.
   Abstract: ``attempt``, ``recover``.
-- ``RemoteExecutor``: Launch each process in a cloud sandbox of one provider; :meth:`open` keeps one sandbox for several.
+- ``RemoteExecutor``: Launch each process in a cloud sandbox of one provider; ``open`` keeps one sandbox for several.
   Abstract: ``from_config``, ``has_image``, ``open``, ``preflight``, ``reap``, ``with_program``.
 - ``RemoteSession``: One running cloud sandbox: launch processes in it, pull what they wrote, close it when done.
   Abstract: ``launch``, ``public_url``, ``read_file``, ``run``, ``start``, ``stop``, ``write_file``.
