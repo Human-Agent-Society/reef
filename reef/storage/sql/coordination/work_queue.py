@@ -10,7 +10,20 @@ from dataclasses import replace
 from typing import ClassVar, Literal
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, and_, bindparam, case, exists, func, insert, literal_column, not_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    bindparam,
+    case,
+    exists,
+    func,
+    insert,
+    literal_column,
+    not_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -297,18 +310,34 @@ class SQLWorkQueue(SQLWorkQueueBase):
             query = base_query.order_by(order_sequence).limit(1)
         else:
             active = self.table.alias("active")
+            active_branches = []
+            for state in sorted(HELD_STATES):
+                if fair_group == "scenario":
+                    branch_group: ColumnElement[str] = active.c.scenario
+                else:
+                    branch_group = self._group_key(active.c.item_id, dialect)
+                active_branches.append(
+                    select(branch_group.label("group_key")).where(active.c.queue == queue, active.c.state == state)
+                )
             if fair_group == "scenario":
-                same_group = active.c.scenario == item.c.scenario
+                item_group: ColumnElement[str] = item.c.scenario
             else:
-                same_group = self._group_key(active.c.item_id, dialect) == self._group_key(item.c.item_id, dialect)
-            active_count = (
-                select(func.count())
-                .select_from(active)
-                .where(active.c.queue == item.c.queue, active.c.state.in_(sorted(HELD_STATES)), same_group)
-                .correlate(item)
-                .scalar_subquery()
+                item_group = self._group_key(item.c.item_id, dialect)
+            # Split HELD_STATES via UNION ALL so SQLite probes the (queue, state) index instead of scanning
+            # work_item_by_scenario, and group in a subquery so PostgreSQL never sees mismatched GROUP BY binds.
+            active_keys = union_all(*active_branches).subquery("active_keys")
+            active_counts = (
+                select(active_keys.c.group_key, func.count().label("active_count"))
+                .group_by(active_keys.c.group_key)
+                .cte("active_counts")
             )
-            query = base_query.order_by(active_count, order_sequence).limit(1)
+            query = (
+                select(item)
+                .select_from(item.outerjoin(active_counts, active_counts.c.group_key == item_group))
+                .where(*conditions)
+                .order_by(func.coalesce(active_counts.c.active_count, 0), order_sequence)
+                .limit(1)
+            )
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True, of=item)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):
