@@ -161,11 +161,14 @@ def test_a_round_trains_the_train_tasks_of_a_benchmark_and_reads_their_rewards(t
                 for number in range(ANSWERED_ROUNDS + 1):
                     if number:
                         rounds.open(number, 1, None, None)
-                    rounds.advance(rounds.current(), "decided")
                     rounds.write_summary(RoundSummary(number, "kept", reason=f"round {number}"))
+                    if number < ANSWERED_ROUNDS:
+                        rounds.advance(rounds.current(), "decided")
             answered = (await (await client.get(run_path, headers=AUTH)).json())["rounds"]
             assert [item["round"] for item in answered] == list(range(1, ANSWERED_ROUNDS + 1))
-            assert [item["decision"]["reason"] for item in answered[-2:]] == ["round 19", "round 20"]
+            assert answered[-2]["decision"]["reason"] == "round 19"
+            # Control stored the summary of the newest round, and did not mark the round decided yet.
+            assert (answered[-1]["stage"], answered[-1]["decision"]) == ("src", None)
             assert all(item["training"] is None for item in answered)
 
     try:

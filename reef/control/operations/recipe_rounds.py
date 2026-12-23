@@ -108,11 +108,16 @@ def read_recipe_run(access: ScenarioAccess, queue: WorkQueue, scenario: str, run
         if run is None:
             raise MissingResourceError(f"scenario {scenario!r} has no recipe run {run_id!r}")
         store = scenario_recipe_rounds(current, run_id)
+        records = store.newest(ANSWERED_ROUNDS)
+        # One read of the commits for all the rounds: a scenario may have many.
+        waits = any(record.resume is not None and record.resume.done is not None for record in records)
+        history = current.store.history() if waits else ()
         rounds: list[JsonValue] = []
-        for record in store.newest(ANSWERED_ROUNDS):
-            summary = store.summary(record.round)
+        for record in records:
+            # Control stores the summary before it marks the round decided, and may stop between the two.
+            summary = store.summary(record.round) if record.stage == "decided" else None
             key = None if record.resume is None else record.resume.done
-            training = None if key is None else train_action_progress(current, queue, run_id, key)
+            training = None if key is None else train_action_progress(current, queue, run_id, key, history)
             rounds.append(
                 record.document()
                 | {
