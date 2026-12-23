@@ -53,9 +53,9 @@ from reef.control.operations.data import (
 )
 from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
-from reef.core.http.auth import add_signed_download, signed_download_url
+from reef.core.http.auth import signed_download_url
 from reef.core.http.payload import read_object
-from reef.core.http.public import HOLD_ROUTES, ROUTES
+from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
 
@@ -387,7 +387,7 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
         )
         return web.json_response(receipt)
 
-    add_signed_download(app, ROUTES["data.get_archive"].path, archive)
+    add_public_route(app, "data.get_archive", archive)
     add_public_route(app, "data.get_item", read)
     add_public_route(app, "data.delete_item", delete)
 

@@ -18,6 +18,8 @@ from urllib.parse import urlencode
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
+from reef.core.http.public import ROUTES
+from reef.core.http.routes import ScopedCredential, routes_pattern
 from reef.protocol.base import canonical_json
 
 #: The most seconds that a signed download URL stays valid.
@@ -238,20 +240,29 @@ def round_credential(request: web.Request) -> RoundCredential | None:
     return request.get(ROUND_CREDENTIAL)
 
 
+def routes_opened_by(credential: ScopedCredential) -> re.Pattern[str]:
+    """The anchored regular expression of the raw paths of the public routes (``reef.core.http.public.ROUTES``) that
+    ``credential`` opens (``PublicRoute.credentials``). Each route's method is checked apart from it."""
+    return routes_pattern(route for route in ROUTES.values() if credential in route.credentials)
+
+
 #: The harness pages a person opens by a link: the only routes that read a credential from the query string.
-PAGE_ROUTES = re.compile(r"^/reef/harness/(requests/[^/]+|artifacts/\d{1,9})/page$")
+PAGE_ROUTES = routes_opened_by("page_key")
 
 #: The routes a recipe's own evaluation calls reach, matched on the raw path so an escaped scenario name stays one
 #: segment: the only routes an evaluation token opens.
-EVALUATION_ROUTES = re.compile(r"^/reef/scenarios/[^/]+(/components/[^/]+|/artifacts/[^/]+)?/evaluation/v1/.+$")
+EVALUATION_ROUTES = routes_opened_by("evaluation_token")
 
 #: The routes of the scripts of a recipe's rounds, matched on the raw path: a round token opens them for the scenario
 #: that the router reads from the path.
-ROUND_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/rounds/v1/.+$")
+ROUND_ROUTES = routes_opened_by("round_token")
 
 #: The unrecorded calls to the model that a scenario serves, matched on the raw path: the only other routes that a
 #: round token opens, for ``src`` alone. The evaluation routes that name an artifact or a component stay closed.
-ROUND_MODEL_ROUTES = re.compile(r"^/reef/scenarios/[^/]+/evaluation/v1/.+$")
+ROUND_MODEL_ROUTES = routes_opened_by("src_round_token")
+
+#: The routes that need no credential: probes, such as the bundled configs' ready checks and orchestrators, call them.
+PUBLIC_PATHS = frozenset(route.path for route in ROUTES.values() if route.access == "public")
 
 
 def constant_time_match(presented: bytes, expected_values: Iterable[bytes]) -> bool:
@@ -431,7 +442,8 @@ def create_authentication_middleware(
 
     1. A queue route (``QUEUE_ROUTES``) skips this middleware: its handler
        authenticates the deployment's queue credentials itself.
-    2. Without tokens, and on ``/healthz`` and ``/readyz``, every request opens.
+    2. Without tokens, and on the paths of the ``public`` routes
+       (``PUBLIC_PATHS``: ``/healthz`` and ``/readyz``), every request opens.
     3. A page key (``page_key_opens``). The two harness pages
        (``PAGE_ROUTES``) accept a credential in the query on a GET that carries
        no Authorization header: they are links a person opens in a browser,
@@ -479,11 +491,10 @@ def create_authentication_middleware(
     async def authenticate(request: web.Request, handler):
         if request.match_info.route in request.app.get(QUEUE_ROUTES, ()):
             return await handler(request)
-        # /healthz and /readyz stay reachable without credentials: probes (the
-        # bundled configs' ready checks, orchestrators) cannot authenticate.
+        # The public routes stay reachable without credentials: probes cannot authenticate.
         if (
             accepted
-            and request.path not in ("/healthz", "/readyz")
+            and request.path not in PUBLIC_PATHS
             and not request_authorized(request, accepted, evaluation_accepted)
         ):
             raise web.HTTPUnauthorized(text="invalid service token")

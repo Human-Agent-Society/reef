@@ -67,10 +67,10 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
-from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.core.http.public import ROUTES
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -117,8 +117,16 @@ logger = logging.getLogger(__name__)
 CLIENT_CHECK_SECONDS = 1.0
 #: The status of a call whose client disconnected before the engine answered. No client reads it; the access log does.
 CLIENT_CLOSED_REQUEST_STATUS = 499
-#: The model routes that an inference replica answers: the model calls, and Anthropic's token count.
-INFERENCE_PATHS = (*MODEL_CALL_ROUTES, "/v1/messages/count_tokens")
+#: The operations of the model routes that an inference replica answers: the model calls, and Anthropic's token count.
+INFERENCE_OPERATIONS = (
+    "inference.post_chat_completions",
+    "inference.post_responses",
+    "inference.post_messages",
+    "inference.post_count_tokens",
+)
+#: The paths of ``INFERENCE_OPERATIONS``: the model call routes of a client (``MODEL_CALL_ROUTES`` of
+#: ``reef_client.provider_protocol``), and the token count.
+INFERENCE_PATHS = tuple(ROUTES[operation].path for operation in INFERENCE_OPERATIONS)
 
 
 @dataclass
@@ -710,4 +718,4 @@ class InferenceReplica:
         return response
 
 
-__all__ = ["INFERENCE_PATHS", "InferenceReplica"]
+__all__ = ["INFERENCE_OPERATIONS", "INFERENCE_PATHS", "InferenceReplica"]

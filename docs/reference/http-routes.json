@@ -2,631 +2,972 @@
   {
     "operation": "service.get_health",
     "method": "GET",
-    "path": "/healthz"
+    "path": "/healthz",
+    "access": "public",
+    "credentials": []
   },
   {
     "operation": "artifact_imports.post_import_artifact",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/artifacts"
+    "path": "/reef/scenarios/{scenario}/artifacts",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_create",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data"
+    "path": "/reef/namespaces/{owner}/data",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_query",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data"
+    "path": "/reef/namespaces/{owner}/data",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.post_create_trajectories",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/trajectories"
+    "path": "/reef/namespaces/{owner}/data/trajectories",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_create_tasks",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/tasks"
+    "path": "/reef/namespaces/{owner}/data/tasks",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.put_replace_task",
     "method": "PUT",
-    "path": "/reef/namespaces/{owner}/data/tasks/{item_id}"
+    "path": "/reef/namespaces/{owner}/data/tasks/{item_id}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_update",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/metadata"
+    "path": "/reef/namespaces/{owner}/data/metadata",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_start",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/imports"
+    "path": "/reef/namespaces/{owner}/data/imports",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_start",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/exports"
+    "path": "/reef/namespaces/{owner}/data/exports",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_transfer",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/imports/{transfer_id}"
+    "path": "/reef/namespaces/{owner}/data/imports/{transfer_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.get_transfer",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/exports/{transfer_id}"
+    "path": "/reef/namespaces/{owner}/data/exports/{transfer_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.get_groups",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/groups/{key}"
+    "path": "/reef/namespaces/{owner}/data/groups/{key}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.get_sets",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/sets/{kind}"
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.post_sets",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/data/sets/{kind}"
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_stored_set",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}"
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.put_stored_set",
     "method": "PUT",
-    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}"
+    "path": "/reef/namespaces/{owner}/data/sets/{kind}/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_archive",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/{item_id}/archive"
+    "path": "/reef/namespaces/{owner}/data/{item_id}/archive",
+    "access": "read",
+    "credentials": [
+      "signed_download"
+    ]
   },
   {
     "operation": "data.get_item",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/data/{item_id}"
+    "path": "/reef/namespaces/{owner}/data/{item_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.delete_item",
     "method": "DELETE",
-    "path": "/reef/namespaces/{owner}/data/{item_id}"
+    "path": "/reef/namespaces/{owner}/data/{item_id}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_deleted",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/deleted-items"
+    "path": "/reef/namespaces/{owner}/deleted-items",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.post_restore",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/deleted-items/restore"
+    "path": "/reef/namespaces/{owner}/deleted-items/restore",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.delete_purge",
     "method": "DELETE",
-    "path": "/reef/namespaces/{owner}/deleted-items/{item_id}"
+    "path": "/reef/namespaces/{owner}/deleted-items/{item_id}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_collections",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/collections"
+    "path": "/reef/namespaces/{owner}/collections",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.put_collection",
     "method": "PUT",
-    "path": "/reef/namespaces/{owner}/collections/{name}"
+    "path": "/reef/namespaces/{owner}/collections/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_collection",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/collections/{name}"
+    "path": "/reef/namespaces/{owner}/collections/{name}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.delete_collection",
     "method": "DELETE",
-    "path": "/reef/namespaces/{owner}/collections/{name}"
+    "path": "/reef/namespaces/{owner}/collections/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.post_collection_scenarios",
     "method": "POST",
-    "path": "/reef/namespaces/{owner}/collections/{name}/scenarios"
+    "path": "/reef/namespaces/{owner}/collections/{name}/scenarios",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.get_holds",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.get_holds",
     "method": "GET",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "data.put_hold",
     "method": "PUT",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.put_hold",
     "method": "PUT",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.delete_hold",
     "method": "DELETE",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "data.delete_hold",
     "method": "DELETE",
-    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}"
+    "path": "/reef/namespaces/{owner}/scenarios/{scenario}/trajectory-sets/{name}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_newest",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations"
+    "path": "/reef/scenarios/{scenario}/evaluations",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_evaluation",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_rollouts",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_calls",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_call",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls/{attempt}/{index}"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/calls/{attempt}/{index}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_trajectories",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/trajectories"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts/{task_index}/{repeat}/trajectories",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_export",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.get_capabilities",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/evaluation-capabilities"
+    "path": "/reef/scenarios/{scenario}/evaluation-capabilities",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "evaluations.post_start",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/evaluations"
+    "path": "/reef/scenarios/{scenario}/evaluations",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "evaluations.post_cancel",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/cancel"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/cancel",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "evaluations.post_retry",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/retry"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/retry",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "evaluations.post_resume",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/resume"
+    "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/resume",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "harness.get_manifest",
     "method": "GET",
-    "path": "/reef/harness"
+    "path": "/reef/harness",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "harness.post_import_files",
     "method": "POST",
-    "path": "/reef/harness/import"
+    "path": "/reef/harness/import",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "harness.get_artifacts",
     "method": "GET",
-    "path": "/reef/harness/artifacts"
+    "path": "/reef/harness/artifacts",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "harness.get_adapters",
     "method": "GET",
-    "path": "/reef/harness/adapters"
+    "path": "/reef/harness/adapters",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "recipe_runs.post_start",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/recipe-runs"
+    "path": "/reef/scenarios/{scenario}/recipe-runs",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "recipe_runs.get_runs",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe-runs"
+    "path": "/reef/scenarios/{scenario}/recipe-runs",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "recipe_runs.get_run",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}"
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "recipe_runs.post_stop",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop"
+    "path": "/reef/scenarios/{scenario}/recipe-runs/{run_id}/stop",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "recipe_rounds.get_round",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/round"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/round",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_state_keys",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_state",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.put_state",
     "method": "PUT",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.delete_state",
     "method": "DELETE",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/state/{owner}/{key}",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_propose",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/propose"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/propose",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_records",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/records"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/records",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_record",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/records/{record_id}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/records/{record_id}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_set",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/sets"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/sets",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_set",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/sets/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/sets/{key}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_tasks",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_tasks",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_task_archive",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks/{item_id}/archive"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/tasks/{item_id}/archive",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_train",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/train"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/train",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_training",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/train/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/train/{key}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_artifact_tree",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts/{artifact_id}/tree"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts/{artifact_id}/tree",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_artifact",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/artifacts",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_evaluation",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_evaluation",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.get_evaluation_rollout",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat}"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/evaluations/{key}/rollouts/{task_index}/{repeat}",
+    "access": "read",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_resume",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/resume"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/resume",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "recipe_rounds.post_finish",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/rounds/v1/finish"
+    "path": "/reef/scenarios/{scenario}/rounds/v1/finish",
+    "access": "manage",
+    "credentials": [
+      "round_token"
+    ]
   },
   {
     "operation": "records.post_import_record",
     "method": "POST",
-    "path": "/reef/records"
+    "path": "/reef/records",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "records.post_import_records",
     "method": "POST",
-    "path": "/reef/records/batch"
+    "path": "/reef/records/batch",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "records.post_report",
     "method": "POST",
-    "path": "/reef/report"
+    "path": "/reef/report",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "records.post_train",
     "method": "POST",
-    "path": "/reef/train"
+    "path": "/reef/train",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "samples.get_samples",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/samples"
+    "path": "/reef/scenarios/{scenario}/samples",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "samples.get_processing",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing"
+    "path": "/reef/scenarios/{scenario}/sample-processing",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "samples.get_processing_detail",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}"
+    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "samples.get_processing_log",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs"
+    "path": "/reef/scenarios/{scenario}/sample-processing/{task_id}/logs",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "samples.get_next_job",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/next-job"
+    "path": "/reef/scenarios/{scenario}/next-job",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenario_files.get_files",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files"
+    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/files",
+    "access": "read",
+    "credentials": [
+      "signed_download"
+    ]
   },
   {
     "operation": "scenario_files.get_jobs",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/jobs"
+    "path": "/reef/scenarios/{scenario}/jobs",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenario_files.get_requests",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/requests"
+    "path": "/reef/scenarios/{scenario}/requests",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_scenarios",
     "method": "GET",
-    "path": "/reef/scenarios"
+    "path": "/reef/scenarios",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_scenario_settings",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/settings"
+    "path": "/reef/scenarios/{scenario}/settings",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_scenario_contract",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/contract"
+    "path": "/reef/scenarios/{scenario}/contract",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_record_list",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/records"
+    "path": "/reef/scenarios/{scenario}/records",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_commit_list",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/commits"
+    "path": "/reef/scenarios/{scenario}/commits",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_operation_list",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/operations"
+    "path": "/reef/scenarios/{scenario}/operations",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_record_detail",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/records/{record_id}"
+    "path": "/reef/scenarios/{scenario}/records/{record_id}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_artifacts",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/artifacts"
+    "path": "/reef/scenarios/{scenario}/artifacts",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.put_recipe_source",
     "method": "PUT",
-    "path": "/reef/recipe-sources/{sha256}"
+    "path": "/reef/recipe-sources/{sha256}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.get_recipe_source",
     "method": "GET",
-    "path": "/reef/recipe-sources/{sha256}"
+    "path": "/reef/recipe-sources/{sha256}",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_create_scenario",
     "method": "POST",
-    "path": "/reef/scenarios"
+    "path": "/reef/scenarios",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_update_scenario",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/update"
+    "path": "/reef/scenarios/{scenario}/update",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.delete_scenario",
     "method": "DELETE",
-    "path": "/reef/scenarios/{scenario}"
+    "path": "/reef/scenarios/{scenario}",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_restore_selection",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/restore"
+    "path": "/reef/scenarios/{scenario}/restore",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_train_from_artifact",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/train-from"
+    "path": "/reef/scenarios/{scenario}/train-from",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_redeploy_scenario",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/redeploy"
+    "path": "/reef/scenarios/{scenario}/redeploy",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_cancel_job",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/jobs/{job_id}/cancel"
+    "path": "/reef/scenarios/{scenario}/jobs/{job_id}/cancel",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "scenarios.post_cancel_request",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/requests/{request_id}/cancel"
+    "path": "/reef/scenarios/{scenario}/requests/{request_id}/cancel",
+    "access": "manage",
+    "credentials": []
   },
   {
     "operation": "system.get_artifact_page",
     "method": "GET",
-    "path": "/reef/harness/artifacts/{step}/page"
+    "path": "/reef/harness/artifacts/{step}/page",
+    "access": "read",
+    "credentials": [
+      "page_key"
+    ]
   },
   {
     "operation": "system.get_step_records",
     "method": "GET",
-    "path": "/reef/harness/artifacts/{step}/records"
+    "path": "/reef/harness/artifacts/{step}/records",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "system.get_request_page",
     "method": "GET",
-    "path": "/reef/harness/requests/{record_id}/page"
+    "path": "/reef/harness/requests/{record_id}/page",
+    "access": "read",
+    "credentials": [
+      "page_key"
+    ]
   },
   {
     "operation": "system.get_request_progress",
     "method": "GET",
-    "path": "/reef/harness/requests/{record_id}/progress"
+    "path": "/reef/harness/requests/{record_id}/progress",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "system.get_status",
     "method": "GET",
-    "path": "/reef/status"
+    "path": "/reef/status",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "tasks.get_tasks",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/tasks"
+    "path": "/reef/scenarios/{scenario}/tasks",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "tasks.get_record_reads",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/record-reads"
+    "path": "/reef/scenarios/{scenario}/record-reads",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "tasks.get_task_store",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store"
+    "path": "/reef/scenarios/{scenario}/task-store",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "tasks.get_store_documents",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/documents"
+    "path": "/reef/scenarios/{scenario}/task-store/documents",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "tasks.get_state_documents",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/task-store/state-documents"
+    "path": "/reef/scenarios/{scenario}/task-store/state-documents",
+    "access": "read",
+    "credentials": []
+  },
+  {
+    "operation": "inference.post_chat_completions",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "access": "use",
+    "credentials": []
+  },
+  {
+    "operation": "inference.post_responses",
+    "method": "POST",
+    "path": "/v1/responses",
+    "access": "use",
+    "credentials": []
+  },
+  {
+    "operation": "inference.post_messages",
+    "method": "POST",
+    "path": "/v1/messages",
+    "access": "use",
+    "credentials": []
+  },
+  {
+    "operation": "inference.post_count_tokens",
+    "method": "POST",
+    "path": "/v1/messages/count_tokens",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "inference.get_startup_status",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/inference/status"
+    "path": "/reef/scenarios/{scenario}/inference/status",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "inference.get_target",
     "method": "GET",
-    "path": "/reef/scenarios/{scenario}/inference/target"
+    "path": "/reef/scenarios/{scenario}/inference/target",
+    "access": "read",
+    "credentials": []
   },
   {
     "operation": "inference.post_scenario_inference",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/v1/{route}"
+    "path": "/reef/scenarios/{scenario}/v1/{route}",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "inference.post_evaluation",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/evaluation/v1/{route}"
+    "path": "/reef/scenarios/{scenario}/evaluation/v1/{route}",
+    "access": "use",
+    "credentials": [
+      "evaluation_token",
+      "src_round_token"
+    ]
   },
   {
     "operation": "inference.post_component_evaluation",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}"
+    "path": "/reef/scenarios/{scenario}/components/{component}/evaluation/v1/{route}",
+    "access": "use",
+    "credentials": [
+      "evaluation_token"
+    ]
   },
   {
     "operation": "inference.post_artifact_attempt",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt"
+    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/chat/completions/attempt",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "inference.post_artifact_evaluation_attempt",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/chat/completions/attempt"
+    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/chat/completions/attempt",
+    "access": "use",
+    "credentials": [
+      "evaluation_token"
+    ]
   },
   {
     "operation": "inference.post_artifact",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}"
+    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}",
+    "access": "use",
+    "credentials": []
   },
   {
     "operation": "inference.post_artifact_evaluation",
     "method": "POST",
-    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route}"
+    "path": "/reef/scenarios/{scenario}/artifacts/{artifact_id}/evaluation/v1/{route}",
+    "access": "use",
+    "credentials": [
+      "evaluation_token"
+    ]
   },
   {
     "operation": "inference.get_readiness",
     "method": "GET",
-    "path": "/readyz"
+    "path": "/readyz",
+    "access": "public",
+    "credentials": []
   }
 ]

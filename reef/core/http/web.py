@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from reef.core.http.auth import create_authentication_middleware
+from reef.core.http.auth import add_signed_download, create_authentication_middleware
 from reef.core.http.errors import translate_errors
 from reef.core.http.public import ROUTES
 
@@ -19,9 +19,13 @@ MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
 def add_public_route(app: web.Application, operation: str, handler: Handler, *, head: bool = True) -> None:
-    """Bind one declared operation. A GET also answers HEAD unless the service disables it."""
+    """Bind one declared operation. A GET also answers HEAD unless the service disables it. A route that a download
+    signature opens (``signed_download`` in its credentials) is added as a signed download (``add_signed_download``),
+    which answers HEAD too."""
     route = ROUTES[operation]
-    if route.method == "GET" and head:
+    if "signed_download" in route.credentials:
+        add_signed_download(app, route.path, handler)
+    elif route.method == "GET" and head:
         app.router.add_get(route.path, handler)
     else:
         app.router.add_route(route.method, route.path, handler)

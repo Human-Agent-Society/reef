@@ -188,9 +188,16 @@ def undocumented() -> list[str]:
 
 
 def http_routes() -> str:
-    """List every Reef-owned operation in the notation used by the HTTP documentation."""
+    """List every Reef-owned operation in the notation used by the HTTP documentation, with who may call it and the
+    credentials other than a service token that open it."""
     endpoints = [
-        {"operation": name, "method": route.method, "path": path}
+        {
+            "operation": name,
+            "method": route.method,
+            "path": path,
+            "access": route.access,
+            "credentials": sorted(route.credentials),
+        }
         for name, route in ROUTES.items()
         for path in route.paths()
     ]
