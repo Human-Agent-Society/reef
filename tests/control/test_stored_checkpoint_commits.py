@@ -182,7 +182,7 @@ def test_control_commits_selects_syncs_and_imports_by_name_and_holds_no_byte_of_
         weights_view = inference.resolve_artifact(weights)
         assert weights_view.local_path is not None
         assert (weights_view.local_path / MODEL).read_bytes() == model
-        assert not list((tmp_path / "inference").rglob("AGENTS.md"))
+        assert not list((tmp_path / "inference").rglob("harness.txt"))
         # Each later snapshot carries the weights: another service reads both components from the store.
         for artifact_id, text in (
             (evolved, "evolved"),
