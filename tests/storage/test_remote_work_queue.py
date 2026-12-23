@@ -178,6 +178,7 @@ def test_search_walks_creation_order_and_preserves_filters_on_each_page():
     requests = []
 
     def respond(request):
+        assert request.url.path == "/internal/v1/training/jobs/search"
         body = json.loads(request.content)
         requests.append(body)
         remaining = [item for item in stored if item.created_sequence > body["after_sequence"]]
