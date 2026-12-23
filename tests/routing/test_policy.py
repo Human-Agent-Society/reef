@@ -14,7 +14,7 @@ import json
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -862,23 +862,23 @@ def test_time_spent_encoding_or_decoding_counts_against_the_call_deadline(
 
     management = case.controller.management
     assert management is not None
-
-    def delayed(function: Callable[..., object]) -> Callable[..., object]:
-        def slow(*arguments: object, **options: object) -> object:
-            time.sleep(0.1)
-            return function(*arguments, **options)
-
-        return slow
-
-    # Only the client's own JSON step is slowed, not the test server's.
-    codec: dict[str, Callable[..., object]] = {"dumps": json.dumps, "loads": json.loads}
+    now, deadline = 0.0, 30.0
+    management = replace(management, timeout_seconds=deadline)
+    codec = {"dumps": json.dumps, "loads": json.loads}
     step = "dumps" if slow_step == "encode" else "loads"
-    codec[step] = delayed(codec[step])
-    monkeypatch.setattr(policy_module, "json", SimpleNamespace(**codec))
-    current = case.router.document
-    candidate = current + "# candidate\n"
+    original = codec[step]
+
+    def finish_after_deadline(*arguments: object, **options: object) -> object:
+        nonlocal now
+        now = deadline + 1
+        return original(*arguments, **options)
+
+    # Only the client's clock advances during its JSON step.
+    monkeypatch.setattr(policy_module, "json", SimpleNamespace(**{**codec, step: finish_after_deadline}))
+    monkeypatch.setattr(policy_module, "time", SimpleNamespace(monotonic=lambda: now))
+    candidate = case.router.document + "# candidate\n"
     with pytest.raises(RouterPolicyError, match="not sent" if slow_step == "encode" else "after its deadline"):
-        management.replace(candidate, etag(current), deadline=time.monotonic() + 0.05)
+        management.replace(candidate, etag(case.router.document), deadline=deadline)
     # A PUT encoded past its deadline is never sent. One whose reply is decoded too late was still applied.
     assert case.router.puts == ([] if slow_step == "encode" else [candidate])
 

@@ -378,8 +378,7 @@ def test_routed_stream_disconnect_keeps_an_incomplete_attempt(tmp_path: Path) ->
                             await asyncio.wait_for(response.content.readexactly(len(first_chunk)), 30) == first_chunk
                         )
                         response.close()
-                        await asyncio.sleep(0.01)
-                        continue_generation.set()
+                        # The provider stays blocked until Reef records the disconnect.
                         scenario = dispatcher.lifecycle.registry.get_or_create("coding")
                         async with asyncio.timeout(30):
                             while not scenario.records.replay("coding"):

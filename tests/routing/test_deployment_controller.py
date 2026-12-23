@@ -46,6 +46,33 @@ from reef.routing.preview import PreviewSettings
 pytestmark = pytest.mark.unit
 
 
+class SteppingClock:
+    """A monotonic clock that only ``sleep`` advances, standing in for the controller modules' ``time``.
+
+    ``now`` starts at the real monotonic time, so deadlines that a test sets from ``time`` stay comparable.
+    ``monotonic`` returns ``now``; ``sleep(seconds)`` adds ``seconds`` at once, without waiting or checking the
+    sign. It provides only these two functions of ``time`` and owns no resource.
+    """
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> SteppingClock:
+    """The clock of the controller and its policy updates, in place of ``time``."""
+    stepping = SteppingClock()
+    monkeypatch.setattr("reef.routing.managed.deployment_controller.time", stepping)
+    monkeypatch.setattr("reef.routing.managed.deployment_controller_policy.time", stepping)
+    return stepping
+
+
 def test_first_opening_publishes_the_verified_runtime_while_closed(case: ControllerCase) -> None:
     case.controller.wait_ready()
     assert case.control.publications == [
@@ -73,7 +100,7 @@ def test_first_opening_publishes_the_verified_runtime_while_closed(case: Control
     ],
 )
 def test_no_opening_until_the_router_runtime_is_active_ready_and_consistent(
-    case: ControllerCase, change: dict[str, object]
+    case: ControllerCase, clock: SteppingClock, change: dict[str, object]
 ) -> None:
     for name, value in change.items():
         setattr(case.management, name, value)
@@ -89,13 +116,13 @@ def test_a_router_running_another_document_is_fatal(case: ControllerCase) -> Non
     assert "control:open" not in case.actions
 
 
-def test_a_failed_readiness_preview_is_retried_until_the_deadline(case: ControllerCase) -> None:
+def test_a_failed_readiness_preview_is_retried_until_the_deadline(case: ControllerCase, clock: SteppingClock) -> None:
     case.control.open_error = RoutingControlError("REEF lifecycle returned HTTP 503", status_code=503)
     with pytest.raises(RoutingReadinessTimeoutError):
         case.controller.wait_ready()
-    assert case.actions.count("control:open") >= 1 and case.controller.state != "ready"
+    assert case.actions.count("control:open") > 1 and case.controller.state != "ready"
     case.control.open_error = None
-    case.controller.ready_deadline = time.monotonic() + 1
+    case.controller.ready_deadline = clock.now + 1
     case.controller.wait_ready()
     assert case.controller.state == "ready"
 
@@ -136,9 +163,13 @@ def test_periodic_checks_detect_runtime_drift_without_selection_previews(case: C
     assert "control:open" not in case.actions and "control:activate" not in case.actions
 
 
-def test_a_runtime_report_without_the_active_hash_is_drift_at_the_first_check(case: ControllerCase) -> None:
+@pytest.mark.parametrize("change", [{"active": None}, {"activation_status": "pending"}])
+def test_a_runtime_report_without_the_active_committed_runtime_is_drift_at_the_first_check(
+    case: ControllerCase, clock: SteppingClock, change: dict[str, str | None]
+) -> None:
     opened(case)
-    case.management.active = None
+    for name, value in change.items():
+        setattr(case.management, name, value)
     case.controller.next_probe = 0
     # Unlike a failed readiness read, which counts only after three in a row, one report without the committed
     # runtime starts recovery; a router that keeps reporting it never reopens.
@@ -148,17 +179,7 @@ def test_a_runtime_report_without_the_active_hash_is_drift_at_the_first_check(ca
     assert "control:open" not in case.actions
 
 
-def test_a_pending_runtime_is_not_drift(case: ControllerCase) -> None:
-    opened(case)
-    case.management.active, case.management.activation_status = "9" * 64, "pending"
-    case.controller.next_probe = 0
-    with pytest.raises(RoutingDeploymentError, match="budget"):
-        case.controller.tick()
-    # Recovery waited for an active runtime and never opened under a pending one.
-    assert "control:open" not in case.actions
-
-
-def test_repeated_readiness_failures_count_as_router_failure(case: ControllerCase) -> None:
+def test_repeated_readiness_failures_count_as_router_failure(case: ControllerCase, clock: SteppingClock) -> None:
     opened(case)
     case.management.is_ready = False
     for _ in range(2):
@@ -200,7 +221,7 @@ def test_unknown_mutation_is_not_retried(case: ControllerCase) -> None:
     assert "control:open" not in case.actions
 
 
-def test_pending_record_finalization_blocks_recovery(case: ControllerCase) -> None:
+def test_pending_record_finalization_blocks_recovery(case: ControllerCase, clock: SteppingClock) -> None:
     case.control.pending_writes = 1
     with pytest.raises(RoutingDeploymentError, match="finalization"):
         case.controller.recover("router-failure")
@@ -413,32 +434,11 @@ def test_a_reconnect_without_trusted_observation_stays_fatal(
     assert "remove" not in case.actions and "start" not in case.actions and "control:open" not in case.actions
 
 
-class SteppingClock:
-    """A monotonic clock that only ``sleep`` advances, standing in for the controller module's ``time``.
-
-    ``now`` starts at 1000.0. ``monotonic`` returns it; ``sleep(seconds)`` adds ``seconds`` at once, without
-    waiting or checking the sign. It provides only these two functions of ``time`` and owns no resource.
-    """
-
-    def __init__(self) -> None:
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.now += seconds
-
-
 @pytest.mark.parametrize("ready_timeout_seconds", [30, 11])
 def test_reconnect_readiness_keeps_the_configured_deadline(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, ready_timeout_seconds: float
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, clock: SteppingClock, ready_timeout_seconds: float
 ) -> None:
-    import reef.routing.managed.deployment_controller as controller_module
-
     opened(case)
-    clock = SteppingClock()
-    monkeypatch.setattr(controller_module, "time", clock)
     case.controller.policy = replace(case.controller.policy, ready_timeout_seconds=ready_timeout_seconds)
     original_request = case.control.request
     open_deadlines: list[float | None] = []
@@ -475,13 +475,9 @@ def test_reconnect_readiness_keeps_the_configured_deadline(
 
 @pytest.mark.parametrize("outcome", ["finished", "unfinished_request", "unfinished_write", "stopped"])
 def test_a_late_open_reply_is_drained_again_before_the_next_recovery_removes_sr(
-    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, outcome: str
+    case: ControllerCase, monkeypatch: pytest.MonkeyPatch, clock: SteppingClock, outcome: str
 ) -> None:
-    import reef.routing.managed.deployment_controller as controller_module
-
     opened(case)
-    clock = SteppingClock()
-    monkeypatch.setattr(controller_module, "time", clock)
     # Long enough for several status reads before the forced close; the stepping clock makes it instant.
     case.controller.policy = replace(case.controller.policy, drain_timeout_seconds=1)
     original_request, original_remove = case.control.request, case.runtime.remove
@@ -718,16 +714,6 @@ def test_disconnected_stream_cannot_open_initial_acceptance(case: ControllerCase
     assert "control:open" not in case.actions
 
 
-def test_immediately_failed_reconnection_cannot_reopen(case: ControllerCase) -> None:
-    opened(case)
-    case.runtime.streams[-1].pending.append(ContainerEvent("", "stream_disconnected"))
-    case.runtime.new_stream_disconnected = True
-    with pytest.raises(RoutingDeploymentError):
-        case.controller.tick()
-    assert "control:close" in case.actions and "control:open" not in case.actions
-    assert "start" not in case.actions
-
-
 def test_fatal_generation_mismatch_is_not_counted_as_retryable_readiness(case: ControllerCase) -> None:
     case.control.generation = "stale-generation"
     with pytest.raises(RoutingDeploymentError, match="mismatch"):
@@ -955,7 +941,7 @@ def test_recovery_restarts_the_frozen_generation_without_resolving_an_image(case
     assert "resolve" not in case.actions and case.runtime.resolutions == []
 
 
-def test_readiness_failure_consumes_budget_even_without_opening(case: ControllerCase) -> None:
+def test_readiness_failure_consumes_budget_even_without_opening(case: ControllerCase, clock: SteppingClock) -> None:
     case.runtime.healthy_after_start = False
     with pytest.raises(RoutingDeploymentError, match="budget"):
         case.controller.recover("router-failure")

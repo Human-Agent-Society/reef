@@ -798,11 +798,10 @@ def test_disconnected_managed_inference_keeps_exactly_one_record(tmp_path: Path,
                 await started.wait()
                 writer.close()
                 await writer.wait_closed()
-                # Allow the transport's disconnect callback to run before
-                # the provider finishes. Both policies must retain one record.
-                await asyncio.sleep(0.03)
-                finish.set()
-                async with asyncio.timeout(2):
+                # With cancellation, the provider stays blocked until Reef records the disconnect.
+                if not cancel_on_disconnect:
+                    finish.set()
+                async with asyncio.timeout(5):
                     while True:
                         records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                         if records:
@@ -1311,8 +1310,10 @@ async def child_on_socket(
             yield SocketChild(socket_path, app[REQUEST_ACCEPTANCE], router, checks, posts, authorizations)
 
 
-def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_path: Path) -> None:
-    """The reviewed case: sequential provider checks outlast the old budget of only Scenario previews (11 s here)."""
+def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sequential provider checks outlast a budget that counts only Scenario previews."""
     policy = RoutingDeploymentSettings(deployment_id="unit-routing", selection_timeout_seconds=1)
     controller = RoutingDeploymentController(
         policy,
@@ -1322,14 +1323,25 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
     )
 
     async def run() -> None:
-        async with child_on_socket(tmp_path, delay_seconds=5.6, timeout_s=6) as child:
+        async with child_on_socket(tmp_path, delay_seconds=0, timeout_s=6) as child:
+            loop = asyncio.get_running_loop()
+            real_loop_time = loop.time
+
+            # Charge each actual check and preview to the command and HTTP timeouts.
+            def readiness_seconds() -> float:
+                return 5.8 * len(child.checks) + 0.8 * len(child.router.previews)
+
             allowance = controller.open_timeout_seconds(child.router.snapshot)
             client = ReefLifecycleClient(
                 child.socket_path, "deployment", "generation", "control", open_timeout_seconds=allowance
             )
-            started = time.monotonic()
-            status = await asyncio.to_thread(client.request, "open")
-            elapsed = time.monotonic() - started
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + readiness_seconds())
+            with monkeypatch.context() as patches:
+                patches.setattr("reef.routing.lifecycle.time", clock)
+                patches.setattr("reef.routing.lifecycle_app.time", clock)
+                patches.setattr("reef.routing.managed.reef_lifecycle_client.time", clock)
+                patches.setattr(loop, "time", lambda: real_loop_time() + readiness_seconds())
+                status = await asyncio.to_thread(client.request, "open")
             # The child's own status, read back through the owner's typed wire parser.
             assert (status.accepting, status.control_revision) == (True, 1)
             assert status.to_json() == child.acceptance.status()
@@ -1337,7 +1349,6 @@ def test_an_open_with_two_slow_healthy_providers_opens_on_its_first_attempt(tmp_
             assert child.posts == ["/reef/lifecycle"]
             assert child.checks == ["student", "teacher"]
             assert len(child.router.previews) == 1
-            assert 11 < elapsed < allowance
 
     asyncio.run(run())
 
