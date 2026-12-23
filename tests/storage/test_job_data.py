@@ -21,6 +21,7 @@ from reef.storage.data.job_data import (
     LocalJobData,
     WrittenJobData,
     job_data_key,
+    job_data_rows,
     job_data_samples,
     job_header,
     job_task_files,
@@ -111,10 +112,16 @@ HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
         ("{", "is not JSON"),
         ("[" * 100000, "is not JSON"),
         (json.dumps([HEADER]), "is not a JSON object"),
-        (json.dumps({**HEADER, "format": 1}), "no job data directory of format 2"),
+        (json.dumps({**HEADER, "format": 1}), "no job data directory of format 2 or 3"),
         (json.dumps({**HEADER, "format": 2.0}), "no job data directory of format 2"),
         (json.dumps({key: value for key, value in HEADER.items() if key != "kind"}), "exactly the keys"),
         (json.dumps({**HEADER, "extra": 1}), "exactly the keys"),
+        (json.dumps({**HEADER, "line_count": 1}), "exactly the keys"),
+        (json.dumps({**HEADER, "format": 3}), "exactly the keys"),
+        (json.dumps({**HEADER, "format": 3, "line_count": 1}), "must count a repeated sample"),
+        (json.dumps({**HEADER, "format": 3, "line_count": 2}), "line_count must be an int"),
+        (json.dumps({**HEADER, "format": 3, "sample_count": 2, "line_count": 0}), "line_count must be an int"),
+        (json.dumps({**HEADER, "format": 3, "sample_count": 2, "line_count": 1, "kind": "task"}), "only trajectories"),
         (json.dumps({**HEADER, "key": "A" * 64}), "64 lowercase hexadecimal"),
         (json.dumps({**HEADER, "key": KEY[:-1]}), "64 lowercase hexadecimal"),
         (json.dumps({**HEADER, "sample_count": True}), "sample_count must be a non-negative int"),
@@ -335,7 +342,7 @@ def test_a_copy_that_differs_from_its_header_fails_the_check(tmp_path):
     write_job_data(JobData("s:data:1", samples), tmp_path / "job")
     lines = (tmp_path / "job" / SAMPLES_FILE).read_text().splitlines(keepends=True)
     for text, message in (
-        (lines[0], "holds 1 samples, and the header names 2"),
+        (lines[0], "holds 1 lines, and the header names 2"),
         (lines[0] + lines[1].replace('"t1"', '"t9"'), "do not have the key"),
         (lines[1] + lines[0], "do not have the key"),
         (lines[0] + lines[1][:-5], "line 2 is not JSON"),
@@ -406,3 +413,88 @@ def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_
         (job / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
         with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
             job_task_files(job)
+
+
+class RepeatedBatches(FixedBatches):
+    """Fixed batches of one sample each, and the number of times that each trains."""
+
+    def __init__(self, samples, repeats) -> None:
+        super().__init__(tuple((sample,) for sample in samples))
+        self.repeats = repeats
+
+    def read_repeats(self, index):
+        return (self.repeats[index],)
+
+
+def repeated_directory(tmp_path, repeats=(3, 1, 2)):
+    samples = [
+        replace(policy_trajectory(name, (1, 2), (1,), (-0.1,), 1.0), group_id=group)
+        for name, group in (("a", None), ("b", None), ("c", "g"))
+    ]
+    written = write_job_data_batches(RepeatedBatches(samples, repeats), tmp_path / "job", workers=2)
+    return tmp_path / "job", written, samples
+
+
+def test_a_repeated_trajectory_is_stored_once_with_its_count(tmp_path):
+    directory, written, samples = repeated_directory(tmp_path)
+    header = json.loads((directory / JOB_FILE).read_text())
+    assert header == {"format": 3, "key": written.key, "sample_count": 6, "kind": "trajectory", "line_count": 3}
+    lines = [json.loads(line) for line in (directory / SAMPLES_FILE).read_text().splitlines()]
+    assert [line.get("repeat") for line in lines] == [3, None, 2]
+    assert [(row.sample, row.repeat) for row in job_data_rows(directory, ())] == list(
+        zip(samples, (3, 1, 2), strict=True)
+    )
+    assert verify_job_data(directory) == job_header(directory) == written
+
+    # The samples come pass by pass, and a later copy of a comparison group is a group of its own.
+    trained = list(job_data_samples(directory, ()))
+    a, b, c = samples
+    assert trained[:4] == [a, b, c, a] and trained[5] == a
+    assert trained[4].trajectory == c.trajectory and trained[4].group_id not in (None, "g")
+    data = read_job_data(directory, ())
+    assert data.samples == tuple(trained)
+    assert data.samples[0].trajectory is data.samples[3].trajectory is data.samples[5].trajectory
+
+
+def test_the_repeats_are_part_of_the_key_and_a_job_without_one_keeps_format_two(tmp_path):
+    _, first, samples = repeated_directory(tmp_path / "first")
+    _, second, _ = repeated_directory(tmp_path / "second", (2, 1, 2))
+    directory, plain, _ = repeated_directory(tmp_path / "plain", (1, 1, 1))
+    assert len({first.key, second.key, plain.key}) == 3
+    assert plain.key == job_data_key(JobData("d", tuple(samples)))
+    assert json.loads((directory / JOB_FILE).read_text())["format"] == 2
+
+
+def test_the_size_of_the_directory_does_not_grow_with_the_repeat(tmp_path):
+    small, _, _ = repeated_directory(tmp_path / "small", (2, 1, 1))
+    large, written, _ = repeated_directory(tmp_path / "large", (9_000_000_000, 1, 1))
+    assert written.sample_count == 9_000_000_002
+    size = [(directory / SAMPLES_FILE).stat().st_size for directory in (small, large)]
+    assert size[1] - size[0] == len("9000000000") - 1
+
+
+@pytest.mark.parametrize("repeat", [1, 0, -2, 2.0, True, "2", None])
+def test_a_malformed_repeat_is_refused(tmp_path, repeat):
+    directory, _, _ = repeated_directory(tmp_path)
+    lines = [json.loads(line) for line in (directory / SAMPLES_FILE).read_text().splitlines()]
+    lines[0]["repeat"] = repeat
+    (directory / SAMPLES_FILE).write_text("".join(json.dumps(line) + "\n" for line in lines))
+    with pytest.raises(ValueError, match="malformed job data"):
+        list(job_data_rows(directory, ()))
+    with pytest.raises(ValueError, match="malformed job data"):
+        verify_job_data(directory)
+
+
+def test_a_copy_with_another_repeat_fails_the_check(tmp_path):
+    directory, _, _ = repeated_directory(tmp_path)
+    text = (directory / SAMPLES_FILE).read_text()
+    (directory / SAMPLES_FILE).write_text(text.replace('"repeat":3', '"repeat":4'))
+    with pytest.raises(ValueError, match="holds 7 samples, and the header names 6"):
+        verify_job_data(directory)
+
+
+def test_a_task_cannot_repeat(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    with pytest.raises(ValueError, match="only a trajectory"):
+        write_job_data_batches(RepeatedBatches([task], (2,)), tmp_path / "job", workers=1)

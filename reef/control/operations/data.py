@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -43,14 +44,30 @@ from reef.storage.data.metadata import (
     created_metadata,
     patched_metadata,
 )
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SET_KEYS, SetNotFoundError, StoredSet, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
+from reef.storage.data.tasks import SPLIT_NAMES, SplitName
 
 #: The most items in one create call: the most trajectories of one upload before RFC #1028.
 MAX_ITEMS_PER_CREATE = 1000
 #: The item kinds by name, so that a query parameter becomes an ``ItemKind``.
 KINDS: dict[str, ItemKind] = {kind: kind for kind in ITEM_KINDS}
+#: The splits by name, so that a query parameter becomes a ``SplitName``.
+SPLITS: dict[str, SplitName] = {split: split for split in SPLIT_NAMES}
+#: The fields of the filter of a data request (``requested_filter``).
+FILTER_FIELDS = (
+    "kind",
+    "scenario",
+    "split",
+    "request_type",
+    "group_key",
+    "group_value",
+    "benchmark",
+    "trajectory_set",
+    "id_prefix",
+)
 #: The longest time a write waits for control to sync the scenarios that it touched.
 SYNC_WAIT_SECONDS = 30.0
 #: The wait between two looks at the sync items.
@@ -386,50 +403,106 @@ def store_task_items(
     return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}
 
 
+def requested_filter(fields: Mapping[str, object]) -> ItemFilter:
+    """The ``ItemFilter`` of the filter fields of a data request: the query of ``GET data`` or the body of
+    ``POST data/count``. Each key of ``FILTER_FIELDS`` is optional, and every other key of ``fields`` is a
+    ``ValueError``.
+
+    ``kind``, ``scenario``, ``split``, ``request_type``, ``benchmark``, ``trajectory_set`` and ``id_prefix`` are
+    strings, the fields of the same name; empty strings for those fields are omitted. ``group_key`` and ``group_value``
+    are kept as given and give ``group``: ``(group_key, group_value)``, with None when ``group_value`` is left out or
+    null. Raise ``ValueError`` for a value that is not a string, ``group_value`` without ``group_key``, and a filter
+    that ``ItemFilter`` refuses.
+    """
+    unknown = sorted(set(fields) - set(FILTER_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown filter fields {unknown}; a filter has {', '.join(FILTER_FIELDS)}")
+    for key, value in fields.items():
+        if not isinstance(value, str) and not (key == "group_value" and value is None):
+            raise ValueError(f"{key} must be a string")
+    values = {
+        key: value
+        for key, value in fields.items()
+        if isinstance(value, str) and (value or key in ("group_key", "group_value"))
+    }
+    kind, split = values.get("kind"), values.get("split")
+    if kind is not None and kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
+    if split is not None and split not in SPLITS:
+        raise ValueError(f"split must be one of {', '.join(SPLIT_NAMES)}, got {split!r}")
+    group_key = values.get("group_key")
+    if group_key is None and "group_value" in fields:
+        raise ValueError("group_value needs group_key")
+    return ItemFilter(
+        kind=None if kind is None else KINDS[kind],
+        scenario=values.get("scenario"),
+        split=None if split is None else SPLITS[split],
+        request_type=values.get("request_type"),
+        group=None if group_key is None else (group_key, values.get("group_value")),
+        benchmark=values.get("benchmark"),
+        trajectory_set=values.get("trajectory_set"),
+        id_prefix=values.get("id_prefix"),
+    )
+
+
 def query_items(
     data: DataAccess,
     owner: str,
+    item_filter: ItemFilter,
     *,
-    kind: str | None,
-    scenario: str | None,
     after: int,
     limit: int,
     content: bool,
-    group: tuple[str, str | None] | None = None,
-    benchmark: str | None = None,
-    trajectory_set: str | None = None,
-    id_prefix: str | None = None,
     before: int | None = None,
 ) -> dict[str, Any]:
-    """The items of ``owner`` after ``after``, at most ``limit``: ``{owner, items, next}``, each item with its
-    content when ``content`` (``item_json``), else without. ``group`` keeps only the items of one group,
-    ``benchmark`` only the task items of one benchmark, ``trajectory_set`` only the trajectory items of one
-    trajectory set, and ``id_prefix`` only the items whose ID starts with it (``DataStore.query``). With
+    """The items of ``owner`` in ``item_filter`` after ``after``, at most ``limit`` (``DataStore.query``):
+    ``{owner, items, next}``, each item with its content when ``content`` (``item_json``), else without. With
     ``before``, the items come newest first, from the one just before ``before``.
 
     ``next`` is the ``after`` of the next page, or with ``before`` the ``before`` of the next page: the sequence of
     the page's last item. It is null after the last item.
     """
-    if kind is not None and kind not in KINDS:
-        raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")
-    checked_kind = None if kind is None else KINDS[kind]
-    found = data.require_store().query(
-        owner,
-        kind=checked_kind,
-        scenario=scenario,
-        after=after,
-        limit=limit,
-        content=content,
-        group=group,
-        benchmark=benchmark,
-        trajectory_set=trajectory_set,
-        id_prefix=id_prefix,
-        before=before,
-    )
+    found = data.require_store().query(owner, item_filter, after=after, limit=limit, content=content, before=before)
     return {
         "owner": owner,
         "items": [item_json(item, content=content) for item in found],
         "next": found[-1].sequence if len(found) == limit else None,
+    }
+
+
+def count_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """The number of items of ``owner`` in the filter of ``body`` (``requested_filter``): ``{owner, count}``. It is
+    the number of items that a reader gets when it pages through ``GET data`` with the same filter to the end
+    (``DataStore.count``)."""
+    check_owner(owner)
+    return {"owner": owner, "count": data.require_store().count(owner, requested_filter(body))}
+
+
+def read_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    """The items of ``owner`` that ``{"ids": [...], "content": false}`` names: ``{owner, items, missing}``.
+
+    ``ids`` holds 1 to ``MAX_QUERY_LIMIT`` distinct item IDs, each a non-empty string. ``content``, a boolean that is
+    false when left out, adds each item's content (``item_json``). ``items`` has each stored item once, in the order
+    of ``ids``. ``missing`` has the IDs that name no item of ``owner``, in the order of ``ids``. So each ID is in
+    exactly one of the two lists. Raise ``ValueError`` for another body.
+    """
+    check_owner(owner)
+    ids, content = body.get("ids"), body.get("content", False)
+    if not body.keys() <= {"ids", "content"} or not isinstance(ids, list) or not isinstance(content, bool):
+        raise ValueError("the body holds 'ids', an array of item IDs, and optionally 'content', a boolean")
+    if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
+        raise ValueError(f"a read names 1 to {MAX_QUERY_LIMIT} items")
+    if any(not isinstance(item_id, str) or not item_id for item_id in ids):
+        raise ValueError("each item ID is a non-empty string")
+    repeated = sorted(item_id for item_id, count in Counter(ids).items() if count > 1)
+    if repeated:
+        raise ValueError(f"a read names each item once; repeated: {repeated}")
+    found = data.require_store().read_many(owner, ids, content=content)
+    stored = {item.item_id for item in found}
+    return {
+        "owner": owner,
+        "items": [item_json(item, content=content) for item in found],
+        "missing": [item_id for item_id in ids if item_id not in stored],
     }
 
 
@@ -829,9 +902,11 @@ def parsed_metadata(text: str | None) -> Mapping[str, Any]:
 
 
 __all__ = [
+    "FILTER_FIELDS",
     "MAX_ITEMS_PER_CREATE",
     "SYNC_WAIT_SECONDS",
     "check_task_directories",
+    "count_items",
     "create_items",
     "create_stored_set",
     "create_task_directories",
@@ -847,11 +922,13 @@ __all__ = [
     "purge_item",
     "query_items",
     "read_item",
+    "read_items",
     "read_stored_set",
     "read_stored_sets",
     "replace_task_files",
     "replace_task_item",
     "replace_task_reference",
+    "requested_filter",
     "restore_items",
     "set_listing",
     "store_items",

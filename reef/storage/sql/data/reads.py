@@ -10,7 +10,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.storage.data.items import ItemGroup, StoredItem
-from reef.storage.data.queries import check_filters, check_groups, check_query
+from reef.storage.data.queries import ItemFilter, check_groups, check_page
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.tables import batches
 
@@ -69,34 +69,14 @@ class ItemReads:
     def query(
         self,
         owner: str,
+        item_filter: ItemFilter,
         *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
         after: int = 0,
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
-        group: tuple[str, str | None] | None = None,
-        benchmark: str | None = None,
-        trajectory_set: str | None = None,
-        id_prefix: str | None = None,
         before: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        check_query(
-            owner,
-            kind,
-            scenario,
-            after,
-            limit,
-            origin=origin,
-            request_type=request_type,
-            group=group,
-            benchmark=benchmark,
-            trajectory_set=trajectory_set,
-            id_prefix=id_prefix,
-            before=before,
-        )
+        check_page(owner, after, limit, before)
         items = self.database.items_table
         # Without content, read only the columns of the metadata: content_json can be large.
         columns = (
@@ -104,36 +84,14 @@ class ItemReads:
             if content
             else (items.c.sequence, items.c.owner, items.c.item_id, items.c.metadata_json, items.c.digest)
         )
-        source, sequence, conditions = self.filtered(owner, kind, scenario, origin, request_type, after)
+        source, sequence, conditions = self.filtered(owner, item_filter, after)
         statement = select(*columns).select_from(source).where(*conditions)
-        if group is not None:
-            value = self.database.metadata_string(group[0])
-            statement = statement.where(value.is_(None) if group[1] is None else value == group[1])
-            if group[0] == "evaluation_id" and group[1] is not None:
-                # The same condition in the form of the index data_item_by_evaluation_sequence, which finds the rows.
-                statement = statement.where(self.database.evaluation_id() == group[1])
-        for set_kind, name in (("benchmark", benchmark), ("trajectory_set", trajectory_set)):
-            if name is not None:
-                member = self.database.item_sets_table.alias(f"{set_kind}_member")
-                statement = statement.join(
-                    member,
-                    and_(
-                        member.c.owner == items.c.owner,
-                        member.c.sequence == items.c.sequence,
-                        member.c.kind == set_kind,
-                        member.c.name == name,
-                    ),
-                )
-        if id_prefix is not None:
-            statement = statement.where(self.database.has_id_prefix(id_prefix))
         # A page before a sequence reads backward from it, newest first. ``sequence`` is the column of the item
         # sequence that ``filtered`` reads in order: the use's for a scenario, else the item's.
         # A read of an ID prefix alone, such as the calls of one rollout, sorts the rows of the prefix's index range:
         # ordered by ``sequence`` itself, PostgreSQL can walk the primary key for a prefix whose row count it
         # overestimates, and read every row of the table.
-        prefix_only = id_prefix is not None and all(
-            value is None for value in (kind, scenario, origin, request_type, group, benchmark, trajectory_set)
-        )
+        prefix_only = item_filter.id_prefix is not None and item_filter == ItemFilter(id_prefix=item_filter.id_prefix)
         ordered = sequence + 0 if prefix_only else sequence
         order = ordered if before is None else ordered.desc()
         if before is not None:
@@ -142,33 +100,16 @@ class ItemReads:
             found = connection.execute(statement.order_by(order).limit(limit)).mappings().all()
             return self.database.stored_items(connection, owner, found, content=content)
 
-    def count(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-        after: int = 0,
-    ) -> int:
-        check_filters(owner, kind, scenario, origin, request_type, after)
-        source, _, conditions = self.filtered(owner, kind, scenario, origin, request_type, after)
+    def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
+        check_page(owner, after, MAX_QUERY_LIMIT)
+        source, _, conditions = self.filtered(owner, item_filter, after)
         statement = select(func.count()).select_from(source).where(*conditions)
         with self.database.transaction(read_only=True) as connection:
             return int(connection.execute(statement).scalar_one())
 
-    def last_sequence(
-        self,
-        owner: str,
-        *,
-        kind: ItemKind | None = None,
-        scenario: str | None = None,
-        origin: str | None = None,
-        request_type: str | None = None,
-    ) -> int:
-        check_filters(owner, kind, scenario, origin, request_type, 0)
-        source, sequence, conditions = self.filtered(owner, kind, scenario, origin, request_type, 0)
+    def last_sequence(self, owner: str, item_filter: ItemFilter) -> int:
+        check_owner(owner)
+        source, sequence, conditions = self.filtered(owner, item_filter, 0)
         # The largest sequence as the first row in descending order: the database reads an index backwards from the
         # newest row and stops at the first row that the conditions keep. A max() over a join reads every row.
         statement = select(sequence).select_from(source).where(*conditions).order_by(sequence.desc()).limit(1)
@@ -176,49 +117,73 @@ class ItemReads:
             return int(connection.execute(statement).scalar() or 0)
 
     def filtered(
-        self,
-        owner: str,
-        kind: ItemKind | None,
-        scenario: str | None,
-        origin: str | None,
-        request_type: str | None,
-        after: int,
+        self, owner: str, item_filter: ItemFilter, after: int
     ) -> tuple[FromClause, Column[int], list[ColumnElement[bool]]]:
-        """The rows that the filters of ``query`` give: a FROM clause, its column of the item sequence, and the
-        conditions on its rows. The ID of a record item starts with the scenario that made it (``record_item``).
+        """The rows of the items of ``owner`` in ``item_filter`` with a sequence above ``after``: a FROM clause, its
+        column of the item sequence, and the conditions on its rows. ``query``, ``count`` and ``last_sequence`` read
+        these rows, so they keep the same items. The ID of a record item starts with the scenario that made it
+        (``record_item``).
 
         Without a scenario, the FROM clause is ``data_item``. With a scenario, it is ``data_item`` joined with the
-        first use of each item by the scenario on ``item_sequence``. The conditions on the sequence and the ID are
-        on the use, and the ID condition has a form that no index serves (``use_has_id_prefix``). So the database
-        reads the uses of the scenario in item order from the index ``data_item_use_by_item``, also in a prepared
-        statement, and stops at the limit of a page. It never reads the items of the owner that the scenario does not use, such as
-        the evaluation calls. Each item gives one row: an item that the scenario uses through several sets or
-        splits gives the row of its first use.
+        first use of each item by the scenario on ``item_sequence``, or with a split, the first use in that split.
+        The conditions on the sequence and the origin are on the use, and the origin condition has a form that no
+        index serves (``use_has_id_prefix``). So the database reads the uses of the scenario in item order from the
+        index ``data_item_use_by_item``, also in a prepared statement, and stops at the limit of a page. It never
+        reads the items of the owner that the scenario does not use, such as the evaluation calls. Each item gives
+        one row: an item that the scenario uses through several sets or splits gives the row of its first use.
+
+        A benchmark or a trajectory set joins the item's row of ``data_item_set``, which has one row for each set of
+        an item, so each item still gives one row.
         """
         items, uses = self.database.items_table, self.database.uses_table
         conditions = [items.c.owner == owner]
-        if kind is not None:
-            conditions.append(items.c.kind == kind)
-        if request_type is not None:
-            conditions.append(items.c.request_type == request_type)
-        if scenario is None:
+        if item_filter.kind is not None:
+            conditions.append(items.c.kind == item_filter.kind)
+        if item_filter.request_type is not None:
+            conditions.append(items.c.request_type == item_filter.request_type)
+        if item_filter.scenario is None:
             source: FromClause = items
             sequence = items.c.sequence
-            if origin is not None:
-                conditions.append(self.database.has_id_prefix(f"{origin}/"))
+            if item_filter.origin is not None:
+                conditions.append(self.database.has_id_prefix(f"{item_filter.origin}/"))
         else:
             source = uses.join(items, items.c.sequence == uses.c.item_sequence)
             sequence = uses.c.item_sequence
             earlier = uses.alias("earlier_use")
+            same_split = () if item_filter.split is None else (earlier.c.split == uses.c.split,)
             first_use = ~exists().where(
                 earlier.c.owner == uses.c.owner,
                 earlier.c.scenario == uses.c.scenario,
                 earlier.c.item_sequence == uses.c.item_sequence,
                 earlier.c.sequence < uses.c.sequence,
+                *same_split,
             )
-            conditions += [uses.c.owner == owner, uses.c.scenario == scenario, first_use]
-            if origin is not None:
-                conditions.append(self.database.use_has_id_prefix(f"{origin}/"))
+            conditions += [uses.c.owner == owner, uses.c.scenario == item_filter.scenario, first_use]
+            if item_filter.split is not None:
+                conditions.append(uses.c.split == item_filter.split)
+            if item_filter.origin is not None:
+                conditions.append(self.database.use_has_id_prefix(f"{item_filter.origin}/"))
+        if item_filter.group is not None:
+            key, value = item_filter.group
+            group_string = self.database.metadata_string(key)
+            conditions.append(group_string.is_(None) if value is None else group_string == value)
+            if key == "evaluation_id" and value is not None:
+                # The same condition in the form of the index data_item_by_evaluation_sequence, which finds the rows.
+                conditions.append(self.database.evaluation_id() == value)
+        for set_kind, name in (("benchmark", item_filter.benchmark), ("trajectory_set", item_filter.trajectory_set)):
+            if name is not None:
+                member = self.database.item_sets_table.alias(f"{set_kind}_member")
+                source = source.join(
+                    member,
+                    and_(
+                        member.c.owner == items.c.owner,
+                        member.c.sequence == items.c.sequence,
+                        member.c.kind == set_kind,
+                        member.c.name == name,
+                    ),
+                )
+        if item_filter.id_prefix is not None:
+            conditions.append(self.database.has_id_prefix(item_filter.id_prefix))
         conditions.append(sequence > after)
         return source, sequence, conditions
 

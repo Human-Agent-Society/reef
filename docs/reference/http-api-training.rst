@@ -41,12 +41,16 @@ Queues a training request. A training commit uses it and stores ``training_reque
        can accept a text request without data.
 
        ``repeat`` sets how much of a trajectory set trains, for example ``[{"name": "identity", "repeat": 10}, {"name":
-       "agent-runs"}]``. An integer from 1 to 100 is the number of times that the job trains each trajectory; the
-       default is 1. A fraction between 0 and 1 is the share of the trajectories that the job trains once. Reef chooses
-       that share at random when it accepts the request, and trajectories of one comparison group stay together. The
-       other trajectories stay untrained. A recipe that needs complete steps of several groups can fail such a request.
+       "agent-runs"}]``. It is a number above 0; the default is 1. Send a whole
+       number as an integer, 2 and not 2.0. Reef sets no upper limit. Each copy is a full row of the job data, so a
+       large value on long trajectories takes much disk space. The job trains each trajectory as
+       often as the integer part, and a share of the trajectories one time more, the share that is the fractional part.
+       With 2.5, the job trains the set twice and one half of it a third time. With 0.5, it trains one half of the set
+       once, and the other half stays untrained. Reef chooses the share at random when it accepts the request, and
+       trajectories of one comparison group stay together. A recipe that needs complete steps of several groups can
+       fail a request with a ``repeat`` below 1.
        A benchmark takes no ``repeat``. Two sets that share a trajectory or a comparison group need the same ``repeat``.
-       Reef also refuses a fraction for two sets that share a comparison group.
+       Reef also refuses a fractional ``repeat`` for two sets that share a comparison group.
 
        Reef resolves the selection once when it accepts the request. Shared members train once. A retry must
        keep the same references and ``repeat`` values, and uses the saved membership even after a set changes. Callers cannot submit

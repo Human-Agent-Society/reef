@@ -21,6 +21,7 @@ from reef.core.snapshot import SnapshotRef
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import CommitObserver
@@ -541,7 +542,7 @@ def test_a_record_that_lands_after_the_archive_makes_no_new_store_of_the_deleted
     with pytest.raises(ScenarioDeletedError):
         storage.write_settings("math", storage.read_settings("math"))
     assert not list(tmp_path.glob("*.sqlite3"))
-    assert storage.data.query("math", kind="record", scenario="math") == ()
+    assert storage.data.query("math", ItemFilter(kind="record", scenario="math")) == ()
     # Another scenario still opens.
     storage.open("code").close()
     storage.close()

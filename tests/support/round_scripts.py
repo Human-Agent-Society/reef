@@ -30,6 +30,7 @@ from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url,
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.recipe_rounds import RoundWork
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -173,7 +174,7 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
         plan = scenario_recipe_rounds(current, run_id).set_plan(key)
     if plan is None:
         raise LookupError(f"the run registered no set {key!r}")
-    items = reef.dispatcher.data.store.query("s", kind="trajectory", trajectory_set=plan.set_name)
+    items = reef.dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name))
     return [dict(item.content) for item in items]
 
 
