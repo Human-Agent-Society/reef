@@ -91,6 +91,7 @@ and accepts and archives by the same rules. The tests compare it with a recorded
 - The reflection prompt is upstream's, word for word, so it holds the texts of the runs without a fence. Use tasks that
   you trust, or an [`activation`](../../docs/user-guide/recipes/recipe-file.rst#the-activation-section) rule with
   `review_kinds`, which lets a person activate each change of those kinds.
+  The version that adds `base_rules` waits too, and the run then ends: activate that version, then start the run again.
 
 ## How a search goes on
 

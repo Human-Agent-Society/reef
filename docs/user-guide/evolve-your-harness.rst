@@ -203,6 +203,8 @@ Before you use it
 - A child that is better serves at once. To review it first, list the kinds of file in ``review_kinds`` of the scenario's
   `activation rule <recipes/recipe-file.rst#the-activation-section>`__: a child that changes one of them stays in the
   artifact list until a person activates it, and the search goes on from the harness that serves.
+  The version that adds ``base_rules`` to a harness without rules waits too, and the run then ends. Activate that
+  version, then start the run again.
 - The reflection prompt holds the texts of the runs as they are, so use tasks that you trust.
 - GEPA rewrites only the text files of the harness, and never its config or code.
 - GEPA's merge of two candidates is not implemented, so each child comes from one parent.
