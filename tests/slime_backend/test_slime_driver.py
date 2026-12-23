@@ -2428,6 +2428,55 @@ def test_a_failed_release_has_an_exit_status_of_its_own(tmp_path, monkeypatch, c
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("step", "cause", "status"),
+    [
+        ("connection to Ray", "signal", signal.SIGTERM),
+        ("reservation of the GPUs", "signal", RELEASE_FAILED_EXIT_STATUS),
+        ("reservation of the GPUs", "error", RELEASE_FAILED_EXIT_STATUS),
+    ],
+)
+def test_a_reservation_that_did_not_return_its_placement_group_is_a_failed_release(
+    tmp_path, monkeypatch, capsys, exit_calls, step, cause, status
+):
+    events: list[str] = []
+
+    def reach(event: str) -> None:
+        events.append(event)
+        if event == step:
+            if cause == "error":
+                raise RuntimeError("an actor on the reserved GPUs died")
+            signal.raise_signal(signal.SIGTERM)
+
+    placement = types.ModuleType("slime.ray.placement_group")
+    placement.create_placement_groups = lambda args: reach("reservation of the GPUs")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, placement.__name__, placement)
+    monkeypatch.setattr("ray.is_initialized", lambda: False)
+    monkeypatch.setattr("ray.init", lambda **options: reach("connection to Ray"))
+    monkeypatch.setattr("ray.nodes", list)
+    monkeypatch.setattr("ray.shutdown", lambda: reach("disconnection"))
+    # What the real start of the workers gets from Slime's parser and the checkpoints.
+    monkeypatch.setattr(slime_runner, "job_slime_arguments", lambda *job: (Namespace(rollout_num_gpus=0), None, None))
+    storage = types.SimpleNamespace(megatron_root=tmp_path / "megatron")
+    monkeypatch.setattr(slime_runner, "prepare_checkpoint_storage", lambda args, retention: storage)
+    monkeypatch.setattr(slime_runner, "load_start_checkpoint", lambda args, rollout_id, load_optimizer_state: None)
+    handler = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(SystemExit) as exited:
+            driver.main([str(job_directory(tmp_path, batch_for(0), False))])
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+
+    is_unconfirmed = status == RELEASE_FAILED_EXIT_STATUS
+    assert exited.value.code == status and events[-1] == "disconnection"
+    assert exit_calls == ([(os._exit, RELEASE_FAILED_EXIT_STATUS)] if is_unconfirmed else [])
+    log = capsys.readouterr().err
+    assert ("returned no placement group" in log) is is_unconfirmed
+    # The log also has the error that ended the start.
+    assert ("an actor on the reserved GPUs died" in log) is (cause == "error")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("owner", ["Reef", "Ray"])
 @pytest.mark.parametrize("moment", ["before the handler changes", "while the error is logged"])
 def test_a_signal_after_a_failed_start_keeps_the_exit_status_of_the_failed_release(

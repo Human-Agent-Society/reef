@@ -162,21 +162,43 @@ def test_a_ray_request_that_does_not_return_prevents_no_other_cleanup(ray_sessio
         returned.set()
 
 
-def test_a_signal_during_the_reservation_leaves_a_session_that_closing_disconnects(ray_session, monkeypatch):
-    def interrupt(args):
-        ray_session.event("reserve")
-        # SIGTERM raises SystemExit in the driver, for example while Slime waits for free GPUs.
-        raise SystemExit(15)
+# SIGTERM raises SystemExit in the driver, for example while Slime waits for free GPUs.
+@pytest.mark.parametrize("error", [SystemExit(15), RuntimeError("an actor on the reserved GPUs died")])
+@pytest.mark.parametrize("moment", ["in Slime", "after Slime returned"])
+def test_closing_disconnects_but_does_not_confirm_a_reservation_without_its_placement_group(
+    ray_session, monkeypatch, error, moment
+):
+    class LostGroups(dict):
+        def __getitem__(self, role):
+            raise error
 
-    monkeypatch.setattr(sys.modules["slime.ray.placement_group"], "create_placement_groups", interrupt)
+    def reserve(args):
+        ray_session.event("reserve")
+        if moment == "in Slime":
+            raise error
+        return LostGroups()
+
+    monkeypatch.setattr(sys.modules["slime.ray.placement_group"], "create_placement_groups", reserve)
     owned = component_resources()
-    with pytest.raises(SystemExit):
+    with pytest.raises(type(error)):
         owned.start()
     owned._nodes = ["node"]
     monkeypatch.setattr(owned, "_retire_processes", lambda: ray_session.event("retire-processes"))
-    owned.close()
-    # Ray removes a group whose handle Slime did not return when the session that made it ends.
+    # Ray removes the group some time after the session ends, and nothing tells when.
+    with pytest.raises(RuntimeError, match="returned no placement group"):
+        owned.close()
     assert ray_session.events == ["connect", "reserve", "retire-processes", "disconnect"]
+
+
+@pytest.mark.parametrize("failure", ["connect", "list nodes"])
+def test_an_error_before_the_reservation_leaves_nothing_to_confirm(ray_session, monkeypatch, failure):
+    monkeypatch.setattr(resources.ray, "nodes", lambda: ray_session.event("list nodes"))
+    ray_session.failure = failure
+    owned = component_resources()
+    with pytest.raises(RuntimeError, match=failure):
+        owned.start()
+    owned.close()
+    assert "reserve" not in ray_session.events and ray_session.events[-1] == "disconnect"
 
 
 def test_closing_neither_removes_nor_checks_the_placements_of_the_serving_session(ray_session, monkeypatch):
@@ -197,6 +219,10 @@ def test_a_failed_reservation_or_release_still_disconnects_the_owned_session(ray
     with pytest.raises(RuntimeError, match=failure):
         owned.start()
         owned.close()
+    if failure == "reserve":
+        # Slime can fail after it made the placement group.
+        with pytest.raises(RuntimeError, match="returned no placement group"):
+            owned.close()
     owned.close()
     assert ray_session.events[-1] == "disconnect"
     assert ray_session.events.count("disconnect") == 1

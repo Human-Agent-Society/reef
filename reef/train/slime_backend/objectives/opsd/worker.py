@@ -189,11 +189,12 @@ class KeptCopy(TeacherWeights):
         #: The rollout that this worker trained after its last pass, None before the first pass.
         self.trained_rollout: int | None = None
 
-    def read_kept(self, args: Namespace, trained_samples: int) -> bool:
+    def read_kept(self, actor: Any, trained_samples: int) -> bool:
         """Load the kept copy when it belongs to the checkpoint that this worker loaded (the class docstring)."""
         if self.path is None or not self.path.is_file():
             return False
         kept = torch.load(self.path, map_location="cpu", weights_only=True)
+        args = actor.args
         loaded_rollout = args.ckpt_step
         goes_on = loaded_rollout is not None and kept.get("trained_rollout") == loaded_rollout
         if "held_rollouts" in kept:
@@ -224,9 +225,14 @@ class KeptCopy(TeacherWeights):
             is_before_move = kept["moved_at"] == BEFORE_MOVE
             has_moved = runs_again and not is_before_move
             if runs_again or is_before_move:
-                # The checkpoint that this worker loaded has the weights of all these rollouts.
+                # The checkpoint that this worker loaded has the weights of all these rollouts. When it is an earlier
+                # one, this worker can train the later numbers again. Its checkpoints then replace those rollouts.
                 self.held_rollouts = [
-                    *(rollout for rollout in kept["held_rollouts"] if rollout != loaded_rollout),
+                    *(
+                        rollout
+                        for rollout in kept["held_rollouts"]
+                        if rollout != loaded_rollout and (rollout is None or rollout < actor.training_rollout_id)
+                    ),
                     loaded_rollout,
                 ]
         else:
@@ -259,6 +265,8 @@ class KeptCopy(TeacherWeights):
             "held_rollouts": self.held_rollouts,
             # An earlier version compares these two with the rollout that its worker loaded and the count that the
             # worker starts with. So after a rollback it also takes the copy, and moves it once for the same weights.
+            # The two keys name only the last two rollouts. From an earlier one of ``held_rollouts``, that version
+            # starts the copy again from the model's weights.
             "loaded_rollout": held_rollout,
             "moved_at": moved_at,
             "trained_rollout": self.trained_rollout,
@@ -294,7 +302,7 @@ class KeptCopy(TeacherWeights):
         if TEACHER_TAG not in backuper.backup_tags:
             backuper.backup(TEACHER_TAG)
             self.held_rollouts = [actor.args.ckpt_step]
-            if not self.read_kept(actor.args, trained_samples):
+            if not self.read_kept(actor, trained_samples):
                 self.weights = {
                     name: tensor.float() if tensor.is_floating_point() else tensor.clone()
                     for name, tensor in backuper.get(TEACHER_TAG).items()

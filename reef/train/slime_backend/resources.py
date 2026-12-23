@@ -59,6 +59,9 @@ class SlimeDeploymentResources(DeploymentResources):
         #: (no bundles without rollout engines).
         self.placement_groups: dict[str, GpuBundles | None] = {}
         self._group: Any = None
+        #: Whether ``start`` asked Slime for the placement group. Without ``_group``, a reservation can then exist that
+        #: this object does not know.
+        self._has_requested_group = False
         self._started = False
         self._closed = False
         self._owns_session = False
@@ -81,6 +84,7 @@ class SlimeDeploymentResources(DeploymentResources):
             return
         from slime.ray.placement_group import create_placement_groups
 
+        self._has_requested_group = True
         groups = create_placement_groups(self.args)
         self._group = groups["actor"][0]
         self.placement_groups = {
@@ -97,7 +101,8 @@ class SlimeDeploymentResources(DeploymentResources):
         """Remove this object's placement group, retire the job's processes and disconnect.
 
         Each step runs even if an earlier one failed. The first error is then raised, also when Ray does not confirm
-        the removal (``wait_until_removed``): the next driver could otherwise start while the GPUs are still reserved.
+        the removal (``wait_until_removed``), or cannot because Slime returned no placement group: the next driver
+        could otherwise start while the GPUs are still reserved.
         """
         if self._closed:
             return
@@ -110,6 +115,13 @@ class SlimeDeploymentResources(DeploymentResources):
                     wait_until_removed(self._group)
                 except Exception as exc:
                     errors.append(exc)
+            elif self._has_requested_group:
+                errors.append(
+                    RuntimeError(
+                        "Slime returned no placement group for the driver's GPUs, so Ray cannot confirm the removal "
+                        "of a reservation that Slime may have made"
+                    )
+                )
         finally:
             self.placement_groups = {}
             if self._owns_session:

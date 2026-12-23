@@ -443,8 +443,9 @@ def test_a_rollout_whose_steps_were_all_skipped_moves_the_copy_in_no_worker(
         # has the same copy.
         assert new_worker_weights(path, rollout_id - 1, **before) == (1.5, 1.5)
         assert new_worker_weights(path, rollout_id, **after) == (1.5, 1.5)
-        # The service can refuse rollout 1 after the job began rollout 2.
-        assert new_worker_weights(path, 0, **options)[1] == 1.5
+        # The service can refuse rollout 1 after the job began rollout 2. The file names only the last two rollouts for
+        # the earlier version, which then starts the copy again from the model's weights.
+        assert new_worker_weights(path, 0, **options) == (1.5 if rollout_id == 1 else 2.0, 1.5)
         # A copy of another branch still starts again.
         assert new_worker_weights(path, 7, **options) == (9.0, 9.0)
 
@@ -482,6 +483,66 @@ def test_a_retry_that_trains_a_skipped_rollout_moves_the_copy_after_it(
 
     # The copy moves half of the way to the weights of rollout 1, 3.0.
     assert new_worker_weights(path, 1, **options) == (2.25, 2.25)
+
+
+def save_skipped_rollouts(path: Path, last_rollout: int, **options: Any) -> None:
+    """Leave the kept copy at ``path`` of a worker that trained rollout 0 and then the rollouts up to ``last_rollout``,
+    whose steps were all skipped. Their checkpoints all hold the weight 2.0."""
+    copy, actor = worker.KeptCopy(0.5, path), JobActor(weight=1.0, trained_samples=0, **options)
+    teacher_weight(copy, actor)
+    actor.model["w"].fill_(2.0)
+    actor.opt_param_scheduler.num_steps = 8
+    for rollout_id in range(1, last_rollout + 1):
+        actor.training_rollout_id = rollout_id
+        assert teacher_weight(copy, actor) == 1.5
+        copy.record_skipped_rollout(actor)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
+@pytest.mark.parametrize("skipped_retries", [0, 1, 2])
+def test_a_retry_replaces_the_rollouts_whose_numbers_it_trains_again(
+    tmp_path, options: dict[str, Any], skipped_retries: int
+) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    save_skipped_rollouts(path, 4, **options)
+
+    # The training service refused rollout 1. A new worker goes back to rollout 0 and trains the same numbers again:
+    # first ``skipped_retries`` rollouts whose steps are skipped, then one that trains the weights to 3.0.
+    copy, actor = worker.KeptCopy(0.5, path), restarted_actor(0, **options)
+    for rollout_id in range(1, skipped_retries + 1):
+        actor.training_rollout_id = rollout_id
+        assert teacher_weight(copy, actor) == 1.5
+        copy.record_skipped_rollout(actor)
+    trained_rollout = skipped_retries + 1
+    actor.training_rollout_id = trained_rollout
+    assert teacher_weight(copy, actor) == 1.5
+
+    skipped = {**options, "skipped_rollouts": skipped_retries}
+    # If the worker stops before the save, the rollout trains again with the same copy.
+    assert new_worker_weights(path, skipped_retries, **skipped) == (1.5, 1.5)
+    # The new checkpoint does not hold the old weights of its number, so the copy moves.
+    assert new_worker_weights(path, trained_rollout, **skipped) == (2.25, 2.25)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", RELOAD_OPTIONS)
+@pytest.mark.parametrize("loaded_rollout", [0, 1])
+def test_a_retry_with_a_new_number_keeps_the_copy_for_the_saved_rollouts(
+    tmp_path, options: dict[str, Any], loaded_rollout: int
+) -> None:
+    path = tmp_path / "opsd-self-teacher" / "rank-0.pt"
+    save_skipped_rollouts(path, 3, **options)
+
+    # ``SlimeJobRunner`` gives a rollout the number after the last saved one, so the retry replaces no checkpoint.
+    retry = restarted_actor(loaded_rollout, skipped_rollouts=loaded_rollout, **options)
+    retry.training_rollout_id = 4
+    assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5
+    for rollout_id in (0, 1, 2):
+        assert new_worker_weights(path, rollout_id, skipped_rollouts=rollout_id, **options)[1] == 1.5
+    # The earlier version also trains the retry again, and both versions go on after it.
+    assert new_worker_weights(path, loaded_rollout, skipped_rollouts=loaded_rollout, **options) == (1.5, 1.5)
+    assert new_worker_weights(path, 4, skipped_rollouts=3, **options) == (2.25, 2.25)
 
 
 @pytest.mark.unit
