@@ -55,7 +55,7 @@ from reef.core.work.training import (
 from reef.core.work.training_requests import REQUEST_FAILURE_KEY
 from reef.data.wire import verify_claim, verify_log_claim
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import FairGroup, WorkConflictError, WorkLeaseLostError
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 
@@ -100,7 +100,7 @@ def checked_metadata(
     return updates
 
 
-def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
+def append_worker_logs(queue: SQLWorkQueue, item: WorkItem, body: dict[str, Any], secret: str) -> dict[str, Any]:
     """Append signed attempt diagnostics, including an equal replay or a final flush after lease expiry."""
     closed_fields(body, {"claim", "lines"}, {"created_sequence"})
     attempt = verify_log_claim(item, body.get("claim"), secret)[1]
@@ -134,14 +134,11 @@ def append_worker_logs(queue: WorkQueue, item: WorkItem, body: dict[str, Any], s
             raise WorkConflictError("log number already has different content")
         if stored is None:
             added.append(line)
-    queue.logs.append(item.queue, item.id, attempt, added, created_sequence=item.created_sequence)
-    if added:
-        # The append keeps the first line of each number, and no lock orders two appends: a concurrent request with
-        # other content for a number of this batch can have won. Read the batch back to report that conflict.
-        kept = queue.logs.read(item.queue, item.id, attempt, after=added[0].number - 1, limit=len(lines))
-        stored_lines = {line.number: line for line in kept}
-        if any(stored_lines.get(line.number, line) != line for line in added):
-            raise WorkConflictError("log number already has different content")
+    # A concurrent request with other content for a number of this batch can win between the read and the append;
+    # the append then raises WorkConflictError and keeps none of the batch.
+    queue.logs.append(
+        item.queue, item.id, attempt, added, created_sequence=item.created_sequence, refuse_conflicts=True
+    )
     return {"next_number": lines[-1].number, "truncated": lines[-1].number >= MAX_LOG_LINES}
 
 

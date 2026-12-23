@@ -321,7 +321,9 @@ def test_worker_can_flush_logs_after_completion_but_cannot_replace_history(tmp_p
     asyncio.run(run())
 
 
-def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict(tmp_path, monkeypatch):
+def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict_and_keeps_none_of_it(
+    tmp_path, monkeypatch
+):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local):
             with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
@@ -329,6 +331,7 @@ def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict(tm
                 claim = await asyncio.to_thread(training.take, "jobs", "worker-1", [KIND])
                 assert claim is not None
                 line = WorkLogLine(0, 123.5, "INFO", "training", "step 1")
+                following = replace(line, number=1, message="step 2")
                 other = replace(line, message="other")
                 real_append = local.logs.append
 
@@ -340,7 +343,8 @@ def test_a_log_append_that_a_concurrent_append_overtakes_reports_the_conflict(tm
 
                 monkeypatch.setattr(local.logs, "append", overtaken)
                 with pytest.raises(WorkConflictError):
-                    await asyncio.to_thread(training.logs.append, "jobs", claim.id, 1, [line])
+                    await asyncio.to_thread(training.logs.append, "jobs", claim.id, 1, [line, following])
+                # The conflicting batch kept none of its lines, not even the new number after the conflict.
                 assert await asyncio.to_thread(control.logs.read, "jobs", claim.id, 1) == (other,)
 
     asyncio.run(run())
