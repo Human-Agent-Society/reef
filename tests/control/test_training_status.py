@@ -105,10 +105,15 @@ def training_status(scenario: SimpleNamespace, others: Mapping[str, SimpleNamesp
     return TrainingStatus(LiveObjects(), registry_double(scenario, others), TrainingErrors())
 
 
-def test_status_exposes_the_ready_state() -> None:
-    reader = training_status(scenario_double(job_data_ready=True))
+def test_status_exposes_the_ready_state_and_the_pipeline_status_without_job_fields() -> None:
+    outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
+    status = training_status(scenario_double(job_data_ready=True, pipeline_status=outcome)).build()["scenarios"]["s"]
 
-    assert reader.build()["scenarios"]["s"]["job_data_ready"] is True
+    assert status["job_data_ready"] is True
+    assert status["pipeline"] == outcome
+    # The trainer has no job loop.
+    assert "training_jobs" not in status
+    assert "finished_jobs" not in status
 
 
 def test_status_exposes_the_last_training_commit() -> None:
@@ -144,13 +149,6 @@ def test_status_names_the_served_artifact_and_the_inference_admission() -> None:
     status = reader.build()["scenarios"]["s"]
     assert status["served_artifact_id"] == "trained"
     assert status["inference_admission"] == {"open": True, "active": 0}
-
-
-def test_status_exposes_terminal_processor_outcomes() -> None:
-    outcome = {"failed_steps": [{"step": 1, "reason": "mixed_artifact_ids", "artifact_ids": ["old", "new"]}]}
-    reader = training_status(scenario_double(pipeline_status=outcome))
-
-    assert reader.build()["scenarios"]["s"]["pipeline"] == outcome
 
 
 def test_status_reports_the_running_job_and_the_finished_jobs_of_a_job_trainer() -> None:
@@ -216,15 +214,9 @@ def test_status_reports_the_adapter_residency_that_the_runtime_of_the_weights_re
     assert serving_status(failing) == {"error": "RuntimeError: engines are down"}
 
 
-def test_status_of_a_trainer_without_a_job_loop_has_no_job_fields() -> None:
-    status = training_status(scenario_double()).build()["scenarios"]["s"]
-
-    assert "training_jobs" not in status
-    assert "finished_jobs" not in status
-
-
-def test_status_reports_build_failure_instead_of_raising() -> None:
+def test_status_reports_a_build_failure_beside_a_training_failure_until_it_ends() -> None:
     reader = training_status(scenario_double())
+    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
 
     def fail() -> bool:
         raise RuntimeError("processor status is unavailable")
@@ -234,11 +226,11 @@ def test_status_reports_build_failure_instead_of_raising() -> None:
     status = reader.build()
 
     assert status["scenarios"] == {}
-    assert status["error"] == "s: RuntimeError: processor status is unavailable"
+    assert status["error"] == "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
 
     reader.registry.get_optional("s").trainer.job_data_ready = lambda: False
     recovered = reader.build()
-    assert recovered["error"] is None
+    assert recovered["error"] == "s: RuntimeError: backend failed"
     assert "s" in recovered["scenarios"]
 
 
@@ -262,20 +254,6 @@ def test_one_scenario_whose_status_fails_leaves_the_status_of_the_others() -> No
     status = reader.build()
     assert set(status["scenarios"]) == {"v"}
     assert status["error"] == "s: KeyError: 'held sample'\nu: KeyError: 'held sample'"
-
-
-def test_status_reports_training_and_build_failures() -> None:
-    reader = training_status(scenario_double())
-    reader.errors.record("s", "RuntimeError: backend failed", local_error_source(None))
-
-    def fail() -> bool:
-        raise RuntimeError("processor status is unavailable")
-
-    reader.registry.get_optional("s").trainer.job_data_ready = fail
-
-    assert reader.build()["error"] == (
-        "s: RuntimeError: backend failed\ns: RuntimeError: processor status is unavailable"
-    )
 
 
 class RecordingEvent(Event):
