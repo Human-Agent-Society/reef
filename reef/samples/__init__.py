@@ -19,9 +19,10 @@ Entry point: ``Samples`` in ``base.py``.
   (``Samples.make_samples``) through the stage's ``SampleRequests``: in this process, or later from the samples
   service, which the recipe asks control for (``LaterSampleRequests``): the stage touches no queue. It holds them in a ``RecordSetUnit``, the record sets that train together, until the unit is ready. The pipeline takes the ready units with their samples (``take_ready_units``),
   stores the samples, and the stage ends the unit (``consume``). The stage never calls the pipeline.
-* Before sample creation, ``form`` rejects any set containing an incomplete inference
-  (``reef.core.errors.inference_incomplete``): an engine abort, or a stream whose delivery did not complete. This
-  includes report references. Replay applies the same check; stored response data stays unchanged.
+* A call with an unfinished reply (``is_unfinished_call`` in ``base.py``) does not train: the user interrupted it, the
+  engine aborted it, or its stream failed. The other calls of its trajectory train, because the request of the next
+  call holds what the client kept of the reply. A report that references such a call as its end does not train.
+  Replay applies the same rule; stored response data stays unchanged.
 * A sample records where its data came from (``TrajectorySample.artifact_id``, ``policy_sampled``). How old a sample
   may be is the recipe's algorithm's decision (``WeightAlgorithm.max_artifact_lag``): control's trainer compares
   each stored sample with the artifacts that the scenario served (``staleness.lags_behind``) and marks the stale

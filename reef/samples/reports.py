@@ -26,7 +26,7 @@ from reef.core.trajectory.index import RecordLink, TrajectoryIndex, declared_par
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.reports import Report, ReportValidationError, validate_report_payload
 from reef.protocol.samples import Sample, SampleResult, TaskSample, TrajectorySample
-from reef.samples.base import Samples, SampleStage
+from reef.samples.base import Samples, SampleStage, is_unfinished_call
 from reef.samples.context import PipelineContext
 from reef.samples.sets import RecordSet, RecordSetUnit
 
@@ -454,9 +454,14 @@ class ReportStage(SampleStage):
         if any(self.set_of_record.get(call, report_id) != report_id for call in calls):
             self.end_report(record, calls)
             return
-        context = ReportContext(
-            record, report_score(record), tuple(self.inferences[call] for call in calls), parsed_report
+        # An unfinished reply trains nothing, and the request of the call that follows it holds all that its call adds.
+        # The call that the report references stays, so ``form`` ends a report that scores an unfinished reply.
+        trained = tuple(
+            self.inferences[call]
+            for call in calls
+            if call in record.references or not is_unfinished_call(self.inferences[call])
         )
+        context = ReportContext(record, report_score(record), trained, parsed_report)
         # The report is live before its samples are made: a contract failure must not let
         # buffer release drop its inputs or turn a retry into a successful no-op.
         self.reports[record.agent_record_id] = ReportState(record, ReportStatus.FORMED, calls)
@@ -579,10 +584,10 @@ class ReportStage(SampleStage):
         A ready group holds every entry of its key (``refresh_group``), so storing it empties the group.
         """
         for entry in report_set(unit).entries:
-            self.reports[entry.report_id] = ReportState(
-                entry.context.report, ReportStatus.STORED, entry.context.references
-            )
-            self.stored_sources.update(entry.context.references)
+            # The state's calls also hold the unfinished calls that the context leaves out.
+            calls = self.reports[entry.report_id].calls
+            self.reports[entry.report_id] = ReportState(entry.context.report, ReportStatus.STORED, calls)
+            self.stored_sources.update(calls)
             self.end_set(entry.report_id)
             if entry.group_key is not None:
                 self.groups.pop(entry.group_key, None)
