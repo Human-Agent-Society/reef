@@ -177,6 +177,7 @@ PYTHONPATH=/path/to/reef python run_coral.py
   the commit on each model call, and writes the call's receipt to the journal, `calls.jsonl`.
 - The watcher reads the attempts that CORAL has graded, and reports each one once: its score, its calls from the
   journal, and its commit and parent commit. `reported.json` keeps what it reported, so a restart repeats nothing.
+  An attempt that got no score, such as one that crashed, cannot train: the watcher sends no report for it.
 - If your code builds CORAL's `GatewayManager` itself, call `attach_reef_adapter` between its construction and its
   `start()` instead.
 
@@ -199,7 +200,7 @@ the required ones:
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `references` | list of strings | yes | The receipt of the last call of each conversation of the attempt |
-| `score` | number | yes | The grader's score of the attempt |
+| `score` | number | yes | The grader's score of the attempt. While the recipe runs, Reef answers 400 to a report without it |
 | `metadata.coral.commit_hash` | string | yes | The commit of the attempt. Its first report counts |
 | `metadata.coral.parent_hash` | string or null | no | The commit that the attempt started from, which names its group; null for the root |
 | `metadata.coral.agent_id`, `status`, `run_id` | string | no | Where the attempt comes from; the recipe does not read them |
@@ -299,6 +300,7 @@ The recipe class `recipes.beta.coral.recipe:CoralRecipe` is gone. A scenario tha
 coral/
   recipe/                the recipe directory that reef recipe run uploads, and nothing else
     recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    report.schema.json   what Reef requires of a report: a score
     environment/
       Dockerfile         the image of each round: Python and reef-client
     src/

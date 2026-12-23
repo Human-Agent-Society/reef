@@ -281,8 +281,9 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     """Read and check ``recipe.yml`` of ``directory`` and the files it names.
 
     The directory must hold ``environment/Dockerfile`` and each script's entry file. It holds ``tests/`` exactly
-    when the manifest has ``tests``. A ``report`` file must hold one JSON object. ``RecipeManifestError`` names the
-    first rule that the directory breaks.
+    when the manifest has ``tests``. A ``report`` file must hold one JSON object; the start of a run checks the schema
+    in it (``reef.core.recipe_rounds.report_schema``), and a run that started keeps it. ``RecipeManifestError`` names
+    the first rule that the directory breaks.
     """
     manifest_path = directory / MANIFEST_FILE
     if not manifest_path.is_file():
@@ -296,6 +297,8 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML{where}: {exc.problem}") from exc
     except (yaml.YAMLError, RecursionError) as exc:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML, or is nested too deeply") from exc
+    except UnicodeDecodeError as exc:
+        raise RecipeManifestError(f"{MANIFEST_FILE} is not a text file in UTF-8") from exc
     manifest = RecipeManifest.parse(document)
     for relative, label in ((DOCKERFILE, "the image"), (manifest.src.entry, "src.entry")):
         if not (directory / relative).is_file():
@@ -311,7 +314,7 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         schema_path = directory / manifest.report_schema
         try:
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON file") from exc
         if not isinstance(schema, dict):
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON object")

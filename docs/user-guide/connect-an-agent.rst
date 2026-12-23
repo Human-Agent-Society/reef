@@ -202,7 +202,10 @@ You get back the ID of the stored report:
 
 A recipe class can declare the keys of its report (`Write a recipe
 <../developer-guide/write-a-recipe.rst#the-report>`__). Reef then answers 400 for a report that does not fit, with the
-name of the field. A recipe directory declares no keys: Reef stores the report, and the recipe's script reads it.
+name of the field. A recipe directory can name a JSON Schema of its reports, and Reef checks each report against it in
+the same way while the recipe runs (`The reports that a recipe takes
+<recipes/recipe-directory.rst#the-reports-that-a-recipe-takes>`__). Without one, Reef stores every report, and the
+recipe's script reads it.
 
 When your client knows which call a call follows, it can say so: send the earlier call's receipt in the header
 ``x-reef-parent`` of the later call. Reef then links the two exactly, instead of choosing among calls with the same
@@ -252,9 +255,9 @@ This is the client of ``minimal``'s example
        client.report(SCENARIO, {"score": score}, references=[receipt])
 
 ``ask`` keeps the receipt of each call, and ``report`` sends your check's score for the run that ends with it. An
-answer with status 400 or more raises ``ReefClientError``, with its ``status`` and ``body``. ``ReefClient`` reads the
-whole response, so use the provider's client for a stream. `Use Reef <use-reef.rst>`__ runs this client through the
-whole loop.
+answer with status 400 or more raises ``ReefClientError``, with its ``status``, its ``code`` or None, and its
+``message``. ``ReefClient`` reads the whole response, so use the provider's client for a stream. `Use Reef
+<use-reef.rst>`__ runs this client through the whole loop.
 
 A coding agent
 --------------

@@ -29,10 +29,10 @@ SET_RECORDS = 1000
 
 reef = Reef.from_env()
 config = reef.config
-job_samples = int(config.get("job_samples", 4))
-max_teacher_tokens = int(config.get("max_teacher_tokens", 0))
-max_artifact_lag = int(config.get("max_artifact_lag", 0))
-job_parameters = dict(config.get("job_parameters", {}))
+job_samples = int(config["job_samples"])
+max_teacher_tokens = int(config["max_teacher_tokens"])
+max_artifact_lag = int(config["max_artifact_lag"])
+job_parameters = dict(config["job_parameters"])
 number = reef.round.round
 if max_artifact_lag < 0:
     raise SystemExit("max_artifact_lag is from 0")

@@ -288,6 +288,8 @@ optimizer and learning-rate flags in ``options``.
      - ``8``
      - The most tokens at the end of a prompt that the next prompt may drop, while the response after them still trains.
 
+``step_deadline_seconds`` is a key of Tinker's ``rollout`` only. Slime's ``harbor`` refuses it.
+
 A task job refuses these settings, because Reef supplies the tasks, the rollouts and the scores:
 
 - the job parameters ``scheduling`` and ``learning_rate_schedule``;

@@ -1,4 +1,4 @@
-"""Tests for opt-in step_deadline_seconds on HarborSettings and run_train_tasks."""
+"""Tests for opt-in step_deadline_seconds on RolloutSettings and run_train_tasks."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,17 +7,17 @@ import pytest
 
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.train import task_rollouts
-from reef.train.task_rollouts import HarborSettings, RolloutSettings, remaining_step_seconds, run_train_tasks
+from reef.train.task_rollouts import RolloutSettings, remaining_step_seconds, run_train_tasks
 
 
-def test_harbor_settings_step_deadline_validation() -> None:
-    assert HarborSettings().step_deadline_seconds is None
-    assert HarborSettings(step_deadline_seconds=30).step_deadline_seconds == 30
-    assert HarborSettings(step_deadline_seconds=1.5).step_deadline_seconds == 1.5
+def test_rollout_settings_step_deadline_validation() -> None:
+    assert RolloutSettings(rollouts_per_task=2).step_deadline_seconds is None
+    assert RolloutSettings(rollouts_per_task=2, step_deadline_seconds=30).step_deadline_seconds == 30
+    assert RolloutSettings(rollouts_per_task=2, step_deadline_seconds=1.5).step_deadline_seconds == 1.5
 
     for bad in (0, -1, float("inf"), float("nan"), True, "10"):
         with pytest.raises(ValueError, match="step_deadline_seconds"):
-            HarborSettings(step_deadline_seconds=bad)  # type: ignore[arg-type]
+            RolloutSettings(rollouts_per_task=2, step_deadline_seconds=bad)  # type: ignore[arg-type]
 
 
 def test_remaining_step_seconds() -> None:

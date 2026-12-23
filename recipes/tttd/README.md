@@ -89,14 +89,14 @@ The client sends one report for each rollout, to `POST /reef/report` or with `Re
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `references` | list of one string | yes | The receipt of the rollout's call. |
-| `score` | number | yes | The reward of the rollout. |
+| `score` | number | yes | The reward of the rollout. While the recipe runs, Reef answers 400 to a report without it. |
 | `metadata.step` | integer | yes | The step of the rollout. All rollouts of one step carry the same number. |
 | `metadata.group` | integer | yes | The group, from 0 to `groups_per_step` - 1. |
 | `metadata.rollout` | integer | yes | The rollout in the group, from 0 to `rollouts_per_group` - 1. |
 | `metadata.groups_per_step` | integer | yes | The groups of the client's grid. It must equal the recipe's config. |
 | `metadata.rollouts_per_group` | integer | yes | The rollouts per group of the client's grid. It must equal the recipe's config. |
 
-A report without one of these fields, or of another grid, takes no place, so its step does not complete. The first
+A report without one of the other fields, or of another grid, takes no place, so its step does not complete. The first
 report of a place counts. [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole
 request and its errors.
 
@@ -193,6 +193,7 @@ holds the rest:
 tttd/
   recipe/                the recipe directory that reef recipe run uploads, and nothing else
     recipe.yml           the manifest: the script, the config, and the actions and objective that it may use
+    report.schema.json   what Reef requires of a report: a score
     environment/
       Dockerfile         the image of each round: Python and reef-client
     src/

@@ -4579,11 +4579,11 @@ default = [
 
 [[package]]
 name = "reef-client"
-version = "0.18.0"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d4/5b/56208d2b024bc08430cd6a35dff4f30b402022c17ed088efb760d9539caa/reef_client-0.18.0.tar.gz", hash = "sha256:8ba82f94f07cdfe24e603b8714f64d3efdc0efca9e1eb8910b215b2504396330", size = 89680, upload-time = "2026-12-22T17:33:13.806Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/48/b3/0f160de695854ae755c8d1be0b38fc57e5a40e24ead5687a8da736b15f0a/reef_client-0.19.0.tar.gz", hash = "sha256:9f9e52f4f5d7e6abccf8633e807c3d0dd37a27f8bc83b6dd530b1474d1c423a6", size = 93022, upload-time = "2026-12-23T16:24:44.007Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/9c/4d388b0efeffb302af51bd40a3d56bd989333c915ccb32f1e1c61017dc9e/reef_client-0.18.0-py3-none-any.whl", hash = "sha256:63fa99fd7de0804b04abef2dd5f6a3f26ffd37b976199db03cdfa48f45b5adba", size = 65209, upload-time = "2026-12-22T17:33:12.783Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/18/41af094aa44ec2e1da81de6ea2bef4bebd5b57c93d60108bbe9cb638b5ce/reef_client-0.19.0-py3-none-any.whl", hash = "sha256:771218723d3452fdb12c1c7b3ed051cc4983edc7f6ef31cddcaf69586e8bb06f", size = 66920, upload-time = "2026-12-23T16:24:42.953Z" },
 ]
 
 [[package]]
@@ -4723,7 +4723,7 @@ requires-dist = [
     { name = "ray", extras = ["default"], marker = "extra == 'sglang'" },
     { name = "ray", extras = ["default"], marker = "extra == 'slime'" },
     { name = "ray", extras = ["default"], marker = "extra == 'vllm'" },
-    { name = "reef-client", specifier = ">=0.18" },
+    { name = "reef-client", specifier = ">=0.19" },
     { name = "reef-eval", specifier = ">=0.1.1" },
     { name = "requests", marker = "extra == 'sglang'" },
     { name = "requests", marker = "extra == 'slime'" },

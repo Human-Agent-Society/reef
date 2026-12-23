@@ -562,8 +562,10 @@ def uploaded_recipe(digest: str, jobs: str = "UploadedJobs") -> dict[str, Any]:
 def test_a_scenario_mounts_a_recipe_of_a_source_that_control_keeps_and_never_imports(tmp_path: Path) -> None:
     source = tar_gz({f"{UPLOADED}/__init__.py": b"", f"{UPLOADED}/stages.py": UPLOADED_STAGES})
     digest = source_digest(source)
-    host = {"module": "subprocess", "config": {"sources": {"module": "directory", "config": {"path": str(tmp_path)}}}}
-    app = assembly.build_app(replace(deployment(tmp_path), recipe_host=host), environ={})
+    # One setting names the store: control puts the source there, and the recipe host reads it.
+    store = {"module": "directory", "config": {"path": str(tmp_path / "sources")}}
+    settings = replace(deployment(tmp_path), recipe_host="subprocess", recipe_sources=store)
+    app = assembly.build_app(settings, environ={})
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:

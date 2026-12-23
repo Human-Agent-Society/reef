@@ -86,16 +86,19 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dis
             )
             assert again.status == 200 and (await again.json())["changed"] is False
             # Control's refusals keep their status: a file that both sides changed, an import without its base,
-            # and an unknown scenario.
+            # an unknown scenario and an unknown base.
             conflicting = {**MINE, "plugin/rules.md": "Theirs.\n"}
             refusals = (
-                (HEADERS, {"files": conflicting, "base_artifact_id": base}, 409),
-                (HEADERS, {"files": MINE}, 400),
-                ({"x-reef-scenario": "missing"}, {"files": MINE, "base_artifact_id": base}, 404),
+                (HEADERS, {"files": conflicting, "base_artifact_id": base}, 409, "artifact_conflict"),
+                (HEADERS, {"files": MINE}, 400, "invalid_request"),
+                ({"x-reef-scenario": "missing"}, {"files": MINE, "base_artifact_id": base}, 404, "scenario_not_found"),
+                (HEADERS, {"files": MINE, "base_artifact_id": "artifact:none"}, 404, "artifact_not_found"),
             )
-            for headers, body, status in refusals:
+            for headers, body, status, code in refusals:
                 refused = await client.post("/reef/harness/import", headers=headers, json=body)
-                assert refused.status == status, await refused.text()
+                assert (refused.status, (await refused.json())["error"]["code"]) == (status, code)
+            unknown = await client.get("/reef/harness/artifacts", headers={"x-reef-scenario": "missing"})
+            assert (unknown.status, (await unknown.json())["error"]["code"]) == (404, "scenario_not_found")
             # The pages and the writes stay with control.
             assert (await client.get("/reef/harness/artifacts/0/page", headers=HEADERS)).status == 404
             assert (await client.get("/reef/status")).status == 404

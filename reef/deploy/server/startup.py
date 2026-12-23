@@ -268,20 +268,29 @@ def with_service_connections(
 
     The result holds the served endpoint of a deployment of several components (``composes_components``): this
     service's ``served_url``, else ``default_served_url``, with ``evaluation_token``. It holds ``recipe_host``,
-    ``recipe_calls`` and ``recipe_sources``. When ``runs_control`` is true and ``data.url`` is set, it holds the
-    reads of the data service, with the tokens of ``data_credentials``. Raise what ``data_credentials`` raises for a
-    bad setting.
+    ``recipe_calls``, ``recipe_sources`` and the setting ``recipe_api_url``. When ``runs_control`` is true and
+    ``data.url`` is set, it holds the reads of the data service, with the tokens of ``data_credentials``. Raise what
+    ``data_credentials`` raises for a bad setting.
     """
     if composes_components(settings):
         # A composite's evaluation calls come back to this Reef, so they sample the snapshot it serves.
         served_url = settings.served_url or default_served_url(settings.host, settings.port)
         live = replace(live, served_endpoint=ServedEndpoint(url=served_url, token=evaluation_token))
-    live = replace(live, recipe_host=recipe_host, recipe_calls=recipe_calls, recipe_sources=recipe_sources)
+    live = replace(
+        live,
+        recipe_host=recipe_host,
+        recipe_calls=recipe_calls,
+        recipe_sources=recipe_sources,
+        recipe_api_url=settings.recipe_api_url,
+    )
     if runs_control and settings.data_url is not None:
         # Recipe code reads the scenarios' stores through the data service, not in this process.
-        live = replace(
-            live, data_service=DataServiceReads(url=settings.data_url, credentials=data_credentials(settings, env))
+        reads = DataServiceReads(
+            url=settings.data_url,
+            credentials=data_credentials(settings, env),
+            http_hosts=frozenset(settings.data_plain_http_hosts),
         )
+        live = replace(live, data_service=reads)
     return live
 
 
@@ -334,11 +343,11 @@ def build_dispatcher(
     When a step fails, everything that the earlier steps opened is closed, and the error is raised.
     """
     env = os.environ if environ is None else environ
-    # Where each trainer's recipe runs (``reef.recipe_host``), and the uploaded recipe directories that a run names
-    # (``reef.recipe_sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
+    # Where each trainer's recipe runs (``reef.recipe-host``), and the uploaded recipe directories that a run names
+    # (``reef.recipe-sources``, else the host's sources). Both are resolved before anything opens, so a bad setting
     # leaves nothing to close.
-    host = recipe_host(settings.recipe_host)
     sources = recipe_sources(settings.recipe_sources, setting_name("recipe_sources"))
+    host = recipe_host(settings.recipe_host, sources)
     if sources is None and isinstance(host, ProcessHost):
         sources = host.sources
     services = ServiceSet.of(components)
@@ -454,7 +463,7 @@ def add_server_workers(
 
     - With ``evaluation``: an ``EvaluationRolloutWorker``, which serves each rollout's candidate itself from the
       scenario's repository, a ``TaskTemplateWorker`` with ``TEMPLATE_BUILD_SLOTS`` slots of its own, and a
-      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe_harbor`` in the sandbox
+      ``RoundTrialWorker``, which runs the rounds of the recipe runs with ``reef.recipe-harbor`` in the sandbox
       provider of the task sandboxes.
     - With ``control`` but not ``harness``, in a deployment that evolves a harness: a ``HarnessSyncWorker``, which
       commits the imports that the harness service sends.
@@ -482,6 +491,7 @@ def add_server_workers(
                 slots=settings.evaluation_max_sandboxes,
                 on_stop=settings.evaluation_on_stop,
                 finish_timeout_s=settings.evaluation_finish_timeout_s,
+                work_directory=Path(settings.artifact_work_dir) / "evaluation-trials",
             )
         )
         # Template preparation has its own slots so waiting for a builder leaves rollout workers available.
@@ -506,7 +516,7 @@ def add_server_workers(
                 dispatcher.coordination.work_queue,
                 sources=live.recipe_sources,
                 tokens=settings.tokens,
-                recipe_api_url=settings.recipe_api_url,
+                recipe_api_url=live.recipe_api_url,
                 served_url=settings.served_url,
                 serving=dispatcher.coordination.serving_requests,
                 harbor=settings.recipe_harbor,
