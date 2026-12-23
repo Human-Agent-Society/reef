@@ -489,6 +489,14 @@ def test_a_stored_rule_that_never_activates_loads_and_serves_with_one_warning(
             loaded = await settings_of(client, "math")
             assert loaded["recipe"]["activation"] == SILENT["activation"]
             assert loaded["served"] == served and served["weights"]
+            # The serving worker starts the model again after the load.
+            for _ in range(200):
+                status = await (await client.get("/reef/scenarios/math/inference/status", headers=AUTH)).json()
+                if status["state"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                pytest.fail(f"the model did not start: {status}")
             response = await client.post(
                 "/v1/chat/completions",
                 headers={**AUTH, "x-reef-scenario": "math"},

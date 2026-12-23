@@ -51,6 +51,7 @@ def test_the_catalog_page_shows_a_sphinx_role_as_a_literal() -> None:
     assert re.search(r":[a-z]+:`", reference.render()) is None, "the site build fails on a Sphinx role"
 
 
+@pytest.mark.unit
 def test_the_package_names_each_kind() -> None:
     package = (REPO_ROOT / "reef" / "plugins" / "__init__.py").read_text(encoding="utf-8")
     assert len(KINDS) >= 10
