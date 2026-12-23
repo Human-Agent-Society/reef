@@ -381,10 +381,8 @@ With any recipe:
 - **Work repeats after a restart:** only saved checkpoints keep progress.
 - **Slime job fails after train-from:** the artifact is from another deployment, or retention deleted its
   checkpoint. Start a `new deployment <#train-from-an-artifact>`__ from the checkpoint.
-- **Slime cannot confirm that workers stopped.** The component blocks new jobs and archiving because workers
-  may still hold GPUs or write checkpoints. Verify in Ray that they stopped and that the placement group of the
-  job's driver, if it had one, is ``REMOVED``. Leave the placement groups of the serving and rollout
-  engines. Then `restart the training service <production.rst#restart-a-service>`__.
+- **Slime cannot confirm that workers stopped.** The component blocks new jobs and archiving. Follow the
+  `checks before restarting the training service <production.rst#restart-a-service>`__.
 
 With a recipe directory, read ``reef recipe status demo`` and ``reef recipe status demo RUN_ID``:
 

@@ -217,6 +217,10 @@ A service that stops loses no work: its work waits in the queues until a process
      - With ``evaluation.on-stop: finish``, set ``evaluation.finish-timeout-s`` below the kill deadline of your
        process manager. A forced kill uses up an attempt, and the retry waits until the lease expires
 
+If the Slime training service stops unexpectedly or cannot confirm that its workers stopped, check Ray before
+starting a replacement. Verify that the old training workers have stopped and that the driver's placement group,
+if it had one, is ``REMOVED``. Leave the serving and rollout placement groups intact.
+
 Keep the state
 --------------
 
