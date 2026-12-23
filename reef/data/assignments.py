@@ -245,18 +245,13 @@ def worker_operation(
     return task_response(updated, max_attempts=queue.attempts_allowed(name))
 
 
-def claim_work(
-    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
-) -> dict[str, Any]:
-    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
-
-    The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
-    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
-    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
-    other than the queue's lease."""
+def parse_claim_request(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any]
+) -> tuple[str, list[str], int, str | None, FairGroup | None]:
+    """Validate a claims request body and return ``(worker, kinds, limit, run_scope, fair_group)``."""
     name = contract.name
     resource = RESOURCES[name]
+    body = object_value(body, "request")
     closed_fields(
         body,
         {"worker_id", resource.filter_field},
@@ -279,7 +274,21 @@ def claim_work(
     fair_group_text = read_optional_text(body, "fair_group")
     if fair_group_text is not None and fair_group_text not in ("scenario", "id_prefix"):
         raise ValueError(f"unknown fair_group {fair_group_text!r}")
-    fair_group = cast(FairGroup | None, fair_group_text)
+    return worker, kinds, limit, run_scope, cast(FairGroup | None, fair_group_text)
+
+
+def claim_work(
+    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
+) -> dict[str, Any]:
+    """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
+
+    The tasks are of the distinct supported operations that the body's filter field names, and none of
+    ``exclude_item_ids``. Each taken task's payload is validated by its kind. The response holds the task
+    responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
+    unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
+    other than the queue's lease."""
+    name = contract.name
+    worker, kinds, limit, run_scope, fair_group = parse_claim_request(queue, contract, body)
     assignments: list[dict[str, JsonValue]] = []
     excluded = set(exclude_item_ids)
     while len(assignments) < limit:

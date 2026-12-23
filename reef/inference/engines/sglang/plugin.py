@@ -8,9 +8,33 @@ from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
-from reef.inference.contracts import RuntimeLoadId
+from reef.inference.types import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
+
+
+def _open_plugin_weight_update_session(updater: Any) -> None:
+    """Open one plugin-owned weight-update session if none is open on ``updater``."""
+    begin = getattr(updater, "begin_weight_update", None)
+    end = getattr(updater, "end_weight_update", None)
+    if begin is None or end is None or getattr(updater, "_weight_update_in_progress", False):
+        return
+    from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput
+
+    begin(BeginWeightUpdateReqInput())
+    updater._reef_weight_update_session_open = True
+
+
+def _close_plugin_weight_update_session(updater: Any) -> None:
+    """Close a plugin-owned weight-update session on ``updater``, if this plugin opened one."""
+    if not getattr(updater, "_reef_weight_update_session_open", False):
+        return
+    end = getattr(updater, "end_weight_update", None)
+    updater._reef_weight_update_session_open = False
+    if end is not None:
+        from sglang.srt.managers.io_struct import EndWeightUpdateReqInput
+
+        end(EndWeightUpdateReqInput())
 
 
 @contextmanager
@@ -30,12 +54,25 @@ def _weight_update_session(updater: Any) -> Iterator[None]:
     Both ends barrier across the TP group, so every scheduler process must
     reach the same decision. They do: each rank receives the same update
     request, and a session is opened only when none is open. A caller that
-    opens its own session keeps it, and closes it itself.
+    opens its own session keeps it, and closes it itself. While generation is
+    paused, the plugin keeps one session open across all buckets until
+    ``continue_generation`` or ``release_memory_occupation``.
     """
     begin = getattr(updater, "begin_weight_update", None)
     end = getattr(updater, "end_weight_update", None)
     # An SGLang without the two-phase protocol, or a session someone else owns.
-    if begin is None or end is None or getattr(updater, "_weight_update_in_progress", False):
+    if begin is None or end is None:
+        yield
+        return
+    if getattr(updater, "_reef_generation_paused", False):
+        _open_plugin_weight_update_session(updater)
+        try:
+            yield
+        except BaseException:
+            _close_plugin_weight_update_session(updater)
+            raise
+        return
+    if getattr(updater, "_weight_update_in_progress", False):
         yield
         return
     from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput, EndWeightUpdateReqInput
@@ -67,6 +104,7 @@ def install_runtime_load_id_updates() -> None:
     original_disk = SchedulerWeightUpdaterManager.update_weights_from_disk
     original_distributed = SchedulerWeightUpdaterManager.update_weights_from_distributed
     original_tensor = SchedulerWeightUpdaterManager.update_weights_from_tensor
+    original_release_memory = getattr(SchedulerWeightUpdaterManager, "release_memory_occupation", None)
 
     def commit_version(recv_req: Any, result: Any) -> Any:
         # Weight-update requests use SGLang's field name "weight_version" for
@@ -111,6 +149,14 @@ def install_runtime_load_id_updates() -> None:
     SchedulerWeightUpdaterManager.update_weights_from_disk = update_weights_from_disk
     SchedulerWeightUpdaterManager.update_weights_from_distributed = update_weights_from_distributed
     SchedulerWeightUpdaterManager.update_weights_from_tensor = update_weights_from_tensor
+    if original_release_memory is not None:
+
+        @wraps(original_release_memory)
+        def release_memory_occupation(self: Any, recv_req: Any):
+            _close_plugin_weight_update_session(self)
+            return original_release_memory(self, recv_req)
+
+        SchedulerWeightUpdaterManager.release_memory_occupation = release_memory_occupation
     SchedulerWeightUpdaterManager._reef_runtime_load_id_updates_installed = True
 
 
@@ -145,13 +191,22 @@ def install_colocated_retract_offload() -> None:
     def pause_generation_with_mode(self: Any, recv_req: Any):
         result = original_pause_generation(self, recv_req)
         self._reef_pause_mode = getattr(recv_req, "mode", None)
+        weight_updater = getattr(self, "weight_updater", None)
+        if weight_updater is not None:
+            weight_updater._reef_generation_paused = True
         return result
 
     @wraps(original_continue_generation)
     def continue_generation_with_mode(self: Any, recv_req: Any):
-        result = original_continue_generation(self, recv_req)
-        self._reef_pause_mode = None
-        return result
+        weight_updater = getattr(self, "weight_updater", None)
+        try:
+            if weight_updater is not None:
+                _close_plugin_weight_update_session(weight_updater)
+            return original_continue_generation(self, recv_req)
+        finally:
+            if weight_updater is not None:
+                weight_updater._reef_generation_paused = False
+            self._reef_pause_mode = None
 
     @wraps(original_is_fully_idle)
     def is_offload_idle_with_suspended_requests(

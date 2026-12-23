@@ -40,7 +40,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.contracts import InferenceOwnerLostError, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
     RequestingAttempt,
@@ -52,6 +52,7 @@ from reef.inference.startup import (
     serving_work,
     stopping,
 )
+from reef.inference.types import InferenceOwnerLostError
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.store import Coordination
 from reef.storage.coordination.work_queue import LeaseExtender, WorkLeaseLostError, WorkQueue

@@ -31,16 +31,15 @@ from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation.policy import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
 from reef.core.serving import ServedArtifact
-from reef.inference.contracts import (
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.registry import RuntimeFactory, config_secret
+from reef.inference.types import (
     InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
     InferenceStream,
     RuntimeLoadId,
     converted_apis,
     new_runtime_load_id_incarnation,
 )
-from reef.inference.registry import RuntimeFactory, config_secret
 from reef.integration.tinker.checkpoint import MANIFEST, TinkerArtifact
 from reef.integration.tinker.sampling import TinkerSamplers, TinkerSDKSamplers, sample_chat
 from reef.protocol.base import JsonValue

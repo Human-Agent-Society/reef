@@ -20,16 +20,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
+from reef.control.collection_reads import benchmark_task_items
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluation_reads_calls import rollout_call_metadata
 from reef.control.evaluation_trajectories import call_record, is_title_generation_call
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
-from reef.control.operations.collections import benchmark_task_items
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, call_view, permitted_run
 from reef.control.operations.recipe_rounds import RoundPermissionError, open_round
 from reef.control.operations.recipe_tasks import owner_data, reachable_tasks
-from reef.control.recipe.round_store import FiledEvaluation, fingerprint_of, round_evaluation, scenario_recipe_rounds
+from reef.control.recipe.rounds.models import FiledEvaluation, fingerprint_of
+from reef.control.recipe.rounds.store import round_evaluation, scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import EvaluationCall
 from reef.core.evaluation.requests import MODEL_FREE_AGENTS

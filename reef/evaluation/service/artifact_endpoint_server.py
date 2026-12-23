@@ -17,7 +17,7 @@ from reef_client.provider_protocol import MODEL_CALL_ROUTES
 
 from reef.core.http.wire import parse_content_length
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
-from reef.inference.contracts import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
 
 logger = logging.getLogger(__name__)
 

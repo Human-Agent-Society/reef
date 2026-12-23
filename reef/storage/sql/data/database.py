@@ -255,14 +255,15 @@ class SQLDataDatabase(ABC):
     def metadata_of(self, connection: Connection, owner: str, sequences: Sequence[int]) -> dict[int, dict[str, Any]]:
         """The metadata of the items of ``owner`` with ``sequences``, by sequence."""
         items = self.items_table
-        return {
-            int(sequence): json.loads(text)
+        metadata: dict[int, dict[str, Any]] = {}
+        for batch in batches(dict.fromkeys(sequences)):
             for sequence, text in connection.execute(
                 select(items.c.sequence, items.c.metadata_json).where(
-                    items.c.owner == owner, items.c.sequence.in_(list(sequences))
+                    items.c.owner == owner, items.c.sequence.in_(batch)
                 )
-            )
-        }
+            ):
+                metadata[int(sequence)] = json.loads(text)
+        return metadata
 
     def check_segments(self, connection: Connection, owner: str, segment_ids: Iterable[str]) -> None:
         """Keep each staged file available until its publication commits.
@@ -275,7 +276,11 @@ class SQLDataDatabase(ABC):
         for batch in batches(sorted(set(segment_ids))):
             held = connection.scalars(
                 select(segment.c.segment_id)
-                .where(segment.c.owner == owner, segment.c.segment_id.in_(batch))
+                .where(
+                    segment.c.owner == owner,
+                    segment.c.segment_id.in_(batch),
+                    segment.c.reclaiming_at.is_(None),
+                )
                 .order_by(segment.c.segment_id)
                 .with_for_update(read=True)
             )
@@ -289,25 +294,20 @@ class SQLDataDatabase(ABC):
     def write_segment(self, partition: SegmentPartition, lines: Sequence[str]) -> tuple[SegmentLine, ...]:
         """Write ``lines`` as a new segment of ``partition``, and return the place of each line.
 
-        The ``data_segment`` row commits before the segment is written, so ``maintain`` deletes the segment later
-        when no row comes to use it.
+        The ``data_segment`` row commits before the segment is written, and the segment upload itself runs outside
+        any database transaction or lock so ``maintain`` deletes it later when no row comes to use it.
         """
         segment_id = uuid.uuid4().hex
         data, places = segment_lines(segment_id, lines)
         with self.transaction() as connection:
             connection.execute(
                 insert(self.segment_table).values(
-                    owner=partition.partition, segment_id=segment_id, created_at=time.time(), byte_count=len(data)
+                    owner=partition.partition,
+                    segment_id=segment_id,
+                    created_at=time.time(),
+                    byte_count=len(data),
+                    reclaiming_at=None,
                 )
             )
-        with self.transaction() as connection:
-            segment = self.segment_table
-            staged = connection.scalar(
-                select(segment.c.segment_id)
-                .where(segment.c.owner == partition.partition, segment.c.segment_id == segment_id)
-                .with_for_update(read=True)
-            )
-            if staged is None:
-                raise SegmentNotFoundError(f"segment {segment_id!r} was reclaimed before its write")
-            partition.store.write(partition.partition, segment_id, data)
+        partition.store.write(partition.partition, segment_id, data)
         return places

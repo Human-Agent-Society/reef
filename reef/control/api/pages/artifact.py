@@ -29,7 +29,7 @@ from urllib.parse import quote, urlencode
 from reef.artifact.artifact import ArtifactError, ArtifactNotFoundError
 from reef.control.api.pages.layout import document, escape, requires_table, stamp, status_label, status_span
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.harness import before_artifact_id, file_scenario, result_of, running_request_id
+from reef.control.operations.harness import before_artifact_id, locked_file_scenario, result_of, running_request_id
 from reef.control.scenario.snapshot_files import component_files
 from reef.core.requirements import required_by
 from reef.protocol.evaluation.scores import FAILED
@@ -701,27 +701,27 @@ def harness_artifact_page(
     opened through query parameters links pages that open the same way.
     An unknown step raises ArtifactNotFoundError naming the range.
     """
-    scenario = file_scenario(dispatcher, scenario_name)
-    rows = list(reversed(scenario.artifact_catalog.harness_rows()))
-    if step == len(rows):
-        # The next step, while a request runs it: the catalog has no row yet, so the page says so and links the
-        # request's page, which follows the step live.
-        running = running_request_id(scenario)
-        if running is not None:
-            return build_running_step_page(step, running, link_query)
-    if not 0 <= step < len(rows):
-        raise ArtifactNotFoundError(
-            f"scenario {scenario.name!r} has no step {step}: the catalog holds steps 0 to {len(rows) - 1}"
-        )
-    before = before_artifact_id(rows[step])
-    component = scenario.components.files_component
-    before_files: Mapping[str, str] | None = None
-    if before is not None and component is not None:
-        try:
-            _, artifact = scenario.resolve_artifact(before, component)
-            before_files = component_files(scenario.components, artifact, component)
-        except ArtifactError:
-            before_files = None
+    with locked_file_scenario(dispatcher, scenario_name) as scenario:
+        rows = list(reversed(scenario.artifact_catalog.harness_rows()))
+        if step == len(rows):
+            # The next step, while a request runs it: the catalog has no row yet, so the page says so and links the
+            # request's page, which follows the step live.
+            running = running_request_id(scenario)
+            if running is not None:
+                return build_running_step_page(step, running, link_query)
+        if not 0 <= step < len(rows):
+            raise ArtifactNotFoundError(
+                f"scenario {scenario.name!r} has no step {step}: the catalog holds steps 0 to {len(rows) - 1}"
+            )
+        before = before_artifact_id(rows[step])
+        component = scenario.components.files_component
+        before_files: Mapping[str, str] | None = None
+        if before is not None and component is not None:
+            try:
+                _, artifact = scenario.resolve_artifact(before, component)
+                before_files = component_files(scenario.components, artifact, component)
+            except ArtifactError:
+                before_files = None
     return build_artifact_page(step, rows, before_files=before_files, link_query=link_query)
 
 

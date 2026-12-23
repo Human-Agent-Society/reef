@@ -87,7 +87,10 @@ def materialized_metadata(checkout: Path) -> Mapping[str, object]:
 
 
 def read_manifest(workspace: GitWorkspace, commit: str) -> Mapping[str, object]:
-    """Read the manifest from a commit already present in the workspace."""
+    """Read the manifest from a commit already present in the workspace, caching immutable commits."""
+    cached = workspace.cached_manifest(commit)
+    if cached is not None:
+        return cached
     raw = workspace.client.git("show", f"{commit}:{MANIFEST_FILE}")
     try:
         manifest = json.loads(raw)
@@ -95,6 +98,7 @@ def read_manifest(workspace: GitWorkspace, commit: str) -> Mapping[str, object]:
         raise ArtifactSourceError(f"invalid artifact manifest at {commit}") from exc
     if not isinstance(manifest, Mapping):
         raise ArtifactSourceError(f"invalid artifact manifest at {commit}")
+    workspace.remember_manifest(commit, manifest)
     return manifest
 
 

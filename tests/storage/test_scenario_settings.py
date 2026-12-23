@@ -416,3 +416,47 @@ def test_postgres_commit_table_keeps_identical_retries_and_rejects_different_con
         with pytest.raises(CommitHistoryError, match="conflicts with its existing record"):
             commits.append(CommitRecord.from_dict({**committed().to_dict(), "checkpoint": False}))
         assert commits.records() == (committed(),)
+
+
+def test_sqlite_read_settings_reuses_cached_db_and_uses_wal_normal(tmp_path, monkeypatch):
+    from reef.storage.data.local_tasks import LocalTaskFileStore
+    from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+    from reef.storage.sql.data.store import SQLiteDataStore
+    from reef.storage.sql.scenario import sqlite as sqlite_module
+
+    created = 0
+    real_create_engine = sqlite_module.create_engine
+
+    def counting_create_engine(*args, **kwargs):
+        nonlocal created
+        created += 1
+        return real_create_engine(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_module, "create_engine", counting_create_engine)
+    storage = sqlite_module.SQLiteScenarioStorage(tmp_path / "scenarios")
+    try:
+        storage.write_settings("math", ScenarioSettings(owner="acme"))
+        after_write = created
+        assert storage.read_settings("math").owner == "acme"
+        assert storage.read_settings("math").owner == "acme"
+        assert created == after_write + 1
+        # External write through a separate handle is immediately visible.
+        db_path = tmp_path / "scenarios" / f"{storage._scenario_key('math')}.sqlite3"
+        with closing(sqlite_module.SQLiteScenarioDatabase(db_path)) as other:
+            other.write_settings(ScenarioSettings(owner="beta"))
+            with other._transaction(write=False) as conn:
+                assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one().lower() == "wal"
+                assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+        assert storage.read_settings("math").owner == "beta"
+        storage.archive("math")
+    finally:
+        storage.close()
+
+    with closing(SQLiteCoordinationDatabase(tmp_path / "coord")) as coord, coord.read() as conn:
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path / "data", files)) as data,
+        data.transaction(read_only=True) as conn,
+    ):
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1

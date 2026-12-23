@@ -32,18 +32,8 @@ from reef.artifact.sources import HuggingFaceSource, download_huggingface_snapsh
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
-from reef.inference.contracts import (
-    AdapterEngine,
-    InferenceBackend,
-    InferenceHandler,
-    InferenceRuntime,
-    RuntimeContractError,
-    RuntimeLoadId,
-    converted_apis,
-    full_weight_name,
-    new_runtime_load_id_incarnation,
-    normalize_provider_apis,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import AdapterEngine, InferenceBackend
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -52,6 +42,14 @@ from reef.inference.residency import (
     ResidentAdapter,
     adapter_name,
     parse_adapter_name,
+)
+from reef.inference.types import (
+    RuntimeContractError,
+    RuntimeLoadId,
+    converted_apis,
+    full_weight_name,
+    new_runtime_load_id_incarnation,
+    normalize_provider_apis,
 )
 from reef.protocol.base import ReefError
 

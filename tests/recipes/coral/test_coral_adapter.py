@@ -173,10 +173,12 @@ class ScriptedDownstream:
         # A stream carries the receipt and the usage in its last chunk.
         (
             [(b"content-type", b"text/event-stream")],
-            b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
-            b'data: {"choices": [], "reef": {"agent_record_id": "rec-s"}, '
-            b'"usage": {"prompt_tokens": 11, "completion_tokens": 4}}\n\n'
-            b"data: [DONE]\n\n",
+            (
+                b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+                b'data: {"choices": [], "reef": {"agent_record_id": "rec-s"}, '
+                b'"usage": {"prompt_tokens": 11, "completion_tokens": 4}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
             ("rec-s", None, 11, 4),
         ),
     ],

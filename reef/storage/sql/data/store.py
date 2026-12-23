@@ -81,18 +81,11 @@ from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
-from reef.storage.sql.tables import IN_LIST_SIZE, batches
+from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.tables import item_row_batches
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
-
-
-def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mapping[str, Any]]]:
-    """``values`` in lists that one statement can hold: a row takes one variable for each of its columns, so a
-    list holds at most ``IN_LIST_SIZE`` divided by the columns of a row."""
-    columns = len(values[0]) if values else 1
-    return batches(values, max(1, IN_LIST_SIZE // columns))
 
 
 class SQLDataStore(DataStore, SQLDataDatabase):
@@ -305,7 +298,7 @@ class SQLiteDataStore(SQLDataStore):
         self.connection: Connection | None = self.engine.connect()
         if database != ":memory:":
             # The services of one host open the same file at once; the first switches it to WAL.
-            enable_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
+            configure_sqlite_wal(self.connection, database, timeout_seconds=30.0, retry_seconds=0.01)
             self.connection.commit()
         with self.connection.begin():
             # Serialize the table creation of concurrent openers.
@@ -326,9 +319,7 @@ class SQLiteDataStore(SQLDataStore):
             with self.connection.begin():
                 # Another process can hold the file: take the write lock now, within the busy timeout, so a read
                 # never has to upgrade to a write, which SQLite refuses at once under contention.
-                begin = (
-                    "BEGIN" if read_only and (self.segments is None or segment_access is None) else "BEGIN IMMEDIATE"
-                )
+                begin = "BEGIN" if read_only else "BEGIN IMMEDIATE"
                 self.connection.exec_driver_sql(begin)
                 yield self.connection
 

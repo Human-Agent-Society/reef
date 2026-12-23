@@ -377,6 +377,11 @@ class DistillAlgorithm(SlimeAlgorithm):
             return {}
         return self.teacher.prepare(rollout_data)
 
+    def close(self) -> None:
+        """Close the teacher engine client pool when this instance holds one."""
+        if self.teacher is not None:
+            self.teacher.close()
+
     # --- stage 2: shape row ---
 
     def shape_sample_row(self, sample: TrajectorySample) -> list[Any]:

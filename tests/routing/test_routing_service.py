@@ -41,8 +41,8 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.routed_inference import InferenceRetryPolicy, RoutedAttempt
 from reef.inference.api.streaming import stream_record
-from reef.inference.contracts import InferenceStream
 from reef.inference.http import HttpInferenceHandler
+from reef.inference.types import InferenceStream
 from reef.observability.operations import OperationMetrics
 from reef.protocol.records import AgentRecord, RequestType
 from reef.routing.adapter import RoutingDecision

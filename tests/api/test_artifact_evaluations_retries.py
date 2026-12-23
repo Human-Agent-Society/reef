@@ -41,7 +41,7 @@ from reef.artifact.artifact import Artifact
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, FAILURES_ERROR, ROLLOUTS_LOST_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.evaluation_settlement import FAILURE_CHECK_ROLLOUTS
+from reef.control.evaluations.settlement import FAILURE_CHECK_ROLLOUTS
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.snapshots import ScenarioSnapshots
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
@@ -740,7 +740,7 @@ def test_an_artifact_item_that_cannot_run_is_refused_before_any_rollout(
 def test_evaluation_admission_selects_adapter_dialect_from_multi_protocol_runtime(
     dispatcher_stack, tmp_path: Path
 ) -> None:
-    from reef.control.operations.evaluation_admission import select_adapter_api
+    from reef.control.evaluations.admission import select_adapter_api
     from reef.harness.adapters import get_adapter
 
     assert select_adapter_api(get_adapter("pi"), ("openai", "responses", "anthropic")) == "openai"
@@ -1302,7 +1302,9 @@ def test_an_artifact_that_is_not_published_is_refused_before_any_rollout(
         async with TestClient(server) as client:
             artifact_id = await created(client, tmp_path, "add")
             monkeypatch.setattr(
-                ScenarioSnapshots, "find_snapshot", lambda self, revision: (SnapshotRef(revision, None), False)
+                ScenarioSnapshots,
+                "find_snapshot",
+                lambda self, revision, **_kwargs: (SnapshotRef(revision, None), False),
             )
             body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}}
             response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
@@ -1386,7 +1388,7 @@ def test_a_changed_rollout_of_a_deleted_scenario_is_no_failure(tmp_path: Path, c
     dispatcher = dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     try:
         evaluations = assemble_evaluations(dispatcher)
-        with caplog.at_level(logging.ERROR, logger="reef.control.operations.evaluation_results"):
+        with caplog.at_level(logging.ERROR, logger="reef.control.evaluations.results"):
             evaluations.results.settle_changed("deleted-scenario", "evaluation-1")
         assert caplog.records == []
     finally:

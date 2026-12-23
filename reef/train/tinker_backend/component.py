@@ -407,45 +407,50 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         # A resumed job continues after its last saved checkpoint, from that checkpoint.
         done = saved[-1].step if saved else 0
         current: TinkerCheckpoint | FreshStart = TinkerCheckpoint.read(Path(saved[-1].path)) if saved else start
-        for first in range(done, len(steps), interval):
-            if self.stopping(directory):
-                break
-            last = min(first + interval, len(steps))
-            checkpoint, metrics = client.train(
-                current,
-                steps[first:last],
-                prepared.loss,
-                learning_rates[first:last],
-                kl_coef=parameters.kl_coef,
-            )
-            schedule_state = None if schedule is None else schedule.advanced(last)
-            # Only the job's last checkpoint has trained all the data that the objective's next state is for.
-            final = last == len(steps)
-            current = replace(
-                self.facts.validated(checkpoint),
-                learning_rate_schedule_state=schedule_state,
-                algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
-                objective=(
-                    (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
-                ),
-            )
-            target = directory / str(last)
-            current.write(target)
-            self.complete_artifact(current, target)
-            self.save_checkpoint(
-                directory,
-                SavedCheckpoint(
-                    last,
-                    str(target),
-                    str(target),
-                    {
-                        **prepared.metrics,
-                        **metrics,
-                        "checkpoint_optimizer_steps": last - first,
-                        **learning_rate_metrics(learning_rates[first:last], schedule_state),
-                    },
-                ),
-            )
+        ranges = [(first, min(first + interval, len(steps))) for first in range(done, len(steps), interval)]
+        slice_steps = [steps[first:last] for first, last in ranges]
+        slice_rates = [learning_rates[first:last] for first, last in ranges]
+        slice_results = client.train_slices(
+            current,
+            slice_steps,
+            prepared.loss,
+            slice_rates,
+            kl_coef=parameters.kl_coef,
+        )
+        try:
+            for (first, last), (checkpoint, metrics) in zip(ranges, slice_results, strict=True):
+                if self.stopping(directory):
+                    break
+                schedule_state = None if schedule is None else schedule.advanced(last)
+                # Only the job's last checkpoint has trained all the data that the objective's next state is for.
+                final = last == len(steps)
+                current = replace(
+                    self.facts.validated(checkpoint),
+                    learning_rate_schedule_state=schedule_state,
+                    algorithm_state=dict(prepared.next_algorithm_state) if final else dict(start.algorithm_state),
+                    objective=(
+                        (parameters.objective if prepared.next_algorithm_state else None) if final else start.objective
+                    ),
+                )
+                target = directory / str(last)
+                current.write(target)
+                self.complete_artifact(current, target)
+                self.save_checkpoint(
+                    directory,
+                    SavedCheckpoint(
+                        last,
+                        str(target),
+                        str(target),
+                        {
+                            **prepared.metrics,
+                            **metrics,
+                            "checkpoint_optimizer_steps": last - first,
+                            **learning_rate_metrics(learning_rates[first:last], schedule_state),
+                        },
+                    ),
+                )
+        finally:
+            slice_results.close()
         return {**prepared.metrics, **rollout_metrics}
 
 

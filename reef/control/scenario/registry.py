@@ -57,7 +57,7 @@ class ScenarioLifecycle(ABC):
         progress of the commit history, so the records after it need a record selection again."""
 
     @abstractmethod
-    def scenario_committed(self, instance: Scenario) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish: bool = True) -> None:
         """React to a commit of ``instance`` that can change what it serves: a training step, an activation, a
         served or stopped artifact. The commit is durable already, so this does not raise. The caller holds the
         scenario's lock."""
@@ -619,6 +619,25 @@ class ScenarioRegistry:
             return settings.activation
         return activation_setting(self.factory.scenario_recipe(scenario, settings).activation)
 
+    def apply_stored_settings_in_place(self, instance: Scenario, settings: ScenarioSettings) -> None:
+        """Apply already-read ``settings`` to ``instance`` without closing it on error."""
+        rule = self.activation_rule(instance.name, settings)
+        instance.set_activation_rule(rule)
+        instance.set_serves(settings.serves)
+        try:
+            instance.set_serving_config(settings.serving_config)
+        except ValueError as exc:
+            logger.warning(
+                "Scenario %r serves with the deployment's values: its stored serving config is refused (%s)",
+                instance.name,
+                exc,
+            )
+        if settings.artifact_evaluation is None and rule.reads_scores():
+            logger.warning(
+                "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",
+                instance.name,
+            )
+
     def apply_stored_settings(self, instance: Scenario) -> None:
         """Apply the stored settings and bind the procedures before publishing a newly built instance.
 
@@ -633,25 +652,10 @@ class ScenarioRegistry:
         """
         try:
             settings = self.storage.read_settings(instance.name)
-            rule = self.activation_rule(instance.name, settings)
-            instance.set_activation_rule(rule)
-            instance.set_serves(settings.serves)
-            try:
-                instance.set_serving_config(settings.serving_config)
-            except ValueError as exc:
-                logger.warning(
-                    "Scenario %r serves with the deployment's values: its stored serving config is refused (%s)",
-                    instance.name,
-                    exc,
-                )
+            self.apply_stored_settings_in_place(instance, settings)
         except BaseException:
             instance.close()
             raise
-        if settings.artifact_evaluation is None and rule.reads_scores():
-            logger.warning(
-                "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",
-                instance.name,
-            )
 
     def _resolve(
         self,

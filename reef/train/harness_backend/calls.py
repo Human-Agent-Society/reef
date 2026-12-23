@@ -55,7 +55,9 @@ class JobCalls(ModelCalls):
 
     def record(self, entry: Mapping[str, Any]) -> None:
         # Every caller's entry, a gateway's too, is redacted and clipped before the record keeps it.
-        self.entries.append(clip_record_value(entry))
+        clipped = clip_record_value(entry)
+        with self.lock:
+            self.entries.append(clipped)
 
     def note(self, kind: str, text: str, *, failed: bool = False) -> None:
         # A line can quote an error or a reply, which the request page shows: it is redacted as the record is.
@@ -111,8 +113,7 @@ class BudgetedBinding(ModelBinding):
         entry: dict[str, Any] = {"model": self.model, "messages": messages, "params": kwargs}
         # ``chat`` returns text only; keep the provider response too, including any reasoning it exposed.
         if isinstance(self.inner, ModelBinding):
-            object.__setattr__(self.inner, "_last_usage", None)
-            object.__setattr__(self.inner, "_last_response", None)
+            self.inner.clear_last_call()
         started = time.monotonic()
         try:
             reply = self.inner.chat(messages, **kwargs)

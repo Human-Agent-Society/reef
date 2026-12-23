@@ -34,11 +34,12 @@ def build_record_observer(tracing: object, *, environ: Mapping[str, str] | None 
         return None
     try:
         from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+
+        return OpenTelemetryRecordObserver(config)
     except ImportError as exc:
         raise ValueError(
             "observability.tracing.enabled requires the OpenTelemetry SDK: install reef-infra[opentelemetry]"
         ) from exc
-    return OpenTelemetryRecordObserver(config)
 
 
 __all__ = ["build_experiment_tracker", "build_record_observer"]

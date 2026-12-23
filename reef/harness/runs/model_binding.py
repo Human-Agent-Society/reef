@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
@@ -36,7 +37,8 @@ from reef_client.provider_protocol import fold_stream, provider_headers, stream_
 from reef.core.model_metadata import ModelMetadata
 from reef.core.work.harness import token_limits
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.inference.contracts import PROVIDER_APIS, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.types import PROVIDER_APIS
 from reef.protocol.base import ReefError
 
 #: The API dialects a binding can speak. ``openai`` is Chat Completions,
@@ -129,6 +131,25 @@ def provider_model_metadata(base_url: str, model: str, api_key: str | None) -> M
     return None
 
 
+class CallState(threading.local):
+    """Per-thread response and token usage of the latest ``ModelBinding.complete`` call.
+
+    Values: ``last_response`` is the raw response dict from this thread's latest successful ``complete`` call, or
+    None before a call, after ``clear_last_call``, or after a failed request. ``last_usage`` is the parsed token
+    counts dict from that response, or None.
+    Purpose: ``ModelBinding`` holds one instance so concurrent callers sharing a binding never overwrite or read each
+    other's response or usage.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_response: dict[str, Any] | None = None
+        self.last_usage: dict[str, int] | None = None
+
+    def __reduce__(self) -> tuple[type[CallState], tuple[()]]:
+        return (CallState, ())
+
+
 @dataclass(frozen=True)
 class ModelBinding:
     """One model endpoint plus the model name to request from it.
@@ -150,6 +171,7 @@ class ModelBinding:
     #: The context window a harness bound to this endpoint assumes, in tokens: a positive int, or None for the
     #: metadata's window, else ``DEFAULT_CONTEXT_WINDOW`` (``context_window_tokens``).
     context_window: int | None = None
+    call_state: CallState = field(default_factory=CallState, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.base_url:
@@ -359,18 +381,23 @@ class ModelBinding:
             raise ModelBindingError("model endpoint returned non-text content")
         return content
 
+    def clear_last_call(self) -> None:
+        """Clear this thread's saved response and usage before a new call."""
+        self.call_state.last_response = None
+        self.call_state.last_usage = None
+
     def last_usage(self) -> dict[str, int] | None:
-        """The tokens the latest ``complete`` reported (``usage_of`` of its response), or None."""
-        return getattr(self, "_last_usage", None)
+        """The tokens this thread's latest ``complete`` reported (``usage_of`` of its response), or None."""
+        return self.call_state.last_usage
 
     def last_response(self) -> dict[str, Any] | None:
-        """The latest ``complete`` response, including provider reasoning when returned.
+        """This thread's latest ``complete`` response, including provider reasoning when returned.
 
         ``chat`` still returns only assistant text. A recording wrapper can
         retain this response without making a second call or losing native
         provider fields. None before a call or after a failed request.
         """
-        return getattr(self, "_last_response", None)
+        return self.call_state.last_response
 
     def complete(self, body: Mapping[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
         """POST one request in the binding's native dialect and return the
@@ -381,8 +408,7 @@ class ModelBinding:
         way. Prefer :meth:`chat` unless the method needs the raw response.
         """
 
-        object.__setattr__(self, "_last_response", None)
-        object.__setattr__(self, "_last_usage", None)
+        self.clear_last_call()
         request_body = {"model": self.model, **body}
         if self.api == "anthropic":
             path = "/v1/messages"
@@ -405,8 +431,8 @@ class ModelBinding:
                         raise ModelBindingError("model endpoint returned a stream without a reply")
                     result = folded
             # The tokens this call reported, for a wrapper of ``chat`` that never sees the response body.
-            object.__setattr__(self, "_last_usage", usage_of(result))
-            object.__setattr__(self, "_last_response", result)
+            self.call_state.last_usage = usage_of(result)
+            self.call_state.last_response = result
             return result
         except urllib.error.HTTPError as exc:
             try:

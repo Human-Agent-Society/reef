@@ -343,5 +343,31 @@ def test_critic_role_uses_lambda_one_while_actor_adapts_on_the_same_batch() -> N
     assert critic_data["returns"][0].tolist() != pytest.approx(actor_lambda_ret, abs=1e-9)
 
 
+@pytest.mark.unit
+def test_skip_observation_gae_runs_without_host_sync() -> None:
+    from tests.slime_backend.sync_guard import HostSyncError, forbid_host_sync
+
+    with pytest.raises(HostSyncError), forbid_host_sync():
+        _ = torch.tensor([1.0]).item()
+    with pytest.raises(HostSyncError), forbid_host_sync():
+        _ = bool(torch.tensor([1.0]).any())
+    with pytest.raises(HostSyncError), forbid_host_sync():
+        _ = torch.nonzero(torch.tensor([0, 1, 0]))
+
+    values = torch.tensor([0.5, -0.5, 2.0, -1.0, 0.0, 3.0], dtype=torch.float64)
+    mask = torch.tensor([1, 0, 1, 0, 1, 0], dtype=torch.int64)
+    with forbid_host_sync():
+        adv, ret = get_skip_observation_advantages_and_returns(6, 6, values, -2.0, mask, 0.99, 0.95)
+        empty_adv, empty_ret = get_skip_observation_advantages_and_returns(
+            6, 6, values, 3.0, torch.zeros_like(mask), 0.99, 0.95
+        )
+        zero_adv, zero_ret = get_skip_observation_advantages_and_returns(0, 0, values[:0], 3.0, mask[:0], 0.99, 0.95)
+    ref_adv, ref_ret = _reference_gae(values.tolist(), -2.0, mask.tolist(), 0.99, 0.95)
+    assert adv.tolist() == pytest.approx(ref_adv, abs=1e-9)
+    assert ret.tolist() == pytest.approx(ref_ret, abs=1e-9)
+    assert empty_adv.tolist() == [0.0] * 6 and empty_ret.tolist() == [0.0] * 6
+    assert zero_adv.numel() == 0 and zero_ret.numel() == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

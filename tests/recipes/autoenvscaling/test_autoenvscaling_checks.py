@@ -678,8 +678,10 @@ def test_case_punctuation_and_markdown_do_not_hide_a_shared_ngram(tmp_path: Path
     result = contamination_result(tmp_path, {"port-file": reference}, INSTRUCTION)
     assert result.details["shared_ngrams"] == 2
     assert result.errors == (
-        'instruction.md shares a 13-gram with reference task port-file: "a service on this machine writes the port it '
-        'listens on under var"',
+        (
+            'instruction.md shares a 13-gram with reference task port-file: "a service on this machine writes the port it '
+            'listens on under var"'
+        ),
     )
 
 

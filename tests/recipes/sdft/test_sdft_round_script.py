@@ -18,7 +18,7 @@ from tests.support.round_scripts import (
 )
 from tests.support.stale_samples import StaleSampleTests
 
-from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_runs
 
 DEMONSTRATION = {"teacher_context": "Answer: 4"}
 

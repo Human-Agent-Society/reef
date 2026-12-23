@@ -22,8 +22,8 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import archive_response, query_int
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_tasks
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_sets, recipe_tasks
 from reef.control.operations.recipe_rounds import (
     RoundPermissionError,
     open_round,
@@ -31,7 +31,8 @@ from reef.control.operations.recipe_rounds import (
     start_recipe_run,
     stop_recipe_run,
 )
-from reef.control.recipe.round_store import StateNamespace, round_phase_of, scenario_recipe_runs
+from reef.control.recipe.rounds.models import StateNamespace, round_phase_of
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
 from reef.core.http.payload import read_object
 from reef.core.http.web import add_public_route
@@ -162,13 +163,11 @@ def register_recipe_round_routes(
     async def post_set(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.register_set, dispatcher, credential, body))
+        return web.json_response(await asyncio.to_thread(recipe_sets.register_set, dispatcher, credential, body))
 
     async def get_set(request: web.Request) -> web.Response:
         credential = credential_of(request)
-        made = await asyncio.to_thread(
-            recipe_actions.registered_set, dispatcher, credential, request.match_info["key"]
-        )
+        made = await asyncio.to_thread(recipe_sets.registered_set, dispatcher, credential, request.match_info["key"])
         return web.json_response(made, headers={"Cache-Control": "no-store"})
 
     async def post_tasks(request: web.Request) -> web.Response:

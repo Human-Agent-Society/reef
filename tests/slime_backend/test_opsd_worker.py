@@ -493,3 +493,81 @@ def test_the_logits_stay_float32_for_the_importance_weights(
     settings = OpsdSettings(top_k=2, importance_sampling_cap=cap)
     two_step_teacher_passes(monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, two_mixed_batches())
     assert bool(calls) == kept
+
+
+@pytest.mark.unit
+def test_empty_hinted_indices_advances_kept_copy_without_model_swap(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = OpsdSettings(teacher_update_rate=0.5, top_k=2)
+    fresh_worker(monkeypatch)
+    swaps = 0
+    original_switch = FakeActor._switch_model
+
+    def counting_switch(self, tag: str) -> None:
+        nonlocal swaps
+        swaps += 1
+        original_switch(self, tag)
+
+    monkeypatch.setattr(FakeActor, "_switch_model", counting_switch)
+    run = two_step_teacher_passes(
+        monkeypatch, worker.opsd_actor_pre_train, OpsdAlgorithm(), settings, (solved_batch(), solved_batch())
+    )
+    assert run.first["opsd_anchor_samples"] == [1.0, 1.0, 1.0]
+    # Only the anchor pass switches in and out (2 swaps per step, 0 swaps for the empty self-teacher).
+    assert swaps == 4
+
+
+@pytest.mark.unit
+def test_kept_copy_zero_rate_writes_weights_once_and_skips_torch_load_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "rank-0.pt"
+    saves = 0
+    original_save = torch.save
+
+    def counting_save(*args, **kwargs):
+        nonlocal saves
+        saves += 1
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "save", counting_save)
+    for job in (
+        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
+        JobActor(weight=2.0, trained_samples=8, loaded_rollout=0, trains_rollout=1),
+        JobActor(weight=3.0, trained_samples=16, loaded_rollout=1, trains_rollout=2),
+    ):
+        assert teacher_weight(worker.KeptCopy(0.0, path), job) == 1.0
+    assert saves == 1
+    assert path.with_name("rank-0.pt.meta.json").is_file()
+
+    def forbid_load(*_args, **_kwargs):
+        raise AssertionError("branch mismatch must reject using meta.json without torch.load")
+
+    monkeypatch.setattr(torch, "load", forbid_load)
+    other_branch = JobActor(weight=9.0, trained_samples=40, loaded_rollout=7, trains_rollout=8)
+    assert not worker.KeptCopy(0.5, path).read_kept(40)
+    assert other_branch.model["w"][0].item() == 9.0
+
+    # A replica rank with writes_kept=False never writes to disk.
+    readonly = tmp_path / "readonly.pt"
+    teacher_weight(
+        worker.KeptCopy(0.5, readonly, writes_kept=False),
+        JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0),
+    )
+    assert not readonly.exists()
+
+
+@pytest.mark.unit
+def test_kept_copy_warm_worker_continuation_and_retry_recovery(tmp_path: Path) -> None:
+    path = tmp_path / "rank-0.pt"
+    copy = worker.KeptCopy(0.5, path)
+    # Job 0 trains from startup weights (rollout None) to rollout 0.
+    actor = JobActor(weight=1.0, trained_samples=0, loaded_rollout=None, trains_rollout=0)
+    assert teacher_weight(copy, actor) == 1.0
+    # Warm worker continues rollout 1 at weight 2.0 (moved once toward 2.0 -> 1.5).
+    actor.model["w"].fill_(2.0)
+    actor.opt_param_scheduler.num_steps = 8
+    actor.training_rollout_id = 1
+    assert teacher_weight(copy, actor) == 1.5
+    # New worker retries rollout 1 from held_rollout=0 with different sample count estimate: copy must NOT move again.
+    retry = JobActor(weight=2.0, trained_samples=12, loaded_rollout=0, trains_rollout=1)
+    assert teacher_weight(worker.KeptCopy(0.5, path), retry) == 1.5

@@ -1,12 +1,12 @@
 """Teacher engine request, alignment, failure and launch contracts."""
 
 import copy
-import io
 import json
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from reef.config.settings import ServiceSettings
@@ -57,15 +57,56 @@ def scores():
 
 
 def test_request_scores_exact_ids_without_generation(teacher_path):
-    response = io.BytesIO(json.dumps(scores()).encode())
-    with patch("urllib.request.OpenerDirector.open", return_value=response) as opened:
-        result = engine_teacher(teacher_path).score([1, 2, 3, 4], 2)
-    body = json.loads(opened.call_args.args[0].data)
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=scores())
+
+    engine = engine_teacher(teacher_path)
+    engine.client.close()
+    engine.client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        result = engine.score([1, 2, 3, 4], 2)
+    finally:
+        engine.close()
+    body = json.loads(captured[0].content)
     assert body["input_ids"] == [1, 2, 3, 4]
     assert body["sampling_params"]["max_new_tokens"] == 0
     assert body["logprob_start_len"] == 1
     assert result["distill_teacher_sampled_log_probs"] == [-0.3, -0.5]
     assert result["distill_teacher_topk_ids"] == [[3, 5], [4, 6]]
+
+
+@pytest.mark.parametrize("bad_lp", [float("nan"), float("inf"), float("-inf"), 0.1, True, "x"])
+def test_fast_log_prob_entry_rejects_malformed_values(bad_lp):
+    from reef.train.slime_backend.objectives.distill.teacher_engine import log_prob_entry
+
+    with pytest.raises(ValueError):
+        log_prob_entry([bad_lp, 3, None])
+
+
+def test_teacher_engine_reuses_persistent_httpx_client(teacher_path):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/model_info":
+            return httpx.Response(200, json={"model_path": teacher_path})
+        return httpx.Response(200, json=scores())
+
+    engine = engine_teacher(teacher_path)
+    original_client = engine.client
+    original_client.close()
+    engine.client = httpx.Client(transport=httpx.MockTransport(handler))
+    pooled = engine.client
+    try:
+        batch = {"teacher_tokens": [[1, 2, 3, 4], [1, 2, 3, 4]], "response_lengths": [2, 2]}
+        engine.prepare(batch)
+        assert engine.client is pooled
+    finally:
+        engine.close()
+    assert seen == ["/model_info", "/generate", "/generate"]
 
 
 @pytest.mark.parametrize("change", ["missing", "shift", "nan", "topk", "duplicate", "generated", "leading"])
@@ -202,12 +243,16 @@ def test_managed_teacher_rejects_identity_and_placement_overrides(flag):
 
 @pytest.mark.parametrize("actual", ["/wrong/model", None])
 def test_endpoint_identity_must_match_validated_model(actual, teacher_path):
-    response = io.BytesIO(json.dumps({"model_path": actual}).encode())
-    with (
-        patch("urllib.request.OpenerDirector.open", return_value=response),
-        pytest.raises(ValueError, match="model_path"),
-    ):
-        engine_teacher(teacher_path).validate_model()
+    engine = engine_teacher(teacher_path)
+    engine.client.close()
+    engine.client = httpx.Client(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"model_path": actual}))
+    )
+    try:
+        with pytest.raises(ValueError, match="model_path"):
+            engine.validate_model()
+    finally:
+        engine.close()
 
 
 def test_teacher_public_config_resolves_to_owned_dependency(tmp_path):

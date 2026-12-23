@@ -54,10 +54,13 @@ def round_metrics(metrics: Mapping[str, Any]) -> dict[str, JsonValue]:
 
 def ended_job_metrics(records: Iterable[CommitRecord], job_id: str) -> dict[str, JsonValue]:
     """The ``round_metrics`` of the job ``job_id``, whose end is one of ``records``, the scenario's commits."""
-    for record in records:
+    for record in reversed(tuple(records)):
         if record.training_job_id != job_id:
             continue
-        ended = JobLoopState.from_dict(record.algorithm_state or {}).last_job
+        state = record.algorithm_state
+        if not isinstance(state, Mapping) or "last_job" not in state:
+            continue
+        ended = JobLoopState.from_dict(state).last_job
         if ended is not None and ended.job_id == job_id:
             return round_metrics(ended.metrics)
     raise ValueError(f"no commit records the end of the job {job_id!r}")

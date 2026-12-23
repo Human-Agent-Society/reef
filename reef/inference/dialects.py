@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -26,8 +27,10 @@ import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
-from reef.inference.chat_streaming import sse_failure
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.anthropic import BILLING_HEADER
+from reef.inference.chat_streaming import sse_failure_from_payload
+from reef.inference.contracts import InferenceHandler
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -58,9 +61,6 @@ MESSAGES_BLOCKS = {
     "assistant": frozenset({"text", "thinking", "tool_use"}),
     "system": frozenset({"text"}),
 }
-#: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
-#: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
-BILLING_HEADER = "x-anthropic-billing-header:"
 
 #: The request fields of the Responses API that LiteLLM converts.
 RESPONSES_CONVERTED = frozenset(
@@ -123,17 +123,27 @@ BATCH_SECONDS = 0.2
 NO_ROUTER = object()
 
 
+LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
+LITELLM_LOAD_LOCK = threading.Lock()
+
+
 def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
     """LiteLLM, set up to convert calls: quiet, without telemetry, and without its limit on equal stream chunks. The
-    second value is its mark of a call that it makes itself."""
-    import litellm
-    from litellm._internal_context import is_internal_call
+    second value is its mark of a call that it makes itself. Cached once loaded."""
+    if LOADED_LITELLM:
+        return LOADED_LITELLM[0]
+    with LITELLM_LOAD_LOCK:
+        if LOADED_LITELLM:
+            return LOADED_LITELLM[0]
+        import litellm
+        from litellm._internal_context import is_internal_call
 
-    litellm.telemetry = False
-    litellm.suppress_debug_info = True
-    # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
-    litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
-    return litellm, is_internal_call
+        litellm.telemetry = False
+        litellm.suppress_debug_info = True
+        # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
+        litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
+        LOADED_LITELLM.append((litellm, is_internal_call))
+        return LOADED_LITELLM[0]
 
 
 def refused(message: str) -> UpstreamStatusError:
@@ -281,7 +291,10 @@ class ConvertedCall(ModelCall):
         LiteLLM's description of it."""
         exchange = ChatExchange(self, artifact)
         try:
-            litellm, is_internal_call = await asyncio.to_thread(load_litellm)
+            if LOADED_LITELLM:
+                litellm, is_internal_call = LOADED_LITELLM[0]
+            else:
+                litellm, is_internal_call = await asyncio.to_thread(load_litellm)
             # LiteLLM logs each call on one worker of the process, which breaks when calls run on several event loops,
             # as the rollouts of an evaluation do. It does not log a call that it takes for one of its own.
             token = is_internal_call.set(True)
@@ -448,7 +461,7 @@ class ChatExchange(httpx.AsyncBaseTransport):
                     if data == SSE_DONE:
                         yield frame
                         return
-                    problem = sse_failure(frame)
+                    problem = sse_failure_from_payload(frame, event)
                     if problem is not None:
                         status = 409 if problem == INFERENCE_ABORT_ERROR else 502
                         raise UpstreamStatusError(problem, status=status)

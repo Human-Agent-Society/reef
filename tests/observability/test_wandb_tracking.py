@@ -71,8 +71,13 @@ class _StubClient:
 
 
 class _StubConfig(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.updates = 0
+
     def update(self, *args, allow_val_change=False, **kwargs) -> None:
         del allow_val_change
+        self.updates += 1
         super().update(*args, **kwargs)
 
 
@@ -164,6 +169,7 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
     event = _event()
 
     correlation = tracker.correlation_metrics(event.context)
+    assert client.init_calls == []
     tracker.record(event)
 
     assert correlation == {
@@ -184,12 +190,12 @@ def test_generic_wandb_provider_records_committed_backend_event() -> None:
         "reef": {
             "scenario": "math",
             "recipe": "openclawrl",
-            "backend": None,
+            "backend": "ExampleTrainingBackend",
             "model": "Qwen/test",
             "run_segment": 0,
             "source_artifact_ids": {"weights": "artifact:7"},
         },
-        "backend": {},
+        "backend": {"runtime": "custom", "optimizer": "adamw"},
         "training": {"global_batch_size": 2, "lr": 1e-6},
     }
     assert client.runs[0].config["reef"]["backend"] == "ExampleTrainingBackend"
@@ -623,3 +629,52 @@ def test_initialize_run_releases_console_writes_and_disables_wandb_console(monke
     assert stdout.write == original_stdout_write
     assert stderr.write == original_stderr_write
     assert init_calls[0]["settings"] == {"console": "off"}
+
+
+@pytest.mark.unit
+def test_load_client_releases_console_writes_after_importing_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from reef.observability import wandb as wandb_module
+
+    events: list[str] = []
+    fake_wandb = types.ModuleType("wandb")
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setattr(wandb_module, "release_console_writes", lambda: events.append("released"))
+    tracker = WandbExperimentTracker(WandbSettings(enabled=True, mode="offline"), model=None, training_config={})
+    assert tracker._load_client() is fake_wandb
+    assert events == ["released"]
+
+
+@pytest.mark.unit
+def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchanged_config() -> None:
+    import threading
+
+    init_started = threading.Event()
+    release_init = threading.Event()
+
+    class BlockingClient(_StubClient):
+        def init(self, **kwargs):
+            if kwargs["group"] == "pg/slow":
+                init_started.set()
+                assert release_init.wait(timeout=5.0)
+            return super().init(**kwargs)
+
+    client = BlockingClient()
+    tracker = _tracker(client)
+    slow_thread = threading.Thread(target=tracker.record, args=(_event(scenario="slow"),))
+    slow_thread.start()
+    try:
+        assert init_started.wait(timeout=5.0)
+        fast_event = _event(scenario="fast")
+        tracker.record(fast_event)
+        tracker.record(_event(scenario="fast", commit_number=8, run_step=1))
+        assert tracker.experiment_run(fast_event.context) is not None
+    finally:
+        release_init.set()
+        slow_thread.join(timeout=5.0)
+    fast_run = next(
+        run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
+    )
+    assert fast_run.config.updates == 0

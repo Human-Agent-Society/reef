@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import queue
 import re
+import struct
 import threading
 import time
 import uuid
@@ -38,7 +40,84 @@ POLL_SECONDS = 20.0
 ANSWER_SECONDS = 3600.0
 #: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
+#: Content type for single chunked streaming replies on ``POST /reply/<id>``.
+STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
+#: Maximum payload size allowed in one binary reply frame (16 MiB).
+MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+
+
+class ChunkedStreamReader:
+    """Incrementally decode HTTP/1.1 chunked binary reply frames from a socket reader.
+
+    Values: ``stream`` is the readable HTTP request body stream. ``remaining`` is the unread byte count in the
+    current HTTP chunk. ``done`` is True after the zero-length terminal chunk and its trailers have been read.
+    Purpose: ``Relay.tunnel_handler`` reads one ``POST /reply/<id>`` stream frame by frame without waiting for EOF.
+    """
+
+    def __init__(self, stream: io.BufferedIOBase) -> None:
+        self.stream = stream
+        self.remaining = 0
+        self.done = False
+
+    def read_some(self, max_bytes: int) -> bytes:
+        if self.done or max_bytes <= 0:
+            return b""
+        while self.remaining == 0:
+            size_line = self.stream.readline()
+            if not size_line:
+                raise EOFError("truncated chunked stream header")
+            size_text = size_line.split(b";", 1)[0].strip()
+            size = int(size_text, 16)
+            if size < 0:
+                raise ValueError("negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.stream.readline()
+                    if not trailer:
+                        raise EOFError("truncated chunked stream trailer")
+                    if trailer in (b"\r\n", b"\n"):
+                        break
+                self.done = True
+                return b""
+            self.remaining = size
+        chunk = self.stream.read(min(self.remaining, max_bytes))
+        if not chunk:
+            raise EOFError("truncated chunked stream body")
+        self.remaining -= len(chunk)
+        if self.remaining == 0:
+            terminator = self.stream.readline()
+            if terminator not in (b"\r\n", b"\n"):
+                raise ValueError("malformed chunked stream terminator")
+        return chunk
+
+    def read_exact(self, count: int) -> bytes:
+        parts: list[bytes] = []
+        needed = count
+        while needed > 0:
+            chunk = self.read_some(needed)
+            if not chunk:
+                raise EOFError("truncated binary reply frame")
+            parts.append(chunk)
+            needed -= len(chunk)
+        return b"".join(parts)
+
+    def read_frame(self) -> tuple[bytes, bytes] | None:
+        first = self.read_some(1)
+        if not first:
+            return None
+        rest = self.read_exact(4)
+        tag = first
+        (length,) = struct.unpack("!I", rest)
+        if length > MAX_STREAM_FRAME_BYTES:
+            raise ValueError(f"reply frame exceeds {MAX_STREAM_FRAME_BYTES} bytes")
+        payload = self.read_exact(length) if length else b""
+        return tag, payload
+
+    def finish(self) -> None:
+        while not self.done:
+            if not self.read_some(65536):
+                break
 
 
 def parse_content_length(headers: Mapping[str, str] | Message) -> int:
@@ -159,7 +238,8 @@ class Relay:
                     self.end_headers()
                     piece = first
                     while True:
-                        data = base64.b64decode(piece.get("data") or "")
+                        raw_data = piece.get("data")
+                        data = raw_data if isinstance(raw_data, bytes) else base64.b64decode(raw_data or "")
                         if data and chunked:
                             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                             self.wfile.flush()
@@ -231,7 +311,85 @@ class Relay:
                     return
                 self.answer(200, json.dumps(request).encode())
 
+            def handle_stream_reply(self) -> None:
+                if not self.allowed():
+                    self.close_connection = True
+                    return
+                if not self.path.startswith("/reply/"):
+                    self.close_connection = True
+                    self.answer(404)
+                    return
+                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if content_type != STREAM_CONTENT_TYPE:
+                    self.close_connection = True
+                    self.answer(415)
+                    return
+                request_id = self.path[len("/reply/") :]
+                with relay.lock:
+                    pending = relay.open.get(request_id)
+                    if pending is None:
+                        self.close_connection = True
+                        status = 410
+                    else:
+                        relay.given.pop(request_id, None)
+                        relay.waiting.pop(request_id, None)
+                        status = 200
+                if status != 200 or pending is None:
+                    self.answer(status)
+                    return
+                reader = ChunkedStreamReader(self.rfile)
+                finished = False
+                try:
+                    while (record := reader.read_frame()) is not None:
+                        tag, payload = record
+                        if tag == b"H":
+                            head = json.loads(payload.decode("utf-8"))
+                            if not isinstance(head, dict):
+                                raise ValueError("reply head must be a JSON object")
+                            pending.pieces.put(
+                                {
+                                    "status": int(head.get("status") or 502),
+                                    "headers": head.get("headers") or {},
+                                    "data": b"",
+                                    "end": False,
+                                }
+                            )
+                        elif tag == b"D":
+                            if payload:
+                                pending.pieces.put({"data": payload, "end": False})
+                        elif tag == b"E":
+                            pending.pieces.put({"data": b"", "end": True})
+                            finished = True
+                            break
+                        elif tag == b"X":
+                            pending.pieces.put({"data": b"", "end": True, "error": True})
+                            finished = True
+                            break
+                        else:
+                            raise ValueError(f"unknown reply frame tag: {tag!r}")
+                except (EOFError, OSError, ValueError):
+                    finished = False
+                if finished:
+                    try:
+                        reader.finish()
+                    except (EOFError, OSError, ValueError):
+                        self.close_connection = True
+                    self.answer(200)
+                else:
+                    pending.pieces.put({"data": b"", "end": True, "error": True})
+                    self.close_connection = True
+
             def do_POST(self) -> None:
+                transfer_encodings = [value.lower() for value in (self.headers.get_all("Transfer-Encoding") or [])]
+                is_chunked = any("chunked" in value for value in transfer_encodings)
+                has_content_length = bool(self.headers.get_all("Content-Length"))
+                if is_chunked and has_content_length:
+                    self.close_connection = True
+                    self.answer(400)
+                    return
+                if is_chunked:
+                    self.handle_stream_reply()
+                    return
                 try:
                     length = parse_content_length(self.headers)
                 except ValueError:

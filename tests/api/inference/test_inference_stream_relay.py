@@ -22,6 +22,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from reef_client.provider_protocol import frame_data
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 
@@ -31,8 +32,10 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.api.streaming import frame_for_codex
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.api.streaming import frame_for_codex_from_payload, parse_sse_payload
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.records import RequestType
 from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -96,14 +99,18 @@ def _frames(body: str) -> list[dict[str, Any]]:
     return parsed
 
 
+def codex_frame(frame: bytes) -> bytes:
+    return frame_for_codex_from_payload(frame, parse_sse_payload(frame_data(frame)))
+
+
 def test_frame_for_codex_renames_the_search_item_on_all_three_event_points() -> None:
-    added = frame_for_codex(
+    added = codex_frame(
         _frame({"type": "response.output_item.added", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode()
     )
-    done = frame_for_codex(
+    done = codex_frame(
         _frame({"type": "response.output_item.done", "output_index": 0, "item": WEB_SEARCH_ITEM}).encode()
     )
-    completed = frame_for_codex(
+    completed = codex_frame(
         _frame(
             {"type": "response.completed", "response": {"id": "resp_1", "output": [WEB_SEARCH_ITEM, MESSAGE_ITEM]}}
         ).encode()
@@ -133,10 +140,10 @@ def test_frame_for_codex_leaves_every_other_frame_untouched() -> None:
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
     message = b'data: {"type":"response.output_item.done","item":{"type":"message","content":[]}}\n\n'
     broken = b"data: {broken json openrouter:web_search}\n\n"
-    assert frame_for_codex(delta) == delta
-    assert frame_for_codex(terminal) == terminal
-    assert frame_for_codex(message) == message
-    assert frame_for_codex(broken) == broken
+    assert codex_frame(delta) == delta
+    assert codex_frame(terminal) == terminal
+    assert codex_frame(message) == message
+    assert codex_frame(broken) == broken
 
 
 class ScriptedStreamHandler(InferenceHandler):

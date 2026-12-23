@@ -17,8 +17,8 @@ from aiohttp.test_utils import TestServer
 
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import InferenceArtifact
 from reef.inference.http import HttpInferenceHandler, retry_after_seconds
+from reef.inference.types import InferenceArtifact
 
 pytestmark = pytest.mark.unit
 ARTIFACT = InferenceArtifact("test-content")

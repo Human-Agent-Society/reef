@@ -1109,3 +1109,24 @@ def test_run_rollouts_async_respects_larger_external_semaphore(
         assert peak == 2
 
     asyncio.run(run())
+
+
+def test_concurrent_rollouts_share_one_capture_proxy_port_with_isolated_receipts(
+    reef: StandInReef, tmp_path: Path
+) -> None:
+    import threading
+    from urllib.parse import urlparse
+
+    paths = [written_task(tmp_path / "tasks", name) for name in ("t1", "t2", "t3")]
+    lab = StandInLab({"reward": 1.0})
+    before_threads = threading.active_count()
+    running = runner(reef, tmp_path, lab, concurrency=3)
+    rollouts = running.run_rollouts(
+        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in paths]
+    )
+    api_bases = [call["agent"]["kwargs"]["api_base"] for call in lab.calls]
+    assert len({urlparse(url).port for url in api_bases}) == 1
+    assert len({urlparse(url).path for url in api_bases}) == 3
+    assert len({receipt for rollout in rollouts for receipt in rollout.receipts}) == 6
+    assert running.shared_proxy is None
+    assert threading.active_count() <= before_threads + 1

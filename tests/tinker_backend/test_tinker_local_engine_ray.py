@@ -44,11 +44,11 @@ from reef.core.errors import UpstreamStatusError
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ScenarioModel
 from reef.deploy.orchestrator import resolve_deployment_config
-from reef.inference.contracts import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.inference.remote.runtime import ComponentEngines
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
+from reef.inference.types import InferenceArtifact, InferenceOwnerLostError, RuntimeLoadId, full_weight_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL = "Qwen/Qwen3-8B"

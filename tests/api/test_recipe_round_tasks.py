@@ -23,7 +23,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.ingest import resolve_selection
 from reef.control.operations import recipe_tasks
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.stages import PipelineSettings
 from reef.core.plugins import PluginReference
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task

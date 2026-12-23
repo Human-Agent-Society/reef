@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check Reef source for high-risk anti-patterns: unsafe extractall() and blocking time.sleep() in async def."""
+"""Check Reef source for high-risk anti-patterns: unsafe extractall(), blocking time.sleep(), and asyncio.run() in async def."""
 
 from __future__ import annotations
 
 import ast
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,7 +69,17 @@ def _is_time_sleep(node: ast.AST) -> bool:
     )
 
 
-def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.Call]:
+def _is_asyncio_run(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "asyncio"
+    )
+
+
+def _direct_async_calls(func: ast.AsyncFunctionDef, predicate: Callable[[ast.Call], bool]) -> list[ast.Call]:
     found: list[ast.Call] = []
 
     def visit(node: ast.AST) -> None:
@@ -84,7 +95,7 @@ def _direct_time_sleeps(func: ast.AsyncFunctionDef) -> list[ast.Call]:
             for child in outer:
                 visit(child)
             return
-        if isinstance(node, ast.Call) and _is_time_sleep(node):
+        if isinstance(node, ast.Call) and predicate(node):
             found.append(node)
         for child in ast.iter_child_nodes(node):
             visit(child)
@@ -115,7 +126,16 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     call.col_offset + 1,
                     "time.sleep() inside async def blocks the event loop; use await asyncio.sleep()",
                 )
-                for call in _direct_time_sleeps(node)
+                for call in _direct_async_calls(node, _is_time_sleep)
+            )
+            findings.extend(
+                Finding(
+                    path,
+                    call.lineno,
+                    call.col_offset + 1,
+                    "asyncio.run() inside async def fails on a running event loop; await the coroutine instead",
+                )
+                for call in _direct_async_calls(node, _is_asyncio_run)
             )
     return sorted(findings)
 

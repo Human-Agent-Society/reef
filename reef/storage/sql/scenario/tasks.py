@@ -238,11 +238,30 @@ class SQLTaskStore(TaskStore):
 
     def generations(self) -> tuple[GenerationState, ...]:
         generations = self.tables.generations
+        candidates = self.tables.candidates
         with self.database._transaction(write=False) as connection:
-            numbers = connection.execute(
-                select(generations.c.generation).where(self.matching(generations)).order_by(generations.c.generation)
-            ).scalars()
-            return tuple(self.require_generation(connection, number) for number in numbers.all())
+            gen_rows = (
+                connection.execute(
+                    select(generations).where(self.matching(generations)).order_by(generations.c.generation)
+                )
+                .mappings()
+                .all()
+            )
+            if not gen_rows:
+                return ()
+            candidate_rows = (
+                connection.execute(
+                    select(candidates)
+                    .where(self.matching(candidates))
+                    .order_by(candidates.c.generation, candidates.c.candidate_index)
+                )
+                .mappings()
+                .all()
+            )
+        by_generation: dict[int, list[RowMapping]] = {}
+        for row in candidate_rows:
+            by_generation.setdefault(int(row["generation"]), []).append(row)
+        return tuple(generation_state(row, by_generation.get(int(row["generation"]), ())) for row in gen_rows)
 
     def tasks(self, *, split: SplitName | None = None) -> tuple[StoredTask, ...]:
         with self.database._transaction(write=False) as connection:

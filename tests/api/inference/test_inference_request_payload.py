@@ -27,7 +27,9 @@ from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, Scenar
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage

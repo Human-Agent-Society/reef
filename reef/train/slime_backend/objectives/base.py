@@ -563,6 +563,10 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         """Pre-training work in the training component (teacher scoring, etc.). Default: no-op."""
         return {}
 
+    def close(self) -> None:
+        """Release any per-run client resources held by this bound instance. Default: no-op."""
+        return
+
     def configure_critic_args(self, critic_args: Namespace) -> None:
         """Adjust the critic role's args (lambda, freeze patterns, etc.). Default: no-op."""
         return

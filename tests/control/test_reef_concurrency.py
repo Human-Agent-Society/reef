@@ -251,3 +251,52 @@ def test_concurrent_checkpoint_commits_form_one_linear_chain(tmp_path) -> None:
                 break
             node = backend.resolve_snapshot(node.parent_revision)
         assert nodes == total + 1
+
+
+@pytest.mark.unit
+def test_scenario_readers_and_served_models_do_not_race_unload_or_reload(tmp_path) -> None:
+    from reef.control.operations import recipe_sets
+
+    with closing(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            local_artifact_dir=tmp_path / "staged",
+            scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+            coordination=memory_coordination(),
+        ).start()
+    ) as dispatcher:
+        dispatcher.lifecycle.registry.get_or_create("chat")
+        publisher = dispatcher.lifecycle.publisher
+        assert publisher is not None
+        stop = threading.Event()
+        errors: list[BaseException] = []
+
+        def reloader() -> None:
+            try:
+                while not stop.is_set():
+                    dispatcher.lifecycle.registry.reload("chat")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                for _ in range(15):
+                    publisher.desired("chat")
+                    recipe_sets.set_trajectories(dispatcher, "chat", ["missing"], {})
+                    current = dispatcher.lifecycle.registry.get_optional("chat")
+                    if current is not None:
+                        publisher.publish(current)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        t1 = threading.Thread(target=reloader)
+        t2 = threading.Thread(target=reader)
+        t1.start()
+        t2.start()
+        t2.join(timeout=15)
+        stop.set()
+        t1.join(timeout=15)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert errors == []

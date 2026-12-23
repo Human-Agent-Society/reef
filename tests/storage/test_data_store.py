@@ -2604,7 +2604,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -2824,7 +2824,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
         assert store.stored_sets.create("acme", "trajectory_set", name="day-1")[1]
         with store.transaction(read_only=True) as connection:
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
 
 
 def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_store, tmp_path):
@@ -2894,9 +2894,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(9,)]
+                assert versions.fetchall() == [(10,)]
     with closing(open_durable_store()) as store, store.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 10")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 11")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -2928,7 +2928,21 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(9,)]
+            assert versions.fetchall() == [(10,)]
+
+
+def test_a_store_upgrades_version_9_to_add_reclaiming_at(open_durable_store):
+    with closing(open_durable_store()) as store:
+        schema = store.segment_table.schema
+        prefix = "" if schema is None else f"{schema}."
+        with store.transaction() as connection:
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_segment DROP COLUMN reclaiming_at")
+            connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 9")
+    with closing(open_durable_store()) as store, store.transaction(read_only=True) as connection:
+        columns = {col["name"] for col in sqlalchemy.inspect(connection).get_columns("data_segment", schema=schema)}
+        assert "reclaiming_at" in columns
+        versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
+        assert versions.fetchall() == [(10,)]
 
 
 def test_sqlite_database_only_read_leaves_the_writer_slot_available(tmp_path):
@@ -2962,3 +2976,53 @@ def test_a_job_directory_whose_delete_fails_stays_and_does_not_stop_the_others(s
     monkeypatch.setattr(store.job_directories.directories, "delete_directory", delete_directory)
     assert store.job_directories.delete_unused(100.0) == 1
     assert held(f"{JOB_DATA_PREFIX}/{stuck.key}") is None
+
+
+def test_batched_values_and_in_clauses_handle_large_sqlite_batches(tmp_path):
+    with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
+        items = [
+            NewItem(
+                f"s/e1:{i}:0:1:0",
+                {
+                    "agent_record_id": f"e1:{i}:0:1:0",
+                    "artifact_id": None,
+                    "request_type": "inference",
+                    "payload": {},
+                    "references": [],
+                    "created_at": 1.0,
+                },
+                {
+                    "kind": "record",
+                    "scenarios": {},
+                    "origin": {
+                        "scenario": "s",
+                        "artifact_id": None,
+                        "source": "evaluation",
+                        "run": {"id": "e1", "session": f"{i}:0:1"},
+                        "call": {
+                            "index": 0,
+                            "path": "/v1/chat/completions",
+                            "status": 200,
+                            "started_at": 1.0,
+                            "duration_s": 0.1,
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "finish_reason": "stop",
+                            "tool_calls": 0,
+                        },
+                    },
+                    "evaluation_id": "e1",
+                },
+            )
+            for i in range(180)
+        ]
+        # add_call_totals inserts >180 rows * 11 cols (>1,980 bind params > SQLite's older 999 limit).
+        created = store.create("acme", items)
+        assert len(created) == 180
+        with store.transaction(read_only=True) as connection:
+            found = store.metadata_of(
+                connection, "acme", [item.sequence for item in created] + list(range(10_000, 11_100))
+            )
+        assert len(found) == 180
+        totals = store.call_totals.read("acme", "s", "e1", [(i, 0) for i in range(1100)])
+        assert totals is not None and len(totals) == 180

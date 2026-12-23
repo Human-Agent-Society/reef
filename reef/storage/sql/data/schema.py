@@ -245,6 +245,7 @@ def data_tables(
         Column("segment_id", Text, nullable=False),
         Column("created_at", Float, nullable=False),
         Column("byte_count", BigInteger, nullable=False),
+        Column("reclaiming_at", Float, nullable=True),
         PrimaryKeyConstraint("owner", "segment_id"),
     )
     job_directories = Table(
@@ -631,6 +632,19 @@ class DropTaskDigestMoves(SchemaStep):
             Table(name, tables).drop(connection, checkfirst=True)
 
 
+class ReclaimingSegments(SchemaStep):
+    """Version 9 to 10 of the data tables: add nullable ``reclaiming_at`` to ``data_segment`` for two-phase
+    segment reclamation outside database locks."""
+
+    def apply(self, connection: Connection, schema: str | None) -> None:
+        columns = inspect(connection).get_columns("data_segment", schema=schema)
+        if not any(column["name"] == "reclaiming_at" for column in columns):
+            table = Table("data_segment", MetaData(schema=schema))
+            table_name = connection.dialect.identifier_preparer.format_table(table)
+            column_type = "REAL" if connection.dialect.name == "sqlite" else "DOUBLE PRECISION"
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN reclaiming_at {column_type}")
+
+
 #: The steps of the data tables, in the order of their versions: step ``n`` upgrades version ``n``.
 DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     UsesWithHeldSets(),
@@ -641,6 +655,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     DeletedItems(),
     TaskDigestMoves(),
     DropTaskDigestMoves(),
+    ReclaimingSegments(),
 )
 
 

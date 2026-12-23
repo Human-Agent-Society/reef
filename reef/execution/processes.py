@@ -278,7 +278,7 @@ class ProcessScope(Execution):
                 text=True,
                 start_new_session=request.new_session,
                 pass_fds=request.pass_fds,
-                preexec_fn=None if request.setup is None else request.setup.apply,
+                preexec_fn=None if request.setup is None else request.setup.apply,  # noqa: PLW1509
             )
             child = RunningProcess(process, request)
             self.live[process.pid] = child
@@ -322,7 +322,9 @@ def http_readiness_command(python: str, endpoint: str) -> list[str]:
     return [
         python,
         "-c",
-        "import sys, urllib.request; "
-        "urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=5).close()",
+        (
+            "import sys, urllib.request; "
+            "urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=5).close()"
+        ),
         endpoint,
     ]

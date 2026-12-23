@@ -24,7 +24,7 @@ from reef.control.evaluation_progress import (
     rollout_work,
 )
 from reef.control.evaluation_reads import EvaluationReads
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings

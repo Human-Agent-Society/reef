@@ -12,7 +12,7 @@ from types import ModuleType
 
 import pytest
 
-from reef.control.operations.data import check_task_directories
+from reef.control.operations.data_tasks import check_task_directories
 from reef.harness.harbor.rollouts import COMMAND_FILE
 
 AIME = Path(__file__).resolve().parents[3] / "recipes" / "gepa" / "examples" / "aime"

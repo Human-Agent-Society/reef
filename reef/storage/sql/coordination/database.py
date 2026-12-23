@@ -28,7 +28,7 @@ from sqlalchemy.schema import CreateSchema
 from reef.protocol.base import ReefError
 from reef.storage.coordination.store import CoordinationResource
 from reef.storage.sql.coordination.schema import ADDED_INDEXES, CoordinationTables, coordination_tables
-from reef.storage.sql.setup import enable_wal, postgres_url, validate_postgres_schema
+from reef.storage.sql.setup import configure_sqlite_wal, postgres_url, validate_postgres_schema
 
 
 #: The counter row that numbers the changes of the work queues.
@@ -55,9 +55,10 @@ class CoordinationDatabase(CoordinationResource):
 
     @abstractmethod
     @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+    def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         """One transaction: commit when the block ends, roll back when it raises. ``write`` says that the
-        transaction writes, so a database without row locks takes its write lock at the start."""
+        transaction writes, so a database without row locks takes its write lock at the start. ``repeatable_read``
+        requests a consistent multi-statement snapshot for read-only transactions."""
 
     @property
     @abstractmethod
@@ -176,7 +177,7 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
         return self.parent.locks_rows
 
     @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+    def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         if not self.active:
             raise ReefError("the queue transaction has ended")
         try:
@@ -212,6 +213,44 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
         self.active = False
 
 
+class ReadTransactionCoordinationDatabase(CoordinationDatabase):
+    """A read-only view of one open snapshot connection, refusing writes and counters.
+
+    Values: ``parent`` is the underlying ``CoordinationDatabase``; ``opened`` is its active read-only
+    connection; ``active`` is true only inside ``SQLWorkQueue.read_transaction``.
+    Purpose: ``SQLWorkQueue.read_transaction`` yields a queue bound to one snapshot (for example
+    ``GET /read-logs``) without holding ``WORK_SEQUENCE``.
+    """
+
+    def __init__(self, parent: CoordinationDatabase, opened: Connection) -> None:
+        super().__init__(parent.tables)
+        self.parent = parent
+        self.opened = opened
+        self.active = True
+
+    @property
+    def locks_rows(self) -> bool:
+        return self.parent.locks_rows
+
+    @contextmanager
+    def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
+        if not self.active:
+            raise ReefError("the read transaction has ended")
+        if write:
+            raise ReefError("cannot write inside a read-only queue transaction")
+        yield self.opened
+
+    @contextmanager
+    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
+        raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
+
+    def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
+        return self.parent.code_point_order(column)
+
+    def close(self) -> None:
+        self.active = False
+
+
 class SQLiteCoordinationDatabase(CoordinationDatabase):
     """The coordination tables in a SQLite file, ``<directory>/coordination.sqlite3``, or in memory without a
     directory. It holds one connection and serializes its use with a lock, as the SQLite data store does."""
@@ -235,7 +274,7 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
         try:
             if database != ":memory:":
                 # Several processes of one host open the same file at once; the first switches it to WAL.
-                enable_wal(self.open, database, timeout_seconds=30.0, retry_seconds=0.01)
+                configure_sqlite_wal(self.open, database, timeout_seconds=30.0, retry_seconds=0.01)
                 self.open.commit()
             with self.open.begin():
                 # Serialize the table creation of concurrent openers.
@@ -250,7 +289,7 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
         return False
 
     @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+    def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         with self.lock:
             if self.open is None:
                 raise ReefError("the coordination database is closed")
@@ -303,9 +342,17 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         return True
 
     @contextmanager
-    def connection(self, *, write: bool = False) -> Iterator[Connection]:
+    def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         if self.engine is None:
             raise ReefError("the coordination database is closed")
+        if not write and repeatable_read:
+            with (
+                self.engine.connect() as raw,
+                raw.execution_options(isolation_level="REPEATABLE READ") as conn,
+                conn.begin(),
+            ):
+                yield conn
+            return
         with self.engine.begin() as connection:
             yield connection
 

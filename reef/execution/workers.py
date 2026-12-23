@@ -324,6 +324,7 @@ class QueueWorker(ServiceWorker):
         self.thread: threading.Thread | None = None
         self.last_poll_at: float | None = None
         self.last_lease_at: float | None = None
+        self.next_requeue_at: float = 0.0
         self._active_items = 0
         self._active_items_lock = threading.Lock()
 
@@ -450,9 +451,12 @@ class QueueWorker(ServiceWorker):
         item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
         if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
             return False
-        self.last_poll_at = time.monotonic()
+        now = time.monotonic()
+        self.last_poll_at = now
         try:
-            self.requeue_expired()
+            if now >= self.next_requeue_at:
+                self.requeue_expired()
+                self.next_requeue_at = now + max(self.poll_seconds, min(self.queue.lease_seconds / 4.0, 5.0))
             item = self.queue.take(
                 self.queue_name,
                 self.worker_id,

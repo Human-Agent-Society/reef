@@ -22,7 +22,7 @@ from reef.artifact.artifact import (
     content_metadata,
 )
 from reef.artifact.backend import FileDownload, RepositoryBackend, StoredFiles, StoredTree
-from reef.artifact.composite import compose_snapshot
+from reef.artifact.composite import compose_snapshot, link_immutable_or_copy, link_or_copy
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
@@ -165,6 +165,14 @@ class Repository(ArtifactRepository):
             if activate:
                 self._current_artifact = ref
             self._checkpoint_artifact = ref
+
+    def follow_commit(self, snapshot: SnapshotRef, *, activates: bool, trained_artifact: bool) -> None:
+        """Advance head references when following a commit written by another process."""
+        with self._head_lock:
+            if activates:
+                self._current_artifact = snapshot
+            if trained_artifact:
+                self._checkpoint_artifact = snapshot
 
     def synchronize_checkpoint(self) -> None:
         """Repair a stale backend head from the committed checkpoint, never vice versa."""
@@ -377,10 +385,13 @@ class Repository(ArtifactRepository):
         artifact: Artifact,
         *,
         parent: SnapshotRef,
+        link: bool = False,
     ) -> Artifact:
         """Stage ``artifact`` as the flat snapshot of commit ``commit_number`` with the parent ``parent``.
 
-        An artifact with a local path is copied under ``local_root``. An artifact of stored content
+        An artifact with a local path is staged under ``local_root``. When ``link`` is True, every file is
+        hard-linked for an immutable source tree; when False, read-only immutable files are hard-linked and writable
+        files are copied so later edits cannot mutate the staged tree. An artifact of stored content
         (``Artifact.content``) is staged by name: nothing is copied, and ``publish`` has the backend make the
         snapshot of that content.
         """
@@ -392,7 +403,11 @@ class Repository(ArtifactRepository):
             raise ArtifactPublicationError("staged artifact requires local_path")
         destination = self.local_root / self._process_id / uuid.uuid4().hex
         try:
-            shutil.copytree(artifact.local_path, destination)
+            shutil.copytree(
+                artifact.local_path,
+                destination,
+                copy_function=link_or_copy if link else link_immutable_or_copy,
+            )
         except OSError as exc:
             shutil.rmtree(destination, ignore_errors=True)
             raise ArtifactPublicationError(f"failed to stage artifact from {artifact.local_path}: {exc}") from exc

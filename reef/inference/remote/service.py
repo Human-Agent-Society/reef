@@ -2,27 +2,36 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
 import tarfile
 import tempfile
-import urllib.error
-import urllib.request
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, BinaryIO, Self
 from urllib.parse import urlencode
+
+import httpx
 
 from reef.core.http import remote
 from reef.core.http.remote import CONTROL_PATH, DEFAULT_ENGINE_GROUP, OWNER_SEQUENCE_HEADER, engine_group_url
 from reef.core.weight_layout import WEIGHT_LAYOUTS, WeightFiles, WeightLayout
-from reef.inference.contracts import InferenceBackend, InferenceOwnerLostError
 from reef.inference.deployment import InferenceConnection, InferenceResources, InferenceService
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.config import RemoteInferenceSettings
+from reef.inference.types import InferenceOwnerLostError
 
 #: Bound on one control call other than an engine start; a full-weight upload legitimately takes hours.
 CONTROL_TIMEOUT_S = 14_400
 HEALTH_TIMEOUT_S = 30
+UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+def read_upload_chunks(upload: BinaryIO) -> Iterator[bytes]:
+    while chunk := upload.read(UPLOAD_STREAM_CHUNK_BYTES):
+        yield chunk
 
 
 class RemoteControl:
@@ -35,8 +44,8 @@ class RemoteControl:
     with the component's message. ``owner_sequence`` is None, or the positive serving-owner sequence that
     ``RemoteInferenceService.set_owner_sequence`` checked and set for pinned serving. When it is set, each call
     sends it in ``OWNER_SEQUENCE_HEADER``, and a component that knows a newer owner answers 412, which raises
-    ``InferenceOwnerLostError``. The fields are plain strings and an int, so a value crosses process boundaries to
-    Reef's serving runtime.
+    ``InferenceOwnerLostError``. The serialized state keeps only plain strings and an int, so a value crosses
+    process boundaries to Reef's serving runtime; ``http_client`` is created lazily and excluded from pickles.
     """
 
     def __init__(self, url: str, token: str) -> None:
@@ -45,6 +54,38 @@ class RemoteControl:
         self.url = url.rstrip("/")
         self.token = token
         self.owner_sequence: int | None = None
+        self.http_client: httpx.Client | None = None
+        self.http_lock = threading.Lock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"url": self.url, "token": self.token, "owner_sequence": self.owner_sequence}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.url = state["url"]
+        self.token = state["token"]
+        self.owner_sequence = state["owner_sequence"]
+        self.http_client = None
+        self.http_lock = threading.Lock()
+
+    def client(self) -> httpx.Client:
+        existing = self.http_client
+        if existing is not None:
+            return existing
+        with self.http_lock:
+            if self.http_client is None:
+                pooled = httpx.Client(
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                    follow_redirects=False,
+                )
+                atexit.register(pooled.close)
+                self.http_client = pooled
+            return self.http_client
+
+    def close(self) -> None:
+        with self.http_lock:
+            client, self.http_client = self.http_client, None
+        if client is not None:
+            client.close()
 
     def call(
         self,
@@ -61,27 +102,30 @@ class RemoteControl:
         headers = {"Authorization": f"Bearer {self.token}"}
         if self.owner_sequence is not None:
             headers[OWNER_SEQUENCE_HEADER] = str(self.owner_sequence)
-        body: bytes | BinaryIO | None = None
+        content: bytes | Iterator[bytes] | None = None
         if upload is not None:
-            body = upload
+            content = read_upload_chunks(upload)
             headers.update({"Content-Type": "application/x-tar", "Content-Length": str(upload_bytes)})
         elif payload is not None:
-            body = json.dumps(payload).encode()
+            content = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         suffix = f"?{urlencode(query)}" if query else ""
-        request = urllib.request.Request(
-            f"{self.url}{CONTROL_PATH}/{route}{suffix}", data=body, headers=headers, method=method
-        )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_s) as response:
-                return json.loads(response.read() or b"null")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:1000]
-            if exc.code == 412:
-                raise InferenceOwnerLostError(f"remote inference owner was superseded: {detail}") from exc
-            raise RuntimeError(f"remote inference {method} {route} returned {exc.code}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"remote inference component at {self.url} is unreachable: {exc.reason}") from exc
+            response = self.client().request(
+                method,
+                f"{self.url}{CONTROL_PATH}/{route}{suffix}",
+                content=content,
+                headers=headers,
+                timeout=timeout_s,
+            )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"remote inference component at {self.url} is unreachable: {exc}") from exc
+        if response.status_code >= 400:
+            detail = response.text[:1000]
+            if response.status_code == 412:
+                raise InferenceOwnerLostError(f"remote inference owner was superseded: {detail}")
+            raise RuntimeError(f"remote inference {method} {route} returned {response.status_code}: {detail}")
+        return json.loads(response.content or b"null")
 
 
 class RemoteInferenceBackend(InferenceBackend):
@@ -89,8 +133,8 @@ class RemoteInferenceBackend(InferenceBackend):
 
     ``load_weight_files`` packs the directory into a tar file on the control
     plane's node and uploads it; the component unpacks and loads it. With
-    ``inference.remote.shared-filesystem``, full weights travel as their path
-    instead, and the component reads them in place.
+    ``inference.remote.shared-filesystem``, full weights and adapters travel as
+    their path instead, and the component reads them in place.
     ``recover`` also covers a component that restarted and so lost the
     engines of ``service``: it starts them again and initializes them with
     the last runtime load ID that ``initialize_version`` set. ``pause`` then
@@ -165,7 +209,7 @@ class RemoteInferenceBackend(InferenceBackend):
         if not files.path.is_dir():
             raise RuntimeError(f"weight files directory does not exist: {files.path}")
         query = remote.weight_query(files.layout, adapter_name, runtime_load_id)
-        if self.service.settings.shared_filesystem and files.layout == "full":
+        if self.service.settings.shared_filesystem:
             self.control.call(*remote.WEIGHTS, query={**query, "path": str(files.path.resolve())})
             return
         with tempfile.TemporaryFile() as archive:

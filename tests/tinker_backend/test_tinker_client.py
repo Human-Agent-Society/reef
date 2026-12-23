@@ -720,3 +720,99 @@ def test_tinker_keeps_a_closing_tag_that_opened_no_reasoning_in_the_answer_with_
         buffered_and_streamed(sampler, [{"role": "user", "content": "go"}], warning)
     assert buffered == streamed == {"role": "assistant", "content": "plan</think>answer"}
     assert len(caplog.records) == 1 and response["id"] in caplog.text
+
+
+@pytest.mark.unit
+def test_sdk_client_submits_futures_before_waiting_and_reuses_lora_session(client):
+    order: list[str] = []
+
+    class TrackedFuture:
+        def __init__(self, label, value):
+            self.label = label
+            self.value = value
+
+        def result(self, timeout=None):
+            order.append(f"wait:{self.label}")
+            return self.value
+
+    class PipelinedTrainer(Trainer):
+        def forward(self, data, loss_fn):
+            order.append("submit:forward")
+            return TrackedFuture(
+                "forward",
+                SimpleNamespace(
+                    loss_fn_outputs=[
+                        {"logprobs": SimpleNamespace(data=[-0.1] * len(datum.model_input))} for datum in data
+                    ]
+                ),
+            )
+
+        def forward_backward(self, data, loss_fn, loss_fn_config=None):
+            order.append("submit:forward_backward")
+            return TrackedFuture("forward_backward", SimpleNamespace(metrics={"loss:sum": -1.0}))
+
+        def optim_step(self, adam_params):
+            order.append("submit:optim_step")
+            return TrackedFuture("optim_step", None)
+
+        def save_state(self, name, ttl_seconds):
+            order.append("submit:save_state")
+            return TrackedFuture("save_state", SimpleNamespace(path="tinker://next/state"))
+
+        def save_weights_for_sampler(self, name, ttl_seconds):
+            order.append("submit:save_weights_for_sampler")
+            return TrackedFuture("save_weights_for_sampler", SimpleNamespace(path="tinker://next/sampler"))
+
+    class PipelinedSampler(Sampler):
+        def compute_logprobs(self, prompt):
+            order.append("submit:base_logprobs")
+            return TrackedFuture("base_logprobs", [None, *([-0.2] * (len(prompt) - 1))])
+
+    class PipelinedService(Service):
+        def create_training_client_from_state_with_optimizer(self, path):
+            self.events.append(("restore_with_optimizer", path))
+            return PipelinedTrainer(self.events)
+
+    client._sdk.ServiceClient = lambda **kwargs: (  # type: ignore[method-assign]
+        client._sdk.events.append(("session",)) or PipelinedService(client._sdk.events)
+    )
+    client.base_client = PipelinedSampler(client._sdk.events)
+
+    class KlLoss(ImportanceSamplingLoss):
+        needs_base_logprobs = True
+
+        def check_kl_coef(self, kl_coef: float) -> None:
+            return
+
+    base = TinkerCheckpoint(client._model, 32, "tinker://base/state", "tinker://base/sampler")
+    row_a = TokenRow((10, 11, 20), (1,), (), 1.0)
+    row_b = TokenRow((10, 12, 21), (1,), (), 1.0)
+    slices = list(
+        client.train_slices(
+            base,
+            [[[row_a, row_b]], [[row_b]]],
+            KlLoss(),
+            [[1e-4], [5e-5]],
+            kl_coef=0.1,
+        )
+    )
+    assert len(slices) == 2
+    assert [event[0] for event in client._sdk.events if event[0] in {"session", "restore_with_optimizer"}] == [
+        "session",
+        "restore_with_optimizer",
+    ]
+    assert order.index("submit:forward") < order.index("wait:forward")
+    # Both base_logprobs in slice 1 submit before the first result wait.
+    first_wait_base = order.index("wait:base_logprobs")
+    assert order[:first_wait_base].count("submit:base_logprobs") == 2
+    assert order.index("submit:optim_step") < order.index("wait:forward_backward")
+    assert order.index("submit:save_weights_for_sampler") < order.index("wait:save_state")
+
+    # Full-parameter clients keep one train() session per slice.
+    full_calls: list[list[TokenRow]] = []
+    client._lora_rank = None
+    client.train = lambda start, steps, loss, rates, *, kl_coef: (  # type: ignore[method-assign]
+        full_calls.append(list(steps[0])) or (base, {})
+    )
+    list(client.train_slices(base, [[[row_a]], [[row_b]]], ImportanceSamplingLoss(), [[1e-4], [5e-5]], kl_coef=0.0))
+    assert len(full_calls) == 2

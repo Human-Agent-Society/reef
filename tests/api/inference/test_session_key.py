@@ -18,13 +18,9 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    FixedEngineClients,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceStream,
-)
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import FixedEngineClients
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO = "math"

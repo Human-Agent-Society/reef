@@ -50,8 +50,7 @@ def select_candidate_per_token(
         return overlap_kr.argmax(dim=0)  # [response_length]
     if hint_selection == "sequence_optimal":
         if not step_token_spans:
-            k_star_scalar = int(overlap_kr.sum(dim=-1).argmax().item())
-            return torch.full((response_length,), k_star_scalar, dtype=torch.long, device=device)
+            return overlap_kr.sum(dim=-1).argmax().to(dtype=torch.long).expand(response_length).clone()
         selected_candidates = torch.zeros(response_length, dtype=torch.long, device=device)
         for span in step_token_spans:
             t0, t1 = int(span[0]), int(span[1])
@@ -60,7 +59,7 @@ def select_candidate_per_token(
             if t1 == t0:
                 continue
             seg_score = overlap_kr[:, t0:t1].sum(dim=-1)  # [candidate_count]
-            selected_candidates[t0:t1] = int(seg_score.argmax().item())
+            selected_candidates[t0:t1] = seg_score.argmax()
         return selected_candidates
     raise ValueError(
         f"Unknown --openclawrl-hint-selection: {hint_selection!r}. "

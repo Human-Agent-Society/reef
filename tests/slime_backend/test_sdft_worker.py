@@ -164,7 +164,7 @@ def teacher_pass_run(monkeypatch: pytest.MonkeyPatch, hook, update_rate: float) 
     monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=timer))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     # A fresh worker process has built no teacher.
-    monkeypatch.setattr(teacher, "_TEACHER", None)
+    monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
 
     actor = FakeActor()
     actor.args = Namespace(

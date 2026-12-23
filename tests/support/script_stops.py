@@ -12,7 +12,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.control.recipe.round_loop import MAX_ATTEMPTS
+from reef.control.recipe.rounds.loop import MAX_ATTEMPTS
 
 #: Runs the script ``argv[1]``. It counts down in the file ``argv[5]`` the calls ``argv[2]`` of a round route that starts
 #: with ``argv[3]`` and whose ``key`` starts with ``argv[4]``, over the attempts of a run: the script stops with an error

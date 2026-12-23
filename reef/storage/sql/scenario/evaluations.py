@@ -47,7 +47,7 @@ from reef.storage.scenario.evaluations import (
     StoredEvaluation,
 )
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
-from reef.storage.sql.tables import ScopedTable
+from reef.storage.sql.tables import ScopedTable, batches
 
 
 def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> Table:
@@ -351,14 +351,20 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         return stored_evaluation(row), row["first_work_json"]
 
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
+        if not evaluation_ids:
+            return {}
         starts = self.starts.table
+        found: dict[str, str] = {}
         with self.database._transaction(write=False) as connection:
-            rows = connection.execute(
-                select(starts.c.evaluation_id, starts.c.start_id).where(
-                    self.starts.condition(), starts.c.evaluation_id.in_(evaluation_ids)
-                )
-            ).all()
-        return {row.evaluation_id: row.start_id for row in rows}
+            for batch in batches(dict.fromkeys(evaluation_ids)):
+                rows = connection.execute(
+                    select(starts.c.evaluation_id, starts.c.start_id).where(
+                        self.starts.condition(), starts.c.evaluation_id.in_(batch)
+                    )
+                ).all()
+                for row in rows:
+                    found[row.evaluation_id] = row.start_id
+        return found
 
     def pending_starts(self) -> tuple[tuple[str, str], ...]:
         starts = self.starts.table
@@ -534,16 +540,18 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         if not evaluation_ids:
             return ()
         table = self.table.table
+        rows: list[RowMapping] = []
         with self.database._transaction(write=False) as connection:
-            rows = (
-                connection.execute(
-                    self.selection(include_task_digests=False).where(
-                        self.table.condition(), table.c.evaluation_id.in_(evaluation_ids)
+            for batch in batches(dict.fromkeys(evaluation_ids)):
+                rows.extend(
+                    connection.execute(
+                        self.selection(include_task_digests=False).where(
+                            self.table.condition(), table.c.evaluation_id.in_(batch)
+                        )
                     )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
         return tuple(stored_evaluation(row) for row in rows)
 
     def active(self) -> tuple[StoredEvaluation, ...]:
@@ -564,23 +572,25 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         if not evaluation_ids:
             return {}
         table = self.table.table
+        found: dict[str, tuple[float, dict[str, JsonValue] | None]] = {}
         try:
             with self.database._transaction(write=False) as connection:
-                rows = connection.execute(
-                    select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
-                    .join(self.progress, self.progress.c.sequence == table.c.sequence)
-                    .where(
-                        self.table.condition(),
-                        table.c.evaluation_id.in_(evaluation_ids),
-                        # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
-                        self.progress.c.finished_at == table.c.finished_at,
-                    )
-                ).all()
+                for batch in batches(dict.fromkeys(evaluation_ids)):
+                    rows = connection.execute(
+                        select(table.c.evaluation_id, self.progress.c.finished_at, self.progress.c.progress_json)
+                        .join(self.progress, self.progress.c.sequence == table.c.sequence)
+                        .where(
+                            self.table.condition(),
+                            table.c.evaluation_id.in_(batch),
+                            # A retry or a resume gives the evaluation a new end: the progress of the earlier end is stale.
+                            self.progress.c.finished_at == table.c.finished_at,
+                        )
+                    ).all()
+                    for evaluation_id, end, progress_json in rows:
+                        found[str(evaluation_id)] = (float(end), json.loads(progress_json))
         except (OperationalError, PoolTimeoutError) as exc:
             raise ServiceUnavailableError("evaluation progress storage is unavailable") from exc
-        return {
-            str(evaluation_id): (float(end), json.loads(progress_json)) for evaluation_id, end, progress_json in rows
-        }
+        return found
 
     def keep_ended_progress(
         self,

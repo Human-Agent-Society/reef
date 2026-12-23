@@ -1,17 +1,19 @@
-"""Slime as a training component: each job runs in its own driver process, on Slime's own placement.
+"""Slime as a training component: jobs run in a driver process, on Slime's own placement.
 
 ``SlimeTrainingComponent`` lives in the Reef server's process and keeps the
-job contract: it checks and queues jobs, and for each job starts a driver
+job contract: it checks and queues jobs, and starts or reuses a driver
 (``reef.train.slime_backend.driver``) on the Ray cluster, which reports the
-job's checkpoints in the job's directory. It holds no GPU itself.
+job's checkpoints in the job's directory. It holds no GPU itself. A job that
+directly continues the last one trains in that job's driver, on the same
+workers (``SlimeTrainingComponent.continues_job``).
 
 The driver runs ``SlimeJobRunner``: it starts Slime's actor (and critic)
 workers and, for a dataset job or a task job, attaches them to Slime's own
 rollout engines (``reef.train.slime_backend.rollout_group``). The engines are
 those of Slime's serving session, which the first such job starts and which
 holds the engines and their GPUs until the component closes; while it runs,
-every job trains on its GPUs. Without a session, a job places itself with
-Slime's own placement logic and holds its GPUs only while it runs. A job of
+every job trains on its GPUs. Without a session, a driver places itself with
+Slime's own placement logic and holds its GPUs until it stops. A job of
 trajectories trains as Slime rollouts, one by default or one per
 ``save_interval`` optimizer steps: Reef's job data becomes Slime's rollout data,
 the workers train its optimizer steps, and the runner saves the paired Hugging
@@ -35,9 +37,9 @@ refused, as Slime cannot load a published snapshot back into its workers.
 A job's parameters are ``SlimeJobParameters``. Every job trains the loss family
 of its objective, with its own training hyperparameters (``options``), the
 options of its algorithm that the job's parameters give, and the learning-rate
-schedule it selects. The driver of a job starts the workers with the
+schedule it selects. A driver starts the workers with the
 deployment's arguments, those options and that family (``job_slime_arguments``),
-so the workers of one driver train one family.
+so the workers of one driver train one family with one set of options.
 Before the component starts a driver, it refuses a job whose family and options
 cannot run with the deployment's arguments. The actor workers switch to the
 job's schedule when they receive the job's data.
@@ -45,20 +47,23 @@ job's schedule when they receive the job's data.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from reef.artifact.base_root import MODEL_INPUT
 from reef.artifact.sources import model_directory
@@ -74,9 +79,18 @@ from reef.train.slime_backend.arguments import (
 )
 from reef.train.slime_backend.checkpoints import START_STATE, SlimeStart
 from reef.train.slime_backend.facts import SlimeFacts
-from reef.train.slime_backend.jobs import DRIVER_FILE, DRIVER_RESULT_FILE, SlimeJobs, continued_rollout_id
+from reef.train.slime_backend.jobs import (
+    DRIVER_FILE,
+    DRIVER_LOG,
+    DRIVER_RESULT_FILE,
+    ROLE_CONFIG_FILE,
+    ROLLOUT_FILE,
+    SlimeJobs,
+    continued_rollout_id,
+    objective_loss_family,
+)
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
-from reef.train.slime_backend.objectives.loss_families import loss_family_reference
+from reef.train.slime_backend.objectives.loss_families import loss_family_reference, resolve_loss_family
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
@@ -87,12 +101,13 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
 )
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, prepare_slime_arguments
+from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.single_job import STARTS_DIRECTORY
 
-#: The output of a job's drivers, in the job's directory.
-DRIVER_LOG = "driver.log"
+logger = logging.getLogger(__name__)
+
 #: Seconds a driver has to stop after SIGTERM before it is killed.
 DRIVER_STOP_TIMEOUT_S = 60
 #: The output of the disposal of the component's Slime serving session, in the save root.
@@ -108,6 +123,27 @@ SCENARIO_FILE = "reef-scenario.json"
 MODEL_BASE_PREFIX = "base-model-"
 #: In the start of a scenario model's startup weights, the model: ``{"model": <model>}``.
 MODEL_FILE = "model.json"
+#: The built-in loss families whose ``at_worker_start`` and ``before_train`` functions keep state in a worker that
+#: also fits the job that continues the worker's last one. A teacher (including SDFT/SDPO EMA accumulators) then
+#: moves on over the jobs, as over the rollouts of one job.
+CONTINUING_LOSS_FAMILIES = ("opd", "openclawrl", "opsd", "sdft", "sdpo")
+
+
+@dataclass(frozen=True)
+class IdleDriver:
+    """A driver that finished a job and holds its workers for the job that continues it.
+
+    Values: ``process`` is the driver process, ``requests`` is its open standard input, and ``job`` is the last job
+    that it trained. ``job`` saved a checkpoint, and the workers of ``process`` hold its last one. No job trains on
+    them.
+    Purpose: ``SlimeTrainingComponent.driver_metrics`` makes it when ``job`` ends. ``submit`` replaces it with an
+    equal object when another attempt adopts ``job``. ``continued_driver`` sends the next job's ID to ``requests``,
+    or stops ``process``.
+    """
+
+    process: subprocess.Popen[bytes]
+    requests: IO[bytes]
+    job: TrainingJob
 
 
 class SlimeTrainingComponent(SlimeJobs):
@@ -161,6 +197,12 @@ class SlimeTrainingComponent(SlimeJobs):
         #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
         self.family_args: dict[tuple[str, str], SlimeArguments] = {}
+        self.idle_driver: IdleDriver | None = None
+        #: Only this job may leave an idle driver. Archiving its scenario clears the reference while the job runs.
+        self.reusable_job: TrainingJob | None = None
+        #: Protects both fields until the previous driver releases its GPUs. Never acquire it while holding
+        #: ``jobs_lock``, which ``stopping`` takes while this lock is held.
+        self.idle_driver_lock = threading.RLock()
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
 
@@ -296,13 +338,19 @@ class SlimeTrainingComponent(SlimeJobs):
 
     def archive_scenario(self, scenario: str) -> None:
         """Move the save root of ``scenario`` under ``ARCHIVED_SCENARIO_ROOTS``, so that a new scenario of that
-        name trains from the startup weights again. The component's own ``root`` stays where it is."""
-        root = scenario_save_root(self.root, scenario)
-        if not root.is_dir():
-            return
-        archive = self.root / ARCHIVED_SCENARIO_ROOTS
-        archive.mkdir(exist_ok=True)
-        root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
+        name trains from the startup weights again. The component's own ``root`` stays where it is. An idle driver
+        that trained ``scenario`` stops first. A running job can finish, then its driver stops."""
+        with self.idle_driver_lock:
+            if self.idle_driver is not None and self.idle_driver.job.scenario == scenario:
+                self.stop_idle_driver()
+            if self.reusable_job is not None and self.reusable_job.scenario == scenario:
+                self.reusable_job = None
+            root = scenario_save_root(self.root, scenario)
+            if not root.is_dir():
+                return
+            archive = self.root / ARCHIVED_SCENARIO_ROOTS
+            archive.mkdir(exist_ok=True)
+            root.rename(archive / f"{root.name}-{uuid.uuid4().hex[:8]}")
 
     def loss_family_args(self, family: SlimeAlgorithm, parameters: SlimeJobParameters) -> SlimeArguments:
         """The arguments that a job's driver gives the workers of ``family``, for a job whose parameters are
@@ -363,14 +411,141 @@ class SlimeTrainingComponent(SlimeJobs):
             settings.namespace,
         ]
 
+    def can_keep_workers(self, job: TrainingJob) -> bool:
+        """Whether the workers that train ``job`` can train the job that continues it.
+
+        They can when such a job trains as the next rollout of ``job`` would. Some workers keep weights or reset
+        optimizer state in ways that would make a difference: Slime's old actor, a reference model that Slime updates
+        from the trained weights, an explicit actor ``no_load_optim`` override in ``--megatron-config-path``, and
+        what the algorithm's ``at_worker_start`` and ``before_train`` functions keep. The deployment, the algorithm
+        (``configure_backend_args``) or the actor's overrides (``role_arguments``) select the first three, so the
+        check reads the arguments that the job's actor workers get after clearing Slime's automatic startup-weight
+        ``no_load_optim`` value. Reef knows what the functions of ``CONTINUING_LOSS_FAMILIES`` keep. An algorithm
+        can name these functions or none; with any other function, each job needs new workers.
+        """
+        family = objective_loss_family(job.parameters["objective"])
+        parameters = SlimeJobParameters.from_parameters(job.parameters)
+        base_args = copy.copy(self.loss_family_args(family, parameters))
+        base_args.no_load_optim = False
+        args = role_arguments(base_args, "actor")
+        known_functions: set[str | None] = {None}
+        for name in CONTINUING_LOSS_FAMILIES:
+            built_in = resolve_loss_family(name)
+            known_functions.update((built_in.at_worker_start, built_in.before_train))
+        return (
+            job.parameters.get("load_optimizer_state") is not False
+            and {family.at_worker_start, family.before_train} <= known_functions
+            and not args.keep_old_actor
+            and not args.no_load_optim
+            and args.ref_update_interval is None
+        )
+
+    def continues_job(self, previous: TrainingJob, job: TrainingJob) -> bool:
+        """Whether ``job`` can train on the workers that finished ``previous``.
+
+        ``job`` must not have started a rollout and must name ``previous`` as its previous job and the last checkpoint
+        of ``previous`` as its start. Both jobs must have the same scenario, component, parameters and driver settings,
+        which name the save root and the model. Only the value of ``dataset`` can differ: the data source reads it for
+        each job. A job that starts Adam again (``load_optimizer_state`` false) needs new workers. So does a job when
+        the file of ``--megatron-config-path`` changed after ``previous`` started (``ROLE_CONFIG_FILE``): the live
+        workers keep the overrides that they started with.
+        """
+        previous_directory, directory = self.job_directory(previous.job_id), self.job_directory(job.job_id)
+        status = self.status(previous.job_id)
+        previous_parameters, parameters = (
+            json.dumps({**item.parameters, "dataset": "dataset" in item.parameters}, sort_keys=True)
+            for item in (previous, job)
+        )
+        return (
+            self.can_keep_workers(job)
+            and job.previous_job_id == previous.job_id
+            and status.state == "finished"
+            and bool(status.checkpoints)
+            and job.start == status.checkpoints[-1].path
+            and (job.scenario, job.component) == (previous.scenario, previous.component)
+            and parameters == previous_parameters
+            and all(
+                read_json(directory / name) == read_json(previous_directory / name)
+                for name in (DRIVER_FILE, ROLE_CONFIG_FILE)
+            )
+            and not (directory / ROLLOUT_FILE).exists()
+        )
+
+    def continued_driver(self, job: TrainingJob) -> subprocess.Popen[bytes] | None:
+        """The idle driver, which now trains ``job``, or None after the idle driver stopped because it cannot."""
+        with self.idle_driver_lock:
+            idle = self.idle_driver
+            if idle is not None and self.continues_job(idle.job, job):
+                try:
+                    idle.requests.write(f"{json.dumps(job.job_id)}\n".encode())
+                except BrokenPipeError:
+                    logger.warning("the idle Slime driver ended; a new driver trains job %s", job.job_id)
+                else:
+                    self.idle_driver = None
+                    return idle.process
+            self.stop_idle_driver()
+            return None
+
+    def stop_idle_driver(self) -> None:
+        """Stop the idle driver, if there is one. It releases its workers and GPUs."""
+        with self.idle_driver_lock:
+            if self.idle_driver is not None:
+                stop_driver(self.idle_driver.process)
+                self.idle_driver = None
+
+    def submit(self, job: TrainingJob) -> None:
+        """Submit ``job``. If it already left an idle driver, the new attempt takes the driver over.
+
+        The driver then gets a new ``IdleDriver`` object. So a release that a worker chose for an earlier attempt
+        (``job_resources``) does not stop it. A release that already began wins, and the call waits for its end.
+        """
+        super().submit(job)
+        if self.job_resources(job.job_id) is None:
+            # Do not wait here while the driver of another job stops.
+            return
+        with self.idle_driver_lock:
+            idle = self.job_resources(job.job_id)
+            if idle is not None:
+                self.idle_driver = replace(idle)
+
+    def job_resources(self, job_id: str) -> IdleDriver | None:
+        """The idle driver if ``job_id`` is the last job it trained, else None.
+
+        This reads ``idle_driver`` without ``idle_driver_lock``, which another thread can hold until a driver stops.
+        The read misses no driver: a finished job left its driver before its result, and ``run_job`` stops the driver
+        of a cancelled one.
+        """
+        idle = self.idle_driver
+        if idle is None or idle.job.job_id != job_id:
+            return None
+        return idle
+
+    def release_job_resources(self, resources: object) -> None:
+        """Stop the idle driver only if it is still the ``IdleDriver`` object ``resources``."""
+        with self.idle_driver_lock:
+            if self.idle_driver is resources:
+                self.stop_idle_driver()
+
     def close_resources(self) -> None:
-        """Dispose the serving session that a task job's driver left: its engines, router and GPUs."""
+        """Stop the idle driver, and dispose the serving session that a task job's driver left: its engines, router
+        and GPUs."""
+        self.stop_idle_driver()
         if not (self.root / SERVING_FILE).exists():
             return
         with open(self.root / SERVING_LOG, "ab") as log:
             subprocess.run(self.dispose_command(), cwd=self.root, stdout=log, stderr=subprocess.STDOUT, check=True)
 
-    def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+    def run_job(self, job_id: str) -> None:
+        """Release the driver if cancellation won after ``driver_metrics`` checked the job for the last time."""
+        super().run_job(job_id)
+        with self.idle_driver_lock:
+            self.reusable_job = None
+            idle = self.idle_driver
+            if idle is not None and idle.job.job_id == job_id and self.status(job_id).state != "finished":
+                self.stop_idle_driver()
+
+    def write_driver_files(self, job: TrainingJob, directory: Path) -> None:
+        """Prepare the save root and driver files for ``job``. Reject unsupported model layouts before launch."""
         root = self.save_root_of(job)
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
@@ -391,25 +566,79 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
+        if self.args.megatron_config_path is not None:
+            role_config = Path(self.args.megatron_config_path).read_bytes()
+            write_json(directory / ROLE_CONFIG_FILE, {"sha256": hashlib.sha256(role_config).hexdigest()})
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
+        # An idle driver can end before it opens the log, whose end the error of a failed driver quotes.
+        (directory / DRIVER_LOG).touch()
+
+    def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        with self.idle_driver_lock:
+            self.reusable_job = job
+        try:
+            self.write_driver_files(job, directory)
+            continued = self.continued_driver(job)
+        except Exception:
+            # Setup failed before the new job could take over the previous driver's GPUs.
+            self.stop_idle_driver()
+            raise
+        if continued is not None:
+            try:
+                return self.driver_metrics(continued, job, directory)
+            except RuntimeError:
+                # The runner writes ROLLOUT_FILE before the workers train and before Slime's own loop generates.
+                # Without it and without a result, the job changed nothing, so a new driver can train it. With either
+                # one, the job must not run again.
+                if self.stopping(directory):
+                    return {}
+                if (directory / ROLLOUT_FILE).exists() or (directory / DRIVER_RESULT_FILE).exists():
+                    raise
+                logger.warning(
+                    "the idle Slime driver ended before job %s trained; a new driver trains it",
+                    job.job_id,
+                    exc_info=True,
+                )
         with open(directory / DRIVER_LOG, "ab") as log:
             # The job's directory as the working directory: ``python -m`` puts it first on the import path, where
             # no other ``reef`` package can shadow the installed one.
             driver = subprocess.Popen(
                 self.driver_command(directory),
                 cwd=directory,
+                # The driver reads its next job from the pipe. Without a pipe it ends after this job.
+                stdin=subprocess.PIPE if self.can_keep_workers(job) else subprocess.DEVNULL,
+                bufsize=0,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        return {**self.driver_metrics(driver, job, directory), "driver_started": 1}
+
+    def driver_metrics(self, driver: subprocess.Popen[bytes], job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+        """Wait until ``driver`` trained ``job``, whose directory is ``directory``, and return the job's metrics.
+
+        A driver with a pipe for its next job becomes ``idle_driver`` when the job saved a checkpoint and is still
+        ``reusable_job``. The call stops every other driver. The metrics are empty when the job was cancelled or the
+        component closes. ``RuntimeError``: the driver failed, or ended without the metrics.
+        """
+        is_idle = False
         try:
             while driver.poll() is None:
                 if self.stopping(directory):
                     # A cancelled job already has its result; a closed one resumes after a restart.
                     return {}
+                if driver.stdin is not None:
+                    result = read_json(directory / DRIVER_RESULT_FILE)
+                    if result is not None:
+                        with self.idle_driver_lock:
+                            if self.reusable_job is job and self.saved(directory) and not self.stopping(directory):
+                                self.idle_driver = IdleDriver(driver, driver.stdin, job)
+                                is_idle = True
+                        return result["metrics"]
                 time.sleep(1)
         finally:
-            stop_driver(driver)
+            if not is_idle:
+                stop_driver(driver)
         if driver.returncode != 0:
             tail = (directory / DRIVER_LOG).read_text(errors="replace")[-2000:]
             raise RuntimeError(f"the Slime driver exited with {driver.returncode}; the end of {DRIVER_LOG}:\n{tail}")
@@ -420,15 +649,22 @@ class SlimeTrainingComponent(SlimeJobs):
 
 
 def stop_driver(driver: subprocess.Popen[bytes]) -> None:
-    """Stop a driver that still runs: SIGTERM to its process group, then SIGKILL after ``DRIVER_STOP_TIMEOUT_S``."""
-    if driver.poll() is not None:
-        return
-    os.killpg(driver.pid, signal.SIGTERM)
+    """Stop a driver that still runs: SIGTERM to its process group, then SIGKILL after ``DRIVER_STOP_TIMEOUT_S``. Close
+    its standard input afterwards: SIGTERM would interrupt a driver that releases its workers at the end of the input.
+    """
     try:
-        driver.wait(timeout=DRIVER_STOP_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        os.killpg(driver.pid, signal.SIGKILL)
-        driver.wait()
+        if driver.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(driver.pid, signal.SIGTERM)
+            try:
+                driver.wait(timeout=DRIVER_STOP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(driver.pid, signal.SIGKILL)
+                driver.wait()
+    finally:
+        if driver.stdin is not None:
+            driver.stdin.close()
 
 
 def scenario_save_root(root: Path, scenario: str) -> Path:

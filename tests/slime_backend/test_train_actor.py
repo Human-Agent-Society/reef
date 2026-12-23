@@ -519,3 +519,40 @@ def test_a_step_plan_that_trains_every_converted_sample_logs_nothing(monkeypatch
 
     assert "step plan" not in caplog.text
     assert loaded[module.DROPPED_SAMPLES_KEY].item() == 0
+
+
+@pytest.mark.unit
+def test_compute_log_prob_reuses_precomputed_actor_log_probs_and_clears_after_step(monkeypatch) -> None:
+    module = _load_train_actor(monkeypatch)
+    base = module.ReefMegatronTrainRayActor.__mro__[1]
+    delegated: list[str] = []
+    monkeypatch.setattr(
+        base,
+        "compute_log_prob",
+        lambda _self, _it, _mb, store_prefix="", use_rollout_top_p_replay=True: (
+            delegated.append(store_prefix) or {"log_probs": ["from_base"]}
+        ),
+        raising=False,
+    )
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.precomputed_actor_log_probs = {"log_probs": [torch.tensor([-0.1])]}
+
+    # Non-empty store_prefix still delegates to Slime.
+    assert actor.compute_log_prob([], [], store_prefix="ref_") == {"log_probs": ["from_base"]}
+    assert delegated == ["ref_"]
+    # Empty store_prefix consumes the cached log-probs without delegating.
+    cached = actor.compute_log_prob([], [], store_prefix="")
+    assert torch.equal(cached["log_probs"][0], torch.tensor([-0.1]))
+    assert delegated == ["ref_"]
+    assert actor.precomputed_actor_log_probs is None
+
+    # train_actor clears stale precomputed values even if an error is raised.
+    def fail_train(self, *_args, **_kwargs):
+        self.precomputed_actor_log_probs = {"log_probs": []}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(base, "train_actor", fail_train, raising=False)
+    actor.args = types.SimpleNamespace(reef_learning_rate_schedule_state=None)
+    with pytest.raises(RuntimeError, match="boom"):
+        actor.train_actor(0, {})
+    assert actor.precomputed_actor_log_probs is None

@@ -411,6 +411,67 @@ def test_control_names_the_snapshot_of_a_start_and_the_training_service_resolves
 
 
 @pytest.mark.unit
+def test_resolved_job_materializes_only_start_files_without_backend_current(tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "manifest.json").write_text("{}")
+    (tree / "weights.bin").write_bytes(b"big")
+    backends = InMemoryRepositoryBackend.factory(directory=tmp_path / "store")
+    backend = backends("s")
+    published = backend.register(Artifact.local(tree), metadata={})
+    requested_paths: list[tuple[str | None, tuple[str, ...] | None]] = []
+
+    class NarrowFacts(LocalFacts):
+        name = "narrow"
+        start_files = ("manifest.json",)
+
+    class NarrowComponent(LocalJobComponent):
+        def root_start(self, root: ScenarioRoot) -> str:
+            return str(root.local_directory())
+
+        def import_start(self, artifact_dir: Path) -> str:
+            return str(artifact_dir)
+
+        def check_job(self, job: TrainingJob) -> None:
+            return
+
+        def check_remote_artifact(self, names: Mapping[str, Any]) -> None:
+            return
+
+        def changed_parts(self, start: str, checkpoint: SavedCheckpoint) -> frozenset[str]:
+            return frozenset()
+
+        def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
+            return {}
+
+    def fail_current():
+        raise AssertionError("resolved_job must not call backend.current()")
+
+    def fail_materialize(ref):
+        raise AssertionError("resolved_job must not call backend.materialize()")
+
+    def record_files(ref, name, paths):
+        requested_paths.append((name, paths))
+        return Artifact(ref, None, local_path=tree)
+
+    backend.current = fail_current  # type: ignore[method-assign]
+    backend.materialize = fail_materialize  # type: ignore[method-assign]
+    backend.materialize_component_files = record_files  # type: ignore[method-assign]
+
+    component = NarrowComponent(NarrowFacts(), tmp_path / "jobs")
+    try:
+        root_start = SnapshotStart(published.revision, RootSource("default", inputs={})).to_text()
+        job_root = TrainingJob("j-root", "narrow", root_start, job_data_ref(JobData("d1")), {}, scenario="s")
+        assert resolved_job(component, job_root, backends, tmp_path / "staged").start == str(tree)
+        snap_start = SnapshotStart(published.revision).to_text()
+        job_snap = TrainingJob("j-snap", "narrow", snap_start, job_data_ref(JobData("d2")), {}, scenario="s")
+        assert resolved_job(component, job_snap, backends, tmp_path / "staged").start == str(tree)
+        assert requested_paths == [(None, ("manifest.json",)), (None, ("manifest.json",))]
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
 def test_the_training_service_answers_the_remote_check_of_an_artifact(worked):
     queue, _component, _worker = worked
     view = JobQueueComponent(StepFacts(), queue, answer_seconds=WAIT_SECONDS)

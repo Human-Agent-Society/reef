@@ -19,7 +19,7 @@ from reef.core.http.wire import SERVED_MODEL_HEADER
 from reef.inference.http import HOP_BY_HOP_HEADERS
 from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import generation_stopped
+from reef.inference.remote.pins import StreamCompletionVerifier
 from reef.inference.remote.server_control import EngineControl, authorize, control_call
 from reef.inference.remote.server_weights import RemoteInferenceWeights
 
@@ -41,7 +41,7 @@ class RemoteInferenceServer:
     positive number of GPUs that all engine groups hold together. ``control.groups`` maps each group name that a control
     route named to its ``EngineGroup``. ``weights.shared_filesystem`` is True
     when the component sees the control plane's files at the same paths: then
-    a full-weight load may name a directory instead of uploading it.
+    a full-weight or adapter load may name a directory instead of uploading it.
     ``control.owner_sequence`` is the greatest positive serving-owner sequence accepted by this process, initially zero.
     Older owners cannot mutate any engines; the mark survives engine restarts but not a component restart.
     ``session`` forwards requests of groups without pinning. ``pinned_session`` forwards every admitted pinned
@@ -57,8 +57,8 @@ class RemoteInferenceServer:
     sends, replacing the group's running engines, and refuses any other backend name. It answers 409 when
     ``num_gpus`` is set and the other groups leave fewer GPUs free than the start asks for. The group's
     other control routes call its engines' ``InferenceBackend``, one at a time.
-    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem`` and
-    full weights, the directory that its ``path`` query names, in place.
+    ``PUT weights`` loads an uploaded tar, or, with ``weights.shared_filesystem``,
+    the directory that its ``path`` query names, in place.
     ``instance_id`` names this process: ``PUT engines``, a group's ``GET health`` and the component's
     ``GET groups`` report it, so the control plane sees a restarted component, which runs no
     engines. ``weights`` holds the version, receiver operation, weight-load, and adapter-unload handlers.
@@ -341,12 +341,16 @@ class RemoteInferenceServer:
         async def relay_pinned() -> web.StreamResponse:
             nonlocal client_gone
             response: web.StreamResponse | None = None
-            captured = bytearray()
             connected = True
             try:
                 async with session.request(
                     request.method, upstream_url + path_qs, headers=headers, data=body
                 ) as upstream:
+                    verifier = (
+                        StreamCompletionVerifier(upstream.headers.get("Content-Type", ""), self.engine)
+                        if upstream.status < 400
+                        else None
+                    )
                     response = web.StreamResponse(
                         status=upstream.status,
                         headers={
@@ -363,7 +367,8 @@ class RemoteInferenceServer:
                     else:
                         connected = False
                     async for chunk in upstream.content.iter_any():
-                        captured.extend(chunk)
+                        if verifier is not None:
+                            verifier.feed(chunk)
                         if connected and not client_gone:
                             try:
                                 await response.write(chunk)
@@ -373,9 +378,7 @@ class RemoteInferenceServer:
                     if not 400 <= upstream.status < 500:
                         if upstream.status >= 500:
                             raise ValueError("the upstream failed without establishing whether generation stopped")
-                        if not generation_stopped(
-                            bytes(captured), upstream.headers.get("Content-Type", ""), self.engine
-                        ):
+                        if verifier is None or not verifier.verified():
                             raise ValueError("the upstream ended without a verified native generation")
                     if connected and not client_gone:
                         # Completion was verified above; losing the client now cannot invalidate the weights.

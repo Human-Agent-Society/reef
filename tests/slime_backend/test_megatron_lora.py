@@ -21,7 +21,10 @@ from reef.train.slime_backend.reef_adapters.megatron.lora import (
 )
 from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     export_lora_adapter_tensors,
+    merge_adapter_payloads,
     save_lora_adapter_to_path,
+    tensor_digests,
+    tensor_sha256,
 )
 
 
@@ -327,3 +330,44 @@ def test_lora_export_gathers_the_adapter_chunks_of_the_actor_weights() -> None:
     weights = {"vp_stages.0.layer.adapter.linear_in.weight": torch.ones(1)}
     assert export_lora_adapter_tensors(WeightIterator(), weights) == adapter
     assert calls == [(weights, "lora")]
+
+
+def test_merge_adapter_payloads_verifies_replica_digests_including_bfloat16() -> None:
+    tensor_a = torch.tensor([[1.0, -2.5], [0.0, 3.0]], dtype=torch.bfloat16)
+    tensor_b = torch.tensor([[0.25, 0.5]], dtype=torch.float32)
+    canonical = [("layer.0.lora_A.weight", tensor_a), ("layer.0.lora_B.weight", tensor_b)]
+    digests = tensor_digests(canonical)
+    merged = merge_adapter_payloads([("tensors", canonical), ("digests", digests)])
+    assert set(merged) == {"base_model.model.layer.0.lora_A.weight", "base_model.model.layer.0.lora_B.weight"}
+    assert len(tensor_sha256(tensor_a)) == 64
+
+    bad_digests = tensor_digests([("layer.0.lora_A.weight", tensor_a + 1.0)])
+    with pytest.raises(ValueError, match="conflicting LoRA tensor"):
+        merge_adapter_payloads([("tensors", canonical), ("digests", bad_digests)])
+
+    missing_digests = tensor_digests([("layer.99.lora_A.weight", tensor_a)])
+    with pytest.raises(ValueError, match="missing canonical LoRA tensor"):
+        merge_adapter_payloads([("tensors", canonical), ("digests", missing_digests)])
+
+
+def test_collect_lora_train_metrics_syncs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = torch.nn.Module()
+    first.adapter = _Adapter()
+    first.adapter.linear_out.weight.data = torch.tensor([[0.5, 0.0], [-0.25, 0.0]], dtype=torch.bfloat16)
+    second = torch.nn.Module()
+    second.adapter = _Adapter()
+    second.adapter.linear_out.weight.data = torch.tensor([[0.0, 1.0], [0.0, 0.0]], dtype=torch.bfloat16)
+    tolist_calls = 0
+    original_tolist = torch.Tensor.tolist
+
+    def counting_tolist(self):
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return original_tolist(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", lambda _self: pytest.fail("unexpected .item() sync"))
+    monkeypatch.setattr(torch.Tensor, "tolist", counting_tolist)
+    metrics = collect_lora_train_metrics([first, second])
+    assert tolist_calls == 1
+    assert metrics["train/lora_b_nonzero"] == 3.0
+    assert metrics["train/lora_b_l1"] == pytest.approx(1.75)

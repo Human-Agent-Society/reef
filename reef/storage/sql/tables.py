@@ -3,8 +3,9 @@ the batches of values that fit in one SQL ``IN`` list (``batches``)."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import Table, and_, true
 from sqlalchemy.sql.elements import ColumnElement
@@ -23,6 +24,13 @@ def batches[T](values: Iterable[T], size: int = IN_LIST_SIZE) -> Iterable[list[T
             batch = []
     if batch:
         yield batch
+
+
+def item_row_batches(values: Sequence[Mapping[str, Any]]) -> Iterable[list[Mapping[str, Any]]]:
+    """``values`` in lists that one statement can hold: a row takes one variable for each of its columns, so a
+    list holds at most ``IN_LIST_SIZE`` divided by the columns of a row."""
+    columns = len(values[0]) if values else 1
+    return batches(values, max(1, IN_LIST_SIZE // columns))
 
 
 @dataclass(frozen=True)

@@ -190,6 +190,12 @@ select = [
     "LOG",     # flake8-logging
     "N",       # pep8-naming
     "RUF",     # ruff
+    "ASYNC",   # flake8-async
+    "G",       # flake8-logging-format
+    "FURB",    # refurb
+    "PLW1509", # unsafe preexec_fn
+    "PLW1641", # __eq__ without __hash__
+    "PLW0603", # global statement
 ]
 ignore = [
     # E402: module-import-not-at-top-of-file
@@ -212,7 +218,7 @@ extend-immutable-calls = ["reef.control.recipe.config_fields.section_field", "re
 
 [tool.ruff.lint.per-file-ignores]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
-"tests/**/*.py" = ["N806", "PERF", "RUF012", "SIM108"]
+"tests/**/*.py" = ["ASYNC", "FURB", "G", "N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
 "reef/train/slime_backend/objectives/openclawrl/distillation.py" = ["N802", "N803", "N806"]
 "reef/train/slime_backend/objectives/openclawrl/vocab_parallel.py" = ["N802", "N803", "N806"]

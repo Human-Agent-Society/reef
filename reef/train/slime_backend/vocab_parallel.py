@@ -72,27 +72,82 @@ class GatherAcrossVocabShards(torch.autograd.Function):
             dist.all_reduce(gathered, op=dist.ReduceOp.SUM, group=tp_group)
         ctx.save_for_backward(in_shard, local_ids)
         ctx.rows_shape = rows.shape
+        ctx.rows_dtype = rows.dtype
+        ctx.rows_device = rows.device
         return gathered
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
         in_shard, local_ids = ctx.saved_tensors
-        grad_rows = torch.zeros(ctx.rows_shape, dtype=grad_output.dtype, device=grad_output.device)
-        grad_rows.scatter_add_(-1, local_ids, torch.where(in_shard, grad_output, torch.zeros_like(grad_output)))
+        masked_grad = torch.where(in_shard, grad_output, torch.zeros_like(grad_output))
+        grad_rows = torch.zeros(ctx.rows_shape, dtype=ctx.rows_dtype, device=ctx.rows_device)
+        grad_rows.scatter_add_(-1, local_ids, masked_grad.to(ctx.rows_dtype))
         return grad_rows, None, None, None, None
 
 
-def gather_log_probs_at_ids(
+class VocabParallelGlobalLSE(torch.autograd.Function):
+    """Numerically-stable global LSE over the FULL vocab dim, TP-aware.
+
+    Values: ``logits`` is ``[R, V_local]`` (vocab dim is TP-sharded); returns float32 ``[R, 1]`` where
+    ``lse[r] = log sum_{v=0..V-1} exp(logits_global[r, v])``.
+    Purpose: shared global LSE autograd kernel for OpenClaw-RL and batched log-prob computation.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, logits: torch.Tensor, tp_group: Any, tp_world: int) -> torch.Tensor:
+        logits_f = logits.float()
+        row_max = logits_f.max(dim=-1, keepdim=True).values
+        if tp_world > 1:
+            dist.all_reduce(row_max, op=dist.ReduceOp.MAX, group=tp_group)
+        shifted = logits_f - row_max
+        sum_exp = shifted.exp().sum(dim=-1, keepdim=True)
+        if tp_world > 1:
+            dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
+        lse = row_max + sum_exp.clamp_min(1e-30).log()
+        ctx.save_for_backward(logits, lse)
+        return lse
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        logits, lse = ctx.saved_tensors
+        softmax_local = (logits.float() - lse).exp()
+        grad_in = grad_out * softmax_local
+        return grad_in.to(logits.dtype), None, None
+
+
+def vocab_parallel_global_lse(logits_chunk: torch.Tensor, tp_group: Any) -> torch.Tensor:
+    """Global LSE over the full vocab, TP-aware (autograd-connected), returning float32 ``[R, 1]``."""
+    tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
+    return VocabParallelGlobalLSE.apply(logits_chunk, tp_group, tp_world)
+
+
+def gather_raw_logits_at_ids(
     logits: torch.Tensor, ids: torch.Tensor, tp_group: Any, tp_world: int, tp_rank: int
+) -> torch.Tensor:
+    """Gather raw global logits at ``ids`` (``[R, K]``) from ``[R, V_local]`` vocab shards."""
+    return GatherAcrossVocabShards.apply(logits, ids, tp_group, tp_world, tp_rank)
+
+
+def gather_log_probs_at_ids(
+    logits: torch.Tensor,
+    ids: torch.Tensor,
+    tp_group: Any,
+    tp_world: int,
+    tp_rank: int,
+    *,
+    log_sum_exp: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Log-probs over the full vocabulary at global ``ids`` (``[R, K]``) of ``[R, V_local]`` logit rows.
 
     Differentiable and replicated: every rank returns the same values, so a
-    loss built on them must be computed identically on every rank.
+    loss built on them must be computed identically on every rank. When
+    ``log_sum_exp`` (``[R]``) is supplied, it is reused instead of running a
+    second full-vocabulary reduction.
     """
     logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
-    raw = GatherAcrossVocabShards.apply(logits, ids, tp_group, tp_world, tp_rank)
-    return raw - global_log_sum_exp(logits, tp_group, tp_world)[:, None]
+    raw = gather_raw_logits_at_ids(logits, ids, tp_group, tp_world, tp_rank)
+    lse = global_log_sum_exp(logits, tp_group, tp_world) if log_sum_exp is None else log_sum_exp
+    return raw - lse[:, None]
 
 
 def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp_rank: int) -> torch.Tensor:
@@ -113,4 +168,13 @@ def native_topk_ids(rows: torch.Tensor, k: int, tp_group: Any, tp_world: int, tp
     return torch.gather(ids, dim=-1, index=best)
 
 
-__all__ = ["gather_log_probs_at_ids", "global_log_sum_exp", "native_topk_ids", "sum_across_vocab_shards"]
+__all__ = [
+    "GatherAcrossVocabShards",
+    "VocabParallelGlobalLSE",
+    "gather_log_probs_at_ids",
+    "gather_raw_logits_at_ids",
+    "global_log_sum_exp",
+    "native_topk_ids",
+    "sum_across_vocab_shards",
+    "vocab_parallel_global_lse",
+]

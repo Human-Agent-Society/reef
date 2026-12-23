@@ -15,20 +15,13 @@ from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.protocol.base import JsonValue, require_integer
 
 
-def sse_failure(frame: bytes) -> str | None:
-    """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
-
-    A failure is an ``error`` event, a JSON object that carries an error or a failed response, or an engine abort,
-    which gives ``INFERENCE_ABORT_ERROR``. A frame without a JSON object reports none. The check needs no native
-    capture, and a missing finish reason is not a failure.
-    """
-    if any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines()):
+def sse_failure_from_payload(frame: bytes, payload: Mapping[str, Any] | None) -> str | None:
+    """The failure reported by an SSE ``frame`` and its already-parsed JSON ``payload``, or None."""
+    if b"event:" in frame and any(
+        line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines()
+    ):
         return "the provider reported a stream error"
-    try:
-        payload = json.loads(frame_data(frame))
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
+    if not isinstance(payload, Mapping):
         return None
     if inference_aborted(payload):
         return INFERENCE_ABORT_ERROR
@@ -40,6 +33,20 @@ def sse_failure(frame: bytes) -> str | None:
     ):
         return "the provider reported a stream error"
     return None
+
+
+def sse_failure(frame: bytes) -> str | None:
+    """The failure that one SSE ``frame`` of a provider reports, or None when it reports none.
+
+    A failure is an ``error`` event, a JSON object that carries an error or a failed response, or an engine abort,
+    which gives ``INFERENCE_ABORT_ERROR``. A frame without a JSON object reports none. The check needs no native
+    capture, and a missing finish reason is not a failure.
+    """
+    try:
+        payload = json.loads(frame_data(frame))
+    except ValueError:
+        payload = None
+    return sse_failure_from_payload(frame, payload if isinstance(payload, Mapping) else None)
 
 
 async def sse_json_events(chunks: AsyncIterator[bytes]) -> AsyncIterator[dict[str, Any]]:
@@ -542,6 +549,8 @@ __all__ = [
     "_StreamWriter",
     "argument_text",
     "remaining_tool_arguments",
+    "sse_failure",
+    "sse_failure_from_payload",
     "sse_json_events",
     "stream_error_frame",
     "without_json_whitespace",

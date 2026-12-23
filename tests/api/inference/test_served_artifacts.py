@@ -34,7 +34,7 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import WITHDRAWAL, ScheduledStop
-from reef.inference.contracts import FixedEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 

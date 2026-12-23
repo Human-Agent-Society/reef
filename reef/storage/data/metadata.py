@@ -406,7 +406,7 @@ class ListChange:
         object.__setattr__(self, "removed", check_names(self.removed, "the removed values"))
         both = set(self.added) & set(self.removed)
         if both:
-            raise ValueError(f"a list change adds and removes {sorted(both)[0]!r}")
+            raise ValueError(f"a list change adds and removes {min(both)!r}")
 
     def applied(self, values: list[Any]) -> list[Any]:
         removed = set(self.removed)

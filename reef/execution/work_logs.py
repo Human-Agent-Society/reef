@@ -28,6 +28,12 @@ logger = logging.getLogger(__name__)
 
 #: The seconds between two writes of the kept lines.
 FLUSH_SECONDS = 2.0
+#: Maximum consecutive transient failures before dropping a batch of attempt log lines.
+MAX_FLUSH_RETRIES = 5
+#: Initial backoff in seconds after the first transient flush failure.
+INITIAL_RETRY_BACKOFF_SECONDS = 2.0
+#: Maximum backoff in seconds between transient flush retries.
+MAX_RETRY_BACKOFF_SECONDS = 32.0
 
 
 class AttemptLog:
@@ -35,7 +41,8 @@ class AttemptLog:
 
     Values: ``queue`` keeps the lines of attempt ``item.attempt_count`` of ``item``; ``pending`` holds the lines that
     it does not keep yet, in number order; ``count`` is the number of lines so far, at most ``MAX_LOG_LINES``, plus
-    one for the line that says that the log was cut.
+    one for the line that says that the log was cut. ``failed_attempts`` counts consecutive transient failures and
+    ``next_retry_at`` is the monotonic timestamp before which background flushes wait to retry.
 
     Purpose: ``capture_log`` makes one for each attempt; ``WorkLogHandler`` adds lines, and the flusher and the end
     of the attempt write them.
@@ -46,7 +53,14 @@ class AttemptLog:
         self.item = item
         self.pending: list[WorkLogLine] = []
         self.count = 0
+        self.failed_attempts = 0
+        self.next_retry_at = 0.0
         self.lock = threading.Lock()
+
+    def ready_at(self, now: float) -> bool:
+        """Whether this log may be flushed at monotonic time ``now``."""
+        with self.lock:
+            return now >= self.next_retry_at
 
     def add(self, record: logging.LogRecord) -> None:
         """Keep ``record`` as the next line, or as the line that says that the log was cut, and hand the log to the
@@ -62,11 +76,20 @@ class AttemptLog:
             self.count += 1
         FLUSHER.hold(self)
 
-    def flush(self) -> None:
-        """Write the pending lines; a failed write is logged and keeps them for the next flush."""
+    def flush(self, *, force: bool = False, now: float | None = None) -> None:
+        """Write pending lines; retry transient errors with bounded backoff and drop permanent failures."""
+        moment = time.monotonic() if now is None else now
         with self.lock:
-            lines, self.pending = self.pending, []
-        if not lines:
+            if not self.pending:
+                return
+            if not force and moment < self.next_retry_at:
+                deferred = True
+                lines: list[WorkLogLine] = []
+            else:
+                deferred = False
+                lines, self.pending = self.pending, []
+        if deferred:
+            FLUSHER.hold(self)
             return
         try:
             self.queue.logs.append(
@@ -76,11 +99,49 @@ class AttemptLog:
                 lines,
                 created_sequence=self.item.created_sequence,
             )
-        except Exception:
-            logger.exception("could not keep the log of %s", self.item.id)
+        except self.queue.unavailable_errors as exc:
             with self.lock:
-                self.pending = lines + self.pending
-            FLUSHER.hold(self)
+                self.failed_attempts += 1
+                attempts = self.failed_attempts
+                if attempts <= MAX_FLUSH_RETRIES:
+                    delay = min(INITIAL_RETRY_BACKOFF_SECONDS * (2.0 ** (attempts - 1)), MAX_RETRY_BACKOFF_SECONDS)
+                    self.next_retry_at = moment + delay
+                    self.pending = lines + self.pending
+                    retrying = True
+                else:
+                    self.failed_attempts = 0
+                    self.next_retry_at = 0.0
+                    retrying = False
+            if retrying:
+                logger.warning(
+                    "could not keep %d log lines of %s (attempt %d/%d); retrying in %.1fs: %s",
+                    len(lines),
+                    self.item.id,
+                    attempts,
+                    MAX_FLUSH_RETRIES,
+                    delay,
+                    exc,
+                )
+                FLUSHER.hold(self)
+            else:
+                logger.error(
+                    "dropping %d pending log lines for %s after %d transient flush failures: %s",
+                    len(lines),
+                    self.item.id,
+                    MAX_FLUSH_RETRIES,
+                    exc,
+                )
+        except Exception as exc:
+            with self.lock:
+                self.failed_attempts = 0
+                self.next_retry_at = 0.0
+            logger.warning(
+                "dropping %d log lines for %s after permanent flush failure: %s", len(lines), self.item.id, exc
+            )
+        else:
+            with self.lock:
+                self.failed_attempts = 0
+                self.next_retry_at = 0.0
 
 
 class Flusher:
@@ -104,12 +165,21 @@ class Flusher:
                 self.thread = threading.Thread(target=self.run, name="reef-work-logs", daemon=True)
                 self.thread.start()
 
-    def flush(self) -> None:
-        """Write the pending lines of every held log."""
+    def flush(self, *, now: float | None = None) -> None:
+        """Write the pending lines of every held log that is ready for a flush or retry."""
+        moment = time.monotonic() if now is None else now
         with self.lock:
-            logs, self.held = self.held, set()
-        for log in logs:
-            log.flush()
+            held = self.held
+            due: list[AttemptLog] = []
+            deferred: set[AttemptLog] = set()
+            for log in held:
+                if log.ready_at(moment):
+                    due.append(log)
+                else:
+                    deferred.add(log)
+            self.held = deferred
+        for log in due:
+            log.flush(now=moment)
 
     def run(self) -> None:
         while True:
@@ -163,7 +233,7 @@ def capture_log(queue: WorkQueue, item: WorkItem) -> Iterator[None]:
         yield
     finally:
         CURRENT_LOG.reset(token)
-        log.flush()
+        log.flush(force=True)
 
 
 __all__ = [

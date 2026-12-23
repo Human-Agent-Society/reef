@@ -77,9 +77,10 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         control / "operations/sample_processing.py",
         control / "operations/recipe_rounds.py",
         control / "operations/data.py",
+        control / "operations/data_sets.py",
+        control / "operations/data_tasks.py",
         control / "api/routes/samples.py",
-        *(control / "operations").glob("evaluation_*.py"),
-        control / "operations/automatic_evaluations.py",
+        *(control / "evaluations").glob("*.py"),
     ]
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
@@ -100,12 +101,12 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
         ("control.scenario.artifact_changes", "control.scenario.training_commits"),
         ("control.evaluation_reads", "control.scenario"),
-        ("control.operations.artifact_evaluations", "control.dispatcher"),
+        ("control.evaluations.artifact_evaluations", "control.dispatcher"),
         ("control.evaluation_reads_calls", "control.scenario"),
-        ("control.evaluation_reads", "control.operations.evaluation_results"),
-        ("control.evaluation_reads_calls", "control.operations.evaluation_results"),
-        ("control.operations.evaluation_settlement", "control.operations.evaluation_results"),
-        ("control.operations.evaluation_retries", "control.operations.artifact_evaluations"),
+        ("control.evaluation_reads", "control.evaluations.results"),
+        ("control.evaluation_reads_calls", "control.evaluations.results"),
+        ("control.evaluations.settlement", "control.evaluations.results"),
+        ("control.evaluations.retries", "control.evaluations.artifact_evaluations"),
         ("storage.data.item_writes", "storage.data.store"),
         ("storage.sql.coordination.work_queue", "storage.sql.coordination.request_receipts"),
     ],
@@ -149,6 +150,8 @@ def control_import_violations(root: Path) -> list[str]:
         ]
         if control / "operations" not in path.parents:
             forbidden.append("reef.control.operations")
+        if control / "operations" not in path.parents and control / "evaluations" not in path.parents:
+            forbidden.append("reef.control.evaluations")
         errors.extend(
             f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)
         )
@@ -314,6 +317,7 @@ def test_dispatcher_does_not_select_a_record_backend() -> None:
                 "reef.storage.coordination.control_lease",
                 "reef.storage.coordination.store",
                 "reef.storage.data.store",
+                "reef.storage.data.task_collections",
                 "reef.storage.data.items",
                 "reef.storage.data.metadata",
                 "reef.storage.data.queries",
@@ -748,18 +752,20 @@ def test_protocol_imports_without_site_packages_or_service_implementations() -> 
             "-E",
             "-S",
             "-c",
-            "import importlib, pkgutil, reef.protocol, sys; "
-            "from reef.protocol.samples import SampleKind, SampleResult, TaskSample, TrajectorySample; "
-            "from reef.protocol.samples.generator import TaskGenerationRequest; "
-            "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
-            "from reef.protocol.evaluation import Evaluation, VersionScores; "
-            "assert JobDataKind is SampleKind; "
-            "job = JobData('demo', request=TrainingRequest('fit', '', '')); "
-            "assert JobData.from_dict(job.to_dict()) == job; "
-            "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
-            "[importlib.import_module(m.name) for m in modules]; "
-            "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
-            "assert all(m == 'reef.protocol' or m.startswith('reef.protocol.') for m in loaded), loaded",
+            (
+                "import importlib, pkgutil, reef.protocol, sys; "
+                "from reef.protocol.samples import SampleKind, SampleResult, TaskSample, TrajectorySample; "
+                "from reef.protocol.samples.generator import TaskGenerationRequest; "
+                "from reef.protocol.training import JobData, JobDataKind, JobOutcome, TrainingRequest, trajectories; "
+                "from reef.protocol.evaluation import Evaluation, VersionScores; "
+                "assert JobDataKind is SampleKind; "
+                "job = JobData('demo', request=TrainingRequest('fit', '', '')); "
+                "assert JobData.from_dict(job.to_dict()) == job; "
+                "modules = pkgutil.walk_packages(reef.protocol.__path__, 'reef.protocol.'); "
+                "[importlib.import_module(m.name) for m in modules]; "
+                "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
+                "assert all(m == 'reef.protocol' or m.startswith('reef.protocol.') for m in loaded), loaded"
+            ),
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -773,14 +779,16 @@ def test_work_registry_is_independent_of_http_and_service_implementations() -> N
             "-E",
             "-S",
             "-c",
-            "import sys; "
-            "from reef.core.work.catalog import QUEUES, CONTRACTS; "
-            "assert not any(m.startswith('reef.core.http') for m in sys.modules); "
-            "from reef.core.http import data, generator, public, records, remote, scenarios; "
-            "assert tuple(CONTRACTS.values()) == QUEUES; "
-            "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
-            "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
-            "'reef.observability', 'torch', 'ray', 'sqlalchemy', 'aiohttp', 'harbor'})",
+            (
+                "import sys; "
+                "from reef.core.work.catalog import QUEUES, CONTRACTS; "
+                "assert not any(m.startswith('reef.core.http') for m in sys.modules); "
+                "from reef.core.http import data, generator, public, records, remote, scenarios; "
+                "assert tuple(CONTRACTS.values()) == QUEUES; "
+                "assert not set(sys.modules).intersection({'reef.storage', 'reef.data', 'reef.execution', "
+                "'reef.control', 'reef.inference', 'reef.samples', 'reef.train', 'reef.evaluation', 'reef.harness', "
+                "'reef.observability', 'torch', 'ray', 'sqlalchemy', 'aiohttp', 'harbor'})"
+            ),
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -863,12 +871,19 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
     allowed = {
         "connections.py": (),
         "replicas.py": (),
-        "contracts.py": ("reef.inference.connections", "reef.inference.replicas"),
+        "types.py": (),
+        "contracts.py": ("reef.inference.connections", "reef.inference.replicas", "reef.inference.types"),
+        "engine_contracts.py": ("reef.inference.contracts", "reef.inference.types"),
         "engines/recovery.py": (),
-        "residency.py": ("reef.inference.contracts",),
-        "deployment.py": ("reef.inference.contracts",),
-        "registry.py": ("reef.inference.contracts",),
-        "serving.py": ("reef.inference.contracts", "reef.inference.residency"),
+        "residency.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
+        "deployment.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
+        "registry.py": ("reef.inference.contracts", "reef.inference.types"),
+        "serving.py": (
+            "reef.inference.contracts",
+            "reef.inference.engine_contracts",
+            "reef.inference.residency",
+            "reef.inference.types",
+        ),
     }
     for name, prefixes in allowed.items():
         path = REPO_ROOT / "reef/inference" / name

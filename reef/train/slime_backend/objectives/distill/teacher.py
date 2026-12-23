@@ -170,7 +170,7 @@ def teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
 #: its range while ``exp`` of it is still exactly zero in float32.
 TEACHER_LOG_PROB_FLOOR = -1.0e4
 #: The teacher of this process: ``process_teacher_weights`` builds it at its first call.
-_TEACHER: TeacherWeights | None = None
+TEACHER_CACHE: list[TeacherWeights] = []
 
 
 def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeights:
@@ -179,10 +179,9 @@ def process_teacher_weights(settings: DistillAlgorithmSettings) -> TeacherWeight
     The first call builds them from ``settings`` (:func:`teacher_weights`). Each later call returns the same
     object, so a copy that moves toward the policy keeps its state from one step to the next.
     """
-    global _TEACHER
-    if _TEACHER is None:
-        _TEACHER = teacher_weights(settings)
-    return _TEACHER
+    if not TEACHER_CACHE:
+        TEACHER_CACHE.append(teacher_weights(settings))
+    return TEACHER_CACHE[0]
 
 
 def pack_forward_schedule(lengths: list[int], budget: int) -> list[list[int]]:
@@ -391,15 +390,14 @@ def student_topk_ids(actor: Any, rollout_data: dict[str, Any], budget: int) -> l
     return student_topk(actor, rollout_data, budget)[0]
 
 
-def student_topk(
+def student_topk_with_sampled(
     actor: Any, rollout_data: dict[str, Any], budget: int, top_k: int | None = None
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """The current student's top-K ids at every response position of every sample, ``[R, K]`` each, and their
-    log-probabilities; K is ``top_k``, or ``--distill-top-k`` when None.
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+    """The current student's top-K ids, their log-probs, and the sampled-token log-probs.
 
     One forward-only pass over the students' own sequences on the weights the
-    step starts from, packed under ``budget`` tokens per microbatch. Empty on
-    a pipeline stage that is not the last: the callback never runs there.
+    step starts from, packed under ``budget`` tokens per microbatch. Returns
+    ``([], [], [])`` on a pipeline stage that is not the last.
     """
     from megatron.core import mpu
     from slime.backends.megatron_utils.data import DataIterator
@@ -425,8 +423,26 @@ def student_topk(
         [len(schedule)],
     )
     if not result:
-        return [], []
-    return list(result["distill_teacher_topk_ids"]), list(result["distill_teacher_topk_log_probs"])
+        return [], [], []
+    return (
+        list(result["distill_teacher_topk_ids"]),
+        list(result["distill_teacher_topk_log_probs"]),
+        list(result["distill_teacher_sampled_log_probs"]),
+    )
+
+
+def student_topk(
+    actor: Any, rollout_data: dict[str, Any], budget: int, top_k: int | None = None
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """The current student's top-K ids at every response position of every sample, ``[R, K]`` each, and their
+    log-probabilities; K is ``top_k``, or ``--distill-top-k`` when None.
+
+    One forward-only pass over the students' own sequences on the weights the
+    step starts from, packed under ``budget`` tokens per microbatch. Empty on
+    a pipeline stage that is not the last: the callback never runs there.
+    """
+    topk_ids, topk_log_probs, _ = student_topk_with_sampled(actor, rollout_data, budget, top_k=top_k)
+    return topk_ids, topk_log_probs
 
 
 def compute_teacher_rows(
@@ -515,6 +531,8 @@ __all__ = [
     "mix_teacher_weights",
     "pack_forward_schedule",
     "process_teacher_weights",
+    "student_topk",
     "student_topk_ids",
+    "student_topk_with_sampled",
     "teacher_weights",
 ]

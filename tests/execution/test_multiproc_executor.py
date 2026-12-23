@@ -70,9 +70,11 @@ class RunSleeper:
                 [
                     sys.executable,
                     "-c",
-                    "import os,time; from pathlib import Path; "
-                    "Path('child.pid.tmp').write_text(str(os.getpid())); "
-                    "os.replace('child.pid.tmp', 'child.pid'); time.sleep(120)",
+                    (
+                        "import os,time; from pathlib import Path; "
+                        "Path('child.pid.tmp').write_text(str(os.getpid())); "
+                        "os.replace('child.pid.tmp', 'child.pid'); time.sleep(120)"
+                    ),
                 ],
                 root=root,
                 workspace=root,

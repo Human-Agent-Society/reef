@@ -45,6 +45,9 @@ ADDED_INDEXES = frozenset(
         "work_item_by_scenario",
         "work_item_by_id",
         "work_item_active_by_serial",
+        "work_item_by_ended",
+        "work_item_by_queue_changed",
+        "work_item_by_queue_created",
     }
 )
 
@@ -138,6 +141,9 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         Index("work_item_by_serial_key", "serial_key"),
         Index("work_item_by_created_sequence", "created_sequence"),
         Index("work_item_by_changed_sequence", "changed_sequence"),
+        Index("work_item_by_ended", "state", "ended_at"),
+        Index("work_item_by_queue_changed", "queue", "changed_sequence"),
+        Index("work_item_by_queue_created", "queue", "created_sequence"),
     )
     active_serial = sqlalchemy.and_(
         work_item.c.state.in_(("queued", "assigned", "running")),

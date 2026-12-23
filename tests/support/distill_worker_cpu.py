@@ -176,7 +176,7 @@ def two_step_teacher_passes(
     monkeypatch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=timer))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     # A fresh worker process has built no teacher.
-    monkeypatch.setattr(teacher, "_TEACHER", None)
+    monkeypatch.setattr(teacher, "TEACHER_CACHE", [])
 
     actor = FakeActor()
     actor.args = Namespace(

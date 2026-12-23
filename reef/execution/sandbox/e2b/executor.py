@@ -264,7 +264,7 @@ class E2BExecutor(RemoteExecutor):
                     session.close()
                 except ProgramLaunchError as exc:
                     raise SandboxUnavailableError("E2B startup probe could not be cleaned up") from exc
-        object.__setattr__(self, "validated", True)
+        self.mark_validated()
 
     def sandbox_options(self) -> dict[str, Any]:
         """Return extra keyword arguments passed to ``Sandbox.create``.

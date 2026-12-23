@@ -977,7 +977,7 @@ def test_a_resume_of_an_e2b_evaluation_needs_the_rollouts_of_the_tasks_before_it
 def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
     dispatcher_stack, tmp_path: Path, monkeypatch
 ) -> None:
-    monkeypatch.setattr("reef.control.operations.evaluation_scheduling.TEMPLATE_TASKS_AHEAD", 1)
+    monkeypatch.setattr("reef.control.evaluations.scheduling.TEMPLATE_TASKS_AHEAD", 1)
     dispatcher = dispatcher_stack.enter_context(
         dispatcher_for(tmp_path, Recipe(), live=served_weights_live(ArtifactRuntime()))
     )

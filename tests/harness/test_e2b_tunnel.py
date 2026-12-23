@@ -12,11 +12,13 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import Mock
 
 import pytest
@@ -376,21 +378,36 @@ def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_tracebac
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lost_acknowledgements", [1, 3])
-def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(lost_acknowledgements: int) -> None:
+@pytest.mark.parametrize("drop_at", ["after_eof", "mid_stream"])
+def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(drop_at: str) -> None:
     gateway = Gateway()
     relay = Relay("test-secret")
     handler = relay.tunnel_handler()
-    lost: list[int] = []
+    dropped: list[str] = []
 
     class LoseAcknowledgement(handler):
         def answer(self, status: int, body: bytes = b"") -> None:
-            if self.path.startswith("/reply/") and status == 200 and len(lost) < lost_acknowledgements:
-                lost.append(status)
+            if drop_at == "after_eof" and self.path.startswith("/reply/") and status == 200 and not dropped:
+                dropped.append("after_eof")
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
             super().answer(status, body)
+
+        def handle_stream_reply(self) -> None:
+            if drop_at == "mid_stream" and not dropped:
+                dropped.append("mid_stream")
+                request_id = self.path[len("/reply/") :]
+                with relay.lock:
+                    pending = relay.open.get(request_id)
+                assert pending is not None
+                pending.pieces.put(
+                    {"status": 200, "headers": {"Content-Type": "text/event-stream"}, "data": b"data: one\n\n"}
+                )
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            super().handle_stream_reply()
 
     local_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.local_handler())
     tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), LoseAcknowledgement)
@@ -403,18 +420,89 @@ def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(lost_ack
         gateway.release.set()
         request = post(f"http://127.0.0.1:{local_server.server_port}/stream", {})
         with urllib.request.urlopen(request, timeout=10) as response:
-            if lost_acknowledgements == 1:
+            if drop_at == "after_eof":
                 assert response.read() == b"data: one\n\ndata: two\n\n"
             else:
                 with pytest.raises(http.client.IncompleteRead):
                     response.read()
-        assert len(lost) == lost_acknowledgements
+        assert dropped == [drop_at]
     finally:
         pump.stop()
         for server in (local_server, tunnel_server):
             server.shutdown()
             server.server_close()
         gateway.close()
+
+
+@pytest.mark.unit
+def test_tunnel_pump_streams_each_reply_in_one_post_and_bounds_completed_ids() -> None:
+    reply_posts: list[str] = []
+
+    class MultiChunkGateway(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            if self.path == "/sse50":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for index in range(50):
+                    chunk = f"data: {index}\n\n".encode()
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                body = json.dumps({"pad": "x" * 1024}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    gateway_server = serve(MultiChunkGateway)
+    relay = Relay("test-secret")
+
+    class CountingTunnel(relay.tunnel_handler()):
+        @override
+        def do_POST(self) -> None:
+            if self.path.startswith("/reply/"):
+                reply_posts.append(self.path)
+            super().do_POST()
+
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(CountingTunnel)
+    pump = TunnelPump(
+        f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway_server.server_port, pollers=2
+    )
+    try:
+        pump.start(timeout=10)
+        with urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/sse50", {}), timeout=10) as r:
+            body = r.read()
+        assert body == b"".join(f"data: {i}\n\n".encode() for i in range(50))
+        with urllib.request.urlopen(post(f"http://127.0.0.1:{local_server.server_port}/json1k", {}), timeout=10) as r:
+            assert len(json.loads(r.read())["pad"]) == 1024
+        assert len(reply_posts) == 2
+        assert len(set(reply_posts)) == 2
+        deadline = time.monotonic() + 5.0
+        while (pump.active or len(pump.completed) < 2) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not pump.active
+        assert len(pump.completed) == 2
+        for index in range(pump.MAX_COMPLETED_REQUESTS + 50):
+            pump.completed[f"old-{index}"] = pump.loop.time()
+        pump.evict_completed()
+        assert len(pump.completed) <= pump.MAX_COMPLETED_REQUESTS
+    finally:
+        pump.stop()
+        for server in (local_server, tunnel_server, gateway_server):
+            server.shutdown()
+            server.server_close()
 
 
 @pytest.mark.unit

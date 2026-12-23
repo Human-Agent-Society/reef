@@ -14,11 +14,11 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import TextFileTree
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
+from reef.control.collection_reads import benchmark_task_items, collection_tasks
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.evaluation_progress import rollout_work, template_work
-from reef.control.operations import evaluation_scheduling
-from reef.control.operations.collections import benchmark_task_items, collection_tasks
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluations import scheduling as evaluation_scheduling
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError
 from reef.core.evaluation.collection import EvaluationCollection

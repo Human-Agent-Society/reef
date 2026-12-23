@@ -28,17 +28,16 @@ from reef.core.errors import UpstreamLimit, UpstreamStatusError
 from reef.core.http.wire import ARTIFACT_HEADER, SERVED_MODEL_HEADER
 from reef.core.serving import ServedArtifact
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ConnectionUse, ProviderConnections
-from reef.inference.contracts import (
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
+from reef.inference.residency import ADAPTER_NAME_PREFIX
+from reef.inference.types import (
     FULL_WEIGHT_NAME_PREFIX,
     InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
     InferenceStream,
     converted_apis,
     normalize_provider_apis,
 )
-from reef.inference.registry import RuntimeFactory, RuntimeRegistry, config_secret, config_string
-from reef.inference.residency import ADAPTER_NAME_PREFIX
 
 #: Hop-by-hop headers that describe one connection and must not be forwarded.
 HOP_BY_HOP_HEADERS = frozenset(
@@ -543,7 +542,7 @@ class InferenceProxyRuntimeFactory(RuntimeFactory):
             base_url=config_string(config, "base_url"),
             api_key=config_secret(config, environ, "api_key", "api_key_env"),
             api=config["api"],
-            apis=configured_apis if configured_apis else None,
+            apis=configured_apis or None,
             inference_timeout_s=config["timeout_s"],
         )
 

@@ -76,6 +76,8 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "critic_steps_per_actor": None,
         "num_critic_only_steps": 0,
         "decoupled_lr": None,
+        "megatron_config_path": None,
+        "no_load_optim": False,
     }
     values.update(overrides)
     return SlimeArguments(**values)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -80,6 +81,9 @@ class Registry:
 
     def get_optional(self, scenario: str) -> SimpleNamespace | None:
         return self.scenario if scenario == "math" else None
+
+    def lock_for(self, scenario: str):
+        return nullcontext()
 
 
 class EmptyRegistry(Registry):
@@ -341,7 +345,7 @@ def renewed_after(store: Coordination, expires_at: float):
 
 @pytest.mark.unit
 def test_a_publisher_renews_its_lease_until_stop_then_releases_it_and_does_not_start_again() -> None:
-    store = coordination()
+    store = coordination(lease_seconds=0.3)
     publisher = ServedModelsPublisher(
         Registry(Runtime()),
         store,
@@ -492,3 +496,112 @@ def test_failed_renewal_thread_start_releases_control_immediately(monkeypatch):
         publisher.stop()
     finally:
         store.close()
+
+
+@pytest.mark.unit
+def test_steady_state_round_skips_writes_and_throttles_lease_extend(monkeypatch) -> None:
+    store = coordination(lease_seconds=30.0)
+    publisher = ServedModelsPublisher(
+        Registry(Runtime()), store, Instance(), instance_id="control", stop_delay_seconds=60
+    )
+    publisher.acquire(now=100.0)
+    request_calls = 0
+    extend_calls = 0
+    original_request = store.serving_requests.request
+    original_extend = store.control_lease.extend
+
+    def counting_request(*args, **kwargs):
+        nonlocal request_calls
+        request_calls += 1
+        return original_request(*args, **kwargs)
+
+    def counting_extend(*args, **kwargs):
+        nonlocal extend_calls
+        extend_calls += 1
+        return original_extend(*args, **kwargs)
+
+    monkeypatch.setattr(store.serving_requests, "request", counting_request)
+    monkeypatch.setattr(store.control_lease, "extend", counting_extend)
+    try:
+        assert publisher.run_once(now=100.0)
+        for running in tuple(publisher.publishing.values()):
+            running.result(timeout=5.0)
+        assert (request_calls, extend_calls) == (1, 1)
+        assert publisher.run_once(now=101.0)
+        for running in tuple(publisher.publishing.values()):
+            running.result(timeout=5.0)
+        assert publisher.run_once(now=109.0)
+        for running in tuple(publisher.publishing.values()):
+            running.result(timeout=5.0)
+        assert (request_calls, extend_calls) == (1, 1)
+        assert publisher.run_once(now=110.0)
+        for running in tuple(publisher.publishing.values()):
+            running.result(timeout=5.0)
+        assert (request_calls, extend_calls) == (1, 2)
+    finally:
+        publisher.stop()
+
+
+@pytest.mark.unit
+def test_publish_selection_calls_publisher_once_without_double_publish() -> None:
+    from reef.control.serving import ScenarioServing
+
+    calls: list[str] = []
+    commit_flags: list[bool] = []
+    scenario = SimpleNamespace(
+        name="math",
+        artifact_changes=SimpleNamespace(activate=lambda artifact_id, component: "changed"),
+    )
+    registry = SimpleNamespace(
+        lock_for=lambda name: nullcontext(),
+        require=lambda name: scenario,
+        lifecycle=SimpleNamespace(scenario_committed=lambda current, *, publish=True: commit_flags.append(publish)),
+    )
+    publisher = SimpleNamespace(publish=lambda current, **kwargs: calls.append(current.name))
+    serving = ScenarioServing(registry, SimpleNamespace(), publisher)
+    serving.activate("math", "a1")
+    assert calls == ["math"]
+    assert commit_flags == [False]
+
+
+@pytest.mark.unit
+def test_concurrent_publish_under_registry_lock_and_round_publish_do_not_deadlock() -> None:
+    import threading
+
+    class LockingRegistry(Registry):
+        def __init__(self, runtime: Runtime) -> None:
+            super().__init__(runtime)
+            self.scenario_lock = threading.RLock()
+
+        def lock_for(self, scenario: str):
+            return self.scenario_lock
+
+    registry = LockingRegistry(Runtime())
+    store = coordination()
+    publisher = ServedModelsPublisher(registry, store, Instance(), instance_id="control", stop_delay_seconds=60)
+    publisher.acquire()
+    errors: list[BaseException] = []
+
+    def under_registry_lock() -> None:
+        try:
+            for _ in range(50):
+                with registry.lock_for("math"):
+                    publisher.publish(registry.scenario)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def from_round_thread() -> None:
+        try:
+            for _ in range(50):
+                publisher.publish_in_round(registry.scenario, None)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=under_registry_lock), threading.Thread(target=from_round_thread)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive(), "deadlock between registry.lock_for and scenario_locks"
+    publisher.stop()
+    assert errors == []

@@ -23,7 +23,7 @@ import threading
 import time
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.trajectory_processor import TrajectoryProcessor
 from reef.control.recipe.interface.decisions import RequestTraining, StartEvaluation
 from reef.control.recipe.interface.events import CallFinished

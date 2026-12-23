@@ -34,7 +34,7 @@ from recipes.beta.continual_envs.generation_service import GenerationRefusedErro
 from recipes.beta.continual_envs.recipe.src import service as service_module
 from recipes.beta.continual_envs.recipe.src.progress import PIECE_CHARACTERS
 from recipes.beta.continual_envs.recipe.src.task_files import name_source_records
-from reef.control.recipe.round_store import MAX_STATE_VALUE_BYTES
+from reef.control.recipe.rounds.models import MAX_STATE_VALUE_BYTES
 from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest

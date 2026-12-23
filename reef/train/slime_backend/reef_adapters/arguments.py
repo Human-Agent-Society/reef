@@ -58,6 +58,8 @@ class SlimeArguments(Namespace):
     no_save_optim: bool = False
     # Refused by validate_slime_args: the workers keep running through a job.
     release_train: bool
+    keep_old_actor: bool = False
+    ref_update_interval: int | None = None
     custom_model_provider_path: str | None
     custom_rollout_data_keys: tuple[str, ...] | list[str] | None = ()
     rollout_data_transport: str

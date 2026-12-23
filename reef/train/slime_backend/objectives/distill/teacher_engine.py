@@ -14,11 +14,15 @@ import json
 import math
 import os
 import time
-import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from numbers import Integral, Real
 from typing import Any
+
+import httpx
+
+#: Negative infinity sentinel for fast log-prob validation without math.isfinite calls.
+NEG_INF = float("-inf")
 
 #: The columns the teacher engine fills in the training component: the top-K representation. The exact
 #: full-vocabulary column stays with the checkpoint teacher, which scores on the actor.
@@ -54,9 +58,18 @@ def validate_teacher_tokenizer(student_path: str, teacher_path: str) -> None:
 
 def log_prob_entry(value: Any) -> tuple[float, int]:
     """One SGLang log-prob entry, ``[log_prob, token_id, text]``, as a finite log-prob and a token id."""
-    if not isinstance(value, list) or len(value) < 2:
+    if type(value) is not list or len(value) < 2:
         raise ValueError("teacher log-prob entry must contain a log-prob and token ID")
-    log_prob, token = value[:2]
+    log_prob, token = value[0], value[1]
+    lp_type = type(log_prob)
+    if (
+        (lp_type is float or lp_type is int)
+        and type(token) is int
+        and log_prob <= 1e-5
+        and log_prob != NEG_INF
+        and token >= 0
+    ):
+        return float(log_prob), token
     if (
         not isinstance(log_prob, Real)
         or isinstance(log_prob, bool)
@@ -117,25 +130,73 @@ def parse_teacher_scores(
         or top_rows[0] is not None
     ):
         raise ValueError("teacher response has an invalid leading prompt-token row")
-    selected_ids, selected_log_probs, sampled_log_probs = [], [], []
+    selected_ids: list[list[int]] = []
+    selected_log_probs: list[list[float]] = []
+    sampled_log_probs: list[float] = []
+    append_ids = selected_ids.append
+    append_lps = selected_log_probs.append
+    append_sampled = sampled_log_probs.append
+    last_vocab_id = vocab_size - 1
+    neg_inf = NEG_INF
     for token, sample, entries in zip(tokens[-response_length:], sampled[1:], top_rows[1:], strict=True):
-        log_prob, actual_token = log_prob_entry(sample)
-        if actual_token != token and not (actual_token == 0 and token == vocab_size - 1):
+        if type(sample) is list and len(sample) >= 2:
+            s_lp, s_tok = sample[0], sample[1]
+            s_lp_type = type(s_lp)
+            if (
+                (s_lp_type is float or s_lp_type is int)
+                and type(s_tok) is int
+                and s_lp <= 1e-5
+                and s_lp != neg_inf
+                and s_tok >= 0
+            ):
+                log_prob = float(s_lp)
+                actual_token = s_tok
+            else:
+                log_prob, actual_token = log_prob_entry(sample)
+        else:
+            log_prob, actual_token = log_prob_entry(sample)
+        if actual_token != token and not (actual_token == 0 and token == last_vocab_id):
             raise ValueError("teacher log-prob token IDs do not match the recorded response")
-        if not isinstance(entries, list) or len(entries) != top_k:
+        if type(entries) is not list or len(entries) != top_k:
             raise ValueError("teacher top-K row has the wrong number of entries")
-        parsed = [log_prob_entry(entry) for entry in entries]
-        ids = [entry[1] for entry in parsed]
+        ids: list[int] = []
+        lps: list[float] = []
+        push_id = ids.append
+        push_lp = lps.append
+        for entry in entries:
+            if type(entry) is list and len(entry) >= 2:
+                e_lp, e_tok = entry[0], entry[1]
+                e_lp_type = type(e_lp)
+                if (
+                    (e_lp_type is float or e_lp_type is int)
+                    and type(e_tok) is int
+                    and e_lp <= 1e-5
+                    and e_lp != neg_inf
+                    and e_tok >= 0
+                ):
+                    push_lp(float(e_lp))
+                    push_id(e_tok)
+                    continue
+            parsed_lp, parsed_id = log_prob_entry(entry)
+            push_lp(parsed_lp)
+            push_id(parsed_id)
         if len(set(ids)) != top_k:
             raise ValueError("teacher top-K row contains duplicate token IDs")
-        selected_ids.append(ids)
-        selected_log_probs.append([entry[0] for entry in parsed])
-        sampled_log_probs.append(log_prob)
+        append_ids(ids)
+        append_lps(lps)
+        append_sampled(log_prob)
     return dict(zip(ENGINE_TEACHER_BATCH_KEYS, (selected_ids, selected_log_probs, sampled_log_probs), strict=True))
 
 
 class TeacherEngine:
-    """A synchronous, bounded client of the teacher engine; the bound distillation family holds one for the run."""
+    """A synchronous, bounded client of the teacher engine; the bound distillation family holds one for the run.
+
+    Values: ``url`` is the stripped endpoint URL, ``model_path`` is the expected local model directory,
+    ``timeout_seconds`` bounds each request, ``top_k`` is the number of top-K entries requested per response token,
+    ``vocab_size`` is loaded from ``config.json``, and ``client`` is a persistent pooled ``httpx.Client``.
+    Purpose: ``DistillAlgorithm.bind`` creates one per run to score batches concurrently over keep-alive connections
+    until ``close()`` shuts down the connection pool.
+    """
 
     def __init__(self, *, url: str, model_path: str, timeout_seconds: float, top_k: int) -> None:
         self.url = url.rstrip("/")
@@ -143,6 +204,18 @@ class TeacherEngine:
         self.timeout_seconds = timeout_seconds
         self.top_k = top_k
         self.vocab_size = teacher_vocab_size(model_path)
+        self.client = httpx.Client(
+            timeout=timeout_seconds,
+            limits=httpx.Limits(
+                max_connections=SCORING_CONCURRENCY,
+                max_keepalive_connections=SCORING_CONCURRENCY,
+            ),
+            trust_env=False,
+        )
+
+    def close(self) -> None:
+        """Close the persistent HTTP connection pool."""
+        self.client.close()
 
     def score(self, tokens: list[int], response_length: int) -> dict[str, Any]:
         """Score exact IDs with a prefill-only request; HTTP errors fail the batch."""
@@ -155,22 +228,16 @@ class TeacherEngine:
             "logprob_start_len": len(tokens) - response_length - 1,
             "top_logprobs_num": self.top_k,
         }
-        request = urllib.request.Request(
-            self.url + "/generate",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=self.timeout_seconds) as response:
-            result = json.load(response)
+        response = self.client.post(self.url + "/generate", json=body)
+        response.raise_for_status()
+        result = response.json()
         return parse_teacher_scores(result, tokens, response_length, self.top_k, self.vocab_size)
 
     def validate_model(self) -> None:
         """Refuse an endpoint serving a different model than the validated tokenizer."""
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(self.url + "/model_info", timeout=self.timeout_seconds) as response:
-            info = json.load(response)
+        response = self.client.get(self.url + "/model_info")
+        response.raise_for_status()
+        info = response.json()
         actual = info.get("model_path") if isinstance(info, Mapping) else None
         if not isinstance(actual, str) or os.path.realpath(actual) != os.path.realpath(self.model_path):
             raise ValueError("teacher endpoint model_path does not match teacher_model_path")

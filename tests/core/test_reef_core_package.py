@@ -33,12 +33,12 @@ def test_record_types_live_in_protocol_and_storage() -> None:
 @pytest.mark.unit
 def test_extension_types_are_identical_at_runtime_and_in_author_imports() -> None:
     from reef.core import weight_layout
-    from reef.inference import contracts
+    from reef.inference import engine_contracts
     from reef.protocol.training import job_data
     from reef.samples import base as stage
 
-    assert contracts.InferenceBackend.__module__ == "reef.inference.contracts"
-    assert contracts.WeightFiles is weight_layout.WeightFiles
+    assert engine_contracts.InferenceBackend.__module__ == "reef.inference.engine_contracts"
+    assert engine_contracts.WeightFiles is weight_layout.WeightFiles
     assert stage.JobOutcome is job_data.JobOutcome
 
 
@@ -89,11 +89,13 @@ def test_wire_imports_only_stdlib_and_protocol() -> None:
             "-E",
             "-S",
             "-c",
-            "import sys, reef.core.http.wire as wire; "
-            "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
-            "assert loaded <= {'reef.core', 'reef.core.http', 'reef.core.http.wire', "
-            "'reef.protocol', 'reef.protocol.base', 'reef.protocol.records'}, loaded; "
-            "assert wire.SCENARIO_HEADER == 'x-reef-scenario'",
+            (
+                "import sys, reef.core.http.wire as wire; "
+                "loaded = {m for m in sys.modules if m.startswith('reef.')}; "
+                "assert loaded <= {'reef.core', 'reef.core.http', 'reef.core.http.wire', "
+                "'reef.protocol', 'reef.protocol.base', 'reef.protocol.records'}, loaded; "
+                "assert wire.SCENARIO_HEADER == 'x-reef-scenario'"
+            ),
         ],
         cwd=Path(reef.__file__).resolve().parents[1],
         check=True,

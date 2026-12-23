@@ -46,12 +46,14 @@ from megatron.core import mpu
 from slime.backends.megatron_utils.loss import get_log_probs_and_entropy, get_responses
 from slime.utils.ppo_utils import compute_approx_kl, compute_policy_loss
 
-from reef.train.slime_backend.objectives.distill.teacher import student_topk
+from reef.train.slime_backend.objectives.distill.teacher import student_topk_with_sampled
 from reef.train.slime_backend.objectives.openclawrl.distillation import (
     PPO_KL_CLAMP,
     DistillationTerm,
     distillation_term,
 )
+from reef.train.slime_backend.objectives.openclawrl.vocab_parallel import gather_student_raw_logits_at_indices
+from reef.train.slime_backend.vocab_parallel import vocab_parallel_global_lse
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +129,19 @@ def openclawrl_actor_pre_train(actor: Any, rollout_data: dict) -> None:
     args = actor.args
     budget = int(getattr(args, "max_tokens_per_gpu", 0) or args.seq_length)
     with timer("openclaw_student_topk"):
-        topk_indices, topk_log_probs = student_topk(actor, rollout_data, budget, top_k=int(args.openclawrl_topk))
+        topk_indices, topk_log_probs, sampled_log_probs = student_topk_with_sampled(
+            actor, rollout_data, budget, top_k=int(args.openclawrl_topk)
+        )
     rollout_data["topk_indices"] = topk_indices
     rollout_data["topk_log_probs"] = topk_log_probs
+    if not getattr(args, "use_routing_replay", False) and int(getattr(args, "context_parallel_size", 1) or 1) == 1:
+        if sampled_log_probs and rollout_data.get("tokens"):
+            device = rollout_data["tokens"][0].device
+            actor.precomputed_actor_log_probs = {
+                "log_probs": [lp.to(device=device, dtype=torch.float32, non_blocking=True) for lp in sampled_log_probs]
+            }
+        else:
+            actor.precomputed_actor_log_probs = {}
 
     # 2. The frozen teacher reads each candidate of each sample: the request with one hint, then the student's
     #    reply tokens. It keeps its log-probabilities at S^q and its own top-K ids. After the passes the model
@@ -197,16 +209,60 @@ def openclawrl_loss(
     need_entropy_for_loss = entropy_coef != 0.0
 
     # 1. The trained policy's log-probability of each sampled token of the replies, and its entropy when the
-    #    loss has an entropy term.
-    _, log_probs_and_entropy = get_log_probs_and_entropy(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=total_lengths,
-        response_lengths=response_lengths,
-        with_entropy=need_entropy_for_loss,
-    )
-    new_log_probs = torch.cat(log_probs_and_entropy["log_probs"], dim=0)
+    #    loss has an entropy term. When entropy is not needed, share one global LSE between sampled log-probs
+    #    and the OPD distillation term.
+    tp_group = mpu.get_tensor_model_parallel_group()
+    responses: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    shared_global_lse: torch.Tensor | None = None
+    if need_entropy_for_loss:
+        _, log_probs_and_entropy = get_log_probs_and_entropy(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=True,
+        )
+        new_log_probs = torch.cat(log_probs_and_entropy["log_probs"], dim=0)
+    else:
+        log_probs_and_entropy = {}
+        responses = list(
+            get_responses(
+                logits,
+                args=args,
+                unconcat_tokens=batch["unconcat_tokens"],
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+            )
+        )
+        if responses:
+            all_rows = torch.cat([rows for rows, _ in responses], dim=0)
+            all_sampled = torch.cat([tokens for _, tokens in responses], dim=0)
+        else:
+            all_rows = logits.new_zeros((0, logits.size(-1)))
+            all_sampled = logits.new_zeros((0,), dtype=torch.long)
+        if all_rows.size(0) > 0:
+            shared_global_lse = vocab_parallel_global_lse(all_rows, tp_group)
+            if all_sampled.size(0) == all_rows.size(0):
+                all_sampled_raw = gather_student_raw_logits_at_indices(
+                    all_rows,
+                    all_sampled.to(device=all_rows.device, dtype=torch.long)[:, None],
+                    tp_group,
+                ).float()
+                new_log_probs = (all_sampled_raw - shared_global_lse).squeeze(-1)
+            else:
+                _, log_probs_and_entropy = get_log_probs_and_entropy(
+                    logits,
+                    args=args,
+                    unconcat_tokens=batch["unconcat_tokens"],
+                    total_lengths=total_lengths,
+                    response_lengths=response_lengths,
+                    with_entropy=False,
+                )
+                new_log_probs = torch.cat(log_probs_and_entropy["log_probs"], dim=0)
+        else:
+            shared_global_lse = all_rows.new_zeros((0, 1), dtype=torch.float32)
+            new_log_probs = all_rows.new_zeros((0,), dtype=torch.float32)
 
     # Old-policy log-probs come from the Megatron old-actor recompute: for the
     # sampled-token GRPO branch, and for the OPD branch's ell_old on S^q, which
@@ -241,12 +297,16 @@ def openclawrl_loss(
     if w_opd != 0.0:
         distillation = distillation_term(
             batch,
-            get_responses(
-                logits,
-                args=args,
-                unconcat_tokens=batch["unconcat_tokens"],
-                total_lengths=total_lengths,
-                response_lengths=response_lengths,
+            (
+                responses
+                if responses is not None
+                else get_responses(
+                    logits,
+                    args=args,
+                    unconcat_tokens=batch["unconcat_tokens"],
+                    total_lengths=total_lengths,
+                    response_lengths=response_lengths,
+                )
             ),
             sum_of_sample_mean,
             subset_mode=subset_mode,
@@ -254,7 +314,8 @@ def openclawrl_loss(
             eps_lo=eps_lo,
             eps_hi=eps_hi,
             diff_clip=diff_clip,
-            tp_group=mpu.get_tensor_model_parallel_group(),
+            tp_group=tp_group,
+            global_lse=shared_global_lse,
         )
         opd_loss = distillation.loss
         opd_clipfrac_scalar = distillation.clip_fraction

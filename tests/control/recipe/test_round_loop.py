@@ -13,9 +13,10 @@ from tests.support.trajectory_uploads import dispatcher_for
 
 from reef.control.operations import recipe_actions
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
-from reef.control.recipe.round_store import RoundResume, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_worker import pack_carry, unpack_carry
+from reef.control.recipe.rounds.loop import MAX_ATTEMPTS, RoundActivation, RoundChoiceError, RoundLoop
+from reef.control.recipe.rounds.models import RoundResume
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.worker import pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential
 from reef.core.recipe_rounds.round_values import RoundCheckResult
@@ -440,5 +441,81 @@ def test_the_next_round_waits_for_reports_after_the_cursor_of_the_script(tmp_pat
         dispatcher.records.accept_record(report("r2", "i1", scenario="s"))
         loop.step_scenario("s")
         assert rounds_of(dispatcher, run).current().round == 1
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_round_loop_skips_idle_scenarios_and_closed_runs_in_steady_state(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    dispatcher, loop, _, first_run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        runs = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s"))
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            runs.end(first_run, "stopped", "done")
+            for _ in range(19):
+                ended = runs.start(first_run.source, "weights", {})
+                runs.end(ended, "stopped", "historical")
+        for index in range(9):
+            dispatcher.lifecycle.registry.get_or_create(f"idle-{index}")
+
+        # First tick backfills the open-run index and closes ended runs.
+        loop.run_round()
+
+        locks = 0
+        doc_keys = 0
+        real_lock_for = dispatcher.lifecycle.registry.lock_for
+
+        @contextmanager
+        def counting_lock_for(name: str, *, blocking: bool = True):
+            nonlocal locks
+            locks += 1
+            with real_lock_for(name, blocking=blocking) as acquired:
+                yield acquired
+
+        monkeypatch.setattr(dispatcher.lifecycle.registry, "lock_for", counting_lock_for)
+        store = dispatcher.lifecycle.registry.require("s").store.tasks.open("recipe-runs")
+        real_keys = store.state_document_keys
+
+        def counting_keys(*, prefix: str = ""):
+            nonlocal doc_keys
+            doc_keys += 1
+            return real_keys(prefix=prefix)
+
+        monkeypatch.setattr(store, "state_document_keys", counting_keys)
+        loop.run_round()
+        assert locks == 0
+        assert doc_keys == 0
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_round_loop_unpacks_manifest_without_holding_scenario_lock(tmp_path: Path) -> None:
+    import threading
+
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        started = threading.Event()
+        release = threading.Event()
+        real_get = loop.sources.get
+
+        def slow_get(digest: str) -> bytes:
+            started.set()
+            assert release.wait(timeout=5)
+            return real_get(digest)
+
+        loop.sources.get = slow_get
+        worker = threading.Thread(target=loop.step_scenario, args=("s",))
+        worker.start()
+        try:
+            assert started.wait(timeout=5)
+            with dispatcher.lifecycle.registry.lock_for("s", blocking=False) as acquired:
+                assert acquired is True
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        assert rounds_of(dispatcher, run).current() is not None
     finally:
         dispatcher.close()

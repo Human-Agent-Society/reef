@@ -9,7 +9,7 @@ from typing import Any
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ModelStart
@@ -184,13 +184,13 @@ def register_scenario_changes(
             if owner is not None:
                 # The default owner is the scenario's own name. A new owner loads the scenario again.
                 dispatcher.settings.set_scenario_owner(name, owner)
-                scenario = dispatcher.lifecycle.registry.require(name)
             mounted: dict[str, object] = {}
             if "recipe" in payload:
                 mounted = dispatcher.settings.set_recipe(name, payload["recipe"])
-                scenario = dispatcher.lifecycle.registry.require(name)
-            components = scenario.active_artifact_ids()
-            return scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components, mounted), (
+            with dispatcher.lifecycle.access.locked(name) as current:
+                components = current.active_artifact_ids()
+                scenario_name = current.name
+            return scenario_response(scenario_name, dispatcher.settings.scenario_owner(name), components, mounted), (
                 201 if created else 200
             )
 

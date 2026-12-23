@@ -8,7 +8,7 @@ from reef.core.http.web import service_application
 from reef.inference.api.app import add_inference_routes
 from reef.inference.api.served_models import ServedModelsCache
 from reef.inference.api.service import InferenceReplica
-from reef.inference.contracts import EngineClients
+from reef.inference.engine_contracts import EngineClients
 from reef.storage.coordination.store import Coordination
 from reef.storage.scenario.store import ScenarioStorage
 

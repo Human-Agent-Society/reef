@@ -156,13 +156,16 @@ def loss_and_gradient(loss_function, args: Namespace, batch: dict, seed: int) ->
 def assert_same_result(result: tuple, expected: tuple) -> None:
     loss, metrics, gradient = result
     expected_loss, expected_metrics, expected_gradient = expected
-    assert torch.equal(loss, expected_loss)
+    torch.testing.assert_close(loss, expected_loss, rtol=1e-5, atol=1e-6)
     assert list(metrics) == list(expected_metrics)
     for name, value in metrics.items():
-        assert torch.equal(value, expected_metrics[name]), name
+        if value.dtype.is_floating_point:
+            torch.testing.assert_close(value, expected_metrics[name], rtol=1e-5, atol=1e-6)
+        else:
+            assert torch.equal(value, expected_metrics[name]), name
     assert (gradient is None) == (expected_gradient is None)
     if gradient is not None:
-        assert torch.equal(gradient, expected_gradient)
+        torch.testing.assert_close(gradient, expected_gradient, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.unit
@@ -242,3 +245,137 @@ def test_the_written_out_loss_refuses_a_batch_without_the_top_k_tensors(
     for loss_function in (reference_loss, worker.openclawrl_loss):
         with pytest.raises(RuntimeError, match=message):
             loss_and_gradient(loss_function, args, batch, seed=3)
+
+
+@pytest.mark.unit
+def test_openclawrl_loss_shares_one_global_lse_without_entropy(
+    worker: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reef.train.slime_backend.objectives.openclawrl import distillation as distill_module
+
+    settings = OpenclawrlSettings(w_rl=1.0, w_opd=1.0, subset_mode="student", hint_selection="shortest", topk=TOP_K)
+    args, batch = loss_inputs(settings, seed=7)
+    loss_module = sys.modules["slime.backends.megatron_utils.loss"]
+    monkeypatch.setattr(
+        loss_module,
+        "get_log_probs_and_entropy",
+        lambda *_a, **_kw: pytest.fail("must skip get_log_probs_and_entropy when entropy_coef == 0"),
+    )
+    lse_calls = 0
+    original_lse = worker.vocab_parallel_global_lse
+
+    def counting_lse(*a, **kw):
+        nonlocal lse_calls
+        lse_calls += 1
+        return original_lse(*a, **kw)
+
+    monkeypatch.setattr(worker, "vocab_parallel_global_lse", counting_lse)
+    monkeypatch.setattr(distill_module, "vocab_parallel_global_lse", counting_lse)
+    equal_calls = 0
+    original_equal = torch.equal
+
+    def counting_equal(left, right):
+        nonlocal equal_calls
+        equal_calls += 1
+        return original_equal(left, right)
+
+    monkeypatch.setattr(torch, "equal", counting_equal)
+    loss_and_gradient(worker.openclawrl_loss, args, batch, seed=7)
+    assert lse_calls == 1
+    assert equal_calls == 0
+
+
+@pytest.mark.unit
+def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.train.slime_backend.objectives.openclawrl.selection import select_candidate_per_token
+
+    overlap = torch.tensor([[1, 2, 0, 1], [3, 0, 4, 2]], dtype=torch.long)
+    monkeypatch.setattr(torch.Tensor, "item", lambda _self: pytest.fail("unexpected .item() sync"))
+    whole = select_candidate_per_token(
+        overlap, hint_selection="sequence_optimal", step_token_spans=None, response_length=4, device=overlap.device
+    )
+    spanned = select_candidate_per_token(
+        overlap,
+        hint_selection="sequence_optimal",
+        step_token_spans=[[0, 2], [2, 4]],
+        response_length=4,
+        device=overlap.device,
+    )
+    assert whole.tolist() == [1, 1, 1, 1]
+    assert spanned.tolist() == [0, 0, 1, 1]
+
+
+@pytest.mark.unit
+def test_openclawrl_teacher_flattens_unique_candidates_into_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from tests.support.distill_cpu import FakeActor
+
+    mpu = SimpleNamespace(
+        get_context_parallel_world_size=lambda: 1,
+        get_tensor_model_parallel_group=lambda: None,
+        get_virtual_pipeline_model_parallel_world_size=lambda: 1,
+    )
+    calls: list[int] = []
+
+    class FakeIterator:
+        def __init__(self, data, indices):
+            self.data = data
+            self.indices = indices
+
+    def fake_forward(callback, args, model, iterators, num_microbatches):
+        data = iterators[0].data
+        calls.append(len(data["tokens"]))
+        collected: dict[str, list[torch.Tensor]] = {}
+        for sample_indices in iterators[0].indices:
+            unconcat = [data["tokens"][i] for i in sample_indices]
+            packed = torch.cat(unconcat).float()
+            logits = torch.outer(packed, torch.arange(1, VOCAB_SIZE + 1).float()).sin()
+            _, output = callback(
+                logits[None],
+                args=args,
+                unconcat_tokens=unconcat,
+                total_lengths=[len(t) for t in unconcat],
+                response_lengths=[data["response_lengths"][i] for i in sample_indices],
+            )
+            for key, rows in output.items():
+                collected.setdefault(key, []).extend(rows)
+        return collected
+
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=FakeIterator))
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=fake_forward))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+
+    module_name = "reef.train.slime_backend.objectives.openclawrl.teacher"
+    sys.modules.pop(module_name, None)
+    teacher_mod = importlib.import_module(module_name)
+    try:
+        actor = FakeActor()
+        actor.args = Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=1.0)
+        actor.weights_backuper.backup("openclaw_teacher")
+        rollout_data = {
+            "tokens": [torch.tensor([1, 2, 3]), torch.tensor([1, 2]), torch.tensor([1, 2, 3, 4])],
+            "response_lengths": [1, 1, 2],
+            "loss_masks": [torch.ones(1), torch.ones(1), torch.ones(2)],
+            "topk_indices": [
+                torch.tensor([[0, 1]]),
+                torch.tensor([[1, 2]]),
+                torch.tensor([[0, 2], [2, 3]]),
+            ],
+            "teacher_tokens_cand": [
+                [[5, 1, 2, 3], [6, 7, 1, 2, 3]],
+                [[8, 1, 2]],
+                [[9, 1, 2, 3, 4], [10, 1, 2, 3, 4], [11, 1, 2, 3, 4]],
+            ],
+        }
+        teacher_mod.compute_openclaw_teacher_cands(actor, rollout_data)
+        assert calls == [6]
+        assert [t.shape for t in rollout_data["prm_teacher_topk_log_probs_cand"]] == [(2, 1, 2), (1, 1, 2), (3, 2, 2)]
+        assert [t.shape for t in rollout_data["prm_teacher_native_topk_indices_cand"]] == [
+            (2, 1, 2),
+            (1, 1, 2),
+            (3, 2, 2),
+        ]
+    finally:
+        sys.modules.pop(module_name, None)

@@ -11,6 +11,7 @@ import sys
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import yaml
@@ -259,7 +260,7 @@ def test_launcher_sets_the_required_inference_host_before_checking_the_port(tmp_
     hostname = tmp_path / "hostname"
     hostname.write_text("#!/bin/sh\necho 127.0.0.1\n")
     hostname.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{Path(sys.executable).parent}", prepend=":")
     monkeypatch.delenv("REEF_INFERENCE_HOST", raising=False)
     config = yaml.safe_load((EXAMPLE_DIR / "serve.yaml").read_text())
     config["reef"].update(port=0, tokens=["${REEF_INFERENCE_HOST:?}"])

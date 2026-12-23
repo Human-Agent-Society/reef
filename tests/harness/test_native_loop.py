@@ -899,12 +899,18 @@ def _ends(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     "code",
     [
         # Bounded: a handler that could catch the end would then fail on the events, not hold the test open.
-        "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
-        "        except Exception:\n            ctx.log('swallowed', {})\n    ctx.log('after', {})\n",
-        "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
-        "        except BaseException:\n            pass\n    ctx.log('after', {})\n",
-        "def run_turn(ctx):\n    for i in range(2):\n        try:\n            ctx.model()\n"
-        "        except:\n            ctx.log('swallowed', {'i': i})\n",
+        (
+            "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
+            "        except Exception:\n            ctx.log('swallowed', {})\n    ctx.log('after', {})\n"
+        ),
+        (
+            "def run_turn(ctx):\n    for _ in range(3):\n        try:\n            ctx.model()\n"
+            "        except BaseException:\n            pass\n    ctx.log('after', {})\n"
+        ),
+        (
+            "def run_turn(ctx):\n    for i in range(2):\n        try:\n            ctx.model()\n"
+            "        except:\n            ctx.log('swallowed', {'i': i})\n"
+        ),
         "def run_turn(ctx):\n    try:\n        while True:\n            ctx.model()\n    finally:\n        return\n",
     ],
     ids=["except-exception", "except-base-exception", "bare-except", "return-in-finally"],
@@ -923,10 +929,14 @@ def test_loop_code_cannot_act_past_the_max_steps_end(tmp_path: Path, code: str) 
 @pytest.mark.parametrize(
     "code",
     [
-        "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
-        "    finally:\n        ctx.log('late', {})\n        ctx.end('gave_up')\n",
-        "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
-        "    finally:\n        ctx.end('gave_up')\n",
+        (
+            "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
+            "    finally:\n        ctx.log('late', {})\n        ctx.end('gave_up')\n"
+        ),
+        (
+            "def run_turn(ctx):\n    try:\n        while True:\n            ctx.run_tools()\n"
+            "    finally:\n        ctx.end('gave_up')\n"
+        ),
     ],
     ids=["log-then-end", "end-only"],
 )

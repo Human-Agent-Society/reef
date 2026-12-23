@@ -34,7 +34,7 @@ from reef.core.values import strict_json_object
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE
 from reef.core.work.samples import RECORD_SELECTION_KIND, SAMPLES_QUEUE
-from reef.data.assignments import worker_operation
+from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.records import record_operation
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
@@ -54,7 +54,13 @@ from reef.protocol.base import JsonValue, ReefError, canonical_json, require_tex
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue, check_log_page
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
+from reef.storage.sql.coordination.request_receipts import (
+    WorkRequestConflictError,
+    has_active_receipt,
+    request_receipt_id,
+    request_transaction,
+    signing_key,
+)
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 logger = logging.getLogger(__name__)
@@ -302,9 +308,8 @@ def queue_request(
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
     if action == "read-logs":
-        # Retention and allocation take the same counter lock. Keep both log queries
-        # on the validated allocation until the page and its continuation are known.
-        with queue.transaction() as bound:
+        # Read both the work item and its log lines from one snapshot without taking WORK_SEQUENCE.
+        with queue.read_transaction() as bound:
             page = read_task(bound, name, item_id, action, query)
         return 200, encode_response(page)
     if action in RESOURCE_READS:
@@ -313,15 +318,31 @@ def queue_request(
         return 200, encode_response(read_tasks(queue, name, action, body))
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
+    if action in ("heartbeat", "logs"):
+        # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts.
+        reply = worker_operation(queue, name, item_id, action, body, secret)
+        result = with_leases(reply, action, secret, replay_queue=None)
+        return 200, encode_response(result)
 
     fingerprint = hashlib.sha256(canonical_json(original).encode()).hexdigest()
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
+    request_id = request_receipt_id(principal, "POST", path, key)
     recovery_limit = 16
     excluded_item_ids: set[str] = set()
     # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
     # recovery of one oversized item commits without it.
     while True:
+        if action == "claims":
+            _, claim_kinds, _, _, _ = parse_claim_request(queue, CONTRACTS[name], body)
+            if not has_active_receipt(queue, request_id) and not queue.has_claimable(
+                name, claim_kinds, exclude_item_ids=excluded_item_ids
+            ):
+                raise EmptyPollError
+        elif action == "requeue-expired":
+            check_fields(body)
+            if not has_active_receipt(queue, request_id) and not queue.maintenance.has_expired():
+                raise EmptyPollError
         previous_excluded = len(excluded_item_ids)
         operation = partial(
             mutation_receipt,

@@ -399,3 +399,68 @@ def test_the_settings_pick_the_teacher_weights() -> None:
     assert isinstance(teacher_weights(DistillAlgorithmSettings(teacher_update_rate=0.0)), MovingCopy)
     separate = teacher_weights(DistillAlgorithmSettings(teacher="separate", teacher_checkpoint="/models/teacher"))
     assert isinstance(separate, SeparateCheckpoint)
+
+
+@pytest.mark.unit
+def test_forward_kl_stacks_tp_all_reduces_into_max_plus_single_sum(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch.distributed as dist
+
+    ops: list[object] = []
+
+    def fake_all_reduce(tensor, op, group=None):
+        ops.append((op, tuple(tensor.shape)))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    student, teacher_lp = _rows(12)
+    token_divergence(student, teacher_lp, divergence="forward", tp_group="fake-tp", tp_world=2)
+    assert ops == [(dist.ReduceOp.MAX, (_ROWS,)), (dist.ReduceOp.SUM, (4, _ROWS))]
+
+
+@pytest.mark.unit
+def test_batched_full_vocab_and_topk_divergences_use_constant_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from reef.train.slime_backend.objectives.distill.objective import (
+        full_vocabulary_divergences,
+        top_k_divergences_with_stats,
+    )
+
+    mpu = SimpleNamespace(get_tensor_model_parallel_group=lambda: "fake-tp")
+    monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    ops: list[object] = []
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group=None: ops.append(op))
+
+    student, teacher_lp = _rows(13)
+    student_rows = [
+        (student[:2], torch.tensor([0, 1])),
+        (student[2:], torch.tensor([2, 3, 4])),
+    ]
+    full_batch = {"distill_teacher_log_probs": [teacher_lp[:2], teacher_lp[2:]]}
+    full_args = SimpleNamespace(log_probs_chunk_size=0)
+    full_divs = full_vocabulary_divergences(full_args, full_batch, student_rows, divergence="forward")
+    assert [d.shape for d in full_divs] == [(2,), (3,)]
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+
+    ops.clear()
+    topk_ids = torch.tensor([[0, 1], [2, 3], [4, 5], [1, 2], [3, 4]])
+    topk_lp = torch.gather(teacher_lp, -1, topk_ids)
+    sampled_lp = torch.gather(teacher_lp, -1, torch.tensor([[0], [1], [2], [3], [4]]))[:, 0]
+    topk_batch = {
+        "distill_teacher_topk_ids": [topk_ids[:2], topk_ids[2:]],
+        "distill_teacher_topk_log_probs": [topk_lp[:2], topk_lp[2:]],
+        "distill_teacher_sampled_log_probs": [sampled_lp[:2], sampled_lp[2:]],
+    }
+    topk_divs, sampled, lse = top_k_divergences_with_stats(
+        DistillAlgorithmSettings(divergence="forward", top_k=2), topk_batch, student_rows
+    )
+    assert [d.shape for d in topk_divs] == [(2,), (3,)]
+    assert [s.shape for s in sampled] == [(2,), (3,)]
+    assert lse.shape == (5,)
+    # 1 MAX + 1 SUM for global_lse, plus 1 SUM for GatherAcrossVocabShards (independent of batch size = 2).
+    assert ops == [dist.ReduceOp.MAX, dist.ReduceOp.SUM, dist.ReduceOp.SUM]

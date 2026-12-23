@@ -741,8 +741,10 @@ def test_the_routed_reef_yaml_of_each_tutorial_passes_the_validate_command(
         [
             "bash",
             "-c",
-            "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
-            'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"',
+            (
+                "set -eu; run_dir=$1 deployment_id=tutorial-test reef_port=18900 sr_port=50999 student_port=18101 "
+                'STUDENT_BRIDGE_PORT=18101; eval "$(cat)"'
+            ),
             "render",
             str(run_dir),
         ],

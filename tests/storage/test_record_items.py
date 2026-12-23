@@ -422,3 +422,32 @@ def test_append_many_hashes_fresh_record_once_and_skips_empty_read_many(item_rec
     read_many_calls.clear()
     assert item_records.append_many([replace(fresh, created_at=456.0)]) == (AppendResult(fresh, False),)
     assert read_many_calls == [["math/fresh"]]
+
+
+@pytest.mark.unit
+def test_append_new_record_hashes_once_and_skips_empty_read_many(item_records, monkeypatch: pytest.MonkeyPatch):
+    from reef.storage.scenario import record_items as record_items_module
+
+    digest_calls = 0
+    original_digest = record_items_module.record_digest
+
+    def counting_digest(content):
+        nonlocal digest_calls
+        digest_calls += 1
+        return original_digest(content)
+
+    read_many_calls: list[list[str]] = []
+    original_read_many = item_records.data.read_many
+
+    def spy_read_many(owner: str, item_ids, *, content: bool = True):
+        batch = list(item_ids)
+        read_many_calls.append(batch)
+        return original_read_many(owner, batch, content=content)
+
+    monkeypatch.setattr(record_items_module, "record_digest", counting_digest)
+    monkeypatch.setattr(item_records.data, "read_many", spy_read_many)
+
+    item_records.append(plain("fresh"))
+    assert digest_calls == 0
+    assert read_many_calls == []
+    assert item_records.data.read_many("acme", []) == ()

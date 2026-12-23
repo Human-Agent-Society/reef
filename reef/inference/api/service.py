@@ -17,7 +17,7 @@ Routes:
   what it delivered (``POST /reef/records``), such as a gateway that ends a stream with its own text.
 - ``/reef/scenarios/{s}/evaluation/v1/...`` and ``/reef/scenarios/{s}/components/{c}/evaluation/v1/...``: an
   evaluation rollout's call to the active model; no record. The first also answers the ``src`` script of a recipe's
-  round while the round runs it (``reef.control.recipe.round_access``).
+  round while the round runs it (``reef.control.recipe.rounds.access``).
 - ``/reef/scenarios/{s}/artifacts/{a}/v1/...``: a recorded call to the row named ``a``;
   ``/reef/scenarios/{s}/artifacts/{a}/evaluation/v1/...``: the same call, unrecorded.
 - ``GET /reef/scenarios/{s}/inference/status?model=active``: the current artifact's startup state.
@@ -103,17 +103,12 @@ from reef.inference.api.served_models import (
 )
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    EngineClients,
-    EngineState,
-    InferenceArtifact,
-    InferenceHandler,
-    RuntimeLoadMismatchError,
-)
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import ModelCall, model_call
+from reef.inference.engine_contracts import EngineClients
 from reef.inference.replicas import EngineReplicas, StartupSteps
 from reef.inference.startup import reported_steps, startup_error
+from reef.inference.types import REQUEST_SESSION_KEY, EngineState, InferenceArtifact, RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.coordination.served_models import ServingStatus
@@ -641,7 +636,8 @@ class InferenceReplica:
             )
             async with asyncio.timeout_at(deadline):
                 async for chunk in upstream.chunks:
-                    body.extend(chunk)
+                    if record:
+                        body.extend(chunk)
                     if relay is None:
                         await response.write(chunk)
                     else:

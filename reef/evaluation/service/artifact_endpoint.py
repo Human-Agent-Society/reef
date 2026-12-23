@@ -37,15 +37,10 @@ from reef.evaluation.service.artifact_endpoint_server import (
     ArtifactEndpointServer,
     OpenedStream,
 )
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    InferenceAdmissionHandle,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import ModelCall, model_call
 from reef.inference.http import upstream_limit
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact
 from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
@@ -386,7 +381,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             if not tries.may_start(resume_at, latest_start, rate_bounded=rate_bounded):
                 return None
             tries.waited = True
-            while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:
+            while not self.closed.is_set() and (left_seconds := resume_at - time.monotonic()) > 0:  # noqa: ASYNC110
                 await asyncio.sleep(min(left_seconds, CLOSE_CHECK_SECONDS))
             if self.closed.is_set():
                 return None

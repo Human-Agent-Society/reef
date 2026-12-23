@@ -94,6 +94,16 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         if isinstance(automatic_retries, bool) or not isinstance(automatic_retries, int) or automatic_retries < 0:
             raise ValueError("automatic_retries must be a non-negative integer")
         moment = clock(now)
+        if payload.redeploy is None:
+            with self.database.read() as connection:
+                current = self.request_in(connection, scenario)
+            if (
+                current is not None
+                and not (retry_failed and current.state == "failed")
+                and canonical_json(SERVE_KIND_CONTRACT.payload_of(current).without_redeploy().to_json())
+                == canonical_json(payload.to_json())
+            ):
+                return current
         table = self.tables.work_item
         with (
             self.database.write(WORK_SEQUENCE) as (connection, counter),

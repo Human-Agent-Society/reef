@@ -23,7 +23,8 @@ from reef.core.work.jobs import job_id_for
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server.serving import serving_runtime_config
 from reef.deploy.training import local_model_required
-from reef.inference.contracts import InferenceBackend, InferenceHandler
+from reef.inference.contracts import InferenceHandler
+from reef.inference.engine_contracts import InferenceBackend
 from reef.inference.remote.runtime import RemoteServingRuntimeFactory
 from reef.inference.residency import adapter_name
 from reef.inference.serving import AdapterServingRuntime
@@ -33,6 +34,7 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.train.objectives import TrainingSignal
 from reef.train.tinker_backend.checkpoints import FreshStart, TinkerCheckpoint
+from reef.train.tinker_backend.client import TinkerClient
 from reef.train.tinker_backend.component import TinkerTrainingComponent
 from reef.train.tinker_backend.launch import TinkerDeployment
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
@@ -42,7 +44,7 @@ TOKENS = ("REEF_REMOTE_CONTROL_TOKEN", "REEF_REMOTE_INFERENCE_TOKEN")
 ENGINE_ADAPTERS = ArtifactFormat("adapter", 16, ("all",))
 
 
-class RemoteClient:
+class RemoteClient(TinkerClient):
     """The Tinker SDK boundary as an offline double: trains, and saves nothing but manifests."""
 
     def __init__(self, *args, **kwargs):
@@ -58,6 +60,12 @@ class RemoteClient:
         return TinkerCheckpoint(
             checkpoint.base_model, 16, f"tinker://update-{number}/state", f"tinker://update-{number}/sampler"
         ), {"loss": -1.0}
+
+    def chat_template(self, template_kwargs):
+        raise NotImplementedError
+
+    def check_remote(self, checkpoint):
+        return
 
     def context_window(self):
         return None

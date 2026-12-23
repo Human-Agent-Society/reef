@@ -58,23 +58,8 @@ from reef.core.work.harness import CONTEXT_WINDOW_ENV, MAX_OUTPUT_TOKENS_ENV
 from reef.core.work.inference import StartupReport
 from reef.inference.chat_streaming import sse_failure
 from reef.inference.connections import ProviderConnections
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    EngineState,
-    FixedEngineClients,
-    InferenceAdmissionController,
-    InferenceAdmissionHandle,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceOwnerLostError,
-    InferenceRuntime,
-    InferenceStream,
-    RuntimeContractError,
-    RuntimeLoadId,
-    RuntimeLoadMismatchError,
-    converted_apis,
-    new_runtime_load_id_incarnation,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import (
     ArtifactRequestHeaders,
@@ -96,6 +81,20 @@ from reef.inference.startup import (
     serving_evaluation,
     serving_work,
     stopping,
+)
+from reef.inference.types import (
+    REQUEST_SESSION_KEY,
+    EngineState,
+    InferenceAdmissionController,
+    InferenceAdmissionHandle,
+    InferenceArtifact,
+    InferenceOwnerLostError,
+    InferenceStream,
+    RuntimeContractError,
+    RuntimeLoadId,
+    RuntimeLoadMismatchError,
+    converted_apis,
+    new_runtime_load_id_incarnation,
 )
 
 __all__ = [

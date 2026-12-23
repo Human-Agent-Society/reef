@@ -156,7 +156,7 @@ class RemoteServingRuntimeSettings:
     options: Mapping[str, Any] = field(default_factory=dict, metadata=config_metadata("Native engine options."))
     adapter_capacity: int = config_option(1, help="Adapters the engines keep resident.")
     prefix_sharing: bool = config_option(
-        False, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
+        True, help="Share the prefix cache among requests on the same weights; each change of weights clears it."
     )
     executor: str = config_option("auto", help="Executor backend of the serving engines.")
     executor_options: Mapping[str, Any] = field(

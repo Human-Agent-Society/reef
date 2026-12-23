@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from reef.artifact.artifact import ArtifactNotFoundError, SnapshotNotRestorableError
-from reef.control.recipe.round_loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
+from reef.control.recipe.rounds.loop import RoundActivation, RoundChoiceError, RoundKeepsActiveError
 from reef.control.scenario.commit_artifacts import ComponentArtifact
 from reef.control.scenario.harness_parts import unreviewed_changes
 from reef.control.scenario.registry import ScenarioRegistry
@@ -101,7 +101,7 @@ class ScenarioServing(RoundActivation):
         the scenario's lock."""
         if self.publisher is not None:
             self.publisher.publish(current, retry_failed=True)
-        self.registry.lifecycle.scenario_committed(current)
+        self.registry.lifecycle.scenario_committed(current, publish=False)
 
     def redeploy(self, scenario: str) -> None:
         """Deploy the engines of what ``scenario`` serves again, also when they run its current settings (RFC #1299):
@@ -157,7 +157,7 @@ class ScenarioServing(RoundActivation):
                 self.set_serves(current, False)
                 self.publisher.publish(current)
                 self.publisher.write_traffic_weights(scenario, {})
-                self.registry.lifecycle.scenario_committed(current)
+                self.registry.lifecycle.scenario_committed(current, publish=False)
                 return {"served": {}}
         active_id = min(served, key=lambda artifact_id: (-served[artifact_id], artifact_id))
         with self.registry.lock_for(scenario):
@@ -184,7 +184,7 @@ class ScenarioServing(RoundActivation):
             self.set_serves(current, True)
             self.publisher.publish(current, retry_failed=True)
             self.publisher.write_traffic_weights(scenario, split)
-            self.registry.lifecycle.scenario_committed(current)
+            self.registry.lifecycle.scenario_committed(current, publish=False)
             return {"served": self.served_mapping(current)[name]}
 
     def require_served_capacity(self, current: Scenario, component: str, artifact_ids: Sequence[str]) -> None:

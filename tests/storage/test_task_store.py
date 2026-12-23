@@ -519,3 +519,29 @@ def test_the_values_of_a_store_read_back_from_their_json() -> None:
         assert GenerationState.from_json(state.to_json()) == state
     task = StoredTask("task-a", "eval", "a" * 64)
     assert StoredTask.from_json(task.to_json()) == task
+
+
+def test_task_store_generations_uses_two_selects(tmp_path):
+    from sqlalchemy import event
+
+    from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
+
+    with (
+        closing(LocalTaskFileStore(tmp_path / "files")) as files,
+        closing(SQLiteScenarioDatabase(tmp_path / "scenario.sqlite3")) as db,
+    ):
+        store = db.task_storage(files, "math").open("gen")
+        for gen in range(10):
+            store.begin_generation(generation=gen, source_record_ids=(f"r-{gen}",))
+            store.write_candidates(generation=gen, directories=candidates(tmp_path, generated(f"t-{gen}")))
+        selects: list[str] = []
+
+        @event.listens_for(db._engine, "before_cursor_execute")
+        def count_select(conn, cursor, statement, params, ctx, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+
+        loaded = store.generations()
+        assert len(loaded) == 10
+        assert all(len(state.candidates or ()) == 1 for state in loaded)
+        assert len(selects) == 2

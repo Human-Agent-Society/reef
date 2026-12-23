@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass, replace
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.operations.evaluation_admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
 from reef.core.work.inference import SERVING_QUEUE

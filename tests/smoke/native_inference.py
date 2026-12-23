@@ -84,14 +84,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ArtifactFormat
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS, ScenarioModel, ScheduledStop
 from reef.inference.api.served_models import conversation_bucket
-from reef.inference.contracts import (
-    InferenceHandler,
-    InferenceRuntime,
-    RuntimeLoadId,
-    full_weight_name,
-    new_runtime_load_id_incarnation,
-    parse_full_weight_name,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.deployment import BUILTIN_ENGINES
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_groups import EngineGroupsRuntime
@@ -107,6 +100,12 @@ from reef.inference.remote.config import (
 from reef.inference.remote.runtime import ComponentEngines, RemoteEngineGroupLauncher, serving_engine_config
 from reef.inference.remote.service import HEALTH_TIMEOUT_S, RemoteInferenceBackend, RemoteInferenceService
 from reef.inference.serving import HEALTH_INTERVAL_S, FullWeightServingRuntime
+from reef.inference.types import (
+    RuntimeLoadId,
+    full_weight_name,
+    new_runtime_load_id_incarnation,
+    parse_full_weight_name,
+)
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
 from reef.routing.adapter import RoutingAdapter
@@ -3072,55 +3071,85 @@ def base_facts(inputs: QualificationInputs) -> dict[str, Any]:
     )
     limitations = {
         "features": [
-            "the run writes served_models rows and traffic weights itself: control-plane publication is not "
-            "exercised, and two prepublished routes are not a public multi-artifact deployment",
+            (
+                "the run writes served_models rows and traffic weights itself: control-plane publication is not "
+                "exercised, and two prepublished routes are not a public multi-artifact deployment"
+            ),
             cache_counts,
         ],
         "routing": [
-            "the router runs as the run's own subprocess: no managed lifecycle, container, policy update or SIGHUP, "
-            "and no deployment-image validation",
-            "the native target is the component's engine with its base model and without request pinning: a "
-            "component that serves published weights forwards no OpenAI chat request",
+            (
+                "the router runs as the run's own subprocess: no managed lifecycle, container, policy update or SIGHUP, "
+                "and no deployment-image validation"
+            ),
+            (
+                "the native target is the component's engine with its base model and without request pinning: a "
+                "component that serves published weights forwards no OpenAI chat request"
+            ),
         ],
         "recovery": [
-            f"the runtime's watcher checks the engines every {WATCHER_INTERVAL_S:g} s; a deployment's runtime checks "
-            f"them every {HEALTH_INTERVAL_S:g} s",
+            (
+                f"the runtime's watcher checks the engines every {WATCHER_INTERVAL_S:g} s; a deployment's runtime checks "
+                f"them every {HEALTH_INTERVAL_S:g} s"
+            ),
             controlled_removal,
-            "the run writes served_models rows itself, also one for the startup load, which Reef never publishes: "
-            "control-plane publication and the public deployment lifecycle are not exercised",
+            (
+                "the run writes served_models rows itself, also one for the startup load, which Reef never publishes: "
+                "control-plane publication and the public deployment lifecycle are not exercised"
+            ),
             "no raw provider runs and no Reef service restarts: no split, and no claim about stored serving state",
             cache_counts,
         ],
         "lifecycle": [
-            "the two inference components of the weight scenario share the one GPU on purpose, each with its own "
-            "local Ray session and the engine's 0.2 memory fraction: no claim about GPU isolation, placement, "
-            "capacity or performance",
-            f"the serving worker may release A's component {CACHE_SECONDS + LIFECYCLE_INFERENCE_TIMEOUT_S:g} s after "
-            f"the update without A: {CACHE_SECONDS:g} s plus the runtime's request timeout, which the run sets to "
-            f"{LIFECYCLE_INFERENCE_TIMEOUT_S:g} s where a deployment's default is 300 s. No request of A is in "
-            "flight when its route ends, and the released component keeps its engines: the run shows no freed GPU "
-            "memory",
-            "the wait for A's release polls: A was bound at each poll before its stop was due, and the first poll "
-            "that found it released came after. The release is between two polls, and a poll reads the binding "
-            "before the clock: the run does not show that the release itself came after the stop was due",
-            "the third weight artifact of the capacity check is a copy of B's checkpoint with a marker file, which "
-            "no engine loads: a third artifact, not a third model, and no claim about a runtime with more components",
+            (
+                "the two inference components of the weight scenario share the one GPU on purpose, each with its own "
+                "local Ray session and the engine's 0.2 memory fraction: no claim about GPU isolation, placement, "
+                "capacity or performance"
+            ),
+            (
+                f"the serving worker may release A's component {CACHE_SECONDS + LIFECYCLE_INFERENCE_TIMEOUT_S:g} s after "
+                f"the update without A: {CACHE_SECONDS:g} s plus the runtime's request timeout, which the run sets to "
+                f"{LIFECYCLE_INFERENCE_TIMEOUT_S:g} s where a deployment's default is 300 s. No request of A is in "
+                "flight when its route ends, and the released component keeps its engines: the run shows no freed GPU "
+                "memory"
+            ),
+            (
+                "the wait for A's release polls: A was bound at each poll before its stop was due, and the first poll "
+                "that found it released came after. The release is between two polls, and a poll reads the binding "
+                "before the clock: the run does not show that the release itself came after the stop was due"
+            ),
+            (
+                "the third weight artifact of the capacity check is a copy of B's checkpoint with a marker file, which "
+                "no engine loads: a third artifact, not a third model, and no claim about a runtime with more components"
+            ),
             controlled_removal,
-            "the weight scenario has one such removal, of A's engines, while no request runs: not a fault of B's "
-            "component or of both. B's requests between A's refused requests show this run's outage only: no general "
-            "claim that a fault of one component leaves another alone, and no measure of how long a recovery takes "
-            "or how reliably it succeeds",
-            "A's weights are also the model that new engines start with: the runtime load ID that A's component "
-            "reports tells A's restored load from the startup load of the new engines, and A's words do not",
-            "the native components stop before the raw provider starts: the two scenarios never serve at the same "
-            "time",
-            "both harness artifacts answer from the raw provider's one model, B: the run shows the artifact IDs, "
-            "routes, traffic split and records of two artifacts, not two models, and nothing executes the harness "
-            "trees",
-            "each scenario has its own dispatcher and serving worker in the test process, with an in-memory "
-            "coordination store: no Reef service restarts, and no claim about stored serving state",
-            "the run starts no training: the weight scenario must submit no training job, and nothing asks the "
-            "harness scenario for an evolution step",
+            (
+                "the weight scenario has one such removal, of A's engines, while no request runs: not a fault of B's "
+                "component or of both. B's requests between A's refused requests show this run's outage only: no general "
+                "claim that a fault of one component leaves another alone, and no measure of how long a recovery takes "
+                "or how reliably it succeeds"
+            ),
+            (
+                "A's weights are also the model that new engines start with: the runtime load ID that A's component "
+                "reports tells A's restored load from the startup load of the new engines, and A's words do not"
+            ),
+            (
+                "the native components stop before the raw provider starts: the two scenarios never serve at the same "
+                "time"
+            ),
+            (
+                "both harness artifacts answer from the raw provider's one model, B: the run shows the artifact IDs, "
+                "routes, traffic split and records of two artifacts, not two models, and nothing executes the harness "
+                "trees"
+            ),
+            (
+                "each scenario has its own dispatcher and serving worker in the test process, with an in-memory "
+                "coordination store: no Reef service restarts, and no claim about stored serving state"
+            ),
+            (
+                "the run starts no training: the weight scenario must submit no training job, and nothing asks the "
+                "harness scenario for an evolution step"
+            ),
             cache_counts,
         ],
     }

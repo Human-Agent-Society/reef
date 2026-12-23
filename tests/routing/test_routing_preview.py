@@ -832,3 +832,31 @@ def test_settings_never_show_the_token_and_wait_out_the_routers_write_allowance(
     assert TOKEN not in repr(settings)
     assert settings.preview_url == "http://127.0.0.1:8080" + PREVIEW_PATH
     assert settings.http_timeout_seconds == 7 + routing_preview.RESPONSE_WRITE_ALLOWANCE_SECONDS == 12
+
+
+def test_preview_client_lifts_aiohttp_connection_cap_for_120_concurrent_requests() -> None:
+    arrived = 0
+    all_arrived = asyncio.Event()
+    total = 120
+
+    class BarrierReply(Reply):
+        async def respond(self, request: web.Request, data: bytes) -> web.StreamResponse:
+            nonlocal arrived
+            arrived += 1
+            if arrived == total:
+                all_arrived.set()
+            await asyncio.wait_for(all_arrived.wait(), timeout=5.0)
+            response = web.json_response(selection_reply("chat-opd", "default", "chat-student"))
+            response.headers.add(RETURNED_HASH_HEADER, ACTIVE)
+            return response
+
+    async def run() -> list[RoutingDecision]:
+        async with fake_router(BarrierReply()) as (_, url), started(url, timeout_seconds=10) as client:
+            assert client.session is not None and client.session.connector is not None
+            assert client.session.connector.limit == 0
+            return list(
+                await asyncio.gather(*(client.select(ROUTING, CHAT, request_payload(str(i))) for i in range(total)))
+            )
+
+    decisions = asyncio.run(run())
+    assert len(decisions) == total and arrived == total

@@ -8,6 +8,7 @@ stream so clients see tokens as they are produced.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -21,8 +22,10 @@ from reef.inference.chat import (
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
+    integer_tokens,
     normalize_finish_reason,
     positive_max_tokens,
+    requests_logprobs,
     stream_ids,
 )
 from reef.inference.chat_streaming import (
@@ -33,8 +36,8 @@ from reef.inference.chat_streaming import (
     sse_json_events,
     stream_error_frame,
 )
-from reef.inference.contracts import EngineAnswerError, InferenceArtifact, InferenceStream
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.
@@ -109,14 +112,20 @@ class SGLangGenerateClient(NativeGenerateClient):
         *,
         stream: bool,
     ) -> dict[str, Any]:
+        wants_logprobs = requests_logprobs(request)
         native_payload: dict[str, Any] = {
             "input_ids": prompt_ids,
             "sampling_params": dict(sampling_params),
-            "return_logprob": True,
+            "return_logprob": wants_logprobs,
             "stream": stream,
         }
         top_logprobs = request.get("top_logprobs")
-        if isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool) and top_logprobs >= 0:
+        if (
+            wants_logprobs
+            and isinstance(top_logprobs, int)
+            and not isinstance(top_logprobs, bool)
+            and top_logprobs >= 0
+        ):
             native_payload["top_logprobs_num"] = top_logprobs
         for key in ("lora_path", "rid"):
             if key in request:
@@ -130,11 +139,21 @@ class SGLangGenerateClient(NativeGenerateClient):
             text = normalized.get("text")
             if not isinstance(text, str):
                 raise ValueError("SGLang response is missing generated text")
-            output_ids, rollout_log_probs = output_tensors(meta)
+            finish_reason = normalize_finish_reason(meta.get("finish_reason"))
+            if meta.get("output_token_logprobs") is not None:
+                output_ids, rollout_log_probs = output_tensors(meta)
+                parsed_log_probs: list[float] | None = rollout_log_probs
+            else:
+                raw_ids = normalized.get("output_ids")
+                if finish_reason == "abort" and not raw_ids:
+                    output_ids = []
+                else:
+                    output_ids = integer_tokens(raw_ids, "SGLang output_ids")
+                parsed_log_probs = None
             return CapturedGeneration(
                 output_ids=output_ids,
-                rollout_log_probs=rollout_log_probs,
-                finish_reason=normalize_finish_reason(meta.get("finish_reason")),
+                rollout_log_probs=parsed_log_probs,
+                finish_reason=finish_reason,
                 text=text,
                 public_meta={key: value for key, value in meta.items() if key not in PRIVATE_META_KEYS},
             )
@@ -159,8 +178,8 @@ def normalize_native_response(response: dict[str, Any]) -> dict[str, Any]:
     meta = response.get("meta_info")
     if not isinstance(meta, Mapping):
         raise ValueError("SGLang /generate response lacks meta_info")
-    if not isinstance(meta.get("output_token_logprobs"), list):
-        raise ValueError("SGLang /generate response lacks output token log probabilities")
+    if not isinstance(meta.get("output_token_logprobs"), list) and not isinstance(response.get("output_ids"), list):
+        raise ValueError("SGLang /generate response lacks sampled output tokens")
     normalized_meta = dict(meta)
     version = meta.get("weight_version")
     if isinstance(version, str) and version:
@@ -210,9 +229,10 @@ class NativeStreamCapture:
     ``output_token_logprobs``. ``seen`` is whether an event arrived.
 
     ``accept`` adds one event and returns its text delta. It raises ``ValueError`` for an event without
-    ``meta_info`` or ``output_token_logprobs``, for an event whose ``completion_tokens`` is not the running token
-    count (a cumulative stream: Reef requires ``--incremental-streaming-output``), and for inconsistent IDs, types
-    or text. ``response`` gives the native response that ``SGLangGenerateClient.parse`` reads. It raises
+    ``meta_info``, for an event lacking ``output_token_logprobs`` when ``require_logprobs`` is True (or lacking both
+    ``output_ids`` and ``output_token_logprobs`` otherwise), for an event whose ``completion_tokens`` is not the
+    running token count (a cumulative stream: Reef requires ``--incremental-streaming-output``), and for inconsistent
+    IDs, types or text. ``response`` gives the native response that ``SGLangGenerateClient.parse`` reads. It raises
     ``ValueError`` before any event and when no event gave a finish reason, so a truncated stream gives no response.
     Purpose: ``SGLangInferenceHandler`` makes one for each stream.
     """
@@ -225,7 +245,8 @@ class NativeStreamCapture:
         "output_token_sampling_logprobs",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_logprobs: bool = False) -> None:
+        self.require_logprobs = require_logprobs
         self.text_fragments: list[str] = []
         self.output_ids: list[int] = []
         self.meta: dict[str, Any] = {}
@@ -251,23 +272,37 @@ class NativeStreamCapture:
         self.last_output_logprobs = []
         total = meta.get("completion_tokens")
         pairs = meta.get("output_token_logprobs")
-        if not isinstance(pairs, list):
-            raise ValueError("incremental SGLang stream event lacks output_token_logprobs")
-        if (
-            not isinstance(total, int)
-            or isinstance(total, bool)
-            or total != len(self.meta.get("output_token_logprobs", [])) + len(pairs)
-        ):
-            raise ValueError(
-                "Reef requires SGLang --incremental-streaming-output; received a cumulative or malformed event"
-            )
-
         raw_ids = event.get("output_ids")
-        if isinstance(raw_ids, list):
-            ids = [int(token_id) for token_id in raw_ids]
-            if len(ids) != len(pairs):
-                raise ValueError("incremental SGLang stream event has inconsistent output ids and log-probs")
+        if isinstance(pairs, list):
+            if (
+                not isinstance(total, int)
+                or isinstance(total, bool)
+                or total != len(self.meta.get("output_token_logprobs", [])) + len(pairs)
+            ):
+                raise ValueError(
+                    "Reef requires SGLang --incremental-streaming-output; received a cumulative or malformed event"
+                )
+            if isinstance(raw_ids, list):
+                ids = [int(token_id) for token_id in raw_ids]
+                if len(ids) != len(pairs):
+                    raise ValueError("incremental SGLang stream event has inconsistent output ids and log-probs")
+                self.output_ids.extend(ids)
+        elif not self.require_logprobs and isinstance(raw_ids, list):
+            if any(not isinstance(token_id, int) or isinstance(token_id, bool) for token_id in raw_ids):
+                raise ValueError("incremental SGLang stream event has invalid output ids")
+            ids = list(raw_ids)
+            if not isinstance(total, int) or isinstance(total, bool) or total != len(self.output_ids) + len(ids):
+                raise ValueError(
+                    "Reef requires SGLang --incremental-streaming-output; received a cumulative or malformed event"
+                )
             self.output_ids.extend(ids)
+        else:
+            message = (
+                "incremental SGLang stream event lacks output_token_logprobs"
+                if self.require_logprobs
+                else "incremental SGLang stream event lacks output_ids or output_token_logprobs"
+            )
+            raise ValueError(message)
 
         for key, value in meta.items():
             if key in self._LIST_META_KEYS and isinstance(value, list):
@@ -294,7 +329,10 @@ class NativeStreamCapture:
             raise ValueError("SGLang stream completed without a generation event")
         if self.meta.get("finish_reason") is None:
             raise ValueError("SGLang stream ended without a finish reason")
-        return {"text": self.text, "meta_info": dict(self.meta)}
+        answer: dict[str, Any] = {"text": self.text, "meta_info": dict(self.meta)}
+        if self.output_ids or "output_token_logprobs" not in self.meta:
+            answer["output_ids"] = list(self.output_ids)
+        return answer
 
 
 class SGLangInferenceHandler(TokenNativeChatHandler):
@@ -337,7 +375,7 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
     ) -> InferenceStream:
         self._validate_stream_path(path)
-        call = self._chat_call(path, payload)
+        call = await asyncio.to_thread(self._chat_call, path, payload)
         # Flush every available decode step. NativeStreamCapture requires
         # SGLang's disjoint incremental output mode.
         call.sampling_params.setdefault("stream_interval", 1)
@@ -373,10 +411,10 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
         created: int,
     ) -> AsyncIterator[bytes]:
         """Forward SGLang's incremental events as client frames, then record the exact sample."""
-        capture = NativeStreamCapture()
-        reasoning = ReasoningStreamSplitter(
-            enabled=self.SPLIT_REASONING, force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids)
-        )
+        require_logprobs = requests_logprobs(call.request)
+        capture = NativeStreamCapture(require_logprobs=require_logprobs)
+        pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
+        reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
         path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
         try:
@@ -396,9 +434,11 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
                     yield frame
 
             captured = self.client.parse(capture.response())
+            if require_logprobs and captured.rollout_log_probs is None:
+                raise ValueError("SGLang stream completed without output token log probabilities")
             # Streaming parsers are stateful. Parse the complete sample with a
             # fresh instance for the canonical response that the record keeps.
-            response = self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
+            response = await asyncio.to_thread(self.build_stream_response, call, captured)
             provider_response, frames = self._finish_frames(call, relay, response, chat_id, message_id, created)
             stream.record_response = provider_response
             for frame in frames:

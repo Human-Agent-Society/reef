@@ -16,7 +16,18 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / ".github" / "python-design-baseline.txt"
 DESIGN_ROOTS = (ROOT / "reef", ROOT / "recipes", ROOT / "tests")
 REQUIRED_ROOTS = DESIGN_ROOTS
-UNSUPPRESSIBLE = {"PYD001", "PYD005"}
+UNSUPPRESSIBLE = {"PYD001", "PYD005", "PYD006"}
+ATTRIBUTE_PROBING_BOUNDARIES = (
+    "reef/train/slime_backend/",
+    "reef/train/tinker_backend/",
+    "reef/train/spindle_backend/",
+    "reef/inference/engines/",
+    "reef/execution/sandbox/",
+    "reef/harness/runners/",
+    "reef/observability/wandb.py",
+)
+INIT_FUNCTIONS = frozenset({"__init__", "__post_init__", "__new__"})
+ATTRIBUTE_PROBING_FUNCTIONS = frozenset({"getattr", "hasattr", "delattr"})
 PROTOCOL_IGNORED_DIRECTORIES = {
     ".git",
     ".venv",
@@ -123,11 +134,16 @@ def _arguments(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.arg]:
 
 
 class DesignVisitor(ast.NodeVisitor):
-    def __init__(self, path: str, aliases: set[str]) -> None:
+    def __init__(self, path: str, aliases: set[str], *, check_reef_rules: bool = False) -> None:
         self.path = path
         self.aliases = aliases
+        self.check_reef_rules = check_reef_rules
+        self.check_attribute_probing = check_reef_rules and not any(
+            path == boundary or path.startswith(boundary) for boundary in ATTRIBUTE_PROBING_BOUNDARIES
+        )
         self.findings: list[Finding] = []
         self.scopes: list[tuple[str, str]] = [("<module>", "module")]
+        self.function_stack: list[str] = []
 
     def _qualname(self) -> str:
         return ".".join(name for name, kind in self.scopes if kind != "module") or "<module>"
@@ -171,7 +187,9 @@ class DesignVisitor(ast.NodeVisitor):
             )
 
         self.scopes.append((node.name, "function"))
+        self.function_stack.append(node.name)
         self.generic_visit(node)
+        self.function_stack.pop()
         self.scopes.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -209,6 +227,53 @@ class DesignVisitor(ast.NodeVisitor):
                     f"long-lived state {subject} is typed as Callable; use an abstract base class or cohesive object",
                 )
             )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if self.check_reef_rules:
+            current_function = self.function_stack[-1] if self.function_stack else ""
+            if (
+                current_function not in INIT_FUNCTIONS
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "__setattr__"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "object"
+            ):
+                owner = self._qualname()
+                self.findings.append(
+                    Finding(
+                        "PYD006",
+                        self.path,
+                        owner,
+                        "object.__setattr__",
+                        node.lineno,
+                        "object.__setattr__ outside __init__/__post_init__/__new__ is banned; use mutable state objects",
+                    )
+                )
+            elif (
+                self.check_attribute_probing
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ATTRIBUTE_PROBING_FUNCTIONS
+            ):
+                owner = self._qualname()
+                if (
+                    len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    subject = f"{node.func.id}:{node.args[1].value}"
+                else:
+                    subject = node.func.id
+                self.findings.append(
+                    Finding(
+                        "PYD007",
+                        self.path,
+                        owner,
+                        subject,
+                        node.lineno,
+                        f"{node.func.id}() is banned outside third-party boundary adapters; use typed attributes",
+                    )
+                )
         self.generic_visit(node)
 
 
@@ -282,14 +347,20 @@ def _protocol_finding(tree: ast.Module, path: str) -> Finding | None:
     )
 
 
-def inspect_source(source: str, path: str, *, check_callables: bool = True) -> list[Finding]:
+def inspect_source(
+    source: str, path: str, *, check_callables: bool = True, check_reef_rules: bool | None = None
+) -> list[Finding]:
     tree = ast.parse(source, filename=path)
     findings: list[Finding] = []
-    if check_callables:
-        aliases = _callable_aliases(tree)
-        visitor = DesignVisitor(path, aliases)
+    enforce_reef = path.startswith("reef/") if check_reef_rules is None else check_reef_rules
+    if check_callables or enforce_reef:
+        aliases = _callable_aliases(tree) if check_callables else set()
+        visitor = DesignVisitor(path, aliases, check_reef_rules=enforce_reef)
         visitor.visit(tree)
-        findings.extend(visitor.findings)
+        if check_callables:
+            findings.extend(visitor.findings)
+        else:
+            findings.extend(finding for finding in visitor.findings if finding.code in {"PYD006", "PYD007"})
     type_checking = _type_checking_finding(tree, path)
     if type_checking is not None:
         findings.append(type_checking)
@@ -299,10 +370,15 @@ def inspect_source(source: str, path: str, *, check_callables: bool = True) -> l
     return findings
 
 
-def inspect_file(path: Path, *, check_callables: bool = True) -> list[Finding]:
+def inspect_file(path: Path, *, check_callables: bool = True, check_reef_rules: bool | None = None) -> list[Finding]:
     relative_path = path.relative_to(ROOT).as_posix()
     try:
-        return inspect_source(path.read_text(encoding="utf-8"), relative_path, check_callables=check_callables)
+        return inspect_source(
+            path.read_text(encoding="utf-8"),
+            relative_path,
+            check_callables=check_callables,
+            check_reef_rules=check_reef_rules,
+        )
     except (SyntaxError, UnicodeDecodeError) as error:
         return [Finding("PYD000", relative_path, "<module>", "parse", 1, f"cannot inspect file: {error}")]
 
@@ -385,7 +461,7 @@ def main() -> int:
         print("Python design policy failed. Use explicit ABC inheritance and cohesive objects for behavior.")
         return 1
 
-    print(f"Python design policy passed ({len(expected)} documented legacy Callable patterns).")
+    print(f"Python design policy passed ({len(expected)} documented legacy entries).")
     return 0
 
 

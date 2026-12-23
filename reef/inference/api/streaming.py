@@ -11,8 +11,8 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import sse_failure
-from reef.inference.contracts import InferenceStream
+from reef.inference.chat_streaming import sse_failure_from_payload
+from reef.inference.types import InferenceStream
 
 #: Responses events that end a stream the model finished; ``incomplete`` is a normal stop at a token limit.
 RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete"})
@@ -23,27 +23,32 @@ OPENROUTER_WEB_SEARCH_ITEM = "openrouter:web_search"
 WEB_SEARCH_CALL_ITEM = "web_search_call"
 
 
-def is_terminal_sse_event(path: str, frame: bytes) -> bool:
-    """Whether ``frame`` is the provider protocol's successful terminator."""
+def parse_sse_payload(data: str) -> dict[str, Any] | None:
+    """Parse SSE ``data`` as a JSON object once, returning None for ``[DONE]``, empty data, or non-objects."""
+    if not data or data == SSE_DONE:
+        return None
+    try:
+        payload = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
 
-    data = frame_data(frame)
+
+def is_terminal_sse_payload(path: str, data: str, payload: Mapping[str, Any] | None) -> bool:
+    """Whether an SSE frame with ``data`` and parsed ``payload`` ends the stream for ``path``."""
     if path == "/v1/chat/completions":
         return data == SSE_DONE
-    if path in ("/v1/messages", "/v1/responses"):
-        try:
-            payload = json.loads(data)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(payload, dict):
-            return False
-        if path == "/v1/messages":
-            return payload.get("type") == "message_stop"
+    if payload is None:
+        return False
+    if path == "/v1/messages":
+        return payload.get("type") == "message_stop"
+    if path == "/v1/responses":
         return payload.get("type") in RESPONSES_TERMINAL_EVENTS
     return False
 
 
-def frame_for_codex(frame: bytes) -> bytes:
-    """Rewrite one Responses SSE frame so a Codex client reads OpenRouter's web search.
+def frame_for_codex_from_payload(frame: bytes, payload: dict[str, Any] | None) -> bytes:
+    """Rewrite one Responses SSE ``frame`` using its already-parsed ``payload``.
 
     OpenRouter streams its web search server tool as an output item of type
     ``openrouter:web_search``; Codex only parses ``web_search_call`` and drops
@@ -60,28 +65,21 @@ def frame_for_codex(frame: bytes) -> bytes:
     it needs a live OpenRouter key and Codex — so the replay leg stays an open
     follow-up, not something this function settles.
     """
-
-    if OPENROUTER_WEB_SEARCH_ITEM.encode("ascii") not in frame:
-        return frame
-    try:
-        payload = json.loads(frame_data(frame))
-    except json.JSONDecodeError:
-        return frame
-    if not isinstance(payload, dict):
+    if payload is None or OPENROUTER_WEB_SEARCH_ITEM.encode("ascii") not in frame:
         return frame
     kind = payload.get("type")
     if kind in ("response.output_item.added", "response.output_item.done") and isinstance(payload.get("item"), dict):
         item = payload["item"]
         if item.get("type") != OPENROUTER_WEB_SEARCH_ITEM:
             return frame
-        payload["item"] = {**item, "type": WEB_SEARCH_CALL_ITEM}
+        payload = {**payload, "item": {**item, "type": WEB_SEARCH_CALL_ITEM}}
     elif kind == "response.completed" and isinstance(payload.get("response"), dict):
         output = payload["response"].get("output")
         if not isinstance(output, list) or not any(
             isinstance(item, dict) and item.get("type") == OPENROUTER_WEB_SEARCH_ITEM for item in output
         ):
             return frame
-        payload["response"]["output"] = [
+        rewritten_output = [
             (
                 {**item, "type": WEB_SEARCH_CALL_ITEM}
                 if isinstance(item, dict) and item.get("type") == OPENROUTER_WEB_SEARCH_ITEM
@@ -89,6 +87,7 @@ def frame_for_codex(frame: bytes) -> bytes:
             )
             for item in output
         ]
+        payload = {**payload, "response": {**payload["response"], "output": rewritten_output}}
     else:
         return frame
     return _rewritten_sse_frame(frame, payload)
@@ -105,14 +104,9 @@ def _rewritten_sse_frame(frame: bytes, payload: dict[str, Any]) -> bytes:
     return ("\n".join([*head, data]) + "\n\n").encode()
 
 
-def chat_completion_chunk_identity(frame: bytes) -> dict[str, Any]:
-    """Return the stable wire identity fields from one OpenAI chunk."""
-
-    try:
-        payload = json.loads(frame_data(frame))
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(payload, dict) or payload.get("object") != "chat.completion.chunk":
+def chat_completion_chunk_identity_from_payload(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return the stable wire identity fields from one parsed OpenAI chunk."""
+    if payload is None or payload.get("object") != "chat.completion.chunk":
         return {}
     return {
         key: payload[key]
@@ -289,26 +283,26 @@ class SSERelay:
 
     async def write(self, frames: Iterable[bytes]) -> bool:
         for frame in frames:
+            data = frame_data(frame)
             if self.terminal is not None:
                 if not self.captured_stream:
                     return True
-                if frame_data(frame) == SSE_DONE or all(
-                    not line or line.startswith(b":") for line in frame.splitlines()
-                ):
+                if data == SSE_DONE or all(not line or line.startswith(b":") for line in frame.splitlines()):
                     continue
                 raise ValueError("the engine sent data after its terminal event")
-            failure = sse_failure(frame)
+            payload = parse_sse_payload(data)
+            failure = sse_failure_from_payload(frame, payload)
             if failure is not None:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure
             if self.for_codex:
-                frame = frame_for_codex(frame)
-            if is_terminal_sse_event(self.path, frame):
+                frame = frame_for_codex_from_payload(frame, payload)
+            if is_terminal_sse_payload(self.path, data, payload):
                 self.terminal = frame
                 continue
             if not self.chat_identity:
-                self.chat_identity = chat_completion_chunk_identity(frame)
+                self.chat_identity = chat_completion_chunk_identity_from_payload(payload)
             await self.response.write(frame)
         return self.terminal is not None
 
@@ -316,9 +310,10 @@ class SSERelay:
 __all__ = [
     "SSERelay",
     "aggregate_sse_text",
-    "chat_completion_chunk_identity",
-    "frame_for_codex",
-    "is_terminal_sse_event",
+    "chat_completion_chunk_identity_from_payload",
+    "frame_for_codex_from_payload",
+    "is_terminal_sse_payload",
+    "parse_sse_payload",
     "receipt_sse_events",
     "stream_record",
 ]

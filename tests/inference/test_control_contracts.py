@@ -4,7 +4,8 @@ import pytest
 
 from reef.core.serving import ServedArtifact
 from reef.execution.executor.failure import ExecutorFailureListener
-from reef.inference.contracts import AdapterEngine, InferenceBackend, InferenceEngine, InferenceRuntime
+from reef.inference.contracts import InferenceRuntime
+from reef.inference.engine_contracts import AdapterEngine, InferenceBackend, InferenceEngine
 from reef.inference.engines.recovery import InferenceEngineGroup
 from reef.inference.engines.sglang.engine import ReefSGLangEngine
 from reef.inference.engines.vllm.engine import ReefVLLMEngine

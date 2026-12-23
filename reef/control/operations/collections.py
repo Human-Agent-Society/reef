@@ -9,44 +9,16 @@ types appear here. ``reef.control.api.routes.data`` adapts it to HTTP.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
+from reef.control.collection_reads import collection_tasks
 from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
-from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
-from reef.storage.data.items import StoredItem
-from reef.storage.data.queries import ItemFilter
+from reef.core.work.data import check_owner
 from reef.storage.data.sets import check_hold
-from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.data.tasks import SPLIT_NAMES
-
-
-def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterator[StoredItem]:
-    """The task items of ``benchmark`` that ``owner`` stores, without their content, in the order stored."""
-    after = 0
-    tasks = ItemFilter(kind="task", benchmark=benchmark)
-    while page := store.query(owner, tasks, after=after, limit=MAX_QUERY_LIMIT, content=False):
-        yield from page
-        after = page[-1].sequence
-
-
-def benchmark_tasks(store: DataStore, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
-    """The item IDs of the tasks of each benchmark of ``benchmarks`` that ``owner`` stores, in the order stored."""
-    return {
-        benchmark: tuple(item.item_id for item in benchmark_task_items(store, owner, benchmark))
-        for benchmark in benchmarks
-    }
-
-
-def collection_tasks(store: DataStore, owner: str, name: str) -> tuple[TaskCollection, dict[str, tuple[str, ...]]]:
-    """The collection ``name`` of ``owner``, and the tasks of each of its benchmarks (``collection_benchmarks``,
-    ``benchmark_tasks``); ``CollectionNotFoundError`` for an unknown name."""
-    stored = {collection.name: collection for collection in store.task_collections.read_all(owner)}
-    if name not in stored:
-        raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-    return stored[name], benchmark_tasks(store, owner, collection_benchmarks(stored, name))
 
 
 def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -217,9 +189,6 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
 
 __all__ = [
     "add_to_scenario",
-    "benchmark_task_items",
-    "benchmark_tasks",
-    "collection_tasks",
     "delete_collection",
     "hold_set",
     "list_collections",

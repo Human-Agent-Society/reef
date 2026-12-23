@@ -1150,3 +1150,45 @@ def test_generator_contracts_decode_without_a_task_loader():
     assert generator.task_fields(document)["files"] == {"binary": b"\xff"}
     with pytest.raises(generator.WireError, match="valid base64"):
         generator.task_fields({"name": "demo", "files": {"binary": {"base64": "!"}}})
+
+
+def test_generator_server_caches_hashes_and_evicts_on_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+    reads = 0
+    original_read = server_module.read_harbor_task
+
+    def counting_read(path: Path):
+        nonlocal reads
+        reads += 1
+        return original_read(path)
+
+    monkeypatch.setattr(server_module, "read_harbor_task", counting_read)
+
+    async def body(client: HttpGenerator) -> None:
+        _, first = await propose_and_write(client)
+        # Initial write hydrated an empty cache and recorded first's hash with zero reads.
+        assert reads == 0
+        dup_task = replace(original_read(first.path), name="second-copy")
+        with pytest.raises(DuplicateTaskError):
+            await client.write_task(dup_task)
+        assert reads == 0
+        # Deleting the first task evicts its hash so the copy now writes cleanly.
+        await client.call("DELETE", f"/tasks/{first.name}")
+        written = await client.write_task(dup_task)
+        assert written.name == "second-copy"
+        assert reads == 0
+        # A fresh server instance over the same tasks_root reads each task once into cache.
+        fresh = GeneratorServer(
+            tasks_root=built.tasks_root,
+            designer=built.designer,
+            checks=built.checks,
+            rollouts=built.rollouts,
+        )
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+        assert len(fresh.known_hashes()) == 1
+        assert reads == 1
+
+    run_with(built, body)

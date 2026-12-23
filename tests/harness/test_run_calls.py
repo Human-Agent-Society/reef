@@ -163,3 +163,56 @@ def test_a_session_whose_writers_ended_keeps_no_call_and_closes(caplog):
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
     assert "the writers ended before session s1; 1 calls not kept" in caplog.text
+
+
+def test_shared_model_binding_is_thread_safe_under_budgeted_calls(monkeypatch) -> None:
+    import io
+    import json
+    import urllib.request
+
+    from reef.harness.runs.model_binding import ModelBinding
+    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data.decode("utf-8"))
+        worker_id = int(body["messages"][0]["content"])
+        # Stagger responses so overlapping calls finish out of start order.
+        time.sleep(0.05 if worker_id % 2 == 0 else 0.01)
+        payload = {
+            "id": f"resp-{worker_id}",
+            "choices": [{"message": {"role": "assistant", "content": f"reply-{worker_id}"}}],
+            "usage": {"prompt_tokens": 100 + worker_id, "completion_tokens": 200 + worker_id},
+        }
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    inner = ModelBinding(base_url="http://127.0.0.1:9", model="demo")
+    calls = JobCalls(cap=0, record=[])
+    wrapped = BudgetedBinding(inner, calls)
+    barrier = threading.Barrier(12)
+    errors: list[BaseException] = []
+
+    def invoke(worker_id: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            reply = wrapped.chat([{"role": "user", "content": str(worker_id)}])
+            assert reply == f"reply-{worker_id}"
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=invoke, args=(worker_id,)) for worker_id in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    assert len(calls.entries) == 12
+    seen: set[int] = set()
+    for entry in calls.entries:
+        worker_id = int(entry["messages"][0]["content"])
+        seen.add(worker_id)
+        assert entry["reply"] == f"reply-{worker_id}"
+        assert entry["response"]["id"] == f"resp-{worker_id}"
+        assert entry["usage"] == {"input_tokens": 100 + worker_id, "output_tokens": 200 + worker_id}
+    assert seen == set(range(12))

@@ -13,8 +13,8 @@ from tests.support.coordination import memory_coordination
 from tests.support.recipe_sources import tar_gz
 from tests.support.serving import serve_payload
 
-from reef.control.recipe import round_worker
-from reef.control.recipe.round_worker import RoundTrialWorker, pack_carry, unpack_carry
+from reef.control.recipe.rounds import worker as round_worker
+from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpack_carry
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary

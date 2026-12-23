@@ -11,7 +11,7 @@ from reef.control.evaluation_progress import (
     rollout_work,
     template_work,
 )
-from reef.control.operations.evaluation_retries import RolloutAdmission
+from reef.control.evaluations.retries import RolloutAdmission
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     RETRY_WAIT_METADATA,

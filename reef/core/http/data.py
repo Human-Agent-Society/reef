@@ -97,7 +97,7 @@ def parse_time(value: object, name: str) -> float:
     if not isinstance(value, str) or UTC_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{name} must be a UTC RFC 3339 timestamp ending in Z")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(value).timestamp()
     except (ValueError, OverflowError, OSError) as exc:
         raise ValueError(f"{name} must be a valid UTC timestamp") from exc
 

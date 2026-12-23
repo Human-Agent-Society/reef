@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from reef.control.api.app import assemble_evaluations
-from reef.control.operations.automatic_evaluations import NewArtifact, NewArtifacts
+from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings

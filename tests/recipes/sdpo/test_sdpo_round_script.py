@@ -11,7 +11,7 @@ from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_r
 from tests.support.stale_samples import StaleSampleTests
 
 from reef.control.operations import recipe_actions
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 
 
 def accept_grid(

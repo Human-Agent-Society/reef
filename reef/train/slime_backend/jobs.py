@@ -31,13 +31,18 @@ from reef.train.slime_backend.single_job import BASE_START, JOBS_DIRECTORY, STAR
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import task_name
 
-#: The rollout a job trains and the job's optimizer steps through it, written before the workers train it.
-#: Slime's own loop writes it before the save and adds the checkpoint's retention reward.
+#: The rollout a job trains and the job's steps through it, written before the workers train it. Slime's own loop
+#: writes it before it generates the rollout, and again before the save with the checkpoint's retention reward.
 ROLLOUT_FILE = "rollout.json"
 #: The settings a job's driver starts with, in the job's directory.
 DRIVER_FILE = "driver.json"
-#: The metrics of a job whose driver finished, in the job's directory.
+#: The SHA-256 of the file of ``--megatron-config-path``, ``{"sha256": <digest>}``, in the directory of a job whose
+#: deployment names one. The component writes it before the job gets a driver.
+ROLE_CONFIG_FILE = "role-config.json"
+#: The metrics of a job that its driver finished, in the job's directory.
 DRIVER_RESULT_FILE = "driver-result.json"
+#: The output of a job's drivers, in the job's directory.
+DRIVER_LOG = "driver.log"
 #: The loss family that leaves the training signal to Slime (``reef.train.slime_backend.objectives.native``).
 SLIME_NATIVE_FAMILY = "slime"
 

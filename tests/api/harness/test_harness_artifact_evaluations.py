@@ -34,9 +34,9 @@ from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations import automatic_evaluations
-from reef.control.operations.automatic_evaluations import AutomaticEvaluations, NewArtifact, NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations import automatic as automatic_evaluations
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact

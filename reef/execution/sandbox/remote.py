@@ -32,17 +32,20 @@ import asyncio
 import base64
 import hashlib
 import io
+import json
 import logging
 import re
 import secrets
 import shlex
 import shutil
 import socket
+import struct
 import tarfile
 import tempfile
 import threading
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -236,6 +239,19 @@ def check_options(provider: str, section: Mapping[str, object], provider_options
         )
 
 
+@dataclass
+class PreflightState:
+    """Mutable outcome of a remote executor's startup check.
+
+    Values: ``validated`` is a bool that starts False and becomes True once ``preflight`` confirms the remote image
+    can start the tool jail and run the binary.
+    Purpose: ``RemoteExecutor`` holds one instance so frozen executor dataclasses never mutate attributes with
+    ``object.__setattr__`` after initialization.
+    """
+
+    validated: bool = False
+
+
 @dataclass(frozen=True)
 class RemoteExecutor(ProgramExecutor):
     """Launch each process in a cloud sandbox of one provider; :meth:`open` keeps one sandbox for several.
@@ -265,7 +281,16 @@ class RemoteExecutor(ProgramExecutor):
     owner: str = ""
     binary: str = ""
     env: Mapping[str, str] = field(default_factory=dict, repr=False)
-    validated: bool = field(default=False, init=False, compare=False, repr=False)
+    preflight_state: PreflightState = field(default_factory=PreflightState, init=False, compare=False, repr=False)
+
+    @property
+    def validated(self) -> bool:
+        """Whether ``preflight`` already verified this executor's image and binary."""
+        return self.preflight_state.validated
+
+    def mark_validated(self) -> None:
+        """Record that ``preflight`` succeeded for this executor."""
+        self.preflight_state.validated = True
 
     @classmethod
     @abstractmethod
@@ -499,13 +524,18 @@ class TunnelPump:
     ``tunnel_headers`` and the relay's ``secret`` in :data:`RELAY_SECRET_HEADER`. In ``tunnel_headers``, each name
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
-    names a header and never its value. ``taken`` holds the IDs of the requests that the pump took: the relay gives
-    a request out again when no reply piece comes in time, and the pump answers each ID once.
+    names a header and never its value. ``active`` holds the IDs currently being answered, and ``completed`` tracks
+    recently finished IDs (bounded by ``COMPLETED_RETENTION_S`` and ``MAX_COMPLETED_REQUESTS``) so reoffered requests
+    are answered once without leaking memory.
     Purpose: :meth:`RemoteSession.forward` makes one for each forwarded port. Each request to the relay (``/ready``,
     ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
     header reaches another address. A request to the local port carries only the headers that the sandbox's process
     sent.
     """
+
+    STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
+    COMPLETED_RETENTION_S = 120.0
+    MAX_COMPLETED_REQUESTS = 4096
 
     def __init__(
         self,
@@ -531,13 +561,22 @@ class TunnelPump:
         self.url = url
         self.port = port
         self.pollers = pollers
-        self.taken: set[str] = set()
+        self.active: set[str] = set()
+        self.completed: OrderedDict[str, float] = OrderedDict()
         self.headers = {**(tunnel_headers or {}), RELAY_SECRET_HEADER: secret}
         self.ready = threading.Event()
         self.failure: str | None = None
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_until_complete, args=(self.main(),), daemon=True)
         self.task: asyncio.Task[None] | None = None
+
+    def evict_completed(self) -> None:
+        now = self.loop.time()
+        while self.completed and (
+            len(self.completed) > self.MAX_COMPLETED_REQUESTS
+            or now - next(iter(self.completed.values())) >= self.COMPLETED_RETENTION_S
+        ):
+            self.completed.popitem(last=False)
 
     def start(self, timeout: float = RELAY_READY_S) -> None:
         self.thread.start()
@@ -599,89 +638,114 @@ class TunnelPump:
             except Exception:
                 await asyncio.sleep(1)
                 continue
-            if request["id"] in self.taken:
+            request_id = request["id"]
+            self.evict_completed()
+            if request_id in self.active or request_id in self.completed:
                 continue
-            self.taken.add(request["id"])
-            await self.serve(tunnel, local, request)
+            self.active.add(request_id)
+            try:
+                await self.serve(tunnel, local, request)
+            finally:
+                self.active.discard(request_id)
+                self.completed[request_id] = self.loop.time()
+                self.completed.move_to_end(request_id)
+                self.evict_completed()
 
     async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> None:
         reply = f"{self.url}/reply/{request['id']}"
-        sequence = 0
+        stream_headers = {**self.headers, "Content-Type": self.STREAM_CONTENT_TYPE}
 
-        async def send(piece: dict[str, Any]) -> None:
-            nonlocal sequence
-            for attempt in range(3):
-                try:
-                    async with tunnel.post(
-                        reply,
-                        json={**piece, "sequence": sequence},
-                        headers=self.headers,
-                        allow_redirects=False,
-                        timeout=ClientTimeout(total=30),
-                    ) as response:
-                        # A final piece can reach the client before its acknowledgement is lost.
-                        if response.status == 410 and piece.get("end") and attempt:
-                            return
-                        # A redirect fails as an error status does: the relay did not take the piece.
-                        if response.status >= 300:
-                            raise ClientResponseError(
-                                response.request_info,
-                                response.history,
-                                status=response.status,
-                                message=response.reason or "",
-                                headers=response.headers,
-                            )
-                        await response.read()
-                    sequence += 1
+        def pack_frame(tag: bytes, payload: bytes) -> bytes:
+            return tag + struct.pack("!I", len(payload)) + payload
+
+        async def post_stream(body_stream: AsyncIterator[bytes]) -> None:
+            async with tunnel.post(
+                reply,
+                data=body_stream,
+                headers=stream_headers,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=None, sock_connect=30, sock_read=3600),
+            ) as response:
+                if response.status == 410:
                     return
-                except ClientResponseError as exc:
-                    if (exc.status < 500 and exc.status != 429) or attempt == 2:
-                        raise
-                except (ClientConnectionError, ClientPayloadError, TimeoutError):
-                    if attempt == 2:
-                        raise
-                await asyncio.sleep(0.25 * (attempt + 1))
+                if response.status >= 300:
+                    raise ClientResponseError(
+                        response.request_info,
+                        response.history,
+                        status=response.status,
+                        message=response.reason or "",
+                        headers=response.headers,
+                    )
+                await response.read()
+
+        async def static_reply(status: int, headers: Mapping[str, str], body: bytes) -> AsyncIterator[bytes]:
+            yield pack_frame(b"H", json.dumps({"status": status, "headers": dict(headers)}).encode("utf-8"))
+            if body:
+                yield pack_frame(b"D", body)
+            yield pack_frame(b"E", b"")
+
+        async def abort_reply() -> AsyncIterator[bytes]:
+            yield pack_frame(b"X", b"")
+
+        async def try_abort() -> None:
+            try:
+                await post_stream(abort_reply())
+            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
+                logger.debug("the sandbox tunnel lost an abort reply: %s", failure)
 
         headers = {
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
         }
         body = base64.b64decode(request.get("body") or "")
-        head: dict[str, Any] | None = None
         try:
             try:
                 url = loopback_url(self.port, request.get("path") or "/")
             except ValueError as refused:
-                error = base64.b64encode(str(refused).encode()).decode()
-                await send({"status": 400, "headers": {"Content-Type": "text/plain"}, "data": error, "end": True})
+                await post_stream(static_reply(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8")))
                 return
-            async with local.request(
-                str(request.get("method") or "GET"),
-                url,
-                headers=headers,
-                data=body or None,
-                timeout=ClientTimeout(total=None, sock_read=3600),
-            ) as response:
-                head = {
-                    "status": response.status,
-                    "headers": {n: v for n, v in response.headers.items() if n.lower() not in HOP_BY_HOP},
-                }
-                async for chunk in response.content.iter_any():
-                    # Whatever arrived while the last piece crossed goes as one piece.
-                    await send({**head, "data": base64.b64encode(chunk).decode()})
-                    head = {}
-            await send({**(head or {}), "data": "", "end": True})
+            try:
+                async with local.request(
+                    str(request.get("method") or "GET"),
+                    url,
+                    headers=headers,
+                    data=body or None,
+                    timeout=ClientTimeout(total=None, sock_read=3600),
+                ) as response:
+                    head = {
+                        "status": response.status,
+                        "headers": {n: v for n, v in response.headers.items() if n.lower() not in HOP_BY_HOP},
+                    }
+
+                    async def relay_body() -> AsyncIterator[bytes]:
+                        yield pack_frame(b"H", json.dumps(head).encode("utf-8"))
+                        try:
+                            async for chunk in response.content.iter_any():
+                                if chunk:
+                                    yield pack_frame(b"D", chunk)
+                        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                            logger.warning("the sandbox tunnel response was interrupted: %s", exc)
+                            yield pack_frame(b"X", b"")
+                            return
+                        yield pack_frame(b"E", b"")
+
+                    try:
+                        await post_stream(relay_body())
+                    except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                        logger.warning("the sandbox tunnel reply failed: %s", exc)
+                        await try_abort()
+            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
+                logger.warning("the sandbox tunnel response was interrupted: %s", exc)
+                await post_stream(
+                    static_reply(
+                        502,
+                        {"Content-Type": "text/plain"},
+                        f"the Reef host did not answer: {exc}".encode(),
+                    )
+                )
         except asyncio.CancelledError:
             raise
-        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:
-            logger.warning("the sandbox tunnel response was interrupted: %s", exc)
-            try:
-                if head is None:
-                    error = base64.b64encode(f"the Reef host did not answer: {exc}".encode()).decode()
-                    await send({"status": 502, "headers": {"Content-Type": "text/plain"}, "data": error, "end": True})
-                else:
-                    await send({"data": "", "end": True, "error": True})
-            except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
-                logger.debug("the sandbox tunnel lost a reply: %s", failure)
+        except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as failure:
+            logger.debug("the sandbox tunnel lost a reply: %s", failure)
 
 
 __all__ = [

@@ -26,14 +26,14 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.evaluations.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.automatic_evaluations import NewArtifacts
 from reef.control.operations.data_transfer import ArchiveWriters
 from reef.control.operations.harness_imports import HarnessSyncWorker
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.scored_rollouts import ScoredRolloutProcessor
 from reef.control.recipe.host import ProcessHost, RecipeHost, recipe_host
-from reef.control.recipe.round_worker import RoundTrialWorker
+from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
@@ -662,6 +662,6 @@ class EndOnLeaseLoss:
             await task
 
     async def watch(self) -> None:
-        while not self.dispatcher.lifecycle.lease_lost.is_set():
+        while not self.dispatcher.lifecycle.lease_lost.is_set():  # noqa: ASYNC110  # threading.Event across threads
             await asyncio.sleep(self.poll_seconds)
         signal.raise_signal(signal.SIGTERM)

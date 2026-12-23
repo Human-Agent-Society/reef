@@ -12,9 +12,16 @@ from dataclasses import replace
 
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
-from reef.core.work.inference import CACHE_SECONDS, WITHDRAWAL, ServePayload, ServeRequest, automatic_retry_count
+from reef.core.work.inference import (
+    CACHE_SECONDS,
+    SERVE_KIND_CONTRACT,
+    WITHDRAWAL,
+    ServePayload,
+    ServeRequest,
+    automatic_retry_count,
+)
 from reef.execution.workers import IntervalWorker
-from reef.protocol.base import ReefError
+from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
@@ -88,8 +95,9 @@ class ServedModelsPublisher(IntervalWorker):
     store. The thread of the rounds therefore only renews the lease and hands each scenario to one of
     ``PUBLISH_THREADS`` publish threads. It waits for none, so no scenario costs this instance its lease.
     ``publishing`` holds the running publish of a scenario by name, and a round hands over no scenario whose last
-    publish still runs. ``publish`` and ``withdraw`` hold a lock of their scenario, one in ``scenario_locks`` for each
-    name, so that the write of an older selection never follows that of a newer one; they wait for no other scenario.
+    publish still runs. ``publish`` and ``withdraw`` hold the scenario's registry lock before its ``scenario_locks``
+    entry, so that the write of an older selection never follows that of a newer one and callers that already hold
+    the registry lock (``scenario_committed``) cannot invert lock order; they wait for no other scenario.
     The store checks the lease number of each write, so a publish writes nothing once another instance took the lease.
     An expired lease that no instance took keeps its number, and the store accepts the write.
     """
@@ -124,6 +132,7 @@ class ServedModelsPublisher(IntervalWorker):
         self.scenario_locks: dict[str, threading.Lock] = {}
         self.publish_threads = ThreadPoolExecutor(PUBLISH_THREADS, thread_name_prefix="reef-publish")
         self.publishing: dict[str, Future[None]] = {}
+        self.next_lease_extend_at: float = 0.0
 
     @property
     def held(self) -> bool:
@@ -154,6 +163,7 @@ class ServedModelsPublisher(IntervalWorker):
                 raise ReefError(
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
+        self.next_lease_extend_at = 0.0
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""
@@ -189,24 +199,25 @@ class ServedModelsPublisher(IntervalWorker):
 
         The read is not a use of the scenario (``ScenarioRegistry.touch``): ``run_once`` reads every loaded scenario
         on each interval, and a use on each read would keep an idle scenario loaded."""
-        current = self.registry.get_optional(scenario)
-        if current is None:
-            return None
-        if current.runtime is None or not current.runtime.serves_requests or not current.serves:
-            return WITHDRAWAL
-        aliases = tuple(
-            status["active"] for status in current.artifact_status().values() if status["active"] is not None
-        )
-        return ServePayload(
-            ServeRequest(
-                current.serving_artifact_id(),
-                current.artifact_selection(),
-                aliases,
-                dict(current.artifact_catalog.served_beside()),
-                current.served_serving_config(),
-                model=current.named_model,
+        with self.registry.lock_for(scenario):
+            current = self.registry.get_optional(scenario)
+            if current is None:
+                return None
+            if current.runtime is None or not current.runtime.serves_requests or not current.serves:
+                return WITHDRAWAL
+            aliases = tuple(
+                status["active"] for status in current.artifact_status().values() if status["active"] is not None
             )
-        )
+            return ServePayload(
+                ServeRequest(
+                    current.serving_artifact_id(),
+                    current.artifact_selection(),
+                    aliases,
+                    dict(current.artifact_catalog.served_beside()),
+                    current.served_serving_config(),
+                    model=current.named_model,
+                )
+            )
 
     def write_traffic_weights(self, scenario: str, weights: Mapping[str, int]) -> None:
         """Make ``weights`` the traffic split of ``scenario`` (``ServedModelsWriter.write_traffic_weights``)."""
@@ -233,7 +244,8 @@ class ServedModelsPublisher(IntervalWorker):
         request with the desired payload and a new ``redeploy`` number replaces the current one in any state. A
         scenario that serves nothing queues no request.
         """
-        with self.scenario_locks.setdefault(current.name, threading.Lock()):
+        # Lock order: registry.lock_for(scenario) before scenario_locks[scenario].
+        with self.registry.lock_for(current.name), self.scenario_locks.setdefault(current.name, threading.Lock()):
             if not self.held:
                 return
             desired = self.desired(current.name)
@@ -244,12 +256,24 @@ class ServedModelsPublisher(IntervalWorker):
             if redeploy and desired.request is not None:
                 desired = ServePayload(replace(desired.request, redeploy=time.time_ns()))
             retries = 0
-            if not retry_failed:
-                failed = self.coordination.serving_requests.current_request(current.name)
-                if failed is not None and failed.state == "failed" and failed.ended_at is not None:
-                    count = automatic_retry_count(failed)
-                    if moment >= failed.ended_at + retry_delay_seconds(count):
-                        retry_failed, retries = True, count + 1
+            current_request = self.coordination.serving_requests.current_request(current.name)
+            if (
+                not retry_failed
+                and current_request is not None
+                and current_request.state == "failed"
+                and current_request.ended_at is not None
+            ):
+                count = automatic_retry_count(current_request)
+                if moment >= current_request.ended_at + retry_delay_seconds(count):
+                    retry_failed, retries = True, count + 1
+            if (
+                current_request is not None
+                and desired.redeploy is None
+                and not (retry_failed and current_request.state == "failed")
+                and canonical_json(SERVE_KIND_CONTRACT.payload_of(current_request).without_redeploy().to_json())
+                == canonical_json(desired.to_json())
+            ):
+                return
             request = self.coordination.serving_requests.request(
                 current.name,
                 desired,
@@ -270,7 +294,8 @@ class ServedModelsPublisher(IntervalWorker):
     def withdraw(self, scenario: str, *, now: float | None = None) -> None:
         """Withdraw the scenario and its pending startup before archiving its files. Raise
         ``ControlLeaseConflictError`` when this instance does not hold the control lease: the holder withdraws it."""
-        with self.scenario_locks.setdefault(scenario, threading.Lock()):
+        # Lock order: registry.lock_for(scenario) before scenario_locks[scenario].
+        with self.registry.lock_for(scenario), self.scenario_locks.setdefault(scenario, threading.Lock()):
             if not self.held:
                 raise ControlLeaseConflictError(
                     f"this instance does not hold the control lease to withdraw {scenario!r}"
@@ -290,14 +315,16 @@ class ServedModelsPublisher(IntervalWorker):
         # A fresh epoch requires a fresh dispatcher. Never carry loaded trainers across an expiry.
         if self.lease is None:
             return False
-        state = self.coordination.control_lease.extend(self.instance_id, now=moment)
-        if state is None or state.number != self.lease.number:
-            self.lease = None
-            self.stopped.set()
-            logger.error("control instance %s lost the control lease", self.instance_id)
-            self.instance.control_lease_lost()
-            return False
-        self.lease = state
+        if moment >= self.next_lease_extend_at:
+            state = self.coordination.control_lease.extend(self.instance_id, now=moment)
+            if state is None or state.number != self.lease.number:
+                self.lease = None
+                self.stopped.set()
+                logger.error("control instance %s lost the control lease", self.instance_id)
+                self.instance.control_lease_lost()
+                return False
+            self.lease = state
+            self.next_lease_extend_at = moment + self.coordination.control_lease.lease_seconds / 3
         self.publishing = {name: running for name, running in self.publishing.items() if not running.done()}
         for current in self.registry.loaded_scenarios():
             if current.name not in self.publishing:

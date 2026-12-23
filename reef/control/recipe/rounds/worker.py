@@ -1,6 +1,6 @@
 """The evaluation service's worker of recipe rounds: it runs each round of a recipe run as a Harbor trial (RFC #2370).
 
-Control's round loop (``reef.control.recipe.round_loop``) queues one ``recipe_round`` item for each attempt of a
+Control's round loop (``reef.control.recipe.rounds.loop``) queues one ``recipe_round`` item for each attempt of a
 round. ``RoundTrialWorker`` takes it, unpacks the recipe directory from the deployment's recipe sources, writes the
 round's Harbor task with the files that the previous round carried, mints the round's two tokens, runs the trial, and
 answers what the scripts left (``RoundTrialResult``). The tokens are made here from the deployment's service tokens

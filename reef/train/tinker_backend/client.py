@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -82,6 +82,29 @@ class TinkerClient(ABC):
         ``learning_rates`` differ in length, ``loss`` refuses ``kl_coef``, or ``start`` is of another model or
         parameterization than the client's.
         """
+
+    def train_slices(
+        self,
+        start: TinkerCheckpoint | FreshStart,
+        slices: Sequence[Sequence[Sequence[TokenRow]]],
+        loss: TinkerAlgorithm,
+        slice_learning_rates: Sequence[Sequence[float]],
+        *,
+        kl_coef: float,
+    ) -> Generator[tuple[TinkerCheckpoint, Mapping[str, Any]], None, None]:
+        """Train consecutive ``save_interval`` slices from ``start``, yielding each slice's checkpoint and metrics.
+
+        The default calls ``train`` once per slice from the previous slice's checkpoint so offline fakes and
+        full-parameter clients release resources between slices. ``TinkerSDKClient`` overrides this for LoRA to
+        keep one live training session across all slices of one attempt.
+        """
+        if len(slices) != len(slice_learning_rates):
+            raise ValueError("Tinker training needs one learning-rate sequence per slice")
+        current = start
+        for slice_steps, slice_rates in zip(slices, slice_learning_rates, strict=True):
+            checkpoint, metrics = self.train(current, slice_steps, loss, slice_rates, kl_coef=kl_coef)
+            current = checkpoint
+            yield checkpoint, metrics
 
     @abstractmethod
     def chat_template(self, template_kwargs: Mapping[str, Any]) -> ChatTemplate:
@@ -201,13 +224,15 @@ class TinkerSDKClient(TinkerClient):
         )
 
     def _save(self, trainer: Any) -> TinkerCheckpoint:
-        """Save ``trainer``'s state and its sampler weights durably."""
+        """Save ``trainer``'s state and its sampler weights durably in parallel."""
         name = f"reef-{uuid.uuid4().hex}"
         # Explicit names create durable snapshots. Ephemeral sampler exports
         # cannot back Reef's versioned artifacts. None disables TTL expiry.
         timeout = self._config.train_timeout_s
-        state = trainer.save_state(name, ttl_seconds=None).result(timeout=timeout)
-        sampler = trainer.save_weights_for_sampler(name, ttl_seconds=None).result(timeout=timeout)
+        state_future = trainer.save_state(name, ttl_seconds=None)
+        sampler_future = trainer.save_weights_for_sampler(name, ttl_seconds=None)
+        state = state_future.result(timeout=timeout)
+        sampler = sampler_future.result(timeout=timeout)
         return TinkerCheckpoint(self._model, self._lora_rank, state.path, sampler.path, service=self._config.base_url)
 
     def _new_model(self, service: Any) -> Any:
@@ -236,6 +261,81 @@ class TinkerSDKClient(TinkerClient):
         finally:
             close_service(self._sdk, service, status, timeout_s=self._config.train_timeout_s)
 
+    def _open_trainer(self, service: Any, start: TinkerCheckpoint | FreshStart) -> Any:
+        # Every attempt owns a new model, restored WITH optimizer state.
+        # An uncertain remote result can never mutate the incumbent model.
+        if isinstance(start, FreshStart):
+            if start.base_model != self._model:
+                raise ValueError(f"a fresh start of {start.base_model} is no start of {self._model}")
+            return self._new_model(service)
+        info = (
+            service.create_rest_client()
+            .get_weights_info_by_tinker_path(start.state_path)
+            .result(timeout=self._config.train_timeout_s)
+        )
+        self._check_info(info, start.state_path)
+        return service.create_training_client_from_state_with_optimizer(start.state_path)
+
+    def _run_steps(
+        self,
+        trainer: Any,
+        steps: Sequence[Sequence[TokenRow]],
+        loss: TinkerAlgorithm,
+        learning_rates: Sequence[float],
+        *,
+        kl_coef: float,
+    ) -> list[Mapping[str, float]]:
+        step_metrics: list[Mapping[str, float]] = []
+        timeout = self._config.train_timeout_s
+        for rows, learning_rate in zip(steps, learning_rates, strict=True):
+            base = self._base_logprobs(rows) if loss.needs_base_logprobs and kl_coef else []
+            inputs = loss.inputs(rows, base, kl_coef=kl_coef)
+            if len(inputs) != len(rows):
+                raise ValueError("Tinker loss adapter must return one input per training row")
+            data = [
+                self._sdk.Datum(
+                    model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
+                    loss_fn_inputs={
+                        key: (
+                            self._sdk.TensorData(
+                                data=[number for row_values in item.rows for number in row_values],
+                                dtype=item.dtype,
+                                shape=[len(item.rows), len(item.rows[0])],
+                            )
+                            if isinstance(item, MatrixInput)
+                            else item
+                        )
+                        for key, item in value.items()
+                    },
+                )
+                for row, value in zip(rows, inputs, strict=True)
+            ]
+            adam_params = self._sdk.AdamParams(learning_rate=learning_rate)
+            if isinstance(loss, TinkerCustomLoss):
+                # Tinker returns logprobs; the family computes the loss here and Tinker runs backward.
+                result = trainer.forward_backward_custom(data, loss.loss).result(timeout=timeout)
+                step_metrics.append(result.metrics)
+                trainer.optim_step(adam_params).result(timeout=timeout)
+            else:
+                # Pipeline forward_backward and optim_step so both can execute in one server clock cycle.
+                fb_future = trainer.forward_backward(
+                    data, loss_fn=loss.loss_fn, loss_fn_config=dict(loss.loss_fn_config) or None
+                )
+                opt_future = trainer.optim_step(adam_params)
+                result = fb_future.result(timeout=timeout)
+                opt_future.result(timeout=timeout)
+                step_metrics.append(result.metrics)
+        return step_metrics
+
+    def _release_trainer(self, service: Any, trainer: Any | None, status: str) -> None:
+        if trainer is not None and self._lora_rank is None:
+            try:
+                unload_model(self._sdk, trainer)
+            except (self._sdk.APIError, TimeoutError) as exc:
+                # The checkpoint is saved; a deployment reclaims the idle model later, so the job stands.
+                logger.warning("could not unload full-parameter model %s: %s", trainer.model_id, exc)
+        close_service(self._sdk, service, status, timeout_s=self._config.train_timeout_s)
+
     def train(
         self,
         start: TinkerCheckpoint | FreshStart,
@@ -252,77 +352,64 @@ class TinkerSDKClient(TinkerClient):
         status = "errored"
         trainer = None
         try:
-            # Every attempt owns a new model, restored WITH optimizer state.
-            # An uncertain remote result can never mutate the incumbent model.
-            if isinstance(start, FreshStart):
-                if start.base_model != self._model:
-                    raise ValueError(f"a fresh start of {start.base_model} is no start of {self._model}")
-                trainer = self._new_model(service)
-            else:
-                info = (
-                    service.create_rest_client()
-                    .get_weights_info_by_tinker_path(start.state_path)
-                    .result(timeout=self._config.train_timeout_s)
-                )
-                self._check_info(info, start.state_path)
-                trainer = service.create_training_client_from_state_with_optimizer(start.state_path)
+            trainer = self._open_trainer(service, start)
             if loss.uses_rollout_log_probs and any(not row.logprobs for rows in steps for row in rows):
                 steps = self._with_start_logprobs(trainer, steps)
-            step_metrics: list[Mapping[str, float]] = []
-            for rows, learning_rate in zip(steps, learning_rates, strict=True):
-                base = self._base_logprobs(rows) if loss.needs_base_logprobs and kl_coef else []
-                inputs = loss.inputs(rows, base, kl_coef=kl_coef)
-                if len(inputs) != len(rows):
-                    raise ValueError("Tinker loss adapter must return one input per training row")
-                data = [
-                    self._sdk.Datum(
-                        model_input=self._sdk.ModelInput.from_ints(list(row.tokens[:-1])),
-                        loss_fn_inputs={
-                            key: (
-                                self._sdk.TensorData(
-                                    data=[number for row_values in item.rows for number in row_values],
-                                    dtype=item.dtype,
-                                    shape=[len(item.rows), len(item.rows[0])],
-                                )
-                                if isinstance(item, MatrixInput)
-                                else item
-                            )
-                            for key, item in value.items()
-                        },
-                    )
-                    for row, value in zip(rows, inputs, strict=True)
-                ]
-                if isinstance(loss, TinkerCustomLoss):
-                    # Tinker returns logprobs; the family computes the loss here and Tinker runs backward.
-                    future = trainer.forward_backward_custom(data, loss.loss)
-                else:
-                    future = trainer.forward_backward(
-                        data, loss_fn=loss.loss_fn, loss_fn_config=dict(loss.loss_fn_config) or None
-                    )
-                result = future.result(timeout=self._config.train_timeout_s)
-                step_metrics.append(result.metrics)
-                trainer.optim_step(self._sdk.AdamParams(learning_rate=learning_rate)).result(
-                    timeout=self._config.train_timeout_s
-                )
+            step_metrics = self._run_steps(trainer, steps, loss, learning_rates, kl_coef=kl_coef)
             result_checkpoint = self._save(trainer)
             status = "success"
             return result_checkpoint, combined_step_metrics(step_metrics)
         finally:
-            if trainer is not None and self._lora_rank is None:
-                try:
-                    unload_model(self._sdk, trainer)
-                except (self._sdk.APIError, TimeoutError) as exc:
-                    # The checkpoint is saved; a deployment reclaims the idle model later, so the job stands.
-                    logger.warning("could not unload full-parameter model %s: %s", trainer.model_id, exc)
-            close_service(self._sdk, service, status, timeout_s=self._config.train_timeout_s)
+            self._release_trainer(service, trainer, status)
+
+    def train_slices(
+        self,
+        start: TinkerCheckpoint | FreshStart,
+        slices: Sequence[Sequence[Sequence[TokenRow]]],
+        loss: TinkerAlgorithm,
+        slice_learning_rates: Sequence[Sequence[float]],
+        *,
+        kl_coef: float,
+    ) -> Generator[tuple[TinkerCheckpoint, Mapping[str, Any]], None, None]:
+        if len(slices) != len(slice_learning_rates):
+            raise ValueError("Tinker training needs one learning-rate sequence per slice")
+        for slice_steps, slice_rates in zip(slices, slice_learning_rates, strict=True):
+            if len(slice_rates) != len(slice_steps):
+                raise ValueError("Tinker training needs one learning rate per optimizer step")
+        loss.check_kl_coef(kl_coef)
+        # Keep full-parameter Spindle unloading between slices; only LoRA reuses one live training client.
+        if self._lora_rank is None or len(slices) <= 1:
+            yield from super().train_slices(start, slices, loss, slice_learning_rates, kl_coef=kl_coef)
+            return
+        service = self._new_service()
+        status = "errored"
+        trainer = None
+        try:
+            trainer = self._open_trainer(service, start)
+            all_steps = [rows for slice_steps in slices for rows in slice_steps]
+            if loss.uses_rollout_log_probs and any(not row.logprobs for rows in all_steps for row in rows):
+                hydrated = self._with_start_logprobs(trainer, all_steps)
+                offset = 0
+                hydrated_slices: list[tuple[Sequence[TokenRow], ...]] = []
+                for slice_steps in slices:
+                    hydrated_slices.append(tuple(hydrated[offset : offset + len(slice_steps)]))
+                    offset += len(slice_steps)
+            else:
+                hydrated_slices = [tuple(slice_steps) for slice_steps in slices]
+            for slice_steps, slice_rates in zip(hydrated_slices, slice_learning_rates, strict=True):
+                step_metrics = self._run_steps(trainer, slice_steps, loss, slice_rates, kl_coef=kl_coef)
+                checkpoint = self._save(trainer)
+                yield checkpoint, combined_step_metrics(step_metrics)
+            status = "success"
+        finally:
+            self._release_trainer(service, trainer, status)
 
     def _with_start_logprobs(self, trainer: Any, steps: Sequence[Sequence[TokenRow]]) -> list[tuple[TokenRow, ...]]:
         """``steps`` with the log probabilities of each row that has none, from ``trainer``'s weights before the first
         step: the old-policy log probabilities of the job's start, as serving returns none."""
-        result: list[tuple[TokenRow, ...]] = []
+        pending: list[tuple[list[TokenRow], Any]] = []
         for rows in steps:
             missing = [row for row in rows if not row.logprobs]
-            computed: dict[int, tuple[float, ...]] = {}
             if missing:
                 data = [
                     self._sdk.Datum(
@@ -338,16 +425,20 @@ class TinkerSDKClient(TinkerClient):
                     )
                     for row in missing
                 ]
-                output = trainer.forward(data, loss_fn="cross_entropy").result(timeout=self._config.train_timeout_s)
-                for row, values in zip(missing, output.loss_fn_outputs, strict=True):
-                    logprobs = [float(value) for value in values["logprobs"].data][-len(row.mask) :]
-                    if len(logprobs) != len(row.mask) or not all(math.isfinite(value) for value in logprobs):
-                        raise ValueError("Tinker log probabilities must be finite for every response token")
-                    computed[id(row)] = tuple(logprobs)
-            result.append(
-                tuple(replace(row, logprobs=computed[id(row)]) if id(row) in computed else row for row in rows)
-            )
-        return result
+                pending.append((missing, trainer.forward(data, loss_fn="cross_entropy")))
+        computed: dict[int, tuple[float, ...]] = {}
+        timeout = self._config.train_timeout_s
+        for missing, future in pending:
+            output = future.result(timeout=timeout)
+            for row, values in zip(missing, output.loss_fn_outputs, strict=True):
+                logprobs = [float(value) for value in values["logprobs"].data][-len(row.mask) :]
+                if len(logprobs) != len(row.mask) or not all(math.isfinite(value) for value in logprobs):
+                    raise ValueError("Tinker log probabilities must be finite for every response token")
+                computed[id(row)] = tuple(logprobs)
+        return [
+            tuple(replace(row, logprobs=computed[id(row)]) if id(row) in computed else row for row in rows)
+            for rows in steps
+        ]
 
     def context_window(self) -> int | None:
         if not self.context_windows:
@@ -362,11 +453,11 @@ class TinkerSDKClient(TinkerClient):
     def _base_logprobs(self, rows: Sequence[TokenRow]) -> list[list[float]]:
         if self.base_client is None:
             self.base_client = self._service.create_sampling_client(base_model=self._model)
+        timeout = self._config.train_timeout_s
+        futures = [self.base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))) for row in rows]
         result = []
-        for row in rows:
-            values = self.base_client.compute_logprobs(self._sdk.ModelInput.from_ints(list(row.tokens))).result(
-                timeout=self._config.train_timeout_s
-            )
+        for row, future in zip(rows, futures, strict=True):
+            values = future.result(timeout=timeout)
             if len(values) != len(row.tokens):
                 raise ValueError("Tinker base log probabilities do not align with the captured tokens")
             response = values[-len(row.mask) :]

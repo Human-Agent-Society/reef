@@ -120,3 +120,10 @@ class SpindleFullTrainingComponent(TinkerJobComponent):
         if self.base_checksum is None:
             self.base_checksum = HuggingFaceRevisionFiles(self._revision.repo, self._revision.commit).checksum()
         return self.base_checksum
+
+    def close_resources(self) -> None:
+        """Close the checkpoint exporter before releasing the underlying Tinker clients and state lock."""
+        try:
+            self._exporter.close()
+        finally:
+            super().close_resources()

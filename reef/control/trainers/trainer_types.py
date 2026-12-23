@@ -105,7 +105,7 @@ class CommittedJob:
 
     Purpose: ``committed_jobs`` reads them from a trainer's commit records; the trainer gives the recipe the values of
     a job with the job's end (``JobEnded``), and a recipe round reads where its training stands
-    (``reef.control.recipe.round_training``).
+    (``reef.control.recipe.rounds.training``).
     """
 
     request_id: str | None = None

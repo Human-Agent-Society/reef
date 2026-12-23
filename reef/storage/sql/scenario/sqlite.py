@@ -10,6 +10,7 @@ import hashlib
 import shutil
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -49,7 +50,7 @@ from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS, SCENARIO_VERSION_TABLE
 from reef.storage.sql.scenario.tasks import SQLTaskStorage, task_tables
 from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import enable_wal
+from reef.storage.sql.setup import configure_sqlite_wal
 from reef.storage.sql.tables import ScopedTable
 
 # Named memory databases share table locks; weak references release locks after their last store is gone.
@@ -153,8 +154,8 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         return self._database
 
     def _enable_wal(self) -> None:
-        """Switch the database to WAL, waiting out a concurrent opener (``enable_wal``)."""
-        enable_wal(
+        """Switch the database to WAL with tuned pragmas, waiting out a concurrent opener."""
+        configure_sqlite_wal(
             self._connection,
             self._database,
             timeout_seconds=self._WAL_SWITCH_TIMEOUT,
@@ -183,7 +184,6 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         with self.transaction_lock:
             if self._database != ":memory:":
                 self._enable_wal()
-                self._connection.exec_driver_sql("PRAGMA synchronous = FULL")
                 self._connection.commit()
             if self.is_current():
                 return
@@ -291,6 +291,8 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         #: Without a directory: per scenario, the name of its memory database and one open database that keeps it
         #: alive between sessions. An archive drops both, so the next session starts a new database.
         self._memory_anchors: dict[str, tuple[str, SQLiteScenarioDatabase]] = {}
+        #: Bounded LRU cache of open scenario DB handles for settings reads/updates without engine-per-call churn.
+        self._settings_dbs: OrderedDict[str, SQLiteScenarioDatabase] = OrderedDict()
         #: Without a directory: the keys of the scenarios that ``archive`` archived. Their ID is not opened again.
         self._memory_archived: set[str] = set()
         if task_files is None:
@@ -313,6 +315,23 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
     def durable(self) -> bool:
         return self._directory is not None
 
+    def _cached_settings_db(self, key: str, database: Path) -> SQLiteScenarioDatabase:
+        opened = self._settings_dbs.get(key)
+        if opened is not None:
+            self._settings_dbs.move_to_end(key)
+            return opened
+        opened = SQLiteScenarioDatabase(database, create=False)
+        self._settings_dbs[key] = opened
+        while len(self._settings_dbs) > 64:
+            _, evicted = self._settings_dbs.popitem(last=False)
+            evicted.close()
+        return opened
+
+    def _drop_cached_db(self, key: str) -> None:
+        cached = self._settings_dbs.pop(key, None)
+        if cached is not None:
+            cached.close()
+
     def read_settings(self, scenario: str) -> ScenarioSettings:
         with self._lock:
             self._ensure_open()
@@ -323,10 +342,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if not database.exists():
                 return ScenarioSettings()
             try:
-                with closing(SQLiteScenarioDatabase(database, create=False)) as opened:
-                    return opened.read_settings()
+                return self._cached_settings_db(key, database).read_settings()
             except OperationalError:
                 if not database.exists():
+                    self._drop_cached_db(key)
                     return ScenarioSettings()
                 raise
 
@@ -338,7 +357,18 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
             if self._directory is None:
                 self._memory_settings[scenario] = settings
                 return
-            self._write_database_settings(self._directory / f"{key}.sqlite3", settings)
+            database = self._directory / f"{key}.sqlite3"
+            if database.exists():
+                self._cached_settings_db(key, database).write_settings(settings)
+                for path in (
+                    database,
+                    database.with_name(f"{database.name}-wal"),
+                    database.with_name(f"{database.name}-shm"),
+                ):
+                    if path.exists():
+                        path.chmod(0o600)
+                return
+            self._write_database_settings(database, settings)
 
     def advance_owner_change(self, scenario: str, expected: ScenarioSettings) -> ScenarioSettings | None:
         with self._lock:
@@ -352,8 +382,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 return changed
             database = self._directory / f"{key}.sqlite3"
             if database.exists():
-                with closing(SQLiteScenarioDatabase(database)) as opened:
-                    return opened.advance_owner_change(expected)
+                return self._cached_settings_db(key, database).advance_owner_change(expected)
             return None
 
     def refuse_archived(self, scenario: str, key: str) -> None:
@@ -416,6 +445,7 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                 if anchor is not None:
                     anchor[1].close()
                 return archived_files
+            self._drop_cached_db(self._scenario_key(scenario))
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             destination = self._directory / "archived" / f"{self._scenario_key(scenario)}-{stamp}-{uuid.uuid4().hex}"
             moved: list[str] = []
@@ -451,6 +481,8 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         with self._lock:
             if not self._closed:
                 self._closed = True
+                cached = list(self._settings_dbs.values())
+                self._settings_dbs.clear()
                 anchors = list(self._memory_anchors.values())
                 self._memory_anchors.clear()
                 errors: list[BaseException] = []
@@ -462,6 +494,8 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
                         errors.append(exc)
 
                 try:
+                    for opened in cached:
+                        _close(opened.close)
                     for _, anchor in anchors:
                         _close(anchor.close)
                     if self._owns_data:

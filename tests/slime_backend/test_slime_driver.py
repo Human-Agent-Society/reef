@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import sys
 import time
 import types
@@ -71,7 +73,7 @@ megatron = Path(paths["save"])
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
 write_json(directory / "checkpoints.json", {"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
-(directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
+write_json(directory / "driver-result.json", {"metrics": {"arguments": settings["arguments"]}})
 """
 
 
@@ -99,7 +101,13 @@ def parsed(tmp_path, monkeypatch):
         # The model as written: the last --hf-checkpoint, or none for a deployment that names none.
         models = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--hf-checkpoint=")]
         model = models[-1] if models else None
-        return worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots), None
+        args = worker_args(tmp_path, megatron_lora_rank=0, hf_checkpoint=model, **roots)
+        args.keep_old_actor = "--keep-old-actor" in arguments
+        args.ref_update_interval = 4 if "--ref-update-interval=4" in arguments else None
+        for argument in arguments:
+            if argument.startswith("--megatron-config-path="):
+                args.megatron_config_path = argument.split("=", 1)[1]
+        return args, None
 
     monkeypatch.setattr(slime_component, "prepare_slime_arguments", prepare)
     monkeypatch.setattr(argument_module, "prepare_slime_arguments", prepare)
@@ -152,7 +160,7 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         # The driver started from the deployment's settings, with the checkpoint paths of the scenario's save root.
         driver_settings = component.save_root_settings(scenario_save_root(component.root, "s"))
         assert driver_settings.arguments[: len(SETTINGS.arguments)] == SETTINGS.arguments
-        assert status.metrics == {"arguments": list(driver_settings.arguments)}
+        assert status.metrics == {"arguments": list(driver_settings.arguments), "driver_started": 1}
         directory = component.job_directory("job-0")
         assert read_json(directory / DRIVER_FILE) == settings_to_json(driver_settings)
         # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
@@ -188,7 +196,7 @@ megatron = Path(paths["save"]).resolve()
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
 write_json(directory / "checkpoints.json", {"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]})
-(directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
+write_json(directory / "driver-result.json", {"metrics": {}})
 """
 
 
@@ -529,6 +537,7 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     monkeypatch.setattr(
         driver, "start_slime_runner", lambda settings, job, directory, *, serving: Runner(settings, calls, serving)
     )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     (tmp_path / "add").mkdir()
     data = JobData("tasks", (TaskSample(tmp_path / "add"),)) if task_job else batch_for(0)
     directory = job_directory(tmp_path, data, task_job)
@@ -544,7 +553,9 @@ def test_the_driver_uses_the_serving_session_for_a_task_job_and_while_one_runs(
     assert calls["serving"] is serving
     assert arguments == (SETTINGS.arguments if serving else (*SETTINGS.arguments, NO_ROLLOUT_ENGINES))
     assert calls["job"].job_id == "job-0" and calls["closed"]
-    assert json.loads((directory / DRIVER_RESULT_FILE).read_text()) == {"metrics": {"train/loss": 0.25}}
+    result = json.loads((directory / DRIVER_RESULT_FILE).read_text())
+    assert result["metrics"]["train/loss"] == 0.25
+    assert result["metrics"]["driver_uptime_s"] >= 0.0
 
 
 @pytest.mark.unit
@@ -562,3 +573,143 @@ def test_a_failed_job_still_closes_the_driver(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="the workers died"):
         driver.main([str(directory)])
     assert calls["closed"] and not (directory / DRIVER_RESULT_FILE).exists()
+
+
+WARM_DRIVER = """
+import json, os, sys
+from pathlib import Path
+from reef.storage.durable_files import write_json
+from reef.train.slime_backend.dataset import save_root
+
+directory = Path(sys.argv[1])
+rollout_id = 0
+while True:
+    settings = json.loads((directory / "driver.json").read_text())
+    paths = dict(a[2:].split("=", 1) for a in settings["arguments"] if a.startswith("--save"))
+    start = save_root(paths["save-hf"]) / "reef-starts" / f"rollout_{rollout_id}"
+    start.mkdir(parents=True, exist_ok=True)
+    (start / "start.json").write_text(json.dumps(
+        {"rollout_id": rollout_id, "objective": None, "algorithm_state": {}, "schedule_state": None}
+    ))
+    megatron = Path(paths["save"])
+    (megatron / f"iter_{rollout_id:07d}").mkdir(parents=True, exist_ok=True)
+    (megatron / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
+    write_json(directory / "checkpoints.json", {"checkpoints": [
+        {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}
+    ]})
+    write_json(directory / "driver-result.json", {"metrics": {"pid": os.getpid(), "rollout": rollout_id}})
+    line = sys.stdin.readline()
+    if not line:
+        break
+    directory = directory.with_name(json.loads(line))
+    rollout_id += 1
+"""
+
+
+@pytest.mark.unit
+def test_compatible_continuation_reuses_warm_driver_and_stops_on_incompatible_or_archive(
+    tmp_path, parsed, monkeypatch
+):
+    monkeypatch.setattr(slime_component, "role_arguments", lambda args, _role: args)
+    role_config = tmp_path / "roles.yaml"
+    role_config.write_text("actor: {}\n")
+    component = Component(replace(SETTINGS, arguments=(*SETTINGS.arguments, f"--megatron-config-path={role_config}")))
+    component.script = WARM_DRIVER
+    component.start_jobs()
+    try:
+        job0 = sft_job(component, "job-0")
+        component.submit(job0)
+        status0 = finished(component, "job-0")
+        assert status0.state == "finished", status0.error
+        assert status0.metrics["driver_started"] == 1
+        pid0 = status0.metrics["pid"]
+
+        # Compatible continuation reuses the exact same driver process (no driver_started metric).
+        job1 = replace(sft_job(component, "job-1", status0.checkpoints[-1].path), previous_job_id="job-0")
+        component.submit(job1)
+        status1 = finished(component, "job-1")
+        assert status1.state == "finished", status1.error
+        assert "driver_started" not in status1.metrics
+        assert status1.metrics["pid"] == pid0
+
+        # Changing the role config file forces a fresh driver.
+        role_config.write_text("actor: {lr: 2e-6}\n")
+        job2 = replace(sft_job(component, "job-2", status1.checkpoints[-1].path), previous_job_id="job-1")
+        component.submit(job2)
+        status2 = finished(component, "job-2")
+        assert status2.state == "finished", status2.error
+        assert status2.metrics["driver_started"] == 1
+        pid2 = status2.metrics["pid"]
+        assert pid2 != pid0
+
+        # Archiving the scenario stops the idle driver cleanly.
+        assert component.idle_driver is not None
+        component.archive_scenario("s")
+        assert component.idle_driver is None
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid2, 0)
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_can_keep_workers_distinguishes_startup_no_load_optim_from_actor_override(tmp_path, parsed, monkeypatch):
+    component = Component(SETTINGS)
+    component.start_jobs()
+    try:
+        job = sft_job(component, "job-0")
+        family = slime_component.objective_loss_family(job.parameters["objective"])
+        params = slime_component.SlimeJobParameters.from_parameters(job.parameters)
+        family_args = component.loss_family_args(family, params)
+        family_args.no_load_optim = True
+
+        # Slime's automatic startup-weight no_load_optim=True does not block worker reuse, and is not mutated.
+        seen_base: list[bool] = []
+
+        def keep_inherited(args: Any, _role: str) -> Any:
+            seen_base.append(args.no_load_optim)
+            return args
+
+        monkeypatch.setattr(slime_component, "role_arguments", keep_inherited)
+        assert component.can_keep_workers(job) is True
+        assert seen_base == [False]
+        assert family_args.no_load_optim is True
+
+        # An explicit actor override setting no_load_optim=True disables worker reuse.
+        def actor_resets_optimizer(args: Any, _role: str) -> Any:
+            override = types.SimpleNamespace(**vars(args))
+            override.no_load_optim = True
+            return override
+
+        monkeypatch.setattr(slime_component, "role_arguments", actor_resets_optimizer)
+        assert component.can_keep_workers(job) is False
+    finally:
+        component.close()
+
+
+@pytest.mark.unit
+def test_stop_driver_handles_missing_process_group_and_closes_stdin(monkeypatch):
+    events: list[str] = []
+
+    class FakeStdin:
+        def close(self) -> None:
+            events.append("stdin.close")
+
+    class FakeDriver:
+        pid = 12345
+        stdin = FakeStdin()
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append("wait")
+            return 0
+
+    def raise_missing(_pid: int, _sig: int) -> None:
+        events.append("killpg")
+        raise ProcessLookupError
+
+    monkeypatch.setattr(slime_component.os, "killpg", raise_missing)
+    slime_component.stop_driver(FakeDriver())  # type: ignore[arg-type]
+    assert events == ["killpg", "wait", "stdin.close"]

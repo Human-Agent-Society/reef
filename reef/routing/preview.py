@@ -27,7 +27,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from aiohttp import ClientConnectionError, ClientError, ClientResponse, ClientSession, ClientTimeout, DummyCookieJar
+from aiohttp import (
+    ClientConnectionError,
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    TCPConnector,
+)
 
 from reef.core.values import strict_json_object
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
@@ -346,8 +354,13 @@ class RoutingPreviewClient(TargetSelector):
     async def start(self) -> None:
         if self.session is not None:
             raise RuntimeError("routing preview client is already started")
-        # No environment proxies, netrc credentials, cookies or transparent decompression.
-        self.session = ClientSession(cookie_jar=DummyCookieJar(), trust_env=False, auto_decompress=False)
+        # No environment proxies, netrc credentials, cookies, transparent decompression, or 100-connection cap.
+        self.session = ClientSession(
+            connector=TCPConnector(limit=0),
+            cookie_jar=DummyCookieJar(),
+            trust_env=False,
+            auto_decompress=False,
+        )
 
     async def close(self) -> None:
         session, self.session = self.session, None

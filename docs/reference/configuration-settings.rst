@@ -266,8 +266,8 @@ Request providers and engines that serve trained weights.
    ``inference.max-loaded-adapters`` : integer : 1
        Adapters the serving engines keep resident when the snapshots are PEFT adapters. Set at least the number of training scenarios; one more lets a new adapter load beside the served one.
 
-   ``inference.prefix-sharing`` : boolean : false
-       Share the engines' prefix cache among requests on the same snapshot; false turns the prefix cache off. The engines finish their requests and clear the cache before each snapshot load.
+   ``inference.prefix-sharing`` : boolean : unset
+       Share the engines' prefix cache among requests on the same snapshot. Default: true for serving engines; false turns the prefix cache off. The engines finish their requests and clear the cache before each snapshot load.
 
    ``inference.upstream-url`` : string : unset
        Upstream provider base URL, without the /v1 suffix.

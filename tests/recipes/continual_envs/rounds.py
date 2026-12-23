@@ -32,10 +32,10 @@ from recipes.beta.continual_envs.generation_service import GenerationRefusedErro
 from recipes.beta.continual_envs.recipe.src.progress import ProgressStore
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import train_action_progress
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import train_action_progress
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for

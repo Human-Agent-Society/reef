@@ -502,6 +502,8 @@ def test_ray_places_every_worker_on_the_requested_node(fake_ray, monkeypatch):
         def __eq__(self, other):
             return isinstance(other, NodeAffinity) and (self.node_id, self.soft) == (other.node_id, other.soft)
 
+        __hash__ = None
+
     strategies = ModuleType("ray.util.scheduling_strategies")
     strategies.NodeAffinitySchedulingStrategy = NodeAffinity  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "ray.util.scheduling_strategies", strategies)

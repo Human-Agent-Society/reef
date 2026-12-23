@@ -20,8 +20,8 @@ from reef.core.errors import DeployConfigError
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
 from reef.execution.processes import http_readiness_command
-from reef.inference.contracts import PROVIDER_APIS, normalize_provider_apis
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
+from reef.inference.types import PROVIDER_APIS, normalize_provider_apis
 
 
 @dataclass(frozen=True)

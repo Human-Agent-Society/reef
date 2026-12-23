@@ -568,6 +568,25 @@ class TrainingComponent(ABC):
     def cancel(self, job_id: str) -> None:
         """Stop the job, which then reports ``failed``; nothing for an unknown or ended job."""
 
+    def job_resources(self, job_id: str) -> object | None:
+        """The resources now retained for a continuation of ``job_id``, or None when there are none, the default.
+
+        The value identifies one allocation for one attempt. Resources that the component retains later for the same
+        job ID are another value, and so are the same resources after a repeated ``submit`` of the job. The worker
+        calls this after ``cancel`` when a checkpoint is rejected or no attempt continues a failed or lost one, even if
+        the job already finished. The worker holds the job's queue row, so the call must not wait for a release.
+        """
+        return None
+
+    def release_job_resources(self, resources: object) -> None:
+        """Release ``resources``, a value that ``job_resources`` returned. The default does nothing.
+
+        The worker calls this after it left the queue row. Do nothing if the component no longer retains exactly these
+        resources, for example because another job took them over. Preserve the job's status and files. Repeated calls
+        must be safe.
+        """
+        return
+
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """Where the running job ``job_id`` stands now: a JSON object whose keys the component defines, or None
         for a job that does not run or a component that reports none, the default.

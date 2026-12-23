@@ -485,6 +485,10 @@ class ArtifactBackend(Plugin, ABC):
                 self._builds.pop(scenario)
             removal.ended.set()
 
+    def check_registration(self, scenario: str, backend: RepositoryBackend | None) -> bool:
+        """Whether ``scenario`` is registered, using ``backend`` when loaded or persistent storage otherwise."""
+        return backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
+
     def has_registration(self, scenario: str) -> bool:
         """Whether the store holds the registration of ``scenario``, which ``RepositoryBackend.register`` writes,
         found without making the scenario's backend. A miss is remembered for a few seconds."""
@@ -498,9 +502,7 @@ class ArtifactBackend(Plugin, ABC):
                     return False
                 self._registration_misses.pop(scenario, None)
 
-        registered = (
-            backend.metadata() is not None if backend is not None else self.has_persisted_registration(scenario)
-        )
+        registered = self.check_registration(scenario, backend)
         with self._lock:
             if registered:
                 self._registration_misses.pop(scenario, None)

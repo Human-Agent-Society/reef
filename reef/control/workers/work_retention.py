@@ -19,6 +19,7 @@ from reef.core.work.evaluation import (
     item_position,
 )
 from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.queue import FINAL_STATES
 from reef.core.work.training import JOBS_QUEUE
 from reef.execution.workers import IntervalWorker
 from reef.storage.coordination.work_queue import WorkQueue
@@ -137,16 +138,16 @@ class EndedWorkSweeper(IntervalWorker):
         # The items of each evaluation, by scenario, and the evaluations that have an item to delete.
         evaluation_items: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         expired: set[tuple[str, str]] = set()
-        for item in self.queue.items(EVALUATIONS_QUEUE, payload=False):
+        for item in self.queue.items(EVALUATIONS_QUEUE, states=FINAL_STATES, payload=False):
             if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
                 continue
             evaluation_id = item_position(item.id)[0]
             evaluation_items[item.scenario][evaluation_id].append(item.id)
-            if item.final and item.ended_at is not None and item.ended_at < ended_before:
+            if item.ended_at is not None and item.ended_at < ended_before:
                 expired.add((item.scenario, evaluation_id))
         # A ready endpoint can outlive the retention window while its evaluation still needs it.
-        for item in self.queue.items(SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, payload=False):
-            if item.final and item.ended_at is not None and item.ended_at < ended_before:
+        for item in self.queue.items(SERVING_QUEUE, id_prefix=PREPARATION_PREFIX, states=FINAL_STATES, payload=False):
+            if item.ended_at is not None and item.ended_at < ended_before:
                 evaluation_id = item.id.removeprefix(PREPARATION_PREFIX)
                 evaluation_items[item.scenario][evaluation_id].append(item.id)
                 expired.add((item.scenario, evaluation_id))

@@ -24,13 +24,8 @@ from reef.evaluation.service import artifact_endpoint, artifact_endpoint_server
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
-from reef.inference.contracts import (
-    REQUEST_SESSION_KEY,
-    InferenceArtifact,
-    InferenceHandler,
-    InferenceRuntime,
-    InferenceStream,
-)
+from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 
 
 class RefusingHandler(InferenceHandler):
@@ -559,7 +554,7 @@ def test_transient_retry_timeout_preserves_original_refusal(monkeypatch: pytest.
 @pytest.mark.unit
 def test_opened_stream_prefetch_preserves_stream_object_and_recording_fields() -> None:
     from reef.evaluation.service.artifact_endpoint_server import OpenedStream
-    from reef.inference.contracts import InferenceAdmissionHandle
+    from reef.inference.types import InferenceAdmissionHandle
 
     async def non_empty() -> object:
         yield b"first"

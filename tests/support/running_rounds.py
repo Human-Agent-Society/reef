@@ -14,9 +14,9 @@ from typing import Any, Self
 from tests.support.round_scripts import REPO_ROOT, TOKEN, ServedReef
 from tests.support.script_process import run_script
 
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_runs
-from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_runs
+from reef.control.recipe.rounds.worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for

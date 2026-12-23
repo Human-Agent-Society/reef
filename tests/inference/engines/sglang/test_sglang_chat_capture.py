@@ -28,8 +28,9 @@ from reef.inference.chat_streaming import (
     sse_failure,
     sse_json_events,
 )
-from reef.inference.contracts import FixedEngineClients, InferenceArtifact, full_weight_name
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
+from reef.inference.types import InferenceArtifact, full_weight_name
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 
@@ -615,11 +616,11 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
                     "temperature": 0.4,
                     "stop": ["DONE"],
                 },
-                "return_logprob": True,
+                "return_logprob": asks_for_tokens,
                 "stream": False,
             }
-            return web.json_response(
-                {
+            if asks_for_tokens:
+                body = {
                     "text": "working\n</think>\nFinished.",
                     "meta_info": {
                         "finish_reason": {"type": "stop"},
@@ -627,7 +628,16 @@ def test_anthropic_facade_normalizes_messages_and_returns_no_training_block(tmp_
                         "weight_version": "wv-anthropic",
                     },
                 }
-            )
+            else:
+                body = {
+                    "text": "working\n</think>\nFinished.",
+                    "output_ids": [20, 21],
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": "wv-anthropic",
+                    },
+                }
+            return web.json_response(body)
 
         app = web.Application()
         app.router.add_post("/generate", generate)
@@ -1080,6 +1090,62 @@ def test_streaming_anthropic_messages_emits_native_sse_and_records_the_message(t
         assert recorded["content"] == [{"type": "text", "text": "answer"}]
         assert "training" not in recorded
         assert recorded["stream_delivery"]["complete"] is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_sglang_omits_logprobs_when_unrequested_for_buffered_and_streaming(tmp_path) -> None:
+    received = []
+    artifact = local_artifact(tmp_path)
+
+    async def run() -> None:
+        async def generate(request):
+            payload = await request.json()
+            received.append(payload)
+            if payload["stream"]:
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                event = {
+                    "text": "ok",
+                    "output_ids": [20],
+                    "meta_info": {"completion_tokens": 1, "finish_reason": {"type": "stop"}},
+                }
+                await response.write(f"data: {json.dumps(event)}\n\n".encode())
+                await response.write(b"data: [DONE]\n\n")
+                return response
+            return web.json_response(
+                {"text": "ok", "output_ids": [20], "meta_info": {"finish_reason": {"type": "stop"}}}
+            )
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        async with TestServer(app) as server:
+            handler = SGLangInferenceHandler(
+                str(server.make_url("")).rstrip("/"), model_path="model", tokenizer=FakeTokenizer()
+            )
+            buffered = await handler.inference(
+                artifact,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2},
+            )
+            assert buffered["choices"][0]["message"]["content"] == "ok"
+            stream = await handler.inference_stream(
+                artifact,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2, "stream": True},
+            )
+            [frame async for frame in stream.chunks]
+            assert stream.record_response["choices"][0]["message"]["content"] == "ok"
+            assert received[0]["return_logprob"] is False and received[1]["return_logprob"] is False
+            with pytest.raises(UpstreamStatusError, match="log probabilities") as failure:
+                await handler.inference(
+                    artifact,
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 2, "logprobs": True},
+                )
+            assert failure.value.status == 502 and failure.value.is_unusable_answer
+            assert received[2]["return_logprob"] is True
 
     asyncio.run(run())
 

@@ -6,8 +6,9 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
-from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
+from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
+from reef.inference.types import InferenceArtifact, InferenceStream
 
 USAGE = {
     "prompt_tokens": 100,

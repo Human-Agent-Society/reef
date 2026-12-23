@@ -22,12 +22,13 @@ import math
 import os
 import re
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
-from reef.harness.capture import CaptureObserver, CaptureProxy
+from reef.harness.capture import CaptureObserver, SharedCaptureProxy
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
 
@@ -403,6 +404,47 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.lab: TaskLab = lab if lab is not None else ReefEvalLab(self.work_dir / "lab")
         self.client = ReefClient(self.reef_url, token=token)
+        self.shared_proxy: SharedCaptureProxy | None = None
+        self.shared_proxy_lock = threading.Lock()
+        self.shared_proxy_users = 0
+
+    @contextlib.contextmanager
+    def shared_capture_proxy(self) -> Iterator[SharedCaptureProxy]:
+        """Keep one ``SharedCaptureProxy`` running while one or more trials or batches share it."""
+        with self.shared_proxy_lock:
+            if self.shared_proxy is None:
+                proxy = SharedCaptureProxy(listen_host="0.0.0.0" if self.agent_host else "127.0.0.1")
+                proxy.start()
+                self.shared_proxy = proxy
+            else:
+                proxy = self.shared_proxy
+            self.shared_proxy_users += 1
+        try:
+            yield proxy
+        finally:
+            to_stop: SharedCaptureProxy | None = None
+            with self.shared_proxy_lock:
+                self.shared_proxy_users -= 1
+                if self.shared_proxy_users == 0 and self.shared_proxy is not None:
+                    to_stop = self.shared_proxy
+                    self.shared_proxy = None
+            if to_stop is not None:
+                to_stop.stop()
+
+    def close(self) -> None:
+        """Stop the shared capture proxy if it is still running."""
+        with self.shared_proxy_lock:
+            to_stop = self.shared_proxy
+            self.shared_proxy = None
+            self.shared_proxy_users = 0
+        if to_stop is not None:
+            to_stop.stop()
+
+    def __enter__(self) -> TaskRolloutRunner:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def agent_name(self) -> str:
@@ -486,6 +528,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             async with slots:
                 return await self.run_async(task_path)
 
+        if self.policy_model is not None:
+            with self.shared_capture_proxy():
+                return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
         return list(await asyncio.gather(*(run_one(task_path) for task_path in task_paths)))
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
@@ -642,26 +687,25 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         overrides: Mapping[str, object],
         inference_url: str | None,
     ) -> tuple[RolloutRow, list[dict[str, Any]]]:
-        """Run the trial ``rollout_id`` with a capture proxy that sends the agent's calls to ``model`` on to
+        """Run the trial ``rollout_id`` through the shared capture proxy that sends calls to ``model`` on to
         ``inference_url``, or to ``reef_url`` when it is None; return its row and the captured calls."""
-        proxy = CaptureProxy(
-            inference_url if inference_url is not None else self.reef_url,
-            self.scenario,
-            self.token,
-            tags=tags,
-            listen_host="0.0.0.0" if self.agent_host else "127.0.0.1",
-            is_unrecorded=self.is_unrecorded,
-            observer=self.capture_observer,
-            keeps_bodies=self.keeps_turns or not self.is_unrecorded,
-        )
-        proxy.start()
-        try:
-            base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}"
-            agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
-            row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
-        finally:
-            turns = proxy.drain()
-            proxy.stop()
+        with self.shared_capture_proxy() as proxy:
+            proxy.register_trial(
+                rollout_id,
+                upstream=inference_url if inference_url is not None else self.reef_url,
+                scenario=self.scenario,
+                token=self.token,
+                tags=tags,
+                is_unrecorded=self.is_unrecorded,
+                observer=self.capture_observer,
+                keeps_bodies=self.keeps_turns or not self.is_unrecorded,
+            )
+            try:
+                base_url = f"http://{self.agent_host or '127.0.0.1'}:{proxy.port}/t/{rollout_id}"
+                agent = bound_agent(self.agent, model=model, base_url=base_url, api_key=PLACEHOLDER_API_KEY)
+                row = await self.lab.run(task_path, agent, key=rollout_id, tags=tags, overrides=overrides)
+            finally:
+                turns = proxy.unregister_trial(rollout_id)
         return row, turns
 
     def report(

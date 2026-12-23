@@ -73,11 +73,20 @@ def split_source_ids(task: HarborTask) -> tuple[str, ...]:
     return tuple(record_id for record_id in task.source_agent_record_ids if record_id != designer_record_id)
 
 
-def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fraction: float) -> SplitName:
+def assigned_split(
+    store: TaskStore,
+    task: HarborTask,
+    *,
+    seed: int,
+    eval_fraction: float,
+    source_cache: dict[str, tuple[str, ...]] | None = None,
+) -> SplitName:
     """Return the split of a task: the split of its published name, or else the split of its source records.
 
-    Tasks that share a source record get the same split, and a published task keeps its split. Raises
-    ``TaskSplitConflictError`` if the sources of the task join tasks of both splits.
+    Tasks that share a source record get the same split, and a published task keeps its split. When
+    ``source_cache`` is given, it caches ``files_digest -> source_record_ids`` across calls so already-published
+    tasks are not re-read from disk. Raises ``TaskSplitConflictError`` if the sources of the task join tasks of
+    both splits.
     """
     published = {stored.name: stored for stored in store.tasks()}
     existing = published.get(task.name)
@@ -89,12 +98,19 @@ def assigned_split(store: TaskStore, task: HarborTask, *, seed: int, eval_fracti
         seed=seed,
         eval_fraction=eval_fraction,
     )
+    previous_sources: dict[str, tuple[str, ...]] = {}
+    for name, stored in published.items():
+        digest = stored.files_digest
+        if source_cache is not None and digest in source_cache:
+            previous_sources[name] = source_cache[digest]
+        else:
+            sources = split_source_ids(read_harbor_task(store.path(digest)))
+            if source_cache is not None:
+                source_cache[digest] = sources
+            previous_sources[name] = sources
     assigned = extend_split_by_source(
         previous=previous,
-        previous_sources={
-            name: split_source_ids(read_harbor_task(store.path(stored.files_digest)))
-            for name, stored in published.items()
-        },
+        previous_sources=previous_sources,
         sources={task.name: split_source_ids(task)},
     )
     return "eval" if task.name in assigned.eval else "train"
@@ -522,6 +538,7 @@ class GenerationRunner:
         check_slots = asyncio.Semaphore(self.validation_concurrency)
         # The files of the published tasks, read once: each candidate that this attempt publishes adds its own.
         published_digests = {stored.files_digest for stored in task_store.tasks()}
+        source_cache: dict[str, tuple[str, ...]] = {}
 
         async def publish_or_reject(index: int) -> None:
             candidate = candidates[index]
@@ -531,15 +548,23 @@ class GenerationRunner:
             if candidate.files_digest in published_digests:
                 task_store.reject_task(generation=job.generation, index=index, reason=refusal)
                 return
-            task = read_harbor_task(task_store.path(candidate.files_digest))
+            task = await asyncio.to_thread(read_harbor_task, task_store.path(candidate.files_digest))
             validation = await task_generator.validate(task)
             if not validation.is_valid:
                 task_store.reject_task(generation=job.generation, index=index, reason="; ".join(validation.errors))
             else:
                 try:
-                    split = assigned_split(task_store, task, seed=self.split_seed, eval_fraction=self.eval_fraction)
+                    split = await asyncio.to_thread(
+                        assigned_split,
+                        task_store,
+                        task,
+                        seed=self.split_seed,
+                        eval_fraction=self.eval_fraction,
+                        source_cache=source_cache,
+                    )
                     task_store.publish_task(generation=job.generation, index=index, split=split)
                     published_digests.add(candidate.files_digest)
+                    source_cache[candidate.files_digest] = split_source_ids(task)
                 except (TaskConflictError, TaskSplitConflictError) as conflict:
                     task_store.reject_task(generation=job.generation, index=index, reason=str(conflict))
 

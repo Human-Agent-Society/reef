@@ -18,7 +18,7 @@ from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.recipe.host import HostedSampleWorkers, ProcessHost
-from reef.control.recipe.round_loop import RoundActivation, RoundLoop
+from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import RecipeLoader, ScenarioFactory

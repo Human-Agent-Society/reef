@@ -16,7 +16,7 @@ from reef.core.work.inference import (
     ServeRequest,
 )
 from reef.core.work.queue import WorkItem
-from reef.inference.contracts import InferenceBackend
+from reef.inference.engine_contracts import InferenceBackend
 from reef.storage.coordination.work_queue import WorkQueue
 
 

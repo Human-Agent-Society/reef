@@ -7,7 +7,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from reef.protocol.samples import SampleKind
-from reef.train.learning_rate import LEARNING_RATE_DECAY_STYLES, LearningRateSchedule
+from reef.train.learning_rate import LearningRateSchedule
+from reef.train.parameters import (
+    LEARNING_RATE_SCHEDULE_SCHEMA,
+    OBJECTIVE_SCHEMA,
+    SAVE_INTERVAL_SCHEMA,
+    SCHEDULING_SCHEMA,
+    check_save_interval,
+    harbor_rollout_schema,
+    job_parameters_schema,
+    parse_optional_learning_rate_schedule,
+    require_objective_parameter,
+)
 from reef.train.slime_backend.dataset import DatasetSettings
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import HarborSettings, task_rollout_settings
@@ -131,9 +142,7 @@ class SlimeJobParameters:
             raise ValueError("algorithm_options must map non-empty option names to strings, numbers or booleans")
         if self.load_optimizer_state is not None and not isinstance(self.load_optimizer_state, bool):
             raise ValueError("load_optimizer_state must be true, false or null")
-        interval = self.save_interval
-        if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval <= 0):
-            raise ValueError("save_interval must be a positive int")
+        check_save_interval(self.save_interval)
 
     @classmethod
     def from_parameters(cls, parameters: Mapping[str, Any]) -> SlimeJobParameters:
@@ -141,15 +150,9 @@ class SlimeJobParameters:
         unknown = set(parameters) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Slime jobs accept no parameters {sorted(unknown)}")
-        objective = parameters.get("objective")
-        if not isinstance(objective, str) or not objective.strip():
-            raise ValueError(
-                "a Slime job needs the objective parameter: a name or a 'package.module:WeightAlgorithm' path"
-            )
-        schedule = parameters.get("learning_rate_schedule")
         return cls(
-            objective,
-            None if schedule is None else LearningRateSchedule.from_dict(schedule),
+            require_objective_parameter(parameters, "Slime"),
+            parse_optional_learning_rate_schedule(parameters),
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
@@ -160,32 +163,6 @@ class SlimeJobParameters:
         )
 
 
-LEARNING_RATE_SCHEDULE_SCHEMA: dict[str, Any] = {
-    "type": ["object", "null"],
-    "description": "The learning-rate schedule that the job selects; null or absent keeps the active schedule.",
-    "additionalProperties": False,
-    "required": ["name", "peak_learning_rate"],
-    "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "peak_learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "warmup_steps": {"type": "integer", "minimum": 0},
-        "decay_style": {"enum": list(LEARNING_RATE_DECAY_STYLES)},
-        "decay_steps": {"type": "integer", "minimum": 0},
-        "min_learning_rate": {"type": "number", "minimum": 0},
-        "initial_learning_rate": {"type": "number", "minimum": 0},
-    },
-}
-SCHEDULING_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "description": "How the job's data becomes optimizer steps.",
-    "additionalProperties": False,
-    "properties": {
-        "epochs": {"type": "integer", "minimum": 1},
-        "shuffle": {"type": "boolean"},
-        "remainder": {"enum": ["partial", "drop", "error"]},
-        "packing_length": {"type": ["integer", "null"], "minimum": 1},
-    },
-}
 DATASET_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": "The prompt dataset of a job without samples, which Slime rolls out and rewards.",
@@ -196,19 +173,9 @@ DATASET_SCHEMA: dict[str, Any] = {
         "epochs": {"type": "integer", "minimum": 1},
     },
 }
-HARBOR_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "description": "How to run the Harbor rollouts of a task job's tasks.",
-    "additionalProperties": False,
-    "properties": {
-        "sandbox": {"type": "string", "minLength": 1, "description": "The Harbor environment: docker, e2b or modal."},
-        "concurrency": {"type": "integer", "minimum": 1},
-        "agent": {"type": ["object", "null"]},
-        "agent_host": {"type": ["string", "null"], "minLength": 1},
-        "verifier_timeout_reward": {"type": ["number", "null"]},
-        "scaffold_tolerance": {"type": "integer", "minimum": 0},
-    },
-}
+HARBOR_SCHEMA: dict[str, Any] = harbor_rollout_schema(
+    description="How to run the Harbor rollouts of a task job's tasks."
+)
 
 
 def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
@@ -218,16 +185,10 @@ def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
     holds ``dataset``. The ``task`` schema requires ``harbor``.
     """
     properties: dict[str, Any] = {
-        "objective": {
-            "type": "string",
-            "minLength": 1,
-            "description": (
-                "An algorithm of the recipe, a built-in one, or a 'package.module:WeightAlgorithm' reference."
-            ),
-        },
+        "objective": OBJECTIVE_SCHEMA,
         "learning_rate_schedule": LEARNING_RATE_SCHEDULE_SCHEMA,
         "scheduling": SCHEDULING_SCHEMA,
-        "save_interval": {"type": ["integer", "null"], "minimum": 1},
+        "save_interval": SAVE_INTERVAL_SCHEMA,
         "algorithm_options": {
             "type": "object",
             "description": (
@@ -258,10 +219,4 @@ def slime_parameters_schema(kind: SampleKind) -> dict[str, Any]:
         properties["harbor"] = HARBOR_SCHEMA
     else:
         properties["dataset"] = DATASET_SCHEMA
-    return {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["objective", "harbor"] if kind == "task" else ["objective"],
-        "properties": properties,
-    }
+    return job_parameters_schema(properties, required=["objective", "harbor"] if kind == "task" else ["objective"])

@@ -197,9 +197,7 @@ def config_arguments(settings_type: type, *, prefix: tuple[str, ...] = ("reef",)
         if isinstance(annotation, str):
             # Resolve only this declaration: unrelated runtime annotations and
             # Python 3.10's KW_ONLY sentinel are not part of the config schema.
-            owner = next(
-                base for base in settings_type.__mro__ if field.name in base.__dict__.get("__annotations__", {})
-            )
+            owner = next(base for base in settings_type.__mro__ if field.name in inspect.get_annotations(base))
             declaration = types.SimpleNamespace(__annotations__={field.name: annotation})
             annotation = get_type_hints(declaration, globalns=vars(sys.modules[owner.__module__]))[field.name]
         nullable = False

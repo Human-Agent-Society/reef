@@ -115,6 +115,8 @@ RELAY_PYTHON_CHECK = "python3 -I -c 'import sys; sys.exit(sys.version_info < (3,
 UV_CERTIFICATES = '{ [ -d "${SSL_CERT_DIR:-/}" ] || unset SSL_CERT_DIR; }'
 #: Where Reef uploads the uv archive in a task's container, until uv is installed.
 CONTAINER_UV_ARCHIVE = "/tmp/reef-uv.tar.gz"
+#: Manifest written into a pre-baked container image so ``AdapterAgent`` skips uploading and unpacking runtimes.
+PREBAKED_MANIFEST_FILE = f"{CONTAINER_AGENT_ROOT}/prebaked.json"
 #: The shell command that puts an npm agent on the PATH: the agent's commands, then the uploaded Node. A musl image
 #: has no uploaded Node, and the Node of its packages is on the PATH already.
 NPM_AGENT_PATH = f'export PATH="{CONTAINER_NPM_PREFIX}/bin:{CONTAINER_NODE}/bin:$PATH"'
@@ -129,6 +131,32 @@ BRIDGE_RETRY_SECONDS = 1.0
 BRIDGE_FAILURE_SECONDS = 300.0
 #: How long the bridge waits for the relay to answer after it starts.
 RELAY_READY_SECONDS = 60.0
+
+
+def prebaked_manifest(
+    install_kind: str,
+    *,
+    package: str = "",
+    version: str = "",
+    binary: str = "",
+    repository: str = "",
+    ref: str = "",
+    packages: Sequence[str] = (),
+    commands: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return the canonical manifest describing a pre-baked container runtime and agent layer."""
+    if install_kind == "uv":
+        return {"install_kind": "uv", "version": version}
+    if install_kind == "git":
+        return {"install_kind": "git", "repository": repository, "ref": ref, "binary": binary}
+    return {
+        "install_kind": "npm",
+        "package": package,
+        "version": version,
+        "binary": binary,
+        "packages": list(packages),
+        "commands": dict(sorted((commands or {}).items())),
+    }
 
 
 def can_run_in_task_container(descriptor: AdapterDescriptor) -> bool:
@@ -443,6 +471,43 @@ class AdapterAgent(BridgedAgent):
             return f'"{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" --version'
         return f"{NPM_AGENT_PATH}; {shlex.quote(self.binary)} --version"
 
+    def prebaked_spec(self) -> dict[str, Any]:
+        """Return the pre-baked runtime manifest matching this agent's pinned configuration."""
+        return prebaked_manifest(
+            self.install_kind,
+            package=self.package,
+            version=str(self._version),
+            binary=self.binary,
+            repository=self.repository,
+            ref=self.ref,
+            packages=self.packages,
+            commands=self.commands,
+        )
+
+    async def has_prebaked_runtime(self, environment: BaseEnvironment) -> bool:
+        """Return True when the container already holds this agent's exact pre-baked runtime and binary."""
+        marker = shlex.quote(PREBAKED_MANIFEST_FILE)
+        if self.install_kind == "uv":
+            check = f'[ -x "{CONTAINER_UV}" ] && cat {marker}'
+        elif self.install_kind == "git":
+            check = (
+                f'[ -x "{CONTAINER_GIT_AGENT}/venv/bin/{self.binary}" ] && '
+                f'[ -x "{CONTAINER_PYTHON}/bin/python3" ] && cat {marker}'
+            )
+        else:
+            check = f"{NPM_AGENT_PATH} && command -v {shlex.quote(self.binary)} >/dev/null && cat {marker}"
+        result = await environment.exec(command=check)
+        if result.return_code != 0:
+            return False
+        output = (result.stdout or "").strip()
+        if not output:
+            return False
+        try:
+            found = json.loads(output)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(found, dict) and found == self.prebaked_spec()
+
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         if self.install_kind == "uv":
@@ -457,8 +522,11 @@ class AdapterAgent(BridgedAgent):
 
         Reef clones the pinned ref and installs its dependencies on the host for the container's CPU and C library
         (``git_agent_bundle``), and uploads the standalone Python for that platform (``relay_python_archive``), so the
-        container needs no git, no download tool, and no name resolution.
+        container needs no git, no download tool, and no name resolution. Skips all work if the container image
+        already holds the matching pre-baked runtime manifest.
         """
+        if await self.has_prebaked_runtime(environment):
+            return
         musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
         if musl:
             machine = ((await environment.exec(command="uname -m")).stdout or "").strip()
@@ -498,6 +566,8 @@ class AdapterAgent(BridgedAgent):
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
         of its packages.
         """
+        if await self.has_prebaked_runtime(environment):
+            return
         root = shlex.quote(CONTAINER_AGENT_ROOT)
         if (await environment.exec(command=MUSL_CHECK)).return_code == 0:
             libc: ContainerLibc = "musl"
@@ -550,6 +620,8 @@ class AdapterAgent(BridgedAgent):
         Reef downloads the build of the container's machine on its own host and uploads it, so the container needs
         no download tool. The build is static: it runs on a glibc image and on a musl image.
         """
+        if await self.has_prebaked_runtime(environment):
+            return
         machine = await environment.exec(command="uname -m")
         name = uv_build_name(version, machine.stdout or "")
         archive = await asyncio.to_thread(uv_archive, name, uv_cache_directory())
@@ -768,9 +840,11 @@ def task_mcp_overlays(
 
 __all__ = [
     "CONTAINER_ROOT",
+    "PREBAKED_MANIFEST_FILE",
     "AdapterAgent",
     "TreeAgent",
     "can_run_in_task_container",
     "merge_mcp_servers",
+    "prebaked_manifest",
     "task_mcp_overlays",
 ]

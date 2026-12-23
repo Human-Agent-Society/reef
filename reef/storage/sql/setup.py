@@ -71,6 +71,21 @@ def enable_wal(connection: Connection, database: str, *, timeout_seconds: float,
         time.sleep(retry_seconds)
 
 
+def configure_sqlite_wal(
+    connection: Connection, database: str, *, timeout_seconds: float, retry_seconds: float
+) -> None:
+    """Enable WAL mode and low-latency SQLite pragmas on ``connection``."""
+    enable_wal(connection, database, timeout_seconds=timeout_seconds, retry_seconds=retry_seconds)
+    for pragma in (
+        "PRAGMA synchronous = NORMAL",
+        "PRAGMA busy_timeout = 30000",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA cache_size = -16384",
+        "PRAGMA mmap_size = 67108864",
+    ):
+        connection.exec_driver_sql(pragma)
+
+
 #: The libpq parameters that end a connection to a server that stopped answering, as when the server restarts. Without
 #: them, a call waits for its answer forever and holds what its thread holds. A connect waits up to 10 s. A connection
 #: that waits for an answer sends a keepalive after 30 s idle, and fails after 3 probes 10 s apart. Data that the server

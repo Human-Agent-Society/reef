@@ -16,18 +16,13 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
 from reef.artifact.backend import DefaultStart
-from reef.control.operations import recipe_actions
-from reef.control.operations.evaluation_results import EvaluationResults
+from reef.control.evaluations.results import EvaluationResults
+from reef.control.operations import recipe_actions, recipe_sets
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import (
-    RecipeRun,
-    RoundRecord,
-    ScenarioRounds,
-    scenario_recipe_rounds,
-    scenario_recipe_runs,
-)
-from reef.control.recipe.round_training import round_request_id
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.models import RecipeRun, RoundRecord
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import round_request_id
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.artifact_changes import ArtifactChanges
 from reef.control.scenario.scenario_artifacts import ScenarioArtifactCatalog
@@ -133,7 +128,7 @@ class RoundRun:
             inference(f"i-{key}", scenario="s", messages=[{"role": "user", "content": key}], response=REPLY)
         )
         body = {"key": key, "records": [f"i-{key}"]}
-        return str(recipe_actions.register_set(self.dispatcher, self.credential(), body)["set"])
+        return str(recipe_sets.register_set(self.dispatcher, self.credential(), body)["set"])
 
     def file_training(self, key: str) -> None:
         body = {"key": key, "sets": [{"name": self.register(key)}]}

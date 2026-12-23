@@ -2093,3 +2093,49 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
     assert worker.retry_delay(replace(after_first, attempt_count=1)) == 10.0
     assert worker.retry_delay(replace(after_first, attempt_count=2)) == 20.0
     assert worker.retry_delay(replace(after_first, attempt_count=3)) == 25.0
+
+
+def test_append_many_batches_and_detects_conflicts(open_coordination):
+    queue = open_coordination().queue
+    items = [NewWork("jobs", f"bulk-{i}", "s", "job", {"index": i}) for i in range(150)]
+    created = queue.append_many([*items, items[0]], now=10)
+    assert len(created) == 151
+    assert created[0].id == "bulk-0" and created[-1].id == "bulk-0"
+    assert queue.read("jobs", "bulk-149").payload == {"index": 149}
+    with pytest.raises(WorkConflictError):
+        queue.append_many([NewWork("jobs", "bulk-0", "s", "job", {"index": 999})], now=11)
+
+
+def test_delete_final_handles_over_one_thousand_kept_ids(open_coordination):
+    queue = open_coordination().queue
+    works = [NewWork("jobs", f"kept-{i}", "s", "job", {}) for i in range(1050)]
+    works.append(NewWork("jobs", "drop-me", "s", "job", {}))
+    queue.append_many(works, now=0)
+    for _ in range(1051):
+        taken = queue.take("jobs", "w1", ["job"], now=1)
+        assert taken is not None
+        queue.finish("jobs", taken.id, "w1", {}, claim=taken, now=2)
+    deleted = queue.maintenance.delete_final(
+        finished_before=10,
+        keep={"jobs": [f"kept-{i}" for i in range(1050)]},
+    )
+    assert deleted == 1
+    assert queue.read("jobs", "drop-me") is None
+    assert queue.read("jobs", "kept-1049") is not None
+
+
+def test_take_fair_group_cte_handles_idle_and_active_groups(open_coordination):
+    queue = open_coordination().queue
+    queue.append_many(
+        [
+            NewWork("jobs", "a:1", "alpha", "job", {}),
+            NewWork("jobs", "a:2", "alpha", "job", {}),
+            NewWork("jobs", "b:1", "beta", "job", {}),
+            NewWork("jobs", "solo", "gamma", "job", {}),
+        ],
+        now=1,
+    )
+    first = queue.take("jobs", "w1", ["job"], now=2, fair_group="id_prefix")
+    second = queue.take("jobs", "w1", ["job"], now=3, fair_group="id_prefix")
+    third = queue.take("jobs", "w1", ["job"], now=4, fair_group="id_prefix")
+    assert [first.id, second.id, third.id] == ["a:1", "b:1", "solo"]

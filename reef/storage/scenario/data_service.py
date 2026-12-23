@@ -13,6 +13,8 @@ as a short credential for that scenario alone.
 
 from __future__ import annotations
 
+import atexit
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -28,6 +30,22 @@ from reef.storage.scenario.samples import ListedSample, SampleListing
 
 #: The seconds that one read waits for the data service.
 READ_TIMEOUT_SECONDS = 30.0
+
+HTTP_CLIENT_LOCK = threading.Lock()
+HTTP_CLIENT_HOLDER: list[httpx.Client] = []
+
+
+def pooled_http_client() -> httpx.Client:
+    """Return the process-shared pooled ``httpx.Client`` for data service reads."""
+    with HTTP_CLIENT_LOCK:
+        if not HTTP_CLIENT_HOLDER:
+            client = httpx.Client(
+                timeout=READ_TIMEOUT_SECONDS,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            )
+            HTTP_CLIENT_HOLDER.append(client)
+            atexit.register(client.close)
+        return HTTP_CLIENT_HOLDER[0]
 
 
 class DataServiceCredentials(Plugin, ABC):
@@ -76,7 +94,7 @@ def read_json(
     headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     params = httpx.QueryParams(dict(query) if isinstance(query, Mapping) else list(query))
     try:
-        response = httpx.get(f"{url}{path}", params=params, headers=headers, timeout=READ_TIMEOUT_SECONDS)
+        response = pooled_http_client().get(f"{url}{path}", params=params, headers=headers)
     except httpx.HTTPError as exc:
         raise TaskStoreError(f"the data service did not answer {path}: {exc}") from exc
     if response.status_code != 200:

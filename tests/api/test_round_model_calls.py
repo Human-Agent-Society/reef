@@ -17,9 +17,9 @@ from tests.support.openai_stub import StubOpenAI
 from tests.support.round_scripts import TOKEN, ServedReef, bearer, run_round
 from tests.support.serving import wait_for_serving
 
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.scenario.scenario import Scenario
-from reef.inference.contracts import FixedEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 
 CALL = "/reef/scenarios/s/evaluation/v1/chat/completions"

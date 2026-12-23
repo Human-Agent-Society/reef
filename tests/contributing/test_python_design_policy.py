@@ -227,3 +227,74 @@ def test_protocol_scope_does_not_expand_legacy_design_rules(tmp_path, monkeypatc
     monkeypatch.setattr(policy, "REQUIRED_ROOTS", roots)
 
     assert policy.main() == 0
+
+
+def test_design_policy_enforces_post_init_setattr_ban_in_reef() -> None:
+    policy = _load_policy()
+    bad = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Box:
+    value: int
+    def update(self, new_value: int) -> None:
+        object.__setattr__(self, "value", new_value)
+"""
+    good = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Box:
+    value: int
+    def __new__(cls, value: int):
+        instance = super().__new__(cls)
+        object.__setattr__(instance, "value", value)
+        return instance
+    def __init__(self, value: int) -> None:
+        object.__setattr__(self, "value", value)
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "value", int(self.value))
+"""
+    findings = policy.inspect_source(bad, "reef/core/box.py")
+    assert [finding.code for finding in findings] == ["PYD006"]
+    assert policy.inspect_source(good, "reef/core/box.py") == []
+
+
+def test_post_init_setattr_ban_cannot_be_baselined(tmp_path, monkeypatch, capsys) -> None:
+    policy = _load_policy()
+    owned = tmp_path / "reef" / "core" / "box.py"
+    owned.parent.mkdir(parents=True)
+    owned.write_text('def mutate(obj):\n    object.__setattr__(obj, "x", 1)\n')
+    baseline = tmp_path / "baseline.txt"
+    baseline.write_text("PYD006|reef/core/box.py|mutate|object.__setattr__\n")
+    roots = tuple(tmp_path / name for name in ("reef", "recipes", "tests"))
+    monkeypatch.setattr(policy, "ROOT", tmp_path)
+    monkeypatch.setattr(policy, "BASELINE", baseline)
+    monkeypatch.setattr(policy, "DESIGN_ROOTS", roots)
+    monkeypatch.setattr(policy, "REQUIRED_ROOTS", roots)
+
+    assert policy.main() == 1
+    output = capsys.readouterr().out
+    assert "reef/core/box.py:2: PYD006" in output
+    assert "Stale Python design baseline entries" in output
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_codes"),
+    [
+        ("reef/core/example.py", ["PYD007", "PYD007", "PYD007"]),
+        ("reef/train/slime_backend/example.py", []),
+        ("reef/observability/wandb.py", []),
+    ],
+)
+def test_design_policy_checks_attribute_probing_outside_boundaries(path: str, expected_codes: list[str]) -> None:
+    policy = _load_policy()
+    source = """
+def inspect(obj):
+    a = getattr(obj, "x", None)
+    b = hasattr(obj, "y")
+    delattr(obj, "z")
+    return a, b
+"""
+    findings = policy.inspect_source(source, path)
+    assert [finding.code for finding in findings] == expected_codes

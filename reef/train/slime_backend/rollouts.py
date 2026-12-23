@@ -145,7 +145,7 @@ class LoopFreeLock:
         self.lock = threading.Lock()
 
     async def __aenter__(self) -> None:
-        while not self.lock.acquire(blocking=False):
+        while not self.lock.acquire(blocking=False):  # noqa: ASYNC110  # threading.Lock across event loops
             await asyncio.sleep(LOCK_POLL_SECONDS)
 
     async def __aexit__(self, *_: object) -> None:

@@ -52,7 +52,7 @@ from reef.control.recipe.interface.events import (
     event_from_json,
 )
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry, SamplePatch
-from reef.control.recipe.round_training import round_request_id
+from reef.control.recipe.rounds.training import round_request_id
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.training_request import TrainingRequest

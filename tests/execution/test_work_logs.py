@@ -119,3 +119,71 @@ def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_a
     finally:
         background.close()
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit", "judged r1"]
+
+
+@pytest.mark.unit
+def test_permanent_flush_failure_drops_batch_and_drains_flusher(queue, caplog):
+    from reef.storage.coordination.work_queue import WorkLeaseLostError
+
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    log = work_logs.AttemptLog(queue, item)
+    attempts = 0
+
+    def fail_permanently(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise WorkLeaseLostError("lease lost")
+
+    queue.logs.append = fail_permanently
+    record = logging.LogRecord("reef.test", logging.INFO, __file__, 1, "hello", (), None)
+    log.add(record)
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        work_logs.FLUSHER.flush()
+    assert attempts == 1
+    assert log not in work_logs.FLUSHER.held
+    assert log.pending == []
+    assert "permanent flush failure" in caplog.text
+
+
+@pytest.mark.unit
+def test_transient_flush_failure_retries_with_backoff_then_drops(queue, caplog):
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    log = work_logs.AttemptLog(queue, item)
+    calls = 0
+
+    def fail_transiently(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise OSError("db unreachable")
+
+    queue.logs.append = fail_transiently
+    record = logging.LogRecord("reef.test", logging.INFO, __file__, 1, "transient", (), None)
+    log.add(record)
+    now = 100.0
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        for retry in range(work_logs.MAX_FLUSH_RETRIES):
+            work_logs.FLUSHER.flush(now=now)
+            assert calls == retry + 1
+            assert log in work_logs.FLUSHER.held
+            # Flushing before the backoff expires does not hit the store again.
+            work_logs.FLUSHER.flush(now=now + 0.5)
+            assert calls == retry + 1
+            now += 60.0
+        work_logs.FLUSHER.flush(now=now)
+    assert calls == work_logs.MAX_FLUSH_RETRIES + 1
+    assert log not in work_logs.FLUSHER.held
+    assert log.pending == []
+    assert "transient flush failures" in caplog.text
+
+
+@pytest.mark.unit
+def test_sql_work_logs_append_is_idempotent(queue):
+    from reef.core.work.queue import WorkLogLine
+
+    lines = [WorkLogLine(0, 1.0, "INFO", "reef.test", "first"), WorkLogLine(1, 2.0, "INFO", "reef.test", "second")]
+    queue.logs.append("jobs", "a", 1, lines)
+    queue.logs.append("jobs", "a", 1, lines)
+    stored = queue.logs.read("jobs", "a", 1)
+    assert [line.message for line in stored] == ["first", "second"]

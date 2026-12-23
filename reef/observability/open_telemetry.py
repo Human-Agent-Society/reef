@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import queue
+import time
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from numbers import Real
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
@@ -39,8 +42,20 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 
+logger = logging.getLogger(__name__)
+
 #: Instrumentation scope name reported with every span.
 INSTRUMENTATION_SCOPE = "reef"
+#: Span queue capacity for ``BatchSpanProcessor`` so large commits do not drop spans silently.
+DEFAULT_MAX_SPAN_QUEUE_SIZE = 32768
+#: Export batch size for ``BatchSpanProcessor``.
+DEFAULT_MAX_EXPORT_BATCH_SIZE = 512
+#: Maximum pending record/commit notifications waiting for the background trace worker.
+DEFAULT_MAX_PENDING_EVENTS = 16384
+#: Flush the span processor after this many emitted child spans within one commit.
+COMMIT_SPAN_FLUSH_INTERVAL = DEFAULT_MAX_SPAN_QUEUE_SIZE // 2
+#: Minimum interval in seconds between warnings about dropped trace events.
+DROP_WARNING_INTERVAL_SECONDS = 30.0
 
 
 def record_span_context(scenario: str, agent_record_id: str) -> SpanContext:
@@ -62,33 +77,46 @@ def _span_context(*identity: str) -> SpanContext:
 
 
 class PlannedIdGenerator(IdGenerator):
-    """Hands the SDK the ids planned for the next span; random ids otherwise.
+    """Hands the SDK the ids planned for the next span in the current context; random ids otherwise.
 
-    The observer sets ``planned`` under its lock right before starting a span,
-    so a record's span keeps the same ids on every host and after a restart.
+    The observer binds ``planned_var`` right before starting a span, so a record's span keeps the same ids on every
+    host and after a restart without a global lock.
     """
 
     def __init__(self) -> None:
-        self.planned: SpanContext | None = None
+        self.planned_var: ContextVar[SpanContext | None] = ContextVar("reef_otel_planned_span_context", default=None)
         self._random = RandomIdGenerator()
 
+    @property
+    def planned(self) -> SpanContext | None:
+        """The planned span context for the current thread or task."""
+        return self.planned_var.get()
+
+    @planned.setter
+    def planned(self, value: SpanContext | None) -> None:
+        self.planned_var.set(value)
+
     def generate_trace_id(self) -> int:
-        if self.planned is None:
+        planned = self.planned_var.get()
+        if planned is None:
             return self._random.generate_trace_id()
-        return self.planned.trace_id
+        return planned.trace_id
 
     def generate_span_id(self) -> int:
-        if self.planned is None:
+        planned = self.planned_var.get()
+        if planned is None:
             return self._random.generate_span_id()
-        return self.planned.span_id
+        return planned.span_id
 
 
 class OpenTelemetryRecordObserver(RecordObserver):
-    """Export accepted records and commits as OpenTelemetry spans over OTLP/HTTP."""
+    """Export accepted records and commits as OpenTelemetry spans over OTLP/HTTP on a background thread."""
 
     def __init__(self, config: TracingSettings, *, span_exporter: SpanExporter | None = None) -> None:
         self.config = config
         if span_exporter is None:
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
             span_exporter = OTLPSpanExporter(endpoint=config.endpoint, headers=config.request_headers())
         self._ids = PlannedIdGenerator()
         self._provider = TracerProvider(
@@ -96,11 +124,63 @@ class OpenTelemetryRecordObserver(RecordObserver):
             id_generator=self._ids,
             shutdown_on_exit=False,
         )
-        self._provider.add_span_processor(BatchSpanProcessor(span_exporter))
+        self._processor = BatchSpanProcessor(
+            span_exporter,
+            max_queue_size=DEFAULT_MAX_SPAN_QUEUE_SIZE,
+            max_export_batch_size=DEFAULT_MAX_EXPORT_BATCH_SIZE,
+        )
+        self._provider.add_span_processor(self._processor)
         self._tracer = self._provider.get_tracer(INSTRUMENTATION_SCOPE, __version__)
-        self._lock = Lock()
+        self.pending: queue.Queue[AgentRecord | CommitRecord | None] = queue.Queue(maxsize=DEFAULT_MAX_PENDING_EVENTS)
+        self.queue_lock = Lock()
+        self.thread: Thread | None = None
+        self.closed = False
+        self.dropped_events = 0
+        self.last_drop_log_at = 0.0
 
     def record_accepted(self, item: AgentRecord) -> None:
+        self.enqueue(item)
+
+    def record_committed(self, commit: CommitRecord) -> None:
+        self.enqueue(commit)
+
+    def enqueue(self, event: AgentRecord | CommitRecord) -> None:
+        """Queue ``event`` for asynchronous span construction without blocking callers or locks."""
+        with self.queue_lock:
+            if self.closed:
+                return
+            if self.thread is None:
+                self.thread = Thread(target=self.run_worker, name="reef-otel-traces", daemon=True)
+                self.thread.start()
+        try:
+            self.pending.put_nowait(event)
+        except queue.Full:
+            now = time.monotonic()
+            with self.queue_lock:
+                self.dropped_events += 1
+                dropped = self.dropped_events
+                should_log = now - self.last_drop_log_at >= DROP_WARNING_INTERVAL_SECONDS
+                if should_log:
+                    self.last_drop_log_at = now
+            if should_log:
+                logger.warning("dropped OpenTelemetry trace event because queue is full (total dropped: %d)", dropped)
+
+    def run_worker(self) -> None:
+        while True:
+            event = self.pending.get()
+            try:
+                if event is None:
+                    return
+                if isinstance(event, CommitRecord):
+                    self.process_commit(event)
+                else:
+                    self.process_accepted(event)
+            except Exception:
+                logger.exception("OpenTelemetry record observer failed to export event")
+            finally:
+                self.pending.task_done()
+
+    def process_accepted(self, item: AgentRecord) -> None:
         attributes: dict[str, AttributeValue] = {
             "session.id": item.scenario,
             "reef.scenario": item.scenario,
@@ -140,7 +220,7 @@ class OpenTelemetryRecordObserver(RecordObserver):
             timestamp_seconds=item.created_at,
         )
 
-    def record_committed(self, commit: CommitRecord) -> None:
+    def process_commit(self, commit: CommitRecord) -> None:
         attributes: dict[str, AttributeValue] = {
             "session.id": commit.scenario,
             "reef.scenario": commit.scenario,
@@ -178,7 +258,9 @@ class OpenTelemetryRecordObserver(RecordObserver):
             consumed_attributes["reef.training_job_id"] = commit.training_job_id
         if commit.component is not None:
             consumed_attributes["reef.component"] = commit.component
-        for agent_record_id in sorted(commit.consumed_ids):
+        for index, agent_record_id in enumerate(sorted(commit.consumed_ids)):
+            if index > 0 and index % COMMIT_SPAN_FLUSH_INTERVAL == 0:
+                self._processor.force_flush()
             self._emit(
                 f"trained in commit {commit.commit_number}",
                 planned=_span_context("consumed", commit.scenario, str(commit.commit_number), agent_record_id),
@@ -189,7 +271,20 @@ class OpenTelemetryRecordObserver(RecordObserver):
                 timestamp_seconds=commit.recorded_at,
             )
 
+    def flush(self) -> None:
+        """Wait for queued events to turn into spans and flush the span processor."""
+        self.pending.join()
+        self._provider.force_flush()
+
     def close(self) -> None:
+        with self.queue_lock:
+            if self.closed:
+                return
+            self.closed = True
+            thread = self.thread
+        if thread is not None:
+            self.pending.put(None)
+            thread.join()
         self._provider.shutdown()
 
     def _emit(
@@ -210,19 +305,18 @@ class OpenTelemetryRecordObserver(RecordObserver):
         """
         context = None if parent is None else set_span_in_context(NonRecordingSpan(parent))
         timestamp_nanoseconds = int(timestamp_seconds * 1_000_000_000)
-        with self._lock:
-            self._ids.planned = planned
-            try:
-                span = self._tracer.start_span(
-                    name,
-                    context=context,
-                    kind=kind,
-                    attributes=attributes,
-                    links=links,
-                    start_time=timestamp_nanoseconds,
-                )
-            finally:
-                self._ids.planned = None
+        token = self._ids.planned_var.set(planned)
+        try:
+            span = self._tracer.start_span(
+                name,
+                context=context,
+                kind=kind,
+                attributes=attributes,
+                links=links,
+                start_time=timestamp_nanoseconds,
+            )
+        finally:
+            self._ids.planned_var.reset(token)
         span.end(end_time=timestamp_nanoseconds)
 
     def inference_attributes(self, payload: Mapping[str, object]) -> dict[str, AttributeValue]:
@@ -290,9 +384,16 @@ def _tags(payload: Mapping[str, Any]) -> list[str]:
 
 
 def stream_token_usage(body: str) -> dict[str, int]:
-    """Read cumulative token counts from a recorded provider SSE response."""
+    """Read cumulative token counts from a recorded provider SSE response without parsing delta chunks."""
+    if '"usage"' not in body:
+        return {}
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n") if "\r" in body else body
     counts: dict[str, int] = {}
-    for frame in body.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+    for frame in normalized.split("\n\n"):
+        if '"usage"' not in frame:
+            continue
+        if ('"usage":null' in frame or '"usage": null' in frame) and frame.count('"usage"') == 1:
+            continue
         data = "\n".join(line[5:].removeprefix(" ") for line in frame.split("\n") if line.startswith("data:"))
         if not data or data == "[DONE]":
             continue

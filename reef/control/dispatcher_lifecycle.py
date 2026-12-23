@@ -9,8 +9,8 @@ from threading import Event, Lock
 from typing import Any
 
 from reef.control.candidates import ScenarioCandidates
-from reef.control.recipe.round_loop import RoundLoop
-from reef.control.recipe.round_store import scenario_recipe_runs
+from reef.control.recipe.rounds.loop import RoundLoop
+from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import ScenarioFactory
@@ -188,30 +188,32 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         self.work.copy_for_owner(instance.name, just_loaded=True)
         self.local_workers.wake(instance)
 
-    def scenario_committed(self, instance: Scenario) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish: bool = True) -> None:
         """Write what ``instance`` serves now to ``served_models``, in the step of the commit that changed it, ask
         the data service to copy the scenario's artifacts to artifact items, queue a record selection that reads the
         commit, and finish the items of the requests that the commit consumed.
 
+        Pass ``publish=False`` when the caller already published the serving request under the same scenario lock.
         The commit is durable already, so a failed write does not undo it: the publisher's next round writes the rows
         again, and the next commit asks again. The record selection reads job ends and train counts from the commits,
         and a stage can act on them without a new record, such as the next round of generated tasks.
         """
-        self.publish_and_select(instance)
+        self.publish_and_select(instance, publish=publish)
         try:
             self.work.request_artifact_copy(instance.name)
         except Exception:
             logger.exception("scenario %r: could not request the committed artifacts", instance.name)
 
-    def publish_and_select(self, instance: Scenario) -> None:
+    def publish_and_select(self, instance: Scenario, *, publish: bool = True) -> None:
         """Publish routes and resume selection independently of the data service's artifact copy."""
-        try:
-            if self.publisher is not None:
-                self.publisher.publish(instance)
-        except Exception:
-            logger.exception(
-                "scenario %r: the commit is durable, but its served models were not written", instance.name
-            )
+        if publish:
+            try:
+                if self.publisher is not None:
+                    self.publisher.publish(instance)
+            except Exception:
+                logger.exception(
+                    "scenario %r: the commit is durable, but its served models were not written", instance.name
+                )
         try:
             self.work.request_samples(instance, "commit")
             instance.refresh_requests()

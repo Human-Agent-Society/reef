@@ -11,55 +11,108 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.weight_layout import WeightLayout
-from reef.inference.contracts import parse_full_weight_name
+from reef.inference.types import parse_full_weight_name
 
 
-def generation_stopped(body: bytes, content_type: str, engine: str) -> bool:
-    """Whether the complete ``body`` of a successful upstream response proves that its generation stopped.
+class StreamCompletionVerifier:
+    """Verify incrementally that an upstream generation response proved its generation stopped.
 
-    ``body`` is the answer of the "sglang" or "vllm" ``engine`` to one admitted native generation: one JSON object,
-    or its server-sent events when ``content_type`` names an event stream. True for a refusal before generation,
-    which is a single object with an ``error`` and no generation field, and for a body without errors whose last
-    object has a native finish reason. False for every other body, a truncated or malformed one included: the
-    engine may then still generate. Admission and the drain before each change of weights bind the request to its
-    weights; the body only shows whether the generation stopped. The receiver keeps the bytes unchanged in every
-    case.
+    Values: ``is_sse`` is True when ``content_type`` contains ``text/event-stream``. ``engine`` is ``"sglang"`` or
+    ``"vllm"``. For SSE responses, ``decoder`` buffers at most one incomplete frame, ``frame_count`` counts parsed
+    JSON object frames before ``[DONE]``, ``done_seen`` tracks whether ``[DONE]`` arrived, ``failed`` latches any
+    protocol or error failure, ``first_was_refusal`` tracks a single-object pre-generation refusal,
+    ``first_error_truthy`` tracks a truthy ``error`` on the first frame, and ``last_finished`` records whether the
+    newest frame carried a native finish reason. For non-SSE responses, ``body`` collects the single JSON body.
+    Purpose: ``RemoteInferenceServer.forward`` feeds chunks during pinned relays in O(single frame) memory for SSE
+    streams.
     """
-    if "text/event-stream" in content_type:
-        decoder = SSEFrameDecoder()
-        frames = decoder.feed(body)
-        final, remainder = decoder.finalize()
-        events = [data for frame in (*frames, *final) if (data := frame_data(frame))]
-        # The terminal marker ends a stream: an unfinished event or data after the marker is not a native answer.
-        if remainder.strip() or SSE_DONE in events[:-1]:
+
+    def __init__(self, content_type: str, engine: str) -> None:
+        self.is_sse = "text/event-stream" in content_type
+        self.engine = engine
+        self.decoder = SSEFrameDecoder()
+        self.frame_count = 0
+        self.done_seen = False
+        self.failed = False
+        self.first_was_refusal = False
+        self.first_error_truthy = False
+        self.last_finished = False
+        self.body = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        if not self.is_sse:
+            self.body.extend(chunk)
+            return
+        if self.failed:
+            return
+        for frame in self.decoder.feed(chunk):
+            self.consume_frame(frame)
+
+    def consume_value(self, value: object) -> None:
+        if not isinstance(value, dict):
+            self.failed = True
+            return
+        if self.frame_count == 0:
+            self.first_error_truthy = bool(value.get("error"))
+            self.first_was_refusal = value.get("error") is not None and not any(
+                key in value for key in ("text", "choices", "output_ids", "meta_info")
+            )
+        else:
+            if self.first_error_truthy or value.get("error"):
+                self.failed = True
+                return
+            self.first_was_refusal = False
+        self.frame_count += 1
+        if self.engine == "sglang":
+            meta = value.get("meta_info")
+            self.last_finished = isinstance(meta, dict) and meta.get("finish_reason") is not None
+        else:
+            choices = value.get("choices")
+            self.last_finished = (
+                isinstance(choices, list)
+                and bool(choices)
+                and all(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
+            )
+
+    def consume_frame(self, frame: bytes) -> None:
+        if self.failed:
+            return
+        data = frame_data(frame)
+        if not data:
+            return
+        if self.done_seen:
+            self.failed = True
+            return
+        if data == SSE_DONE:
+            self.done_seen = True
+            return
+        try:
+            value = json.loads(data)
+        except ValueError:
+            self.failed = True
+            return
+        self.consume_value(value)
+
+    def verified(self) -> bool:
+        if self.is_sse:
+            final, remainder = self.decoder.finalize()
+            for frame in final:
+                self.consume_frame(frame)
+            if self.failed or remainder.strip() or self.frame_count == 0:
+                return False
+        else:
+            try:
+                value = json.loads(bytes(self.body))
+            except ValueError:
+                return False
+            self.consume_value(value)
+            if self.failed or self.frame_count == 0:
+                return False
+        if self.frame_count == 1 and self.first_was_refusal:
+            return True
+        if self.first_error_truthy:
             return False
-        documents: list[str | bytes] = [data for data in events if data != SSE_DONE]
-    else:
-        documents = [body]
-    try:
-        values = [json.loads(document) for document in documents]
-    except ValueError:
-        return False
-    if not values or not all(isinstance(value, dict) for value in values):
-        return False
-    if (
-        len(values) == 1
-        and values[0].get("error") is not None
-        and not any(key in values[0] for key in ("text", "choices", "output_ids", "meta_info"))
-    ):
-        return True
-    if any(value.get("error") for value in values):
-        return False
-    last = values[-1]
-    if engine == "sglang":
-        meta = last.get("meta_info")
-        return isinstance(meta, dict) and meta.get("finish_reason") is not None
-    choices = last.get("choices")
-    return (
-        isinstance(choices, list)
-        and bool(choices)
-        and all(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices)
-    )
+        return self.last_finished
 
 
 class RequestPins:

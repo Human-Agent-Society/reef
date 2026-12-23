@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from sqlalchemy import Table, and_, bindparam, delete, exists, func, select, update
+from sqlalchemy import Table, and_, bindparam, delete, exists, func, or_, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -232,10 +232,12 @@ class SegmentCompaction:
         self.delete_unused_segments()
 
     def delete_unused_segments(self) -> int:
-        """Delete each segment older than ``UNUSED_SEGMENT_SECONDS`` that no item, deleted item or node uses; return
-        the count.
+        """Delete each unused segment older than ``UNUSED_SEGMENT_SECONDS`` (or already marked ``reclaiming_at``)
+        in three phases so storage deletion never holds database locks.
 
-        Recheck references after acquiring the cleanup lock. Active readers finish before the file is removed.
+        Phase 1 takes ``segment_access="reclaim"``, rechecks references, and sets ``reclaiming_at``.
+        Phase 2 deletes the object outside every database transaction.
+        Phase 3 removes the ``data_segment`` catalog row.
         """
         if self.database.segments is None:
             return 0
@@ -245,21 +247,29 @@ class SegmentCompaction:
             self.database.nodes_table,
             self.database.deleted_table,
         )
-        candidates = select(segment.c.owner, segment.c.segment_id).where(
-            segment.c.created_at < time.time() - UNUSED_SEGMENT_SECONDS,
+        now = time.time()
+        candidates = select(segment.c.owner, segment.c.segment_id, segment.c.reclaiming_at).where(
+            or_(
+                and_(segment.c.reclaiming_at.is_(None), segment.c.created_at < now - UNUSED_SEGMENT_SECONDS),
+                segment.c.reclaiming_at.is_not(None),
+            ),
             ~exists().where(items.c.owner == segment.c.owner, items.c.segment_id == segment.c.segment_id),
             ~exists().where(deleted.c.owner == segment.c.owner, deleted.c.segment_id == segment.c.segment_id),
             ~exists().where(nodes.c.owner == segment.c.owner, nodes.c.segment_id == segment.c.segment_id),
         )
         with self.database.transaction(read_only=True) as connection:
-            unused = connection.execute(candidates).all()
+            unused = [(row.owner, row.segment_id) for row in connection.execute(candidates).all()]
         removed = 0
         for owner, segment_id in unused:
             key = and_(segment.c.owner == owner, segment.c.segment_id == segment_id)
             with self.database.transaction(segment_access="reclaim") as connection:
-                if connection.execute(candidates.where(key)).first() is None:
+                row = connection.execute(candidates.where(key)).first()
+                if row is None:
                     continue
-                self.database.segments.delete(owner, segment_id)
-                connection.execute(delete(segment).where(key))
-                removed += 1
+                if row.reclaiming_at is None:
+                    connection.execute(update(segment).where(key).values(reclaiming_at=now))
+            self.database.segments.delete(owner, segment_id)
+            with self.database.transaction() as connection:
+                connection.execute(delete(segment).where(key, segment.c.reclaiming_at.is_not(None)))
+            removed += 1
         return removed

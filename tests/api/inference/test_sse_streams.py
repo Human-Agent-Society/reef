@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from reef_client.provider_protocol import SSEFrameDecoder
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.support.sse_streams import OPENAI_SSE, FakeStream
 
 from reef.inference.api.streaming import (
     aggregate_sse_text,
-    chat_completion_chunk_identity,
-    is_terminal_sse_event,
+    chat_completion_chunk_identity_from_payload,
+    is_terminal_sse_payload,
+    parse_sse_payload,
     receipt_sse_events,
     stream_record,
 )
+
+
+def is_terminal_frame(path: str, frame: bytes) -> bool:
+    data = frame_data(frame)
+    payload = parse_sse_payload(data) if path in ("/v1/messages", "/v1/responses") else None
+    return is_terminal_sse_payload(path, data, payload)
+
 
 ANTHROPIC_SSE = (
     'data: {"type":"message_start","message":{}}\n\n'
@@ -74,8 +82,8 @@ def test_sse_frame_decoder_finds_split_openai_terminator_and_builds_receipt_chun
     frames.extend(decoder.feed(b"NE]\n\n"))
 
     assert len(frames) == 2
-    assert is_terminal_sse_event("/v1/chat/completions", frames[-1])
-    identity = chat_completion_chunk_identity(frames[0])
+    assert is_terminal_frame("/v1/chat/completions", frames[-1])
+    identity = chat_completion_chunk_identity_from_payload(parse_sse_payload(frame_data(frames[0])))
     metadata, terminal = receipt_sse_events("/v1/chat/completions", identity, frames[-1], "record-1")
     payload = __import__("json").loads(metadata.removeprefix(b"data: "))
     assert payload == {
@@ -128,10 +136,10 @@ def test_sse_frame_decoder_preserves_multiple_frames_and_unfinished_bytes() -> N
 def test_responses_receipt_is_attached_to_the_terminal_event() -> None:
     delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
     terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n'
-    assert not is_terminal_sse_event("/v1/responses", delta)
-    assert is_terminal_sse_event("/v1/responses", terminal)
-    assert is_terminal_sse_event("/v1/responses", b'data: {"type":"response.incomplete"}\n\n')
-    assert not is_terminal_sse_event("/v1/responses", b'data: {"type":"response.failed"}\n\n')
+    assert not is_terminal_frame("/v1/responses", delta)
+    assert is_terminal_frame("/v1/responses", terminal)
+    assert is_terminal_frame("/v1/responses", b'data: {"type":"response.incomplete"}\n\n')
+    assert not is_terminal_frame("/v1/responses", b'data: {"type":"response.failed"}\n\n')
     (with_receipt,) = receipt_sse_events("/v1/responses", {}, terminal, "record-3")
     assert with_receipt == (
         b"event: response.completed\n"
@@ -153,7 +161,7 @@ def test_responses_stream_text_is_aggregated_unless_the_turn_calls_a_tool() -> N
 
 def test_anthropic_receipt_is_attached_to_message_stop() -> None:
     terminal = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-    assert is_terminal_sse_event("/v1/messages", terminal)
+    assert is_terminal_frame("/v1/messages", terminal)
     (with_receipt,) = receipt_sse_events("/v1/messages", {}, terminal, "record-2")
     assert with_receipt == (
         b'event: message_stop\ndata: {"type":"message_stop","reef":{"agent_record_id":"record-2"}}\n\n'

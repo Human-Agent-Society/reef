@@ -503,6 +503,8 @@ class GeneratorServer:
         self.jobs = jobs if jobs is not None else JobRunner()
         self.probes = tuple(probes) if probes is not None else readiness_probes()
         self.reported_missing: tuple[str, ...] = ()
+        self.hashes_lock = threading.Lock()
+        self.task_hashes: dict[str, str] | None = None
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -527,17 +529,19 @@ class GeneratorServer:
     # ------------------------------------------------------------- helpers
 
     def known_hashes(self) -> set[str]:
-        """The content hashes of the tasks under the root, so one is never written twice."""
-        hashes: set[str] = set()
-        if not self.tasks_root.is_dir():
-            return hashes
-        for entry in sorted(self.tasks_root.iterdir()):
-            if entry.is_dir() and (entry / "task.toml").is_file():
-                try:
-                    hashes.add(content_hash(read_harbor_task(entry)))
-                except HarborTaskError:
-                    continue
-        return hashes
+        """The content hashes of the tasks under the root, cached per task name so one is never written twice."""
+        with self.hashes_lock:
+            if self.task_hashes is None:
+                loaded: dict[str, str] = {}
+                if self.tasks_root.is_dir():
+                    for entry in sorted(self.tasks_root.iterdir()):
+                        if entry.is_dir() and (entry / "task.toml").is_file():
+                            try:
+                                loaded[entry.name] = content_hash(read_harbor_task(entry))
+                            except HarborTaskError:
+                                continue
+                self.task_hashes = loaded
+            return set(self.task_hashes.values())
 
     def holds_task(self, task: HarborTask) -> bool:
         """Whether the tasks root holds this task under its name, with the same digest."""
@@ -651,6 +655,9 @@ class GeneratorServer:
             path = await asyncio.to_thread(write_harbor_task, task, self.tasks_root)
         except HarborTaskConflictError as exc:
             return error_response(409, f"a different task holds the name {task.name}: {exc}", duplicate=False)
+        with self.hashes_lock:
+            if self.task_hashes is not None:
+                self.task_hashes[task.name] = digest
         return web.json_response({"path": str(path), "name": task.name, "digest": task.digest}, status=201)
 
     async def delete_task(self, request: web.Request) -> web.Response:
@@ -661,6 +668,9 @@ class GeneratorServer:
         if not path.is_dir():
             return error_response(404, f"no task {name} under {self.tasks_root}")
         await asyncio.to_thread(shutil.rmtree, path, True)
+        with self.hashes_lock:
+            if self.task_hashes is not None:
+                self.task_hashes.pop(name, None)
         return web.Response(status=204)
 
     async def check(self, request: web.Request) -> web.Response:

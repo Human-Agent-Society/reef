@@ -35,10 +35,12 @@ from reef.harness.harbor.agent import (
     CONTAINER_ROOT,
     MUSL_CHECK,
     NPM_AGENT_PATH,
+    PREBAKED_MANIFEST_FILE,
     RELAY_PYTHON_CHECK,
     AdapterAgent,
     TreeAgent,
     can_run_in_task_container,
+    prebaked_manifest,
     task_mcp_overlays,
 )
 from reef.harness.harbor.agent_bundle import AgentBundleError, agent_bundle, git_agent_bundle
@@ -1516,3 +1518,49 @@ def test_merge_mcp_servers_keeps_task_order_and_refuses_shadowing() -> None:
     ):
         with pytest.raises(ValueError):
             merge_mcp_servers(task, bundles)
+
+
+@pytest.mark.parametrize("adapter_name", ["pi", "hermes", "python"])
+def test_prebaked_runtime_skips_uploads_and_unpack_when_manifest_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter_name: str
+) -> None:
+    descriptor = get_adapter(adapter_name)
+    agent = AdapterAgent(tmp_path, **adapter_agent_kwargs(descriptor, descriptor.install, tmp_path / "files", 60.0))
+    manifest = prebaked_manifest(
+        agent.install_kind,
+        package=agent.package,
+        version=str(agent._version),
+        binary=agent.binary,
+        repository=agent.repository,
+        ref=agent.ref,
+        packages=agent.packages,
+        commands=agent.commands,
+    )
+
+    class PrebakedEnvironment(RecordingEnvironment):
+        def __init__(self, marker_json: str) -> None:
+            super().__init__()
+            self.marker_json = marker_json
+
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            if f"cat {PREBAKED_MANIFEST_FILE}" in command:
+                self.commands.append(command)
+                return SimpleNamespace(return_code=0, stdout=self.marker_json, stderr="")
+            return await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
+
+    matched = PrebakedEnvironment(json.dumps(manifest))
+    asyncio.run(agent.install(matched))
+    assert matched.uploads == {}
+    assert len(matched.commands) == 1
+
+    # Mismatched manifest falls back to normal host bundle upload and unpack.
+    monkeypatch.setattr("reef.harness.harbor.agent.node_archive", lambda name, cache: tmp_path / "node.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.agent_bundle", lambda *a, **kw: tmp_path / "agent.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.relay_python_archive", lambda *a, **kw: tmp_path / "py.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.git_agent_bundle", lambda *a, **kw: tmp_path / "git.tar.gz")
+    monkeypatch.setattr("reef.harness.harbor.agent.uv_archive", lambda *a, **kw: tmp_path / "uv.tar.gz")
+    for name in ("node.tar.gz", "agent.tar.gz", "py.tar.gz", "git.tar.gz", "uv.tar.gz"):
+        (tmp_path / name).write_text("archive")
+    mismatched = PrebakedEnvironment(json.dumps({**manifest, "version": "outdated"}))
+    asyncio.run(agent.install(mismatched))
+    assert mismatched.uploads != {}

@@ -21,11 +21,11 @@ from reef.control.api.routes import register_routes
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.records import register_record_routes
 from reef.control.dispatcher import Dispatcher
-from reef.control.operations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.admission import EvaluationAdmission
+from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.automatic import NewArtifacts
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.operations.automatic_evaluations import NewArtifacts
-from reef.control.operations.evaluation_admission import EvaluationAdmission
-from reef.control.operations.evaluation_results import EvaluationResults
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.recipe_calls import RecipeCallRunner
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES

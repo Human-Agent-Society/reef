@@ -19,8 +19,8 @@ from tests.support.trajectory_uploads import dispatcher_for
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_rounds import ANSWERED_ROUNDS
 from reef.control.recipe.base import Recipe
-from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_recipe_runs
-from reef.control.recipe.round_training import TrainingProgress
+from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.control.recipe.rounds.training import TrainingProgress
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.training_jobs import JobStatus

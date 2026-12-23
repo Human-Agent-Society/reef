@@ -15,7 +15,7 @@ from typing import Any
 
 import requests
 
-from reef.inference.contracts import InferenceEngine
+from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import check_server_owner, node_address_and_port, ports_in_use, wait_ready
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.process import EngineProcess, launch_server

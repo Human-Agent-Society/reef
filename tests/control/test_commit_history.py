@@ -1301,3 +1301,94 @@ def test_durable_commit_and_registration_formats() -> None:
         "operation": "training",
         "source": {"kind": "default", "inputs": {"model": "tiny"}},
     }
+
+
+@pytest.mark.unit
+def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(tmp_path) -> None:
+    storage = SQLiteScenarioStorage(tmp_path / "records")
+    dispatcher = assemble_dispatcher(
+        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+        live=live_objects(),
+        local_artifact_dir=tmp_path / "staged",
+        scenario_storage=storage,
+        coordination=memory_coordination(),
+        recipes=FixedRecipe(TestPolicyRecipe()),
+    ).start()
+    try:
+        scenario = dispatcher.lifecycle.registry.get_or_create("math")
+        base_id = scenario.serving_artifact_id()
+        calls = 0
+        real_history = scenario.store.history
+
+        def counting_history():
+            nonlocal calls
+            calls += 1
+            return real_history()
+
+        scenario.store.history = counting_history
+        scenario.artifact_catalog.artifacts()
+        assert calls <= 1
+        calls = 0
+        # Repeat reads at the same commit hit the projection cache with zero history reads.
+        scenario.artifact_catalog.artifacts()
+        scenario.artifact_catalog.harness_snapshot_rows()
+        scenario.commit_artifacts.artifact_snapshot(base_id, None)
+        assert calls == 0
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_control_scenario_access_follows_activate_without_reloading(tmp_path, monkeypatch) -> None:
+    from reef.artifact.artifact import Artifact
+    from reef.control.scenario.access import ScenarioAccess
+
+    backend_factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    writer = assemble_dispatcher(
+        backend_factory,
+        live=live_objects(),
+        local_artifact_dir=tmp_path / "staged-writer",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=memory_coordination(),
+    ).start()
+    follower = assemble_dispatcher(
+        backend_factory,
+        live=live_objects(),
+        local_artifact_dir=tmp_path / "staged-follower",
+        scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
+        coordination=memory_coordination(),
+    ).start()
+    try:
+        writer_scenario = writer.lifecycle.registry.get_or_create("math")
+        first_artifact = writer_scenario.serving_artifact_id()
+        candidate = tmp_path / "v2"
+        candidate.mkdir()
+        (candidate / "model.txt").write_text("v2")
+        writer_scenario.training_commits.commit(TrainingCommit(state=None, artifact=Artifact.local(candidate)))
+        second_artifact = writer_scenario.serving_artifact_id()
+        assert second_artifact != first_artifact
+
+        # Load follower after commit 1, then activate first_artifact in writer (commit 2).
+        follower_access = ScenarioAccess(follower.lifecycle.registry, runs_control=False)
+        with follower_access.locked("math") as initial:
+            before_commit = initial.commit_number
+            assert before_commit >= 1
+        writer_scenario.artifact_changes.activate(first_artifact)
+
+        load_calls = 0
+        real_load = follower.lifecycle.registry.factory.load_or_create
+
+        def counting_load(*args, **kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(follower.lifecycle.registry.factory, "load_or_create", counting_load)
+        with follower_access.locked("math") as updated:
+            assert updated is initial
+            assert updated.commit_number == before_commit + 1
+            assert updated.active_artifact_ids() == {"weights": first_artifact}
+        assert load_calls == 0
+    finally:
+        follower.close()
+        writer.close()

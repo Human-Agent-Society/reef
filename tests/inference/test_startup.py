@@ -58,18 +58,15 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import NewWork
 from reef.core.work.samples import SAMPLES_QUEUE
-from reef.inference.contracts import (
-    FixedEngineClients,
-    InferenceHandler,
-    InferenceOwnerLostError,
-    RuntimeContractError,
-)
+from reef.inference.contracts import InferenceHandler
 from reef.inference.engine_clients import DeploymentEngineClients
+from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engine_groups import EngineGroupLauncher, EngineGroupsRuntime, GroupBinding, engine_group_name
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.serving import FullWeightServingRuntime, OpenedEngines
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, report_startup, stopping
+from reef.inference.types import InferenceOwnerLostError, RuntimeContractError
 from reef.protocol.base import MessageError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.store import open_coordination

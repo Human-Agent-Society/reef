@@ -524,3 +524,82 @@ def test_a_local_directory_delete_moves_the_whole_directory_out_of_its_key_or_ra
     store.directories.delete_directory("job-data/gone")
     assert store.directories.read_directory_uri("job-data/gone") is None
     assert list((tmp_path / "directories" / ".deleted").iterdir()) == []
+
+
+def test_segment_write_and_delete_release_sqlite_lock_and_recover_reclaiming_at(tmp_path, monkeypatch):
+    import threading
+
+    from sqlalchemy import update
+
+    class LockCheckingStore(LocalSegmentStore):
+        def __init__(self, directory, db_lock):
+            super().__init__(directory)
+            self.db_lock = db_lock
+            self.write_lock_held: list[bool] = []
+            self.delete_lock_held: list[bool] = []
+
+        def check_unlocked(self, target: list[bool]) -> None:
+            result: list[bool] = []
+
+            def probe() -> None:
+                acquired = self.db_lock.acquire(blocking=False)
+                if acquired:
+                    self.db_lock.release()
+                result.append(not acquired)
+
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join(timeout=5.0)
+            target.extend(result)
+
+        def write(self, partition, segment_id, data):
+            self.check_unlocked(self.write_lock_held)
+            super().write(partition, segment_id, data)
+
+        def delete(self, partition, segment_id):
+            self.check_unlocked(self.delete_lock_held)
+            super().delete(partition, segment_id)
+
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    segments = LocalSegmentStore(tmp_path / "segments")
+    store = SQLiteDataStore(tmp_path / "data", task_files, segments)
+    checked = LockCheckingStore(tmp_path / "segments", store.lock)
+    store.segments = checked
+    try:
+        (_place,) = store.write_segment(SegmentPartition(checked, "acme"), ['{"k":1}'])
+        assert checked.write_lock_held == [False]
+        monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
+        assert store.segment_compaction.delete_unused_segments() == 1
+        assert checked.delete_lock_held == [False]
+        # A segment left with reclaiming_at set after a crash is picked up and finished.
+        (stuck,) = store.write_segment(SegmentPartition(checked, "acme"), ['{"k":2}'])
+        with store.transaction() as connection:
+            connection.execute(
+                update(store.segment_table)
+                .where(store.segment_table.c.owner == "acme", store.segment_table.c.segment_id == stuck.segment_id)
+                .values(reclaiming_at=1.0)
+            )
+        assert store.segment_compaction.delete_unused_segments() == 1
+    finally:
+        store.close()
+        task_files.close()
+
+
+def test_local_segment_store_read_opens_each_segment_file_once(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    store = LocalSegmentStore(tmp_path)
+    data, places = segment_lines("s1", ['{"a":1}', '{"b":2}', '{"c":3}'])
+    store.write("acme", "s1", data)
+    opens = 0
+    real_open = Path.open
+
+    def counting_open(self, mode="r", *args, **kwargs):
+        nonlocal opens
+        if self.name == "s1.jsonl":
+            opens += 1
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    assert store.read("acme", [places[2], places[0], places[1]]) == (b'{"c":3}', b'{"a":1}', b'{"b":2}')
+    assert opens == 1

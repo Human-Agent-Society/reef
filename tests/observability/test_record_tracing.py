@@ -483,3 +483,66 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         ("math", 3, frozenset()),
     ]
     assert observer.closed
+
+
+@pytest.mark.unit
+def test_large_commit_emits_spans_off_lock_without_drops() -> None:
+    import threading
+
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from reef.observability.open_telemetry import OpenTelemetryRecordObserver
+
+    export_started = threading.Event()
+    release_export = threading.Event()
+
+    class BlockingExporter(InMemorySpanExporter):
+        def export(self, spans):
+            export_started.set()
+            release_export.wait(timeout=5)
+            return super().export(spans)
+
+    exporter = BlockingExporter()
+    observer = OpenTelemetryRecordObserver(TracingSettings(enabled=True), span_exporter=exporter)
+    commit = CommitRecord(
+        scenario="math",
+        commit_number=1,
+        snapshot=SnapshotRef(revision="v1", parent_revision=None),
+        checkpoint=False,
+        algorithm_state=None,
+        high_water_sequence=5000,
+        high_water_offset=0,
+        consumed_ids=frozenset(f"r-{index}" for index in range(5000)),
+        recorded_at=1_700_000_000.0,
+    )
+    started = time.monotonic()
+    observer.record_committed(commit)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.2
+    assert observer.dropped_events == 0
+    release_export.set()
+    observer.close()
+    assert len(exporter.get_finished_spans()) == 5001
+
+
+@pytest.mark.unit
+def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from reef.observability import open_telemetry
+
+    real_loads = json.loads
+    load_calls = 0
+
+    def counting_loads(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(open_telemetry.json, "loads", counting_loads)
+    chunks = [f'data: {{"choices":[{{"delta":{{"content":"t{index}"}}}}],"usage":null}}\n\n' for index in range(500)]
+    chunks.append('data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":17}}\n\n')
+    chunks.append("data: [DONE]\n\n")
+    usage = open_telemetry.stream_token_usage("".join(chunks))
+    assert usage == {"input_tokens": 42, "output_tokens": 17}
+    assert load_calls <= 2

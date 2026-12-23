@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from reef_client.provider_protocol import SSEFrameDecoder
+from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 from tests.routing.routing_fakes import (
     OPEN_DEADLINE,
     ROUTER_HASH,
@@ -30,7 +30,7 @@ from tests.routing.routing_fakes import (
 
 from reef.control.api.app import CONTROL_APPLICATION, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.inference.api.streaming import is_terminal_sse_event, receipt_sse_events
+from reef.inference.api.streaming import is_terminal_sse_payload, parse_sse_payload, receipt_sse_events
 from reef.routing.lifecycle import LifecycleSettings
 
 pytestmark = pytest.mark.unit
@@ -131,8 +131,10 @@ def test_a_large_terminal_sse_frame_decodes_whole_and_its_receipt_comes_first() 
     frames.extend(trailing)
     assert not remainder
     assert frames == [first, terminal_frame(size)]
-    assert not is_terminal_sse_event(CHAT_PATH, frames[0])
-    assert is_terminal_sse_event(CHAT_PATH, frames[1])
+    first_data = frame_data(frames[0])
+    terminal_data = frame_data(frames[1])
+    assert not is_terminal_sse_payload(CHAT_PATH, first_data, parse_sse_payload(first_data))
+    assert is_terminal_sse_payload(CHAT_PATH, terminal_data, parse_sse_payload(terminal_data))
     emitted = receipt_sse_events(CHAT_PATH, {}, frames[1], "stored-record")
     # The terminal event is sent unchanged and last, after the frame that carries the receipt.
     assert emitted[-1] == frames[1]
