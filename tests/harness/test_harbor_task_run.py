@@ -7,7 +7,6 @@ import base64
 import hashlib
 import io
 import json
-import re
 import shutil
 import socket
 import subprocess
@@ -20,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from aiohttp import ClientSession, web
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
@@ -788,12 +788,18 @@ def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_c
     assert sorted(path.name for path in (tmp_path / "cache").iterdir()) == sorted([bundle.name, musl.name])
 
 
-def test_the_smoke_tests_run_every_npm_agent_on_the_node_of_the_containers() -> None:
-    workflow = (Path(__file__).parents[2] / ".github" / "workflows" / "harness-smoke.yml").read_text()
+@pytest.mark.parametrize("adapter", ["claude", "codex", "dsh", "opencode", "pi"])
+def test_the_smoke_test_of_an_npm_agent_installs_it_on_the_node_of_the_containers(adapter: str) -> None:
+    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github" / "workflows" / "harness-smoke.yml").read_text())
+    steps = workflow["jobs"][f"real-{adapter}"]["steps"]
 
-    assert set(re.findall(r'node-version: "([^"]+)"', workflow)) == {NODE_VERSION.removeprefix("v")}
-    installs = re.findall(r"run: npm install .*", workflow)
-    assert installs and all("--engine-strict" in install for install in installs)
+    (node,) = [
+        step["with"]["node-version"] for step in steps if step.get("uses", "").startswith("actions/setup-node@")
+    ]
+    assert node == NODE_VERSION.removeprefix("v")
+    install = get_adapter(adapter).install
+    (command,) = [step["run"] for step in steps if f"{install.package}@{install.version}" in step.get("run", "")]
+    assert "npm install --engine-strict " in command
 
 
 def test_the_host_node_is_the_build_of_the_hosts_system_unpacked_once(
