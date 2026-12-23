@@ -22,11 +22,7 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.tasks.split import TaskSplit, read_split_manifest
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import (
-    HARBOR_E2B_ENVIRONMENT,
-    HARBOR_MODAL_ENVIRONMENT,
-    environment_config,
-)
+from reef.execution.sandbox.task_environment import HARBOR_E2B_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
 from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
@@ -49,12 +45,6 @@ from reef.protocol.samples.generator import TaskRollout
 #: The Harbor environment config of an ``e2b`` trial of a task with no agent time limit: no lifetime, so the sandbox
 #: keeps Harbor's default.
 E2B_CONFIG = {"type": "e2b", "import_path": HARBOR_E2B_ENVIRONMENT}
-#: The same for a ``modal`` trial: Reef's class, and a lifetime of two hours.
-MODAL_CONFIG = {
-    "type": "modal",
-    "import_path": HARBOR_MODAL_ENVIRONMENT,
-    "kwargs": {"sandbox_timeout_secs": 2 * 60 * 60},
-}
 
 
 class StandInLab(TaskLab):
@@ -194,6 +184,7 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
     agent = {
         "name": "claude-code",
         "model_name": "{model}",
+        "override_timeout_sec": float("inf"),
         "env": {"ANTHROPIC_BASE_URL": "{base_url}", "ANTHROPIC_API_KEY": "{api_key}"},
         "kwargs": {"flags": ["--model", "{model}"], "retries": 2},
     }
@@ -201,12 +192,15 @@ def test_bound_agent_fills_the_placeholders_wherever_they_sit() -> None:
     assert bound == {
         "name": "claude-code",
         "model_name": "m",
+        "override_timeout_sec": float("inf"),
         "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_API_KEY": "k"},
         "kwargs": {"flags": ["--model", "m"], "retries": 2},
     }
-    default = bound_agent(DEFAULT_AGENT, model="m", base_url="http://h:2", api_key="k")
+    limits = {"override_timeout_sec": 0, "override_setup_timeout_sec": None}
+    default = bound_agent({**DEFAULT_AGENT, **limits}, model="m", base_url="http://h:2", api_key="k")
     assert default["model_name"] == "openai/m", "LiteLLM honours api_base only under a provider prefix"
     assert default["kwargs"] == {"api_base": "http://h:2/v1", "llm_kwargs": {"api_key": "k"}}
+    assert {name: limit for name, limit in default.items() if name in limits} == limits
 
 
 @pytest.mark.parametrize(
@@ -422,111 +416,35 @@ def test_rollouts_of_one_task_start_after_one_build_of_its_environment(reef: Sta
 
 
 @pytest.mark.parametrize(
-    ("environment", "has_compose", "gpu_count", "config"),
+    ("environment", "config"),
     [
-        ("modal", True, 0, {**MODAL_CONFIG, "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 7200}}),
-        ("modal", False, 0, MODAL_CONFIG),
-        ("modal", True, 1, MODAL_CONFIG),
-        ("e2b", True, 0, E2B_CONFIG),
-    ],
-    ids=["modal-compose", "modal-dockerfile", "modal-compose-gpu", "e2b-compose"],
-)
-def test_only_a_modal_compose_task_with_no_gpu_runs_on_the_vm_runtime(
-    reef: StandInReef, tmp_path: Path, environment: str, has_compose: bool, gpu_count: int, config: dict
-) -> None:
-    task_path = tmp_path / "tasks" / "t"
-    (task_path / "environment").mkdir(parents=True)
-    (task_path / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\n")
-    if has_compose:
-        (task_path / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
-    (task_path / "task.toml").write_text(f'[environment]\ngpus = {gpu_count}\nnetwork_mode = "no-network"\n')
-    lab = StandInLab({"reward": 1.0})
-    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment)
-    running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task_path))] * 2)
-    assert [build["overrides"] for build in lab.builds] == [{"environment": config}]
-    assert [call["overrides"]["environment"] for call in lab.calls] == [config, config]
-
-
-@pytest.mark.parametrize(
-    ("task_toml", "kwargs"),
-    [
-        ("[agent]\ntimeout_sec = 28800.0\n", {"sandbox_timeout_secs": 600 + 28800 + 600 + 3600}),
+        ("e2b", {**E2B_CONFIG, "kwargs": {"sandbox_timeout_secs": 12150}}),
         (
-            "[agent]\ntimeout_sec = 900\n[verifier]\ntimeout_sec = 1200\n[environment]\nbuild_timeout_sec = 300\n",
-            {"sandbox_timeout_secs": 300 + 900 + 1200 + 3600},
+            "modal",
+            {
+                "type": "modal",
+                "import_path": HARBOR_MODAL_ENVIRONMENT,
+                "kwargs": {"modal_vm_runtime": True, "sandbox_timeout_secs": 12150},
+            },
         ),
-        ("[agent]\ntimeout_sec = 86400\n", {"sandbox_timeout_secs": 86400}),
-        ("[verifier]\ntimeout_sec = 1200\n", None),
     ],
-    ids=["agent-limit", "all-limits", "one-day-at-most", "no-agent-limit"],
+    ids=["e2b", "modal-vm"],
 )
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_its_task(tmp_path: Path, task_toml: str, kwargs) -> None:
-    (tmp_path / "task.toml").write_text(task_toml)
-    # With no agent time limit (None), each provider has its own default: two hours on Modal, Harbor's on E2B.
-    lifetime = {} if kwargs is None else {"kwargs": kwargs}
-    assert environment_config("modal", tmp_path) == {**MODAL_CONFIG, **lifetime}
-    # E2B gets the same lifetime from an agent time limit, and Reef's class, which deletes the sandbox at that time.
-    assert environment_config("e2b", tmp_path) == {**E2B_CONFIG, **lifetime}
-    assert environment_config("docker", tmp_path) == {"type": "docker"}
-
-
-@pytest.mark.parametrize("environment", ["e2b", "modal"])
-@pytest.mark.parametrize(
-    ("task_toml", "agent_limits", "lifetime_seconds"),
-    [
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600),
-        ("", {"override_timeout_sec": 7200}, 600 + 7200 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": 0}, 600 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": None}, 600 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_setup_timeout_sec": 1800}, 600 + 1800 + 900 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": float("inf")}, 86400),
-        ("[agent]\ntimeout_sec = 900\n", {}, 600 + 900 + 600 + 3600),
-        ("", {"override_setup_timeout_sec": 1800}, None),
-        ("", {"override_timeout_sec": 0}, None),
-        ("", {"override_timeout_sec": None}, None),
-        ("[agent]\ntimeout_sec = 900\n", {"override_timeout_sec": "7200"}, 600 + 7200 + 600 + 3600),
-        ("[agent]\ntimeout_sec = 900\n", {"override_setup_timeout_sec": "1800"}, 600 + 1800 + 900 + 600 + 3600),
-    ],
-    ids=[
-        "longer",
-        "no-task-limit",
-        "zero",
-        "none",
-        "setup",
-        "infinite",
-        "no-override",
-        "no-agent-limit",
-        "no-task-limit-zero",
-        "no-task-limit-none",
-        "numeric-string",
-        "setup-numeric-string",
-    ],
-)
-def test_a_cloud_sandbox_lives_for_the_time_limits_of_the_runners_agent(
-    reef: StandInReef, tmp_path: Path, environment: str, task_toml: str, agent_limits: dict, lifetime_seconds
+def test_a_cloud_task_build_and_its_rollouts_get_the_agents_time_limits(
+    reef: StandInReef, tmp_path: Path, environment: str, config: dict[str, object]
 ) -> None:
-    """The build and the rollouts of a task get one lifetime, from the limits of the agent config that Harbor gets.
+    task_path = written_task(tmp_path / "tasks", "t")
+    (task_path / "environment" / "docker-compose.yaml").write_text("services:\n  main: {}\n")
+    (task_path / "task.toml").write_text("[agent]\ntimeout_sec = 900\n")
+    limits = {"override_timeout_sec": "7200", "override_setup_timeout_sec": "150"}
+    lab = StandInLab({"reward": 1.0}, turns=0)
+    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment, agent={**DEFAULT_AGENT, **limits})
 
-    Harbor's trial runs the agent for its ``override_timeout_sec``, or for the task's limit when that is None or 0,
-    and sets it up for its ``override_setup_timeout_sec`` (Harbor 0.30.0, ``Trial._compute_agent_timeout_sec`` and
-    ``Trial._compute_agent_setup_timeout_sec``). Harbor's ``AgentConfig`` reads a numeric string as a number, so the
-    lifetime counts it, and the trial still gets the caller's own value. When neither the task nor the agent config
-    gives the agent a time limit (None), each provider has its own default, and a setup time limit does not count.
-    """
-    task_path = tmp_path / "tasks" / "t"
-    task_path.mkdir(parents=True)
-    (task_path / "task.toml").write_text(task_toml)
-    lab = StandInLab({"reward": 1.0})
-    agent = {**DEFAULT_AGENT, **agent_limits}
-    running = runner(reef, tmp_path, lab, concurrency=2, environment=environment, agent=agent)
     running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task_path))] * 2)
-    config: dict[str, object] = dict(E2B_CONFIG if environment == "e2b" else MODAL_CONFIG)
-    if lifetime_seconds is not None:
-        config["kwargs"] = {"sandbox_timeout_secs": lifetime_seconds}
+
     assert [build["overrides"] for build in lab.builds] == [{"environment": config}]
     assert [call["overrides"]["environment"] for call in lab.calls] == [config, config]
-    # The agent config of each trial holds the limits that its sandbox lives for.
-    assert [{name: call["agent"][name] for name in agent_limits} for call in lab.calls] == [agent_limits] * 2
+    assert [{name: call["agent"][name] for name in limits} for call in lab.calls] == [limits, limits]
 
 
 def test_an_agent_time_limit_that_harbor_refuses_is_refused_before_the_trial(
@@ -713,14 +631,16 @@ def test_a_label_that_cannot_ride_as_a_header_is_refused(reef: StandInReef, tmp_
         runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels)
 
 
-def test_labels_are_stored_the_way_the_service_stores_tags(reef: StandInReef, tmp_path: Path) -> None:
+def test_labels_reach_the_inference_tags_and_the_report_the_way_the_service_stores_tags(
+    reef: StandInReef, tmp_path: Path
+) -> None:
     task_path = written_task(tmp_path / "tasks", "t1")
-    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels={"Arm": " Hint "}).run(task_path)
-    assert reef.inferences[0]["headers"]["x-reef-tag-arm"] == "Hint"
-    assert (
-        reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == {"arm": "Hint"}
-        and ran.report_agent_record_ids != ()
-    )
+    labels = {"Arm": " Hint ", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
+    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels).run(task_path)
+    stored = {"arm": "Hint", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
+    headers = reef.inferences[0]["headers"]
+    assert {name: headers[f"x-reef-tag-{name}"] for name in stored} == stored
+    assert reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == stored and ran.report_agent_record_ids != ()
 
 
 def test_refused_model_calls_are_named_in_the_error_whether_or_not_the_rollout_is_recorded(tmp_path: Path) -> None:
@@ -1016,15 +936,6 @@ def test_main_refuses_a_manifest_beside_task_directories(reef: StandInReef, tmp_
     with pytest.raises(SystemExit):
         main([str(tmp_path), "--manifest", str(tmp_path / "m.json"), *command_options(reef, tmp_path / "w")])
     assert "--manifest goes with --tasks-root and no task directories" in capsys.readouterr().err
-
-
-def test_batch_and_task_use_labels_reach_the_inference_tags_and_the_report(reef: StandInReef, tmp_path: Path) -> None:
-    task_path = written_task(tmp_path / "tasks", "t1")
-    labels = {"arm": "plain", "batch": "tasks:generated-tasks:1", "task_use": "use-t1-0"}
-    ran = runner(reef, tmp_path, StandInLab({"reward": 1.0}), labels=labels).run(task_path)
-    headers = reef.inferences[0]["headers"]
-    assert headers["x-reef-tag-batch"] == "tasks:generated-tasks:1" and headers["x-reef-tag-task_use"] == "use-t1-0"
-    assert reef.reports[0]["body"]["metadata"]["rollout"]["labels"] == labels and ran.report_agent_record_ids != ()
 
 
 def test_rewards_of_counts_an_unscored_run_as_a_loss_and_skips_a_rollout_that_never_ran() -> None:

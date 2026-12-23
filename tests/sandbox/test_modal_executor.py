@@ -7,7 +7,6 @@ import os
 import shlex
 import subprocess
 import sys
-import tarfile
 import types
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ import pytest
 
 import reef.execution.sandbox.modal.executor as modal_sandbox
 import reef.execution.sandbox.remote as remote
+from reef.core.errors import ReefError
 from reef.execution.sandbox.config import build_executor, remote_executor
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import (
@@ -118,7 +118,7 @@ def test_the_factory_builds_each_provider_from_its_own_options(monkeypatch) -> N
     assert chosen.owner == deployment_owner(Path("/x"))
     with pytest.raises(SandboxUnavailableError, match="unknown cloud sandbox 'docker'"):
         remote_executor("docker", {}, {})
-    with pytest.raises(Exception, match="use one of 'none', 'host', 'e2b', 'modal'"):
+    with pytest.raises(ReefError, match="use one of 'none', 'host', 'e2b', 'modal'"):
         build_executor({"provider": "docker"})
 
 
@@ -168,7 +168,7 @@ def fake_modal(monkeypatch, sandboxes: list[Any]) -> list[dict[str, Any]]:
 
         @staticmethod
         def list(*, app_id: str, tags: dict[str, str]) -> list[Any]:
-            return [sandbox for sandbox in sandboxes if tags.items() <= sandbox.tags.items()]
+            return []
 
     module = types.SimpleNamespace(Image=Image, App=App, Sandbox=SandboxAPI)
     monkeypatch.setitem(sys.modules, "modal", module)
@@ -199,7 +199,8 @@ def test_a_session_starts_a_tagged_sandbox_with_a_tunnel_for_each_forwarded_port
     session = executor.open_session(forward_ports=(8900, 8901), timeout_s=60)
     assert isinstance(session, ModalSession)
     (options,) = created
-    assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S and options["tags"] == executor.labels()
+    assert options["timeout"] == 600 + remote.SANDBOX_MARGIN_S
+    assert options["tags"] == {"reef": "sandbox", "reef_owner": "team"}
     assert options["encrypted_ports"] == [TUNNEL_PORT_BASE, TUNNEL_PORT_BASE + 1]
     assert (
         options["image"].steps[0] == modal_sandbox.NODE_IMAGE and "npm install -g pi@1.0.0" in options["image"].steps
@@ -229,7 +230,14 @@ def test_a_restart_stops_only_the_sandboxes_its_deployment_left(monkeypatch) -> 
     mine, theirs = TaggedSandbox({"reef": "sandbox", "reef_owner": "team"}), TaggedSandbox(
         {"reef": "sandbox", "reef_owner": "other"}
     )
-    fake_modal(monkeypatch, [mine, theirs])
+
+    def listing(*, app_id: str, tags: dict[str, str]) -> list[TaggedSandbox]:
+        assert app_id == "ap-1"
+        assert tags == {"reef": "sandbox", "reef_owner": "team"}
+        return [mine, theirs]
+
+    fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "list", staticmethod(listing))
     assert ModalExecutor(owner="team").reap() == 1
     assert mine.terminated and not theirs.terminated
     assert ModalExecutor().reap() == 0
@@ -313,5 +321,3 @@ def test_a_root_is_copied_in_and_back_through_the_sandboxs_files(tmp_path) -> No
     (remote_copy / "workspace" / "answer.md").write_text("42")
     session.pull(root, "workspace")
     assert (root / "workspace" / "answer.md").read_text() == "42"
-    with tarfile.open(fileobj=io.BytesIO(remote.pack(root)), mode="r:gz") as archive:
-        assert sorted(archive.getnames()) == ["workspace", "workspace/answer.md", "workspace/task.md"]

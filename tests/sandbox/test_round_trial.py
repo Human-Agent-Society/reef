@@ -15,10 +15,10 @@ from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
-from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.manifest import RecipeManifest, read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
-from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
+from reef.execution.sandbox.round_trial import RoundTokens, RoundTrial, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
 """A stand in for harbor: records its arguments and the round's variables, then writes the trial of its script."""
@@ -75,7 +75,7 @@ def fake_harbor(tmp_path: Path, **script: object) -> tuple[str, Path]:
     return str(path), record_path
 
 
-def round_task(tmp_path: Path, *, tests: bool = True):
+def round_task(tmp_path: Path, *, tests: bool = True) -> tuple[RoundTask, RecipeManifest]:
     """Write a recipe with a carry path and one secret, and the task of its round 0."""
     recipe = tmp_path / "recipe"
     (recipe / "environment").mkdir(parents=True)
@@ -97,6 +97,20 @@ def round_task(tmp_path: Path, *, tests: bool = True):
     return task, manifest
 
 
+def run_round(tmp_path: Path, harbor: str, task: RoundTask, manifest: RecipeManifest) -> RoundTrial:
+    """Run ``task`` as a trial of the stand-in ``harbor``, with its jobs and the recipe's one secret."""
+    return run_round_trial(
+        task,
+        manifest,
+        TOKENS,
+        tmp_path / "jobs",
+        harbor=harbor,
+        timeout_seconds=30,
+        environment="docker",
+        secrets={"E2B_API_KEY": "e2b-key"},
+    )
+
+
 TOKENS = RoundTokens(src="src-token", tests="tests-token")
 DECISION = json.dumps({"activate": "art-1", "reason": "first version", "feedback": {"improved": True}})
 
@@ -108,16 +122,7 @@ def test_a_round_gives_harbor_the_tokens_and_secrets_and_reads_the_decision(tmp_
     files = {"verifier/decision.json": DECISION, "artifacts/workspace/notes/idea.md": "lower the lr\n"}
     harbor, record_path = fake_harbor(tmp_path, result=trial_result(rewards={"reward": 0.7}), files=files)
 
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "e2b-key"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
 
     record = json.loads(record_path.read_text())
     assert record["arguments"] == [
@@ -140,16 +145,7 @@ def test_a_round_without_tests_runs_with_verification_off_and_has_no_check(tmp_p
     task, manifest = round_task(tmp_path, tests=False)
     harbor, record_path = fake_harbor(tmp_path, result=trial_result())
 
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "e2b-key"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
 
     assert json.loads(record_path.read_text())["arguments"][-2:] == ["--yes", "--disable-verification"]
     assert trial.check is None and trial.src_error is None
@@ -160,16 +156,7 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     task, manifest = round_task(tmp_path)
     timeout = trial_result(error="src ran 60 s")
     harbor, _ = fake_harbor(tmp_path, result=timeout)
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "k"},
-    )
+    trial = run_round(tmp_path, harbor, task, manifest)
     assert trial.src_error == "AgentTimeoutError: src ran 60 s"
     assert trial.check is not None and trial.check.activate is None
 
@@ -177,16 +164,7 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     # Harbor's own error of the exit names the code alone; the round names what the script printed last.
     exited = trial_result(error="Oracle solution exited with code 2", error_type="NonZeroAgentExitCodeError")
     harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
-    trial = run_round_trial(
-        task,
-        manifest,
-        TOKENS,
-        tmp_path / "second-jobs",
-        harbor=harbor,
-        timeout_seconds=30,
-        environment="docker",
-        secrets={"E2B_API_KEY": "k"},
-    )
+    trial = run_round(tmp_path / "second", harbor, task, manifest)
     assert trial.src_error == "src exited 2: KeyError: 'lr'"
 
 
@@ -197,16 +175,7 @@ def test_a_round_refuses_wrong_secrets_and_reports_a_failed_harbor(tmp_path):
     with pytest.raises(ValueError, match=r"needs the secrets \['E2B_API_KEY'\]"):
         run_round_trial(task, manifest, TOKENS, tmp_path / "jobs", harbor=harbor, timeout_seconds=30)
     with pytest.raises(RoundTrialError, match="exited 3: docker daemon is not running"):
-        run_round_trial(
-            task,
-            manifest,
-            TOKENS,
-            tmp_path / "jobs",
-            harbor=harbor,
-            timeout_seconds=30,
-            environment="docker",
-            secrets={"E2B_API_KEY": "k"},
-        )
+        run_round(tmp_path, harbor, task, manifest)
 
 
 @pytest.mark.unit
@@ -258,13 +227,4 @@ def test_a_round_reads_relative_paths_against_the_working_directory(tmp_path, mo
 def test_a_harbor_that_cannot_start_is_a_round_trial_error(tmp_path):
     task, manifest = round_task(tmp_path)
     with pytest.raises(RoundTrialError, match="Harbor did not start"):
-        run_round_trial(
-            task,
-            manifest,
-            TOKENS,
-            tmp_path / "jobs",
-            harbor=str(tmp_path / "no-harbor"),
-            timeout_seconds=30,
-            environment="docker",
-            secrets={"E2B_API_KEY": "k"},
-        )
+        run_round(tmp_path, str(tmp_path / "no-harbor"), task, manifest)
