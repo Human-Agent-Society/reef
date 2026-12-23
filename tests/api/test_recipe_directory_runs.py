@@ -4,19 +4,25 @@ the run, checks it against the deployment, imports nothing from it, and runs at 
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.recipe_sources import tar_gz
 
 from reef.config.parsing import service_config_from_mapping
 from reef.config.settings import ServiceSettings
+from reef.control.api.app import REQUEST_HANDLING_KEY
+from reef.control.api.routes import scenarios as scenario_routes
+from reef.control.operations.recipe_rounds import RecipeRunStart, check_recipe_run
 from reef.control.recipe.directory import read_recipe_directory
 from reef.control.recipe.errors import RecipeConfigError
-from reef.control.recipe.sources import DirectorySources, source_digest
+from reef.control.recipe.sources import DirectorySources, RecipeSourceError, source_digest
 from reef.core.plugins import PluginConfigError
+from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.deploy.orchestrator import resolve_deployment_config
 from reef.deploy.server import startup as assembly
 from reef.train.harness_backend.facts import HarnessFacts
@@ -180,6 +186,63 @@ def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creat
             assert again.status == 200 and (await again.json())["recipe_run"]["run_id"] != run_id
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("exists", [False, True])
+def test_no_other_run_starts_between_the_check_of_a_request_and_its_run(tmp_path: Path, monkeypatch, exists) -> None:
+    """Another caller tries to start a run right before this request starts its own. The request holds the
+    scenario's lock since its check, so the other caller waits, and the request does what it answers."""
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    dispatcher = app[REQUEST_HANDLING_KEY].dispatcher
+    source = directory_source()
+    start = {"source": source_digest(source)}
+    start_run = scenario_routes.start_recipe_run
+    waited: list[bool] = []
+
+    def other_caller() -> None:
+        # It starts a run only when it needs not wait for the lock.
+        with dispatcher.lifecycle.registry.lock_for("a", blocking=False) as acquired:
+            waited.append(not acquired)
+            if acquired:
+                start_run(dispatcher.lifecycle.access, "a", check_recipe_run(dispatcher.live, "a", start))
+
+    def start_after_the_other_caller(*args):
+        other = threading.Thread(target=other_caller)
+        other.start()
+        other.join()
+        return start_run(*args)
+
+    monkeypatch.setattr(scenario_routes, "start_recipe_run", start_after_the_other_caller)
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            path = f"/reef/recipe-sources/{start['source']}"
+            assert (await client.put(path, headers=AUTH, data=source)).status == 200
+            if exists:
+                assert (await client.post("/reef/scenarios", headers=AUTH, json={"name": "a"})).status == 201
+            request = {"name": "a", "owner": "acme", "recipe_run": start}
+            answer = await client.post("/reef/scenarios", headers=AUTH, json=request)
+            assert answer.status == (200 if exists else 201), await answer.text()
+            body = await answer.json()
+            assert waited == [True] and body["owner"] == "acme"
+            (listed,) = (await (await client.get(RUNS, headers=AUTH)).json())["runs"]
+            assert listed["run_id"] == body["recipe_run"]["run_id"]
+            # The lock is free again: the other caller now gets the conflict.
+            assert (await client.post(RUNS, headers=AUTH, json=start)).status == 409
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_a_run_start_names_a_source_and_holds_a_manifest() -> None:
+    manifest = RecipeManifest.parse(yaml.safe_load(MANIFEST))
+    assert RecipeRunStart("a" * 64, manifest).manifest is manifest
+    for source in ("", "A" * 64, None):
+        with pytest.raises(RecipeSourceError, match="64 lowercase hex digits"):
+            RecipeRunStart(source, manifest)
+    with pytest.raises(TypeError, match="RecipeManifest"):
+        RecipeRunStart("a" * 64, {"name": "demo"})
 
 
 @pytest.mark.unit

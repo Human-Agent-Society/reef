@@ -19,6 +19,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
+from reef.core.errors import ScenarioNotFoundError
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -79,7 +80,7 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
 def test_current_files_never_creates_a_scenario(tmp_path) -> None:
     with (
         closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))) as dispatcher,
-        pytest.raises(ArtifactNotFoundError),
+        pytest.raises(ScenarioNotFoundError, match="unknown scenario 'unknown'"),
     ):
         harness_manifest(dispatcher, "unknown")
 

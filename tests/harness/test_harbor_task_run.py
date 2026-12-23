@@ -148,6 +148,25 @@ def test_a_run_has_its_directory_under_the_work_directory_except_on_macos(
     assert list((tmp_path / expected).iterdir()) == []
 
 
+@pytest.mark.parametrize("made", [True, False], ids=["the run directory", "its parent"])
+def test_a_work_directory_that_cannot_hold_the_run_is_a_launch_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made: bool
+) -> None:
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    work_directory = tmp_path / "state"
+    if made:
+
+        def refuse(**kwargs: object) -> str:
+            assert kwargs["dir"] == work_directory
+            raise PermissionError("the directory is read-only")
+
+        monkeypatch.setattr(runner.tempfile, "mkdtemp", refuse)
+    else:
+        work_directory.write_text("a file")
+    with pytest.raises(TaskRunError, match=r"cannot create a run directory in .*state"):
+        run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), work_directory=work_directory)
+
+
 def test_a_trial_that_never_ran_the_agent_is_a_failed_trial_with_its_error(tmp_path: Path) -> None:
     lab = StandInLab(tmp_path / "trials", {}, ran=False, error="the image did not build")
     result = run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab)

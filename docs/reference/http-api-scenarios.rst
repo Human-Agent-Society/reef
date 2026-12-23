@@ -103,6 +103,9 @@ scenario exists, with its start, ``owner`` and ``serves``, and mounts no recipe.
 again: Reef loads the scenario, applies ``recipe`` and ``recipe_run``, and answers 200. You can also delete the
 scenario, but its name is then not free again.
 
+A refused ``recipe_run`` changes nothing of an existing scenario either. Reef applies ``owner`` before ``recipe``: when
+an existing scenario does not load with the new recipe, it keeps its old recipe and has the new owner.
+
 .. container:: errors
 
    400

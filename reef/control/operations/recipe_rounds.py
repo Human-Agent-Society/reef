@@ -24,6 +24,7 @@ from reef.control.recipe.round_store import (
     scenario_recipe_runs,
 )
 from reef.control.recipe.round_training import train_action_progress
+from reef.control.recipe.sources import check_source_digest
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
@@ -44,11 +45,17 @@ class RecipeRunStart:
     Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``manifest`` the checked
     manifest of its directory, with the run's config merged in (``read_recipe_directory``).
 
-    Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it.
+    Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it. Construction
+    checks the types and the form of the digest; ``check_recipe_run`` checks both against the deployment.
     """
 
     source: str
     manifest: RecipeManifest
+
+    def __post_init__(self) -> None:
+        check_source_digest(self.source)
+        if not isinstance(self.manifest, RecipeManifest):
+            raise TypeError("a recipe run start's manifest is a RecipeManifest")
 
 
 class RoundPermissionError(RequestStatusError):

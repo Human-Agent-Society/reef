@@ -30,7 +30,7 @@ class ItemStart:
     ``SourceFiles`` that ``uri`` names, not yet checked. ``component`` is the component that the item fills, or
     ``None`` for the scenario's one component. The root's artifact of ``component`` keeps the item's artifact ID.
 
-    Purpose: ``ArtifactImports.create_from_item`` makes it for ``POST /reef/scenarios`` with ``artifact_id``.
+    Purpose: ``ArtifactImports.item_start`` makes it for ``POST /reef/scenarios`` with ``artifact_id``.
     ``register_scenario`` checks it and writes it as the root snapshot.
     """
 

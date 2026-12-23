@@ -14,7 +14,7 @@ from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, StubTrainingComponent
-from tests.support.trajectory_uploads import UploadRecipe, dispatcher_for, upload_trajectories
+from tests.support.trajectory_uploads import UploadRecipe, atif, dispatcher_for, upload_trajectories
 
 from reef.artifact.artifact import ArtifactNotFoundError, ArtifactPublicationError
 from reef.artifact.backend import DefaultStart
@@ -25,6 +25,7 @@ from reef.artifact.memory import InMemoryContents, InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.admission import ScenarioLimits
 from reef.control.scenario.live_objects import DeploymentChecks, LiveObjects, default_start
@@ -41,6 +42,7 @@ from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.base import ReefError
 from reef.protocol.reports import Report
+from reef.storage.data.items import NewItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.store import open_coordination
@@ -848,6 +850,59 @@ def test_an_owner_that_a_new_scenario_cannot_have_creates_no_scenario(tmp_path) 
         asyncio.run(run())
     finally:
         dispatcher.close()
+
+
+def test_an_item_stored_after_the_request_began_still_holds_the_owner_of_a_new_scenario(tmp_path, monkeypatch) -> None:
+    """The creation checks the owner itself, so an upload that ends just before it counts."""
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    create = DispatcherLifecycle.create_scenario
+
+    def upload_then_create(lifecycle, scenario, *args, **kwargs):
+        dispatcher.storage.data_store.create(
+            "s", [NewItem("t1", atif("t1"), {"kind": "trajectory", "scenarios": {"s": "train"}})]
+        )
+        return create(lifecycle, scenario, *args, **kwargs)
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(DispatcherLifecycle, "create_scenario", upload_then_create)
+                refused = await client.post("/reef/scenarios", json={"name": "s", "owner": "acme"})
+                assert refused.status == 400 and "it is set at creation" in await refused.text()
+            assert not dispatcher.scenarios.has("s")
+            assert dispatcher.storage.read_settings("s") == ScenarioSettings()
+
+    try:
+        asyncio.run(run())
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("owner", [None, "other"])
+def test_a_creation_that_a_stop_interrupted_decides_nothing_of_the_next_one(tmp_path, monkeypatch, owner) -> None:
+    """The process stops after it stored the settings of a new scenario and before it registered the scenario."""
+    factory = InMemoryRepositoryBackend.factory(directory=tmp_path / "artifacts")
+    first = durable_dispatcher(tmp_path, factory)
+
+    def stop(backend, root, *, metadata):
+        # A stopped process writes nothing more, so the refusal cannot take the settings back.
+        monkeypatch.setattr(first.storage, "write_settings", stopped_write)
+        raise ArtifactPublicationError("the process stops")
+
+    def stopped_write(scenario, settings):
+        raise ArtifactPublicationError("the process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryRepositoryBackend, "register", stop)
+        with pytest.raises(ArtifactPublicationError):
+            first.lifecycle.create_scenario("s", serves=False, owner="acme")
+    first.close()
+
+    with durable_dispatcher(tmp_path, factory) as value:
+        assert not value.scenarios.has("s") and value.storage.read_settings("s").owner == "acme"
+        current, created = value.lifecycle.create_scenario("s", owner=owner)
+        assert created
+        assert (value.settings.scenario_owner("s"), current.serves) == (owner or "s", True)
 
 
 def test_a_first_load_that_fails_keeps_the_scenario_and_the_repeated_request_loads_it(tmp_path, monkeypatch) -> None:

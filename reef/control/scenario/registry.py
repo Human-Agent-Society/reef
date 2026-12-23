@@ -35,6 +35,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.protocol.base import ReefError
+from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
 
 logger = logging.getLogger(__name__)
@@ -279,7 +280,12 @@ class ScenarioRegistry:
         default start of that recipe, such as a harness recipe's seed tree; when the first load with it fails, the
         scenario keeps no recipe. An existing scenario ignores ``recipe``, which ``set_recipe`` mounts. The caller
         checks ``recipe`` first (``check_recipe``). A created scenario has the owner ``owner``, or its own name when it
-        is None, from its first load on; an existing scenario ignores ``owner``.
+        is None, from its first load on; an existing scenario ignores ``owner``. ``check_owner_change`` checks
+        ``owner`` here, and raises ``ValueError`` for one that the new scenario cannot have.
+
+        The settings of a name count only once the name is registered. A creation stores its settings, then registers
+        the scenario, so a process that stops between the two leaves settings of no scenario. The next creation of the
+        name replaces them.
 
         A creation that is refused before the registration stores nothing. When the first load fails after it, the
         scenario exists, with its start, ``serves`` and ``owner`` and without ``recipe``: the next call loads it. The
@@ -610,6 +616,24 @@ class ScenarioRegistry:
                     raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
                 raise
 
+    def check_owner_change(self, scenario: str, present: str, owner: str) -> None:
+        """Check that ``scenario``, whose owner is ``present``, can have the owner ``owner``: the same one, or another
+        while ``present`` is the default, the scenario's own name, and the scenario uses no trajectory or task item of
+        it. A new scenario has the default. Raise ``ValueError`` otherwise.
+
+        The caller holds the scenario's lock until it stored the owner. A data write takes no scenario lock, so an item
+        that a client stores for the scenario after this check stays with ``present``, and the scenario does not use
+        it.
+        """
+        check_owner(owner)
+        if present == owner:
+            return
+        data = self.storage.data_store
+        if present != scenario or (
+            data is not None and data.uses.page(present, scenario, kinds=SAMPLE_KINDS, after=0, limit=1)
+        ):
+            raise ValueError(f"scenario {scenario!r} has the owner {present!r}; it is set at creation")
+
     def activation_rule(self, scenario: str, settings: ScenarioSettings) -> ActivationRule:
         """The rule that applies to ``scenario`` with ``settings``: its own rule, else the rule of the recipe that
         it runs (``ScenarioFactory.scenario_recipe``, ``Recipe.activation_rule``)."""
@@ -675,17 +699,13 @@ class ScenarioRegistry:
         created = not self.factory.backend_factory.has_registration(scenario)
         if created:
             self.check_creation(scenario)
+            if owner is not None:
+                self.check_owner_change(scenario, scenario, owner)
         self.take_load_slot(scenario)
         try:
             stored = self.storage.read_settings(scenario)
-            initial = stored
-            if created:
-                initial = replace(
-                    stored,
-                    recipe=stored.recipe if recipe is None else dict(recipe),
-                    serves=stored.serves and serves,
-                    owner=stored.owner if owner is None else owner,
-                )
+            # Without a registration, ``stored`` is of a creation that did not finish.
+            initial = ScenarioSettings(recipe=recipe, serves=serves, owner=owner) if created else stored
             if initial != stored:
                 # Stored before the root, so that the root holds the recipe's default start, and the first load reads
                 # the items of the owner.
@@ -693,12 +713,14 @@ class ScenarioRegistry:
             try:
                 current = self.factory.load_or_create(scenario, start)
             except BaseException:
-                if initial != stored:
+                if created:
                     if self.factory.backend_factory.has_registration(scenario, fresh=True):
                         # A recipe that fails the first load is not kept: the scenario loads with none of its own.
-                        self.storage.write_settings(scenario, replace(initial, recipe=stored.recipe))
+                        kept = replace(initial, recipe=None)
                     else:
-                        self.storage.write_settings(scenario, stored)
+                        kept = stored
+                    if kept != initial:
+                        self.storage.write_settings(scenario, kept)
                 raise
             if created and current.snapshot_queries.root_source.empty_weights:
                 # The setting is stored before control can see the instance, so control never asks for its engine.

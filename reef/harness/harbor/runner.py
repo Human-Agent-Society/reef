@@ -135,7 +135,7 @@ def run_harbor_task(
     directory under which the run has its own directory while it runs, made when it is missing, or None for the
     system's temp directory; the Docker daemon must see it at the same path. On macOS it has no effect: the run is
     under ``~/.reef/runs``. A worker on another host gets None, because the path is the driver's. ``TaskRunError`` when
-    the adapter cannot run in a container or the trial cannot start.
+    the adapter cannot run in a container, the run's directory cannot be made, or the trial cannot start.
     """
     if not can_run_in_task_container(descriptor):
         raise TaskRunError(
@@ -154,12 +154,12 @@ def run_harbor_task(
     # Harbor bind-mounts the trial's directories into the task's container. Docker on macOS runs in a VM that
     # shares the home directory with the host and, under colima, not the temp directory.
     parent = Path.home() / ".reef" / "runs" if sys.platform == "darwin" else work_directory
-    if parent is not None:
-        try:
+    try:
+        if parent is not None:
             parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise TaskRunError(f"cannot create the run directory {parent}: {exc}") from exc
-    work = Path(tempfile.mkdtemp(prefix=f"reef-task-run-{descriptor.name}-", dir=parent))
+        work = Path(tempfile.mkdtemp(prefix=f"reef-task-run-{descriptor.name}-", dir=parent))
+    except OSError as exc:
+        raise TaskRunError(f"cannot create a run directory in {parent or tempfile.gettempdir()}: {exc}") from exc
     try:
         tree_dir = work / "tree"
         try:

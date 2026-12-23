@@ -111,7 +111,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
         written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``), and
-        has the owner ``owner``, checked too (``DispatcherSettings.check_scenario_owner``). The check
+        has the owner ``owner``, checked under the lock (``ScenarioRegistry.check_owner_change``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
         ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
