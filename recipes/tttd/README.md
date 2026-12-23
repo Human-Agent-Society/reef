@@ -101,7 +101,8 @@ For several independent questions with a checker, use [SAO](../sao/README.md) or
 Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run` replaces its keys):
 
 - `groups_per_step` and `rollouts_per_group`: the grid (8 by 64). Each report must announce the same grid. Use at
-  least three rollouts per group. The grid holds at most 1000 rollouts.
+  least three rollouts per group. The grid holds at most 1000 rollouts. A reply that was cut at its token limit does
+  not train. A group that keeps fewer than three rollouts gets the advantage 0, and a job without a larger group fails.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
   `lr` and `kl-coef`: set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
   `n-samples-per-prompt` to the rollouts per group.
