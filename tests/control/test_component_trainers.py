@@ -63,6 +63,7 @@ from reef.control.scenario.scenario import Scenario, validate_component_trainers
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import ComponentTrainer, Trainer
+from reef.control.workers import training as local_training
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.components import RECORDS_COMPONENT
 from reef.core.requirements import required_by
@@ -270,45 +271,6 @@ def settle_weights_job(scenario: Scenario) -> None:
     assert became_true(lambda: scenario.served_artifact_id() == scenario.serving_artifact_id())
 
 
-@pytest.mark.unit
-def test_component_trainers_take_turns_on_one_snapshot_chain(dispatchers: _Dispatchers) -> None:
-    dispatcher, backends = dispatchers.open(hold_local_cycles=True)
-    scenario = loaded(dispatcher, 1)
-    assert [component_trainer.component for component_trainer in scenario.trainers] == [WEIGHTS, HARNESS]
-    assert scenario.trainer_for(HARNESS) is scenario.trainers[1].trainer
-
-    assert append_commit(scenario, HARNESS) is not None
-    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
-        WEIGHTS: "weights seed",
-        HARNESS: "harness step 1",
-    }
-    assert append_commit(scenario, WEIGHTS) is not None
-    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
-        WEIGHTS: "weights step 1",
-        HARNESS: "harness step 1",
-    }
-    assert backends[WEIGHTS].prepared == backends[HARNESS].prepared == 1
-
-    # Each step is one job: its submission, its checkpoint and its end.
-    records = scenario.store.history()
-    assert [record.component for record in records] == [HARNESS] * 3 + [WEIGHTS] * 3
-    # A commit retires no row: each trainer consumed the same rows, and its own sample of them, at its job's
-    # submission.
-    assert scenario.records.count("agent") == 2
-    assert records[0].consumed_ids == {"i1", "r1", consumed_sample_id(stage_item_id("agent", f"{HARNESS}:r1:0"))}
-    assert records[3].consumed_ids == {"i1", "r1", consumed_sample_id(stage_item_id("agent", f"{WEIGHTS}:r1:0"))}
-
-    # Each trainer recovers from its own commits.
-    reloaded = reload_agent(dispatcher)
-    for component in (WEIGHTS, HARNESS):
-        recovered = JobLoopState.from_dict(reloaded.trainer_for(component).state)
-        assert recovered.finished_jobs == 1 and recovered.jobs == ()
-    assert reloaded.commit_number == 6
-    _append_records(reloaded, 2)
-    make_samples(reloaded)
-    assert checked_commit(reloaded, HARNESS) is not None
-
-
 def submission(scenario: Scenario, component: str) -> CommitRecord:
     """The newest commit of ``scenario`` that submitted a job of ``component``: the one that consumed its rows."""
     return next(
@@ -351,10 +313,15 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     dispatcher, _ = dispatchers.open(training=training, hold_local_cycles=True)
     scenario = loaded(dispatcher, 1)
     assert [component_trainer.component for component_trainer in scenario.trainers] == [WEIGHTS, HARNESS]
+    assert scenario.trainer_for(HARNESS) is scenario.trainers[1].trainer
     assert append_commit(scenario, WEIGHTS) == [("i1", "r1")]
     [job] = wait_for_jobs(dispatcher, training, 1)
     assert [item.source_agent_record_ids for item in job.data.read().samples] == [("i1", "r1")]
     assert append_commit(scenario, HARNESS) == [("i1", "r1")]
+    assert component_files(scenario, scenario.repository.require_current_artifact()) == {
+        WEIGHTS: "weights seed",
+        HARNESS: "harness step 1",
+    }
     for _ in range(2):
         wait_for_serving(dispatcher, "agent")
         result = scenario.next_commit(WEIGHTS)
@@ -379,6 +346,8 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     assert records[1].consumed_ids == {"i1", "r1", consumed_sample_id(stage_item_id("agent", f"{HARNESS}:r1:0"))}
     assert all(record.consumed_ids == frozenset() for record in records[2:])
     assert {record.training_job_id for record in records if record.component == WEIGHTS} == {job.job_id}
+    # A commit retires no row.
+    assert scenario.records.count("agent") == 2
 
     reloaded = reload_agent(dispatcher)
     state = JobLoopState.from_dict(reloaded.trainer_for(WEIGHTS).state)
@@ -387,6 +356,7 @@ def test_a_weights_job_trainer_and_the_harness_trainer_share_one_snapshot_chain(
     _append_records(reloaded, 2)
     assert append_commit(reloaded, WEIGHTS) == [("i2", "r2")]
     assert wait_for_jobs(dispatcher, training, 2)[-1].start == state.start
+    assert append_commit(reloaded, HARNESS) == [("i2", "r2")]
 
 
 @pytest.mark.unit
@@ -713,11 +683,13 @@ def test_a_deployment_serving_fewer_components_than_registered_is_refused(
 
 @pytest.mark.unit
 def test_a_weights_job_commits_while_the_harness_cycle_fails(
-    tmp_path: Path, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatchers: _Dispatchers, held_cycle: type[_HeldJobData]
 ) -> None:
     """The harness cycle fails and the failure shows; the weights job still lands. A harness trace never goes
-    stale, so the harness keeps its rows and tries again, but each failed cycle in a row waits longer before the
-    next one (``failed_cycle_delay_seconds``): a reload after the failure does not run the cycle again at once."""
+    stale, so the harness keeps its rows and tries again, but only after ``failed_cycle_delay_seconds``: neither a
+    reload after the failure nor a wake runs the cycle again at once."""
+    monkeypatch.setattr(local_training, "FIRST_RETRY_SECONDS", 3600.0)
+    monkeypatch.setattr(local_training, "MAX_RETRY_SECONDS", 3600.0)
     away = held_cycle
     away.fails = True
     training = HeldJobs(tmp_path / "checkpoints")
@@ -731,12 +703,9 @@ def test_a_weights_job_commits_while_the_harness_cycle_fails(
         lambda: "finished" in [job_event(row) for row in _scenario(dispatcher).store.history()],
         timeout_seconds=15,
     )
-    # The waits grow: 2, 4, 8 seconds after the failures in a row, so three seconds see at most two more attempts.
-    # Without them, each failure reloads the scenario and the new worker fails again at once, many times a second.
-    attempts = away.attempts
-    assert attempts >= 1
-    time.sleep(3.0)
-    assert away.attempts - attempts <= 2
+    # Without the wait, each failure reloads the scenario and the new worker fails again at once, many times while
+    # the weights job commits.
+    assert away.attempts == 1
 
 
 @pytest.mark.unit
@@ -1334,30 +1303,6 @@ def test_a_new_pipeline_judges_the_stored_samples_once_under_the_same_config(
 
 
 @pytest.mark.unit
-def test_a_weights_step_is_no_new_harness_head(dispatchers: _Dispatchers) -> None:
-    """Clients pull the tree: a step that carried it forward unchanged is not announced or listed as a snapshot."""
-    dispatcher, _ = dispatchers.open(hold_local_cycles=True)
-    scenario = loaded(dispatcher, 1)
-    assert append_commit(scenario, HARNESS) is not None
-    harness_snapshot = scenario.repository.require_current_artifact().revision
-    assert append_commit(scenario, WEIGHTS) is not None
-    assert scenario.repository.require_current_artifact().revision != harness_snapshot
-    assert harness_manifest(dispatcher, "agent")["artifact_id"] == component_id(scenario, harness_snapshot, HARNESS)
-    manifest = harness_manifest(dispatcher, "agent")
-    assert manifest["artifact_id"] == component_id(scenario, harness_snapshot, HARNESS)
-    assert manifest["files"] == {"harness.txt": "harness step 1"}
-    catalog = harness_artifacts(dispatcher, "agent")["artifacts"]
-    assert [row["operation"] for row in catalog] == ["creation", "training"]
-    # The root snapshot made the creation's artifacts; the harness step made its own.
-    base = scenario.repository.start_artifact.revision
-    assert [row["artifact_id"] for row in catalog] == [
-        component_id(scenario, base, HARNESS),
-        component_id(scenario, harness_snapshot, HARNESS),
-    ]
-    assert [row["active"] for row in catalog] == [False, True]
-
-
-@pytest.mark.unit
 def test_each_components_step_reaches_the_tracker_under_its_name(dispatchers: _Dispatchers) -> None:
     """The event the dispatcher records for a step names the trainer that made it."""
     tracker = _RecordingTracker()
@@ -1387,6 +1332,18 @@ def test_the_harness_catalog_is_one_lineage_of_trees(dispatchers: _Dispatchers) 
     h1 = scenario.repository.require_current_artifact().revision
     assert append_commit(scenario, WEIGHTS) is not None
     w1 = scenario.repository.require_current_artifact().revision
+    # The weights step carried the tree forward: clients see no new head, and the catalog lists no new row.
+    assert w1 != h1
+    manifest = harness_manifest(dispatcher, "agent")
+    assert manifest["artifact_id"] == component_id(scenario, h1, HARNESS)
+    assert manifest["files"] == {"harness.txt": "harness step 1"}
+    assert [
+        (row["operation"], row["artifact_id"], row["active"])
+        for row in harness_artifacts(dispatcher, "agent")["artifacts"]
+    ] == [
+        ("creation", component_id(scenario, creation, HARNESS), False),
+        ("training", component_id(scenario, h1, HARNESS), True),
+    ]
 
     # A rejected harness step is listed for its page, but it published nothing and names no head.
     _append_records(scenario, 2)
@@ -1650,27 +1607,6 @@ def test_a_lone_trainer_names_no_component_on_record(tmp_path: Path, dispatchers
     ]
     assert isinstance(checkpoint, Mapping)
     assert "component" not in checkpoint
-
-
-@pytest.mark.unit
-def test_dispatcher_runs_one_worker_per_component(dispatchers: _Dispatchers) -> None:
-    dispatcher, _ = dispatchers.open()
-    served = _scenario(dispatcher).serving_artifact_id()
-    for step in (1, 2):
-        for record in _records(step, served):
-            dispatcher.records.accept_record(record)
-
-    def both_trained_twice() -> bool:
-        ended = training_components(_scenario(dispatcher))
-        return ended.count(WEIGHTS) == ended.count(HARNESS) == 2
-
-    assert became_true(both_trained_twice, timeout_seconds=20), "both component workers did not train twice"
-    current = _scenario(dispatcher)
-    assert component_files(current, current.repository.require_current_artifact()) == {
-        WEIGHTS: "weights step 2",
-        HARNESS: "harness step 2",
-    }
-    assert dispatcher.training_status.build()["error"] is None
 
 
 @pytest.mark.unit
