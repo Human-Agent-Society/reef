@@ -247,12 +247,16 @@ class ItemSets(ScenarioHolds):
         if not wanted:
             return {}
         item_sets = self.database.item_sets_table
-        statement = (
-            select(item_sets.c.name, func.count())
-            .where(item_sets.c.owner == owner, item_sets.c.kind == kind, item_sets.c.name.in_(wanted))
-            .group_by(item_sets.c.name)
-        )
-        return {str(row[0]): int(row[1]) for row in connection.execute(statement)}
+        counts: dict[str, int] = {}
+        for chunk in batches(wanted):
+            statement = (
+                select(item_sets.c.name, func.count())
+                .where(item_sets.c.owner == owner, item_sets.c.kind == kind, item_sets.c.name.in_(chunk))
+                .group_by(item_sets.c.name)
+            )
+            for row in connection.execute(statement):
+                counts[str(row[0])] = int(row[1])
+        return counts
 
     def collection_count(self, connection: Connection, owner: str, benchmarks: Iterable[str]) -> int:
         """The number of distinct task items of ``owner`` in the benchmarks ``benchmarks``: a task of two of them
@@ -261,10 +265,15 @@ class ItemSets(ScenarioHolds):
         if not wanted:
             return 0
         item_sets = self.database.item_sets_table
-        statement = select(func.count(item_sets.c.item_id.distinct())).where(
-            item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(wanted)
-        )
-        return int(connection.execute(statement).scalar_one())
+        seen: set[str] = set()
+        for chunk in batches(wanted):
+            statement = (
+                select(item_sets.c.item_id)
+                .where(item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(chunk))
+                .distinct()
+            )
+            seen.update(connection.execute(statement).scalars())
+        return len(seen)
 
     def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:
         check_owner(owner)

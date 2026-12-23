@@ -69,9 +69,12 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     changed = {**existing, name: collection}
     # Validate missing child collections and cycles before checking the scenarios that hold this collection.
     after_benchmarks = set(collection_benchmarks(changed, name))
-    before_benchmarks = set(collection_benchmarks(existing, name)) if name in existing else set()
-    if after_benchmarks - before_benchmarks:
-        affected = set(containing_collections(changed, name))
+    affected_before = set(containing_collections(existing, name)) if name in existing else set()
+    affected = set(containing_collections(changed, name))
+    before_holders = store.holds.holders(owner, "collection", sorted(affected_before)) if affected_before else ()
+    # Always check train-held scenarios when the saved collection holds any benchmark, so a stale pre-read cannot
+    # skip the check after a concurrent removal.
+    if after_benchmarks:
         holders = store.holds.holders(owner, "collection", sorted(affected))
         train_uses = {
             scenario: [Use(False, True)]
@@ -85,7 +88,8 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
             check_uses(data, owner, train_uses)
     store.task_collections.write(owner, collection)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
-    scenarios = store.holds.holders(owner, "collection", containing_collections(stored, name))
+    after_holders = store.holds.holders(owner, "collection", containing_collections(stored, name))
+    scenarios = sorted(set(before_holders) | set(after_holders))
     if scenarios:
         logger.info(
             "the collection %r of %r changed: syncing the %d scenarios that hold it", name, owner, len(scenarios)

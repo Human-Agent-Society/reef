@@ -521,11 +521,15 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
         await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
         assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
         assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "train"})).status == 200
-        # Refuse adding a new benchmark when the holding scenario cannot train imported tasks.
+        # Refuse adding a new benchmark or saving existing benchmarks when the holding scenario cannot train
+        # imported tasks (a stale pre-read may already hold a benchmark removed concurrently).
         monkeypatch.setattr(dispatcher_settings.DispatcherSettings, "check_use", refuse_train_tasks)
         refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})
         assert refused.status == 400
         assert "cannot train imported tasks" in await refused.text()
+        same_refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
+        assert same_refused.status == 400
+        assert "cannot train imported tasks" in await same_refused.text()
         current = await (await client.get(f"{stored}/base", headers=AUTH)).json()
         assert current["benchmarks"] == ["lite"]
         # Removing a benchmark still succeeds.
