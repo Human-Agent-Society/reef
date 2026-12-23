@@ -10,7 +10,7 @@ import hashlib
 import shutil
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
@@ -429,16 +429,27 @@ class SQLiteScenarioStorage(ItemScenarioStorage):
         with self._lock:
             if not self._closed:
                 self._closed = True
-                for _, anchor in self._memory_anchors.values():
-                    anchor.close()
+                anchors = list(self._memory_anchors.values())
                 self._memory_anchors.clear()
+                errors: list[BaseException] = []
+
+                def _close(step: Callable[[], object]) -> None:
+                    try:
+                        step()
+                    except BaseException as exc:
+                        errors.append(exc)
+
                 try:
+                    for _, anchor in anchors:
+                        _close(anchor.close)
                     if self._owns_data:
                         # The data store shares the task file store, so it closes first.
-                        self.data.close()
-                    self.task_files.close()
+                        _close(self.data.close)
+                    _close(self.task_files.close)
                 finally:
                     self.close_observers()
+                if errors:
+                    raise errors[0]
 
     def _ensure_open(self) -> None:
         if self._closed:

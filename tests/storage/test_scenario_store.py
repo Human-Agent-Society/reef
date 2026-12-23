@@ -206,6 +206,29 @@ def test_close_is_idempotent_and_rejects_further_use(session, monkeypatch):
         session.observe(CommitObserver())
 
 
+def test_sqlite_storage_closes_observers_and_task_files_when_an_anchor_fails_to_close(monkeypatch):
+    closed: list[str] = []
+
+    class RecordingObserver(CommitObserver):
+        def close(self) -> None:
+            closed.append("observer")
+
+    storage = SQLiteScenarioStorage(observers=(RecordingObserver(),))
+    session = storage.open("math")
+    session.close()
+    monkeypatch.setattr(storage.task_files, "close", lambda: closed.append("task_files"))
+    _, anchor = next(iter(storage._memory_anchors.values()))
+
+    def fail_close() -> None:
+        raise RuntimeError("anchor close failed")
+
+    monkeypatch.setattr(anchor, "close", fail_close)
+
+    with pytest.raises(RuntimeError, match="anchor close failed"):
+        storage.close()
+    assert closed == ["task_files", "observer"]
+
+
 def sqlite_session(*, database=None, initial_commit_number=0):
     opened = SQLiteScenarioDatabase(database)
     files = LocalTaskFileStore()

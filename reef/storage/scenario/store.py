@@ -329,8 +329,8 @@ class ScenarioStorage(ABC):
 
     @property
     def data_store(self) -> DataStore | None:
-        """The data store that keeps the scenarios' records and the items that they train on, or None. A training
-        job's data directory must be in this store, as the job reads the task files of these items."""
+        """The data store that keeps the scenarios' records and the items that they train on, or None. Training jobs
+        use this store when the deployment supplies no separate data store."""
         return None
 
     def sample_store(self, scenario: str, session: ScenarioStore) -> SampleStore | None:

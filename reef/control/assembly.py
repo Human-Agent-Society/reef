@@ -314,13 +314,13 @@ def assemble_dispatcher(
     workers = ServiceWorkers()
     live = LiveObjects() if live is None else live
     data_store = live.data_store
-    # The store of the job data directories of the training jobs: the store of the items that the scenarios train on,
-    # then the deployment's data store, or one in memory.
+    # The store of the job data directories of the training jobs: the deployment's data store when supplied, else
+    # the store of the items that the scenarios train on, or one in memory.
     job_directory_store: DataStore
-    if scenario_storage.data_store is not None:
-        job_directory_store = scenario_storage.data_store
-    elif data_store is not None:
+    if data_store is not None:
         job_directory_store = data_store
+    elif scenario_storage.data_store is not None:
+        job_directory_store = scenario_storage.data_store
     else:
         job_directory_store = memory_data_store()
 
