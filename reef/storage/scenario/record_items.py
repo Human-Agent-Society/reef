@@ -534,7 +534,7 @@ class ItemRecordStore(RecordStore):
         first: dict[str, AgentRecord] = {}
         for item in items:
             earlier = first.setdefault(item.agent_record_id, item)
-            if record_digest(record_content(earlier)) != record_digest(record_content(item)):
+            if earlier is not item and record_digest(record_content(earlier)) != record_digest(record_content(item)):
                 raise RecordConflictError(f"record {item.agent_record_id!r} is given twice with other content")
         try:
             created = self.data.create(
@@ -543,10 +543,12 @@ class ItemRecordStore(RecordStore):
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
         stored = dict(zip(first, created, strict=True))
-        retried = {
-            item.item_id: self.record(item)
-            for item in self.data.read_many(self.owner, [result.item_id for result in created if not result.inserted])
-        }
+        retry_ids = [result.item_id for result in created if not result.inserted]
+        retried = (
+            {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}
+            if retry_ids
+            else {}
+        )
         results: list[AppendResult] = []
         for item in items:
             result = stored.pop(item.agent_record_id, None)

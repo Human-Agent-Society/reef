@@ -138,6 +138,26 @@ def test_a_read_of_many_items_gives_each_known_one_once_in_the_order_asked(store
     assert store.read_many("acme", []) == ()
 
 
+def test_read_many_with_empty_ids_validates_owner_and_opens_no_transaction(store, monkeypatch):
+    transaction_calls = 0
+    real_transaction = store.transaction
+
+    def spy_transaction(*args, **kwargs):
+        nonlocal transaction_calls
+        transaction_calls += 1
+        return real_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(store, "transaction", spy_transaction)
+    assert store.read_many("acme", []) == ()
+    assert store.read_many("acme", [], content=False) == ()
+    assert transaction_calls == 0
+    with pytest.raises(ValueError, match="owner"):
+        store.read_many("bad/owner", [])
+    assert transaction_calls == 0
+    assert store.read_many("acme", ["missing"]) == ()
+    assert transaction_calls == 1
+
+
 def test_only_the_create_that_stores_an_item_marks_it_inserted(store):
     (first,) = store.create("acme", [trajectory("t1")])
     assert first.inserted
