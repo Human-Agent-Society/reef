@@ -19,6 +19,7 @@ from reef.control.operations.harness_imports import QueuedImports
 from reef.core.http.auth import EVALUATION_ROUTES, PAGE_ROUTES, ROUND_MODEL_ROUTES, ROUND_ROUTES, SIGNED_DOWNLOADS
 from reef.core.http.public import ROUTES
 from reef.core.http.routes import PARAMETER, PublicRoute, RouteTarget
+from reef.core.http.wire import scenario_header
 from reef.data.app import create_data_app
 from reef.inference.api.app import build_inference_app
 from reef.inference.api.service import INFERENCE_PATHS
@@ -143,6 +144,10 @@ def test_the_target_comes_from_the_path_or_the_scenario_header() -> None:
     assert state.target({"scenario": "math", "owner": "src", "key": "k"}, {}, {}) == RouteTarget("math", None)
     train = ROUTES["records.post_train"]
     assert train.target({}, {"X-Reef-Scenario": " math "}, {}) == RouteTarget("math", None)
+    two_headers = {"x-reef-scenario": "a", "X-Reef-Scenario": "b"}
+    assert (
+        train.target({}, two_headers, {}) == RouteTarget(scenario_header(two_headers), None) == RouteTarget("b", None)
+    )
     assert train.target({}, {}, {"scenario": "math"}) == RouteTarget(None, None)
     # A page reads the query's scenario when the header is absent, as the page itself does.
     page = ROUTES["system.get_request_page"]

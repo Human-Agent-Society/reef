@@ -159,8 +159,9 @@ class PublicRoute(Route):
         and its query. Output:
 
         - ``scenario`` is the ``{scenario}`` parameter. For a ``scenario_header`` route, it is the stripped
-          ``x-reef-scenario`` header; a route that a page key opens reads the stripped ``scenario`` query parameter
-          when the header is absent. An empty value gives None.
+          ``x-reef-scenario`` header; of header names that differ only in case, the last one counts, as in
+          ``reef.core.http.wire.scenario_header``. A route that a page key opens reads the stripped ``scenario``
+          query parameter when the header is absent. An empty value gives None.
         - ``owner`` is the ``{owner}`` parameter of a namespace route (``/reef/namespaces/{owner}``), else None.
           The ``{owner}`` of another route, such as the state of a round, names no namespace.
 
@@ -172,9 +173,9 @@ class PublicRoute(Route):
         if "scenario" in names:
             scenario: str | None = path_parameters["scenario"]
         elif self.scenario_header:
-            values = [value for name, value in headers.items() if name.lower() == SCENARIO_HEADER]
-            if values:
-                scenario = values[0].strip()
+            normalized = {name.lower(): value for name, value in headers.items()}
+            if SCENARIO_HEADER in normalized:
+                scenario = normalized[SCENARIO_HEADER].strip()
             elif "page_key" in self.credentials:
                 scenario = query.get("scenario", "").strip()
             else:
