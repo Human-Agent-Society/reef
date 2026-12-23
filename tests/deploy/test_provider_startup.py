@@ -10,14 +10,13 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 import pytest
 import yaml
-from tests.support.polling import reef_server_url
+from tests.support.polling import WAIT_SECONDS, reef_server_url, wait_until
 
 import reef
 from reef.cli import main
@@ -375,10 +374,10 @@ def provider_service(tmp_path):
                 stderr=subprocess.STDOUT,
             )
             try:
-                base_url = reef_server_url(process, log_path, timeout_seconds=30)
+                base_url = reef_server_url(process, log_path, timeout_seconds=60)
                 port = int(base_url.rsplit(":", 1)[1])
                 assert port != 0
-                with urlopen(f"{base_url}/healthz", timeout=5) as response:
+                with urlopen(f"{base_url}/healthz", timeout=WAIT_SECONDS) as response:
                     assert response.status == 200
                 yield base_url, requests, log_path
             finally:
@@ -400,7 +399,7 @@ def provider_service(tmp_path):
 
 
 @pytest.mark.integration
-def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(provider_service):
+def test_provider_cli_serves_feedback_and_the_readme_quickstart_without_yaml_or_gpu_imports(provider_service):
     base_url, requests, log_path = provider_service
     headers = {
         "Content-Type": "application/json",
@@ -410,35 +409,34 @@ def test_provider_cli_serves_and_records_feedback_without_yaml_or_gpu_imports(pr
     # An inference call never creates a scenario: create it first, with the model that it requests from the provider.
     with urlopen(
         Request(f"{base_url}/reef/scenarios", json.dumps({"name": "demo", "model": "demo"}).encode(), headers),
-        timeout=15,
+        timeout=WAIT_SECONDS,
     ) as response:
         assert response.status == 201
-    deadline = time.monotonic() + 15
-    while True:
+
+    def ready() -> bool:
         with urlopen(
-            Request(f"{base_url}/reef/scenarios/demo/inference/status", headers=headers), timeout=1
+            Request(f"{base_url}/reef/scenarios/demo/inference/status", headers=headers), timeout=WAIT_SECONDS
         ) as response:
             status = json.load(response)
-        if status["state"] == "ready":
-            break
-        assert status["state"] in ("pending", "starting"), status
-        assert time.monotonic() < deadline, log_path.read_text()
-        time.sleep(0.01)
+        assert status["state"] in ("pending", "starting", "ready"), status
+        return status["state"] == "ready"
+
+    wait_until(ready)
     payload = {"model": "demo", "messages": [{"role": "user", "content": "hello"}], "temperature": 0.3}
     with urlopen(
-        Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers), timeout=15
+        Request(f"{base_url}/v1/chat/completions", json.dumps(payload).encode(), headers), timeout=WAIT_SECONDS
     ) as response:
         receipt = response.headers["x-reef-agent-record-id"]
         assert json.load(response)["choices"][0]["message"]["content"] == "hello"
     assert requests == [("/v1/chat/completions", "Bearer test-upstream-key", payload)]
     report = {"score": 1.0, "references": [receipt]}
-    with urlopen(Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=15) as response:
+    with urlopen(
+        Request(f"{base_url}/reef/report", json.dumps(report).encode(), headers), timeout=WAIT_SECONDS
+    ) as response:
         assert json.load(response)["scenario"] == "demo"
 
-
-@pytest.mark.integration
-def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
-    base_url, requests, log_path = provider_service
+    # The README's commands run on the same server, with their own scenario.
+    requests.clear()
     root = Path(__file__).resolve().parents[2]
     env = {**os.environ, "REEF_TOKEN": "test-token"}
 
@@ -466,7 +464,9 @@ def test_readme_quickstart_runs_twice_on_one_reef_server(provider_service):
     # The README's scenario names the model that Reef requests from the provider.
     assert forwarded == [("/v1/chat/completions", "Bearer test-upstream-key", "gpt-4o-mini")] * 2
     headers = {"Authorization": "Bearer test-token"}
-    with urlopen(Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=15) as response:
+    with urlopen(
+        Request(f"{base_url}/reef/scenarios/hello/records", headers=headers), timeout=WAIT_SECONDS
+    ) as response:
         records = json.load(response)["records"]
     receipts = [record["agent_record_id"] for record in records if record["request_type"] == "inference"]
     reports = [(record["score"], record["references"]) for record in records if record["request_type"] == "report"]

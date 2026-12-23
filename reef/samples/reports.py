@@ -263,8 +263,8 @@ class ReportGroup:
 
 @dataclass(frozen=True)
 class SkippedReport:
-    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and logs
-    ``reason`` at the debug level."""
+    """``make_sample`` returns this for a valid report that cannot train. The stage releases the report, and the reports
+    after it train. The process that called ``make_sample`` logs ``reason`` as a warning with the report's ID."""
 
     reason: str
 
@@ -340,7 +340,8 @@ class ReportSamples(Samples):
         return ReportGrouping()
 
     def make_sample(self, context: ReportContext) -> Sample | SkippedReport:
-        """Assemble valid feedback into data; raise on a broken training contract.
+        """Assemble valid feedback into data; raise on a fault of the configuration, which stops every report after
+        this one too.
 
         The default is the report's trajectories as one ATIF trajectory sample (``make_trajectory``) with the
         report's score and its ``feedback``, when that is a string or an object, and the task that the report names
@@ -358,10 +359,11 @@ class ReportSamples(Samples):
         context = report_candidate(record_set).context
         sample = self.make_sample(context)
         if isinstance(sample, SkippedReport):
-            logger.debug(
-                "%s made no sample of the report %s: %s",
-                type(self).__name__,
+            logger.warning(
+                "scenario %r: report %s does not train, because %s made no sample of it: %s",
+                context.report.scenario,
                 context.report.agent_record_id,
+                type(self).__name__,
                 sample.reason,
             )
             return SampleResult.skipped()

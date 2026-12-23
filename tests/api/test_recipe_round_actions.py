@@ -152,7 +152,7 @@ def test_an_action_refuses_a_bad_request_and_keeps_no_result(tmp_path: Path) -> 
         # No refused action wrote anything.
         assert nothing_written(dispatcher, run_id, "k")
         unknown = await client.get(f"{ROUND}/train/k", headers=src)
-        assert unknown.status == 400
+        assert unknown.status == 404 and "no train action with the key 'k'" in await unknown.text()
 
     in_round(dispatcher, check, actions=("register_set", "train"), objectives=("sft", "opd"))
 

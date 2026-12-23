@@ -15,7 +15,7 @@ on:
       - "docker/**/*.md"
       - "recipes/**/*.md"
       - "reef/**/*.md"
-      # Protocol validation imports the live queue registry and message parsers.
+      # The data service API check imports the live queue registry and message parsers.
       - "reef/**/*.py"
       - "pyproject.toml"
       - "recipes/basic/local-sglang.yaml"
@@ -93,12 +93,12 @@ jobs:
       - name: Check documentation links
         run: npm run check:docs
 
-      - name: Set up Python for the proposed service protocol
+      - name: Set up Python for the data service API check
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Validate the proposed service protocol
+      - name: Validate the internal data service API
         working-directory: .
         run: |
           python -m pip install -e . -r docs/reference/data-service-rest/validation-requirements.txt

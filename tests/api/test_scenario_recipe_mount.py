@@ -12,10 +12,14 @@ from typing import Any
 
 import pytest
 import yaml
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.activation_rule_plugin import AcceptsOnlyRule
+from tests.support.artifact_evaluations import ArtifactRuntime
 from tests.support.harness_jobs import evolution_config
 from tests.support.recipe_files import SFT_MOUNT, WEIGHT_TRAINING_RECIPE
 from tests.support.recipe_sources import tar_gz
+from tests.support.training_deployment import LocalServingFactory
 
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
@@ -50,6 +54,7 @@ class TinkerOnlyAlgorithm(TinkerAlgorithm):
     """An algorithm with a class for Tinker only."""
 
     name = "tinker-only"
+    loss_fn = "importance_sampling"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
         return {}
@@ -62,12 +67,21 @@ class TinkerOnlyRecipe(WeightTrainingRecipe):
     algorithm = TinkerOnlyAlgorithm
 
 
+@dataclass(frozen=True, kw_only=True)
+class SilentEvaluationRecipe(WeightTrainingRecipe):
+    """A weight recipe whose evaluation is a rule that can never activate a version."""
+
+    evaluation = AcceptsOnlyRule
+
+
 class ManualOnlyJobData(SFTJobData):
     """SFT job data that implements only the ``manual`` training mode."""
 
     supported_training_modes = frozenset({"manual"})
 
 
+#: A recipe whose activation rule can never activate a version.
+SILENT = {**MOUNTED, "activation": {"module": "tests.support.activation_rule_plugin:AcceptsOnlyRule"}}
 #: SFT whose jobs start only for a training request.
 MANUAL_ONLY = deep_merge(
     SFT_MOUNT,
@@ -206,6 +220,16 @@ CHECKED_REFUSALS = [
         {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
         "cannot train on the stub training backend",
         id="algorithm-of-another-backend",
+    ),
+    pytest.param(
+        SILENT,
+        "AcceptsOnlyRule activates no version after its evaluation: it reads scores",
+        id="rule-that-never-activates",
+    ),
+    pytest.param(
+        {"implementation": f"{__name__}:SilentEvaluationRecipe", "jobs": {"job_samples": 1}},
+        "AcceptsOnlyRule activates no version after its evaluation",
+        id="evaluation-that-never-activates",
     ),
 ]
 REFUSED = [
@@ -442,6 +466,59 @@ def test_a_restart_runs_the_recipes_mode(tmp_path: Path, monkeypatch: pytest.Mon
             assert current.trainer.pipeline.context.training_mode == "manual"
     finally:
         restarted.close()
+
+
+@pytest.mark.unit
+def test_a_stored_rule_that_never_activates_loads_and_serves_with_one_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = deployment(tmp_path)
+    repository = InMemoryRepositoryBackend.factory(directory=tmp_path / "repository")
+    monkeypatch.setattr(assembly, "build_artifact_backend", lambda settings: repository)
+    # An engine that answers each call, in place of the stand-in that has none.
+    monkeypatch.setattr(LocalServingFactory, "__call__", lambda *arguments: ArtifactRuntime())
+    before = assembly.build_dispatcher(settings, environ={})
+    try:
+        # A Reef without the check stored this recipe. Below the HTTP route, creation does not check a mount.
+        before.lifecycle.create_scenario("math", recipe=SILENT)
+        served = before.settings.scenario_settings("math")["served"]
+    finally:
+        before.close()
+
+    async def run(app: web.Application) -> None:
+        async with TestClient(TestServer(app)) as client:
+            loaded = await settings_of(client, "math")
+            assert loaded["recipe"]["activation"] == SILENT["activation"]
+            assert loaded["served"] == served and served["weights"]
+            # The serving worker starts the model again after the load.
+            for _ in range(200):
+                status = await (await client.get("/reef/scenarios/math/inference/status", headers=AUTH)).json()
+                if status["state"] == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                pytest.fail(f"the model did not start: {status}")
+            response = await client.post(
+                "/v1/chat/completions",
+                headers={**AUTH, "x-reef-scenario": "math"},
+                json={"model": "active", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert response.status == 200, await response.text()
+            # A new activation setting that selects the rule is refused; one that replaces it is stored.
+            url = "/reef/scenarios/math/update"
+            assert (await client.post(url, headers=AUTH, json={"activation": {"module": "always"}})).status == 200
+            refused = await client.post(url, headers=AUTH, json={"activation": None})
+            assert refused.status == 400 and "activates no version after its evaluation" in await refused.text()
+            assert (await settings_of(client, "math"))["activation"] == {"module": "always", "config": {}}
+
+    caplog.clear()
+    # build_app loads the scenarios in a thread of its own, so the capture starts before it.
+    with caplog.at_level("WARNING", logger="reef.control.scenario.registry"):
+        asyncio.run(run(assembly.build_app(settings, environ={})))
+    warnings = [
+        record.getMessage() for record in caplog.records if "activation rule is refused" in record.getMessage()
+    ]
+    assert len(warnings) == 1 and "AcceptsOnlyRule activates no version after its evaluation" in warnings[0]
 
 
 #: The package of an uploaded recipe source: SFT stages of its own. The test process never imports it.

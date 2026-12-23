@@ -238,8 +238,9 @@ a full-parameter engine that you deploy on Modal, takes the same classes. The cl
      - Required
      - What it is
    * - ``loss_fn``
-     - No
-     - The name of a built-in loss of Tinker, such as ``cross_entropy``. The default is ``importance_sampling``.
+     - Yes
+     - The name of a built-in loss of Tinker, such as ``cross_entropy`` or ``importance_sampling``. A class can inherit
+       it from another algorithm. Reef refuses a named class without it when Python defines the class.
    * - ``inputs(rows, base_logprobs, *, kl_coef)``
      - Yes
      - The ``loss_fn_inputs`` of each row: one dictionary for each row of ``rows``, in their order.

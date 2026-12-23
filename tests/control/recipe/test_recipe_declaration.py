@@ -135,6 +135,7 @@ class Renamed(MyAlgorithm):
 
 class MyTinkerAlgorithm(TinkerAlgorithm):
     name = "mine"
+    loss_fn = "importance_sampling"
 
     def inputs(self, rows: Any, advantages: Any, base_logprobs: Any) -> Any:
         return {}

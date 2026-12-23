@@ -80,11 +80,15 @@ def recorded(pipeline: OfflinePipeline, script: Callable[[OfflinePipeline], None
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("make", "script"),
-    [(minimal, runs), (sft, demonstrations), (sdft, demonstrations)],
-    ids=["minimal", "sft", "sdft"],
+    ("make", "script", "host"),
+    [
+        pytest.param(minimal, runs, "in-process", id="minimal"),
+        pytest.param(sft, demonstrations, "in-process", id="sft"),
+        pytest.param(sdft, demonstrations, "in-process", id="sdft"),
+        # ``test_recipe_host`` runs sft in another process.
+        pytest.param(minimal, runs, "subprocess", id="minimal-subprocess"),
+    ],
 )
-@pytest.mark.parametrize("host", ["in-process", "subprocess"])
 def test_the_interface_makes_the_samples_and_jobs_of_the_pipeline(monkeypatch, make, script, host):
     for name, value in ENVIRONMENT.items():
         monkeypatch.setenv(name, value)

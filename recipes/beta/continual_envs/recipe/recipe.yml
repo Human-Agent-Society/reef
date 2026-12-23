@@ -15,11 +15,12 @@ src:
   # A workspace access token of the generation service with the scope generators:write.
   secrets: [GENERATION_ACCESS_TOKEN]
 config:
-  # The generation service, a Reef Platform: its http or https URL, the generation spec (<name> or <name>@<version>),
-  # and the generator, whose tables and stage memory every run of the scenario shares. An http URL sends the access token
-  # and the sessions unencrypted: use one only in a network that you trust.
+  # Required. The generation service, a Reef Platform: its http or https URL. An http URL sends the access token and the
+  # sessions unencrypted: use one only in a network that you trust.
   service_url: ""
+  # Required. The generation spec, <name> or <name>@<version>.
   spec: ""
+  # Required. The generator, whose tables and stage memory every run of the scenario shares.
   generator: ""
   token_env: GENERATION_ACCESS_TOKEN
   # The build stage of the spec whose published tasks come back, and the parameters and stage targets of each run.
