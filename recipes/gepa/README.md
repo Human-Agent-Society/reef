@@ -23,9 +23,8 @@ reef recipe run my-agent recipes/gepa/recipe \
 ```
 
 To explain to the reflection model why a run scored what it did, replace `src/feedback.py` in a copy of the directory.
-`reef recipe status my-agent` shows the runs, and `reef recipe stop my-agent RUN_ID` stops one. On Linux, change
-`reef.host` and `reef.recipe-api-url` in a copy of the deployment file, so that a container reaches Reef, and start
-Reef with this copy and a long random token ([Run the example](../minimal/README.md#run-the-example) of `minimal`).
+`reef recipe status my-agent` shows the runs, and `reef recipe stop my-agent RUN_ID` stops one. On Linux, start Reef
+with the two flags and the random token of [Run the example](../minimal/README.md#run-the-example) of `minimal`.
 
 ## What it trains
 

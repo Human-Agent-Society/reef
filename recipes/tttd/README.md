@@ -10,7 +10,8 @@ algorithm on the first complete step of reports.
   update.
 - **You need:**
   - Linux, Docker and the [Reef GPU
-    image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), with Slime.
+    image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+    started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), with Slime.
   - Four GPUs for the example: two train and two serve. The example's README recommends at least 256 GiB of host
     memory for the 8 by 64 grid.
   - On [Tinker](../../docs/user-guide/production.rst#train-with-tinker) instead of Slime: Docker, a Tinker account
@@ -49,8 +50,8 @@ reef:
   recipe-api-url: http://host.docker.internal:8900
 ```
 
-On Linux, Docker does not give the host this name: see the
-[minimal recipe](../minimal/README.md#run-the-example) for the address to set.
+On Linux, Docker does not give the host this name. Start Reef with the two flags and the random token of the
+[minimal recipe](../minimal/README.md#run-the-example), and export the same `REEF_TOKEN` for the commands below.
 
 Start the recipe directory on the problem's scenario:
 
@@ -107,8 +108,8 @@ Each round of `recipe/src/run.py` does one of these:
    The recipe has no `tests/`, so the last candidate of a round serves. The round after it finds the new version as
    the serving one, and reads on.
 2. Else it reads the reports after the last job, and trains the first complete step:
-   - It leaves out each stale rollout: one that a version older than the serving one sampled (`max_artifact_lag`). A
-     step with such a rollout does not complete.
+   - It leaves out each stale rollout: one that none of the last `max_artifact_lag + 1` versions that served sampled.
+     A step with such a rollout does not complete.
    - It checks that one artifact sampled the whole step. A step that fails the check never trains.
    - It leaves out the groups whose rollouts all have the same score. When all groups do, the first group stays, as in
      the reference.

@@ -296,7 +296,7 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
         async with serving_client(dispatcher) as client:
             response = await client.post("/reef/report", headers={"x-reef-scenario": "math"}, json={"score": 1.0})
             assert response.status == 503
-            assert await response.text() == "cannot register math"
+            assert (await response.json())["error"]["message"] == "cannot register math"
 
     asyncio.run(run())
     with pytest.raises(ArtifactError, match="cannot register math"):

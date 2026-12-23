@@ -43,7 +43,11 @@ class RetrySelectionConflictError(EvaluationStateConflictError, ValueError):
     a ``ValueError``, so that a caller that catches the errors of a bad selection still catches it. A selected count
     below the stored count, or equal to the count of an unended attempt, is a replay, not a conflict: a retry
     accepts it and leaves that rollout unchanged.
+
+    Its code is ``retry_selection_conflict``.
     """
+
+    code = "retry_selection_conflict"
 
 
 @dataclass(frozen=True)

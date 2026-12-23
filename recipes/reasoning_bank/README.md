@@ -20,14 +20,21 @@ The deployment file, [`serve.yaml`](examples/serve.yaml), puts a pi harness in f
 directories. From the repository root:
 
 ```bash
-export REEF_TOKEN=reef-local
-reef serve -c recipes/reasoning_bank/examples/serve.yaml
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
+reef serve -c recipes/reasoning_bank/examples/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
+
+The two flags are for Linux ([Run the example](../minimal/README.md#run-the-example) of `minimal`): with Docker
+Desktop, leave them out. With them, other machines may reach Reef, so the first lines make a random token, in a file
+that only you can read.
 
 In another terminal, start the recipe directory on the scenario of the clients, which mounts no recipe file:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 reef recipe run reasoning-bank recipes/reasoning_bank/recipe --model qwen3-8b
 ```
 
@@ -43,9 +50,6 @@ With the default config, they send no report. Each round:
    the proposal serves. It replaces only the harness that served when the round's attempt opened: any other harness that
    is active at the end stays. A proposal that is active at the end already, since a person activated it, counts as
    served.
-
-On Linux, Docker does not know the name `host.docker.internal`: [Minimal recipe](../minimal/README.md#run-the-example)
-says what to set.
 
 `reef recipe status reasoning-bank` shows the runs, and `reef recipe stop reasoning-bank RUN_ID` stops one.
 

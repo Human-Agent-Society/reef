@@ -7,7 +7,8 @@ a recipe directory, `recipe/`: each round trains Slime's built-in `sao` algorith
 
 - **You will:** train Qwen2.5-1.5B-Instruct on three IMOAnswerBench problems, one optimizer step per scored rollout.
 - **You need:**
-  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training), which holds the Slime training stack.
+  - The [Reef GPU image](../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image), which holds the Slime training stack.
   - Docker: Harbor runs the verifier of each task in a container.
   - Two GPUs for the example: the actor and the critic share one, and the serving engine uses the other.
 

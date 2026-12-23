@@ -78,7 +78,8 @@ Returns the active harness tree, or the tree of another artifact.
    ``run`` : object
        Only for ``form=client``: how to run the agent. ``binary``, ``args`` and ``env`` start it; ``register`` and
        ``unregister`` are the agent's own commands that add and remove the layer; ``install`` is the pinned version of
-       the agent. Replace ``REEF_TOKEN_PLACEHOLDER`` in the files with the client's token.
+       the agent. Replace ``REEF_TOKEN_PLACEHOLDER`` in ``files`` and in the values of ``env``
+       with the client's token.
 
    ``synced`` : list of strings
        Only for ``form=client``: the path templates of the files to send back, such as

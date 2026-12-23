@@ -105,13 +105,13 @@ return the advantages ``(0.5, 1.0)`` in that order and record one completed prep
        assert signal.advantages == (0.5, 1.0)
        assert signal.next_algorithm_state == {"jobs": 1}
 
-Run it from the repository root:
+Run your module from the repository root, with the name of your recipe in place of ``<name>``:
 
 .. code:: bash
 
-   python -m pytest tests/recipes/minimal/test_algorithm.py -q
+   python -m pytest tests/recipes/<name>/test_algorithm.py -q
 
-Expect ``1 passed``.
+Expect ``1 passed``. To run the finished module, give ``tests/recipes/minimal/test_algorithm.py``.
 
 **4. Train with it.** Put the two classes in a package that control and the training service can import (`Rules`_). `Mount
 <write-a-recipe.rst#mount-a-recipe-class>`__ a recipe file that names the recipe class

@@ -65,9 +65,9 @@ The rounds and the checks of the seeds run in the sandbox provider of `sandbox.t
 example. An E2B sandbox needs a public address of Reef, such as a proxy in front of it. Everyone reaches that address, and
 the service token opens the whole API: use a long random token, and never the `reef-local` of the other examples.
 
-With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.internal:8900`. Linux needs two other
-settings, which the [minimal recipe](../../minimal/README.md#run-the-example) gives: an address that Reef binds to and
-one that the containers reach.
+With `docker` on Docker Desktop, set `recipe-api-url` to `http://host.docker.internal:8900`. On Linux, add the two
+flags of the [minimal recipe](../../minimal/README.md#run-the-example) to `reef serve`: an address that Reef binds to
+and one that the containers reach.
 
 Keep the token in a file that only you can read, then start Reef with it. A second start uses the same file. The
 deployment file requires the token, so Reef does not start without one:

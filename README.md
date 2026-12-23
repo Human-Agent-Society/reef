@@ -207,20 +207,23 @@ Reef with the deployment file [`examples/slime/serve.yaml`](recipes/minimal/exam
 `REEF_MINIMAL_STATE_DIR` is the directory of its state, logs and checkpoints:
 
 ```bash
-export REEF_TOKEN=reef-local
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-On Linux, the container of a round does not reach a Reef that listens on `127.0.0.1`. Add
-`--reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900` to `reef serve`: the second address is
-that of Docker's bridge. Other machines may then reach Reef, so use a long random token in place of `reef-local`.
+The two flags are for Linux, where the container of a round does not reach a Reef that listens on `127.0.0.1`: the
+second address is that of Docker's bridge. Other machines may then reach Reef, and the token opens every route. So the
+first lines make a random token, in a file that only you can read. With Docker Desktop, leave out the two flags.
 
 In a second terminal, when `/healthz` answers, run the recipe on the scenario `demo`, which serves and trains the
 model of `--model`:
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json
