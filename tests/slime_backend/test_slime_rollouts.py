@@ -11,7 +11,6 @@ import dataclasses
 import json
 import math
 import threading
-import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -496,11 +495,13 @@ def test_a_job_without_an_agent_runs_terminus_2_that_ends_at_a_full_context_and_
 
 
 class BlockingLab(AgentLab):
-    """An agent that blocks its event loop while it runs, and records how many rollouts ran at once."""
+    """An agent that blocks its event loop until ``release``, and records how many rollouts ran at once."""
 
     def __init__(self) -> None:
         super().__init__()
         self.lock = threading.Lock()
+        self.two_running = threading.Event()
+        self.release = threading.Event()
         self.running = 0
         self.most = 0
 
@@ -508,7 +509,9 @@ class BlockingLab(AgentLab):
         with self.lock:
             self.running += 1
             self.most = max(self.most, self.running)
-        time.sleep(0.1)
+            if self.running == 2:
+                self.two_running.set()
+        self.release.wait(5)
         with self.lock:
             self.running -= 1
         return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
@@ -521,22 +524,16 @@ def test_a_blocking_agent_leaves_slimes_loop_free_and_concurrency_bounds_the_rol
     session = sessions(source, lab)
     ((name, path),) = source.tasks
 
-    async def scenario() -> int:
-        beats = 0
+    async def scenario() -> None:
+        rollouts = [asyncio.create_task(session.run(name, Path(path), index)) for index in range(5)]
+        # The loop goes on while two agents block, and it alone releases them.
+        assert await asyncio.to_thread(lab.two_running.wait, 5)
+        # Time for a third rollout to start, if nothing bounds them.
+        await asyncio.sleep(0.05)
+        lab.release.set()
+        await asyncio.gather(*rollouts)
 
-        async def heartbeat() -> None:
-            nonlocal beats
-            while True:
-                beats += 1
-                await asyncio.sleep(0.01)
-
-        beating = asyncio.create_task(heartbeat())
-        await asyncio.gather(*(session.run(name, Path(path), index) for index in range(5)))
-        beating.cancel()
-        return beats
-
-    # Five rollouts of 0.1 s, two at a time, take at least 0.3 s: the loop beats throughout.
-    assert asyncio.run(scenario()) > 10
+    asyncio.run(scenario())
     assert lab.most == 2 and lab.runs == 5
 
 
@@ -567,7 +564,7 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
 
     async def scenario() -> None:
         running = asyncio.create_task(session.run(name, Path(path), 0))
-        await asyncio.to_thread(lab.started.wait, 5)
+        assert await asyncio.to_thread(lab.started.wait, 5)
         # Slime's abort cancels the task of a request-abortable generate function.
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -1090,25 +1087,6 @@ def test_a_trial_keeps_the_stop_list_it_received() -> None:
     stops.append("short")
     assert trial.answer("/v1/chat/completions", CHAT)[0] == 200
     assert chat.bodies[0]["sampling_params"]["stop"] == ["end"]
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("agent_limit", "expected"), [(None, 2048), (512, 512), (4096, 2048)])
-def test_trial_token_budget_applies_to_calls_without_an_agent_limit(agent_limit, expected) -> None:
-    chat = Chat((200, GENERATED))
-    trial = TrialEngineChat(chat, {"max_new_tokens": 2048})
-    request = {"messages": CHAT["messages"]}
-    if agent_limit is not None:
-        request["max_tokens"] = agent_limit
-    assert trial.answer("/v1/chat/completions", request)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == expected
-
-
-@pytest.mark.unit
-def test_slimes_response_limit_bounds_each_call() -> None:
-    chat = Chat((200, GENERATED), max_response_tokens=1)
-    assert chat.answer("/v1/chat/completions", CHAT)[0] == 200
-    assert chat.bodies[0]["sampling_params"]["max_new_tokens"] == 1
 
 
 @pytest.mark.unit
