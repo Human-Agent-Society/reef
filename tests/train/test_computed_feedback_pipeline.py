@@ -6,23 +6,30 @@ These tests pin the mechanics of a pipeline with a judged ``TrajectorySamples`` 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from tests.support.polling import wait_for_value, wait_until
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.trajectories import policy_trajectory
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.trajectory.atif import source_record_id
-from reef.execution.jobs import BackgroundJobRunner, BackgroundJobWorker, Failed, JobContext, SupportsReceipt
-from reef.execution.sandbox.process import LocalExecutor, ProgramLaunchError
+from reef.execution.jobs import (
+    JOB_LISTENER,
+    BackgroundJobRunner,
+    BackgroundJobWorker,
+    Failed,
+    JobContext,
+    JobListener,
+    SupportsReceipt,
+)
+from reef.execution.sandbox.process import LocalExecutor
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -168,30 +175,13 @@ class _Crashes(BackgroundJobRunner):
         raise RuntimeError("boom")
 
 
-def test_real_worker_runs_the_judge_coroutine() -> None:
-    worker = BackgroundJobWorker(_Answers(), thread_name="test-jobs")
-    assert worker.submit(_Job("r1"))
-
-    deadline = time.monotonic() + 10.0
-    judgments: list = []
-    while not judgments and time.monotonic() < deadline:
-        judgments = worker.poll()
-        time.sleep(0.01)
-    assert [judgment.receipt for judgment in judgments] == ["r1"]
-    worker.close()
-
-
-def test_real_worker_resolves_a_crashing_judge_as_failed() -> None:
+def test_worker_resolves_a_crashing_runner_as_failed() -> None:
     worker = BackgroundJobWorker(_Crashes(), thread_name="test-jobs")
     assert worker.submit(_Job("r1"))
-
-    deadline = time.monotonic() + 10.0
-    judgments: list = []
-    while not judgments and time.monotonic() < deadline:
-        judgments = worker.poll()
-        time.sleep(0.01)
-    assert judgments == [Failed("r1")]
-    worker.close()
+    try:
+        assert wait_for_value(lambda: worker.poll() or None) == [Failed("r1")]
+    finally:
+        worker.close()
 
 
 class BlockingJobRunner(BackgroundJobRunner):
@@ -255,54 +245,63 @@ def test_worker_reports_incomplete_close_until_runner_finishes(monkeypatch: pyte
 
 
 class ProcessJobRunner(BackgroundJobRunner):
-    """Run a local process through the executor adapter inside a worker job."""
+    """Run a local process that ignores SIGTERM, and leave its cleanup to the worker."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
 
     async def run(self, job: SupportsReceipt) -> SupportsReceipt:
-        pending = asyncio.create_task(
-            asyncio.to_thread(
-                LocalExecutor().launch,
-                [
-                    sys.executable,
-                    "-c",
-                    "import os,pathlib,time; pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)",
-                ],
-                root=self.root,
-                workspace=self.root,
-                env={},
-                timeout=60,
-            )
+        program = (
+            "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)"
         )
-        try:
-            await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProgramLaunchError):
-                await pending
-            raise
+        await asyncio.to_thread(
+            LocalExecutor().launch,
+            [sys.executable, "-c", program],
+            root=self.root,
+            workspace=self.root,
+            env={},
+            timeout=60,
+        )
         return SupportsReceipt(job.receipt)
+
+
+class ProcessObserver(JobListener):
+    """Records whether the process of ``pid_file`` still exists when the job's result is out."""
+
+    def __init__(self, pid_file: Path) -> None:
+        self.pid_file = pid_file
+        self.process_exists: list[bool] = []
+
+    def job_ended(self) -> None:
+        try:
+            os.kill(int(self.pid_file.read_text()), 0)
+        except ProcessLookupError:
+            self.process_exists.append(False)
+        else:
+            self.process_exists.append(True)
 
 
 def test_worker_reaps_executor_process_before_publishing_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("reef.execution.jobs.CLOSE_GRACE_S", 0.01)
-    worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
-    worker.submit(SupportsReceipt("job"))
-    deadline = time.monotonic() + 5
+    monkeypatch.setattr("reef.execution.jobs.PROCESS_CLOSE_GRACE_S", 0.2)
     pid_file = tmp_path / "pid"
-    # write_text makes the file before it writes the pid: wait for the pid, not for the file.
-    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
-        time.sleep(0.01)
+    observer = ProcessObserver(pid_file)
+    worker = BackgroundJobWorker(ProcessJobRunner(tmp_path), thread_name="process-close")
+    listener = JOB_LISTENER.set(observer)
     try:
-        assert pid_file.exists() and pid_file.read_text()
-        pid = int(pid_file.read_text())
+        worker.submit(SupportsReceipt("job"))
+    finally:
+        JOB_LISTENER.reset(listener)
+    try:
+        # write_text makes the file before it writes the pid: wait for the pid, not for the file.
+        wait_until(lambda: pid_file.exists() and bool(pid_file.read_text()))
     finally:
         worker.close()
     assert worker.poll() == [Failed("job")]
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    assert observer.process_exists == [False]
 
 
 class SaturatedJobRunner(BackgroundJobRunner):
@@ -345,11 +344,10 @@ def test_repeated_receipts_are_distinct_submissions() -> None:
     assert worker.submit(_Job("same"))
     assert worker.submit(_Job("same"))
     results: list[SupportsReceipt] = []
-    deadline = time.monotonic() + 5
     try:
-        while len(results) < 2 and time.monotonic() < deadline:
-            results.extend(worker.poll())
-            time.sleep(0.01)
+        for _ in range(2):
+            if len(results) < 2:
+                results.extend(wait_for_value(lambda: worker.poll() or None))
         assert results == [_Judgment("same"), _Judgment("same")]
         assert worker.poll() == []
     finally:
@@ -398,10 +396,7 @@ def test_job_execution_can_stop_without_stopping_its_worker() -> None:
         assert not worker.closed
         runner.release.set()
         assert worker.submit(SupportsReceipt("second"))
-        deadline = time.monotonic() + 5
-        while "second" not in runner.calls and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert "second" in runner.calls
+        wait_until(lambda: "second" in runner.calls)
     finally:
         worker.close()
     results = worker.poll()
