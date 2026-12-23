@@ -13,8 +13,6 @@ from contextlib import contextmanager
 from reef_client.provider_protocol import provider_headers
 from reef_client.recipe import Reef
 
-#: The seconds that one call may take.
-TIMEOUT_SECONDS = 600.0
 #: The seconds before each repeat of a call that found no model.
 RETRY_WAITS = (2.0, 10.0)
 #: The statuses with which a model refuses the request itself, such as a context that is too long. Another attempt
@@ -74,17 +72,18 @@ class Model:
     """One model endpoint.
 
     Values: ``url`` is its address without ``/v1``. ``name`` is the model of each request; ``active`` is the model
-    that the scenario serves. ``key`` is the API key, or None. ``api`` is ``openai`` or ``anthropic``. Purpose:
-    ``of_config`` makes it from the recipe's config, and each iteration calls ``chat`` once.
+    that the scenario serves. ``key`` is the API key, or None. ``api`` is ``openai`` or ``anthropic``.
+    ``timeout_s`` is the seconds that one call may take. Purpose: ``of_config`` makes it from the recipe's config, and
+    each iteration calls ``chat`` once.
     """
 
-    def __init__(self, url: str, name: str, key: str | None, api: str) -> None:
+    def __init__(self, url: str, name: str, key: str | None, api: str, timeout_s: float) -> None:
         if api not in ("openai", "anthropic"):
             raise SettingsError(f"model_api is openai or anthropic, not {api!r}")
-        self.url, self.name, self.key, self.api = url.rstrip("/"), name, key, api
+        self.url, self.name, self.key, self.api, self.timeout_s = url.rstrip("/"), name, key, api, timeout_s
 
     @classmethod
-    def of_config(cls, reef: Reef, config: Mapping) -> "Model":
+    def of_config(cls, reef: Reef, config: Mapping, timeout_s: float) -> "Model":
         """The model of ``config``: the one at ``model_url`` with the key of the variable ``model_api_key_env``, or,
         without a ``model_url``, the one that the scenario serves. ``SettingsError`` when the scenario serves none, or
         when the variable is not set or one of Reef's."""
@@ -100,10 +99,10 @@ class Model:
             key = os.environ.get(variable) if variable else None
             if variable and not key:
                 raise SettingsError(f"model_api_key_env names {variable}, which is not set: add it to src.secrets")
-            return cls(str(config["model_url"]), name, key, api)
+            return cls(str(config["model_url"]), name, key, api, timeout_s)
         if reef.model_url is None:
             raise SettingsError("the scenario serves no model: set model_url to a model that reflects")
-        return cls(reef.model_url, name, reef.model_token, api)
+        return cls(reef.model_url, name, reef.model_token, api, timeout_s)
 
     def chat(self, prompt: str) -> str:
         """The text that the model answers to ``prompt``, sent as one user message; empty when the reply holds no text.
@@ -137,7 +136,7 @@ class Model:
             method="POST",
         )
         try:
-            with deadline(TIMEOUT_SECONDS), OPENER.open(request) as response:
+            with deadline(self.timeout_s), OPENER.open(request) as response:
                 answer = response.read()
         except urllib.error.HTTPError as exc:
             if exc.code < 400:

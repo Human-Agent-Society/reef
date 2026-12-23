@@ -9,7 +9,7 @@ version: "1"
 target: weights
 src:
   entry: src/run.py
-  # A round starts Designer calls for one hour at most, and the last one can take model_timeout_seconds more.
+  # A round starts Designer calls for one hour at most, and the last one can take model_timeout_s more.
   timeout_sec: 7200
   # The host of model_url, for a Designer outside Reef.
   egress: []
@@ -33,7 +33,7 @@ config:
   model: active
   model_api: openai
   model_options: {}
-  model_timeout_seconds: 1800
+  model_timeout_s: 1800
   model_url: ""
   model_api_key_env: ""
   # The most sandboxes of one check of the tasks.

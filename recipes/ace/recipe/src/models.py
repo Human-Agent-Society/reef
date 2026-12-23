@@ -69,9 +69,9 @@ class Model:
 
     def __init__(self, url: str, model: str, api_key: str | None, api: str = "openai", timeout_s: float = 600.0):
         if api not in ROUTES:
-            raise SystemExit(f"the api of a model is one of {', '.join(ROUTES)}, not {api!r}")
+            raise SystemExit(f"model_api is one of {', '.join(ROUTES)}, not {api!r}")
         if not timeout_s > 0:
-            raise SystemExit("the timeout_s of a model is above 0")
+            raise SystemExit("model_timeout_s is above 0")
         self.url = url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -108,7 +108,7 @@ class Model:
             if exc.code < 400:
                 raise SystemExit(
                     f"the model {self.model} answered with a redirect (HTTP {exc.code}), which a model call does not "
-                    "follow: set the url of the model to its last address"
+                    "follow: set model_url to its last address"
                 ) from exc
             if exc.code in PASSING or exc.code >= 500:
                 raise ModelUnavailableError(f"the model {self.model} answered HTTP {exc.code}") from exc
@@ -141,31 +141,29 @@ class Model:
         return text
 
 
-def model_of(reef: Reef, name: str, config: Mapping[str, Any]) -> Model:
-    """The model ``name``: the scenario's model for ``served``, else the entry of ``config``'s ``models``.
-    ``SystemExit`` names what is missing."""
-    if name == "served":
+def model_of(reef: Reef, config: Mapping[str, Any]) -> Model:
+    """The model of ``config``: the one named ``model`` at ``model_url``, with the key of the variable
+    ``model_api_key_env``, or, without a ``model_url``, ``active``, the one that the scenario serves. ``SystemExit``
+    names what is missing."""
+    url, name = str(config.get("model_url") or ""), str(config.get("model") or "active")
+    api, timeout_s = str(config.get("model_api", "openai")), float(config.get("model_timeout_s", 600))
+    if not url:
+        if name != "active":
+            raise SystemExit(
+                f"model is active without a model_url: set model_url to the address of the model {name!r}"
+            )
         if reef.model_url is None:
-            raise SystemExit("the scenario serves no model: name another one in models and model")
-        return Model(reef.model_url, "active", reef.model_token, str(config.get("served_api", "openai")))
-    entry = (config.get("models") or {}).get(name)
-    if not isinstance(entry, dict) or not entry.get("url") or not entry.get("model"):
-        raise SystemExit(f"models has no entry {name!r} with a url and a model")
-    key_name = str(entry.get("api_key_env") or "")
+            raise SystemExit("the scenario serves no model: set model_url and model to a model outside Reef")
+        return Model(reef.model_url, name, reef.model_token, api, timeout_s)
+    if name == "active":
+        raise SystemExit(f"active is the model that the scenario serves: set model to the name of the model at {url}")
+    key_name = str(config.get("model_api_key_env") or "")
     # The token of the round, which opens this run, is in such a variable.
     if key_name.startswith("REEF_"):
         raise SystemExit(
-            f"api_key_env of the model {name!r} names {key_name}: a name that starts with REEF_ is Reef's, and its value "
-            "never goes to a model outside. Give the key another name in src.secrets"
+            f"model_api_key_env names {key_name}: a name that starts with REEF_ is Reef's, and its value never goes to a "
+            "model outside. Give the key another name in src.secrets"
         )
     if key_name and not os.environ.get(key_name):
-        raise SystemExit(
-            f"{key_name}, the key of the model {name!r}, is not set: list it in src.secrets of recipe.yml"
-        )
-    return Model(
-        str(entry["url"]),
-        str(entry["model"]),
-        os.environ[key_name] if key_name else None,
-        str(entry.get("api", "openai")),
-        float(entry.get("timeout_s", 600)),
-    )
+        raise SystemExit(f"model_api_key_env names {key_name}, which is not set: list it in src.secrets of recipe.yml")
+    return Model(url, name, os.environ[key_name] if key_name else None, api, timeout_s)

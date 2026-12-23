@@ -22,9 +22,10 @@ config:
   job_samples: 1
   # The most of these runs that a round learns from, in order. 0 sets no limit.
   max_traces_per_step: 0
-  # The models that label a run without a score and write the memory items: served, or a name of models.
-  judge_model: served
-  extract_model: served
+  # The models that label a run without a score and write the memory items: active, the model that the
+  # scenario serves, or a name of models.
+  judge_model: active
+  extract_model: active
   # Models outside Reef by name: {url, model, api_key_env, api, timeout_s}. api is openai (the default), responses or
   # anthropic; url goes without /v1; api_key_env is a name of src.secrets. timeout_s is the
   # seconds of one call: 600, or at most 1500 for the judge and the extractor together.

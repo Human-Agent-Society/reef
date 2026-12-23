@@ -296,6 +296,8 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML{where}: {exc.problem}") from exc
     except (yaml.YAMLError, RecursionError) as exc:
         raise RecipeManifestError(f"{MANIFEST_FILE} is not valid YAML, or is nested too deeply") from exc
+    except UnicodeDecodeError as exc:
+        raise RecipeManifestError(f"{MANIFEST_FILE} is not a text file in UTF-8") from exc
     manifest = RecipeManifest.parse(document)
     for relative, label in ((DOCKERFILE, "the image"), (manifest.src.entry, "src.entry")):
         if not (directory / relative).is_file():
