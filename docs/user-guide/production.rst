@@ -320,15 +320,24 @@ start Reef with ``data-store: sqlite``.
 
 A recipe host now reads the uploaded recipe code from ``reef.recipe-sources``. It reads its own
 ``reef.recipe-host.config.sources`` only when ``reef.recipe-sources`` is not set. If a deployment file names a different
-store in each, copy the sources of the host's store to the store of ``reef.recipe-sources`` before you start this
-version. For two directories, copy the ``<sha256>.tar.gz`` files.
+store in each, do this before you start this version:
 
-A missing source stops the whole scenario, not only its recipe: control does not load the scenario. The scenario does
-not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the start,
-``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair the
-scenario without a restart, `upload the source again
-<../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__. Then send ``GET /reef/scenarios/{scenario}/recipe-runs``,
-which makes control load the scenario. The upload alone does not.
+#. Copy the sources of the host's store to the store of ``reef.recipe-sources``. For two directories, copy the
+   ``<sha256>.tar.gz`` files.
+#. Set ``reef.recipe-host.config.sources`` to the same store. If you go back to the older version, it then also finds
+   the sources that were uploaded after the upgrade.
+
+A mounted recipe whose source is missing stops its whole scenario: control does not load the scenario. The scenario
+does not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the
+start, ``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair
+the scenario without a restart:
+
+#. `Upload the source again <../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__.
+#. Send ``GET /reef/scenarios/{scenario}/recipe-runs``, which makes control load the scenario. The upload alone does
+   not.
+
+A run of a recipe directory whose source is missing fails, and its scenario still loads. Upload the source again, and
+start a new run.
 
 Train
 -----
