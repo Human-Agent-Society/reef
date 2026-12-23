@@ -52,14 +52,19 @@ The manifest
    target: weights
    src:
      entry: src/run.py
-     # A round waits for its training job only as long as Reef keeps no other round open; the job runs on after it.
-     timeout_sec: 600
+     # A round reads each report and its call, one call each, and waits for its job only as long as Reef keeps no other
+     # round open; the job runs on after it.
+     timeout_sec: 1200
    config:
      # A job trains job_samples reports: one optimizer step when Slime's global-batch-size is the same.
      job_samples: 4
      # A teacher sequence (the request, the demonstration and the response) longer than this does not train; 0 is no
      # limit.
      max_teacher_tokens: 2048
+     # A report whose version is more than max_artifact_lag versions older than the serving one does not train: 0 trains
+     # only what the serving version answered.
+     # The versions that a round of this run found serving count.
+     max_artifact_lag: 0
      # The parameters of each training job, which the training backend checks. SDFT's own loss: KL(teacher || student)
      # over the whole vocabulary. A deployment adds its backend's options, such as Slime's (examples/quickstart).
      job_parameters:
@@ -71,6 +76,8 @@ The manifest
 
 - ``job_samples``: the reports of one job.
 - ``max_teacher_tokens``: the longest teacher sequence that trains. The script puts it in each teacher request.
+- ``max_artifact_lag``: how many versions older than the serving one the version that answered a report's call may be.
+  The versions that a round of this run found serving count, not one that served only between two rounds.
 - ``job_parameters``: the parameters of each training job. ``algorithm_options`` holds the options of the ``sdft``
   algorithm (`The algorithm: the self-teacher and the KL loss`_). A deployment adds Slime's ``options`` with
   ``--config`` (`Run it`_).
@@ -102,12 +109,36 @@ The script reads its config like ``minimal``'s. It also holds the demonstration 
    config = reef.config
    job_samples = int(config.get("job_samples", 4))
    max_teacher_tokens = int(config.get("max_teacher_tokens", 0))
+   max_artifact_lag = int(config.get("max_artifact_lag", 0))
    job_parameters = dict(config.get("job_parameters", {}))
    number = reef.round.round
 
 ``make_plan`` decides what the round does. As in ``minimal``, a job that finished gives its artifact to propose,
-and the state keeps a cursor, ``through``, the last report that a job took. Then SDFT takes the next ``job_samples``
-reports after the cursor, oldest first:
+and the state keeps a cursor, ``through``, the last report that a job took. The state also keeps the versions that
+the rounds found serving. A report is stale when none of the last ``max_artifact_lag + 1`` of them answered its call: an older model's
+answer does not show what the served model does now:
+
+.. code:: python
+
+   def served_versions() -> list[str]:
+       """The versions that the rounds of this run found serving, oldest first, the serving one last: at most
+       ``max_artifact_lag + 1`` of them. Empty while the runtime has none: no sample is stale then."""
+       versions = list(reef.state.get("versions", []))
+       serving = reef.round.serving_artifact
+       if serving is not None and (not versions or versions[-1] != serving):
+           versions.append(serving)
+       return versions[-(max_artifact_lag + 1) :]
+
+
+   def stale(report: dict, versions: list[str]) -> bool:
+       """Whether another version than ``versions`` made the call of ``report``, or an unknown one. A report that does
+       not reference one call, or whose call the scenario no longer keeps, is not stale: it is left out later."""
+       if not versions or len(report["references"]) != 1:
+           return False
+       called = kept_record(report["references"][0])
+       return called is not None and called.get("artifact_id") not in versions
+
+SDFT takes the next ``job_samples`` reports after the cursor that are not stale, oldest first:
 
 .. code:: python
 
@@ -116,6 +147,8 @@ reports after the cursor, oldest first:
    plan["read"] = plan["through"]
    for report in reef.records(after_sequence=plan["through"], request_type="report"):
        plan["read"] = report["sequence"]
+       if stale(report, versions):
+           continue
        reports.append(report["agent_record_id"])
        if len(reports) == job_samples:
            # The job takes these reports: the cursor moves past the last one, and the next round reads on from it.
@@ -123,6 +156,9 @@ reports after the cursor, oldest first:
            return plan
    plan["missing"] = job_samples - len(reports)
    return plan
+
+A round that proposes an artifact starts no job. The artifact serves once Reef decides the round, so the next round
+reads the reports, against the version that serves then.
 
 Then the round registers the reports and trains. ``teacher_records`` writes a record of each report, with the
 teacher's request (`The samples: the teacher's request`_). ``register_set`` writes them as a trajectory set
@@ -153,18 +189,18 @@ with the parameters of the config:
        plan["sets"] = sets
        reef.state.set(f"round-{number}", plan)
    if plan["train"] is None:
-       reef.state.update(training=None, through=plan["through"])
+       reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
        # The next round opens once a report came after the last one read for each report that is missing, and reads
        # again from the cursor.
        reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
    elif not plan["sets"]:
        # No report trains, such as reports whose teacher_context is no text, or that retention removed. The cursor moves
        # past them all the same.
-       reef.state.update(training=None, through=plan["through"])
+       reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
        reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
    else:
        reef.train(key=f"round-{number}-job", sets=plan["sets"], objective="sdft", parameters=job_parameters)
-       reef.state.update(training=f"round-{number}-job", through=plan["through"])
+       reef.state.update(training=f"round-{number}-job", through=plan["through"], versions=plan["versions"])
        reef.resume_when(done=f"round-{number}-job")
 
 The next round opens when the job ends, and proposes its artifact. Without a job, the next round opens when a report

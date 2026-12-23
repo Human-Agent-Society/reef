@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from tests.support.records import inference, report
@@ -87,12 +88,13 @@ def run_round(
     config: dict,
     *,
     serving_artifact: str | None = None,
+    served_before: Sequence[str] = (),
     run_id: str | None = None,
 ) -> str:
     """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
-    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``recipe`` is the
-    name of a recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run
-    again."""
+    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``served_before``
+    are the versions that the rounds before kept in the script's state, oldest first. ``recipe`` is the name of a
+    recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run again."""
     dispatcher, served = reef.dispatcher, reef.served
     directory = recipe if isinstance(recipe, Path) else REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
@@ -108,7 +110,10 @@ def run_round(
                 objectives=manifest.permissions.objectives,
             )
             run_id = run.run_id
-            scenario_recipe_rounds(current, run_id).open(0, 1, None, None)
+            rounds = scenario_recipe_rounds(current, run_id)
+            rounds.open(0, 1, None, None)
+            if served_before:
+                rounds.write_state("state", "versions", list(served_before))
     work = RoundWork(
         run_id=run_id,
         round=0,

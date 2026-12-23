@@ -40,14 +40,15 @@ of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-s
 Each round:
 
 1. Reads the reports after the last job, with each report's place in its step's grid, and each attempt's call as the
-   chat template reads it.
+   chat template reads it. An attempt that a version older than the serving one sampled is stale
+   (`max_artifact_lag`) and takes no place, so its step does not train.
 2. Once one step holds an attempt at each place, checks that one artifact sampled all of them and that the attempts
    at each question had one request. A step that fails a check never trains.
 3. Writes each attempt's teacher request: the question, then the reply of the first correct sibling without its
    `<think>` blocks, in the reference's reprompt template. An attempt without a correct sibling (or, when enabled,
    environment feedback) has the weight 0, and its teacher reads what the student read.
 4. Registers the step's reports with these requests and weights (`register_set`), and trains `sdpo` on them. The next
-   round proposes the trained artifact, and the recipe, which has no tests, serves it.
+   round proposes the trained artifact, and the recipe, which has no tests, serves it. That round starts no job.
 
 Without a complete step, a round waits for the missing reports. One step is one `register_set` request, so a grid
 holds at most 1000 attempts. `reef recipe status sdpo-chemistry` shows the runs, and
@@ -109,6 +110,9 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `groups_per_step` and `rollouts_per_group`: the grid (32 by 8). The harness must send the same grid, and Slime's
   `global-batch-size` is groups times rollouts: one step, one optimizer step. The grid holds at most 1000 attempts.
 - `max_teacher_prompt_tokens` and `max_teacher_tokens`: the teacher's windows, as below.
+- `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
+  version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
+  served only between two rounds.
 - `success_reward_threshold`: the score of a correct attempt (0.5). `allow_own_success_as_demonstration`,
   `remove_thinking_from_demonstration`, `include_environment_feedback` and
   `environment_feedback_only_without_solution` choose the demonstration and the environment feedback, as

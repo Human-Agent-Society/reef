@@ -41,12 +41,14 @@ of the example's `recipe.yaml`: `{"job_parameters": {"options": {"global-batch-s
 
 Each round:
 
-1. Reads the reports after the last job, with each report's place in its step's grid.
+1. Reads the reports after the last job, with each report's place in its step's grid. A rollout that a version older
+   than the serving one sampled is stale (`max_artifact_lag`) and takes no place, so its step does not train.
 2. Once one step holds a rollout at each place, and one artifact sampled all of them, leaves out the groups whose
    rollouts all have the same score (the first group stays when all do, as in the reference).
 3. Registers the other reports (`register_set`): each rollout is one sample, the reply of its call with its
    score as its reward, and each group is one comparison set (the record's `group`).
 4. Trains `tttd` on them. The next round proposes the trained artifact, and the recipe, which has no tests, serves it.
+   That round starts no job.
 
 Without a complete step, a round waits for the missing reports. One step is one `register_set` request, so a grid
 holds at most 1000 rollouts. `reef recipe status tttd-erdos-min-overlap` shows the runs.
@@ -103,6 +105,9 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
 - `groups_per_step` and `rollouts_per_group`: the grid (8 by 64). Each report must announce the same grid. Use at
   least three rollouts per group. The grid holds at most 1000 rollouts. A reply that was cut at its token limit does
   not train. A group that keeps fewer than three rollouts gets the advantage 0, and a job without a larger group fails.
+- `max_artifact_lag`: how many versions older than the serving one the version that sampled a step may be (0). One
+  version samples a whole step at any bound. The versions that a round of this run found serving count, not one that
+  served only between two rounds.
 - `job_parameters`: the parameters of each job. On Slime, `options` holds Slime's training hyperparameters, such as
   `lr` and `kl-coef`: set `global-batch-size` to groups times rollouts, `rollout-batch-size` to the groups and
   `n-samples-per-prompt` to the rollouts per group.
