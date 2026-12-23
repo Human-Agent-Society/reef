@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from contextlib import closing
 from dataclasses import replace
 
@@ -16,15 +17,19 @@ from reef.storage.data.job_data import (
     JOB_FILE,
     SAMPLES_FILE,
     JobDataRef,
+    JobTask,
     LocalJobData,
     WrittenJobData,
     job_data_key,
     job_data_samples,
     job_header,
     job_task_files,
+    job_tasks,
     read_job_data,
+    verify_job_data,
     write_job_data,
     write_job_data_batches,
+    write_job_data_rows,
 )
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.tasks import TaskStoreError
@@ -290,3 +295,63 @@ def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
     assert (directory / "samples.jsonl").read_text() == line
     assert job_data_key(data) == key
     assert list(job_data_samples(directory, [sample.task_path])) == [sample]
+
+
+def test_a_launcher_finds_each_task_and_checks_a_copy_through_the_public_names(tmp_path):
+    from reef.plugins.training_backend import JOB_DATA_FORMAT, JobTask, job_tasks, verify_job_data
+
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    first = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    second = stored_task(task_files, "one", task_dir(tmp_path / "b", "sub", "exit 1"))
+    written = write_job_data_batches(FixedBatches(((first,), (second,))), tmp_path / "written", workers=2)
+    assert JOB_DATA_FORMAT == 2
+    # The launcher copies the directory across storage, checks the copy, and finds each task in its own mount.
+    copy = shutil.copytree(tmp_path / "written", tmp_path / "copy")
+    mount = task_files.partition_directory("one")
+    header = verify_job_data(copy)
+    task_directories = [mount / task.files.digest / task.name for task in job_tasks(copy)]
+    assert header == written
+    assert job_tasks(copy) == (JobTask(first.files, "add"), JobTask(second.files, "sub"))
+    assert [(path / "tests" / "test.sh").read_text() for path in task_directories] == ["exit 0", "exit 1"]
+    write_job_data_rows((), tmp_path / "empty")
+    assert job_tasks(tmp_path / "empty") == ()
+
+
+def test_a_copy_that_differs_from_its_header_fails_the_check(tmp_path):
+    samples = tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(2))
+    write_job_data(JobData("s:data:1", samples), tmp_path / "job")
+    lines = (tmp_path / "job" / SAMPLES_FILE).read_text().splitlines(keepends=True)
+    for text, message in (
+        (lines[0], "holds 1 samples, and the header names 2"),
+        (lines[0] + lines[1].replace('"t1"', '"t9"'), "do not have the key"),
+        (lines[1] + lines[0], "do not have the key"),
+        (lines[0] + lines[1][:-5], "line 2 is not JSON"),
+        (lines[0] + "[]\n", "line 2 is not a JSON object"),
+    ):
+        (tmp_path / "job" / SAMPLES_FILE).write_text(text)
+        with pytest.raises(ValueError, match=message):
+            verify_job_data(tmp_path / "job")
+
+
+@pytest.mark.parametrize("name", ["../escape", "", ".", "..", "a/b", "a\\b", "a\0b", 3])
+def test_a_task_name_is_one_safe_path_component(tmp_path, name):
+    files = TaskFiles("one", "0" * 64)
+    with pytest.raises(ValueError, match="one safe path component"):
+        JobTask(files, name)
+    # A directory whose line names such a task is refused when it is read.
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    write_job_data(
+        JobData("s:data:1", (stored_task(task_files, "one", task_dir(tmp_path / "a", "add")),)), tmp_path / "job"
+    )
+    line = json.loads((tmp_path / "job" / SAMPLES_FILE).read_text())
+    line["files"]["name"] = name
+    (tmp_path / "job" / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
+    with pytest.raises(ValueError, match="line 1 names no valid task"):
+        job_tasks(tmp_path / "job")
+
+
+def test_a_task_names_a_digest_of_the_task_file_store():
+    with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
+        JobTask(TaskFiles("one", "digest"), "add")
+    with pytest.raises(TypeError, match="must be a TaskFiles"):
+        JobTask(("one", "0" * 64), "add")
