@@ -24,6 +24,7 @@ from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.samples.context import PipelineContext
 from reef.samples.reports import ReportContext
 from reef.samples.scored_rollout import ScoredRolloutSamples
+from reef.storage.data.queries import ItemFilter
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ROUND = "/reef/scenarios/s/rounds/v1"
@@ -310,7 +311,7 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             with dispatcher.lifecycle.access.locked("s") as current:
                 plan = rounds.set_plan("k2")
             assert plan is not None and dispatcher.data.store.query(
-                "s", kind="trajectory", trajectory_set=plan.set_name
+                "s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name)
             )
             # Another request may not take the key, although its set does not exist yet.
             other = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k2", "records": ["i1"]})
@@ -337,7 +338,9 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             assert retried.status == 200, await retried.text()
             result = await retried.json()
             assert (result["trajectory_count"], result["skipped"]) == (1, ["i2"])
-            assert len(dispatcher.data.store.query("s", kind="trajectory", trajectory_set=result["set"])) == 1
+            assert (
+                len(dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))) == 1
+            )
             assert await (await client.post(f"{ROUND}/sets", headers=src, json=body)).json() == result
             monkeypatch.setattr(records, "read_for_audit", kept)
 
@@ -373,7 +376,9 @@ def test_a_record_s_group_is_the_group_of_its_trajectories(tmp_path: Path) -> No
             records = [{"record": "r0", "group": "g0"}, {"record": "r1", "group": "g0"}, "r2"]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "plain", "records": records})
             assert made.status == 200, await made.text()
-            items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            items = dispatcher.data.store.query(
+                "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+            )
             groups = {item.item_id.rsplit("/", 1)[-1]: item.metadata.get("group_id") for item in items}
             assert groups == {"r0.0": "g0", "r1.0": "g0", "r2.0": None}
             # Another group is another request.
@@ -440,7 +445,9 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             records = [{"record": "r0", "teacher": teacher, "weight": 1}, {"record": "r1", "weight": 0, "reward": -1}]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "k", "records": records})
             assert made.status == 200, await made.text()
-            items = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            items = dispatcher.data.store.query(
+                "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+            )
             by_name = {item.item_id.rsplit("/", 1)[-1]: dict(item.content)["extra"]["reef"] for item in items}
             assert by_name["r0.0"]["teacher"] == {**teacher, "tools": None, "max_prompt_tokens": 0}
             # Each trajectory has the time of its last call.
@@ -484,7 +491,7 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, "records": [entry]})
                 assert made.status == 200, await made.text()
                 (item,) = dispatcher.data.store.query(
-                    "s", kind="trajectory", trajectory_set=(await made.json())["set"]
+                    "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
                 )
                 # A reply that the trajectory copies from a later request trains nothing; the others are the replies
                 # of the calls that the record gives.
@@ -496,7 +503,9 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
             own = [{"record": "i0", "teacher": {"messages": None, "max_tokens": 64}, "reward": 0}]
             made = await client.post(f"{ROUND}/sets", headers=src, json={"key": "own", "records": own})
             assert made.status == 200, await made.text()
-            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            (item,) = dispatcher.data.store.query(
+                "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+            )
             assert dict(item.content)["extra"]["reef"]["teacher"] == {
                 "messages": None,
                 "tools": None,
@@ -513,7 +522,9 @@ def test_a_record_s_teacher_and_weight_are_in_each_of_its_trajectories(tmp_path:
                 json={"key": "candidates", "records": [{"record": "i0", "teachers": candidates, "reward": 1}]},
             )
             assert made.status == 200, await made.text()
-            (item,) = dispatcher.data.store.query("s", kind="trajectory", trajectory_set=(await made.json())["set"])
+            (item,) = dispatcher.data.store.query(
+                "s", ItemFilter(kind="trajectory", trajectory_set=(await made.json())["set"])
+            )
             assert dict(item.content)["extra"]["reef"]["teacher_candidates"] == [
                 {**hinted, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
                 {"hint": "", "messages": None, "tools": None, "max_prompt_tokens": 0, "max_tokens": 0},
@@ -657,7 +668,9 @@ def test_a_report_with_calls_gives_one_sample_of_exactly_these_calls(tmp_path: P
                 made = await client.post(f"{ROUND}/sets", headers=src, json={"key": key, **body})
                 assert made.status == 200, await made.text()
                 result = await made.json()
-                return result, list(dispatcher.data.store.query("s", trajectory_set=result["set"], kind="trajectory"))
+                return result, list(
+                    dispatcher.data.store.query("s", ItemFilter(trajectory_set=result["set"], kind="trajectory"))
+                )
 
             def made_by_class(record, calls: list[str], **config) -> dict:
                 """The trajectory that the samples class of a scored rollout makes of ``record`` with ``calls``."""

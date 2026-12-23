@@ -10,6 +10,7 @@ from reef_client.serve import CapturedTurn
 from reef.core.trajectory.index import RecordLink
 from reef.harness.run_calls import CallWriters, RunCalls
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import RunCallStore
 from reef.storage.sql.data.store import SQLiteDataStore
 
@@ -44,7 +45,7 @@ def test_each_captured_call_becomes_a_record_item_of_its_session(tmp_path):
 
     ids = ["coding/generation:r1:s1:0", "coding/generation:r1:s1:1", "coding/generation:r1:s2:0"]
     failed = "coding/generation:r1:s2:1"
-    kept = {item.item_id: item for item in store.query("acme", kind="record")}
+    kept = {item.item_id: item for item in store.query("acme", ItemFilter(kind="record"))}
     assert sorted(kept) == [*ids, failed]
     links = store.record_links("acme", ids)
     assert links[ids[1]].parent == ids[0]
@@ -90,7 +91,7 @@ def test_a_call_that_the_store_refuses_does_not_stop_the_session(tmp_path, caplo
     calls = RunCalls(RunCallStore(store, "acme", "coding", "generation", "r:1", "s1"))
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
-    assert store.query("acme", kind="record") == ()
+    assert store.query("acme", ItemFilter(kind="record")) == ()
     assert "could not keep call coding/generation:r:1:s1:0" in caplog.text
 
 
@@ -103,7 +104,7 @@ def test_a_call_after_the_end_of_a_generation_goes_to_the_current_one(tmp_path):
     calls.call_captured(turn([{"role": "user", "content": "hi"}], "hello"))
     calls.close()
     assert session.generation != ended
-    assert [item.item_id for item in store.query("acme", kind="record")] == ["coding/generation:r1:s1:0"]
+    assert [item.item_id for item in store.query("acme", ItemFilter(kind="record"))] == ["coding/generation:r1:s1:0"]
 
 
 class SlowStore:

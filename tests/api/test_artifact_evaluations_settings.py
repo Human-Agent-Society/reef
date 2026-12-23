@@ -55,6 +55,7 @@ from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, Neve
 from reef.harness.adapters import get_adapter
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import StoredEvaluation
 from reef.train.harness_backend.facts import HarnessFacts
@@ -608,7 +609,7 @@ def test_reefs_processor_writes_the_rollouts_with_the_score_into_a_trajectory_se
             store = dispatcher.data.store
             (written,) = store.stored_sets.read("s", "trajectory_set", source_key="recipe-run:s:run-1")
             assert (written.name, written.attributes["title"]) == (result["set"], "rounds round 1")
-            items = store.query("s", kind="trajectory", trajectory_set=result["set"])
+            items = store.query("s", ItemFilter(kind="trajectory", trajectory_set=result["set"]))
             assert [item.content["extra"]["reef"]["evaluation"]["task"] for item in items] == ["add", "add"]
             assert len(items) == result["trajectory_count"], "a second start of the run writes no duplicate items"
 

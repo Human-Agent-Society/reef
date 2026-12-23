@@ -588,6 +588,13 @@ The key is the SHA-256 of the lines in order. Each line adds the bytes of its ob
 and a ``\u`` escape for each character that is not ASCII. Two jobs of the same samples have the same key, so they
 share one directory.
 
+A job that trains a trajectory more than once has format 3. ``samples.jsonl`` holds each trajectory once, and the line
+of a trajectory that trains ``n`` times, 2 or more, has the key ``"repeat": n``. ``job.json`` has the integer 3 as
+``format`` and a fifth key, ``line_count``, the number of lines. Its ``sample_count`` counts each time that a trajectory
+trains. A component that reads the files itself must check ``format``. With Reef's own functions,
+``job_data_rows`` gives each line once with its ``repeat``, so that a component converts it once and repeats it by index.
+``job_data_samples`` and ``read_job_data`` give a trajectory as often as it trains.
+
 ``reef.plugins.training_backend`` reads the format without a data store:
 
 - ``job_header(directory)`` returns the header as a ``WrittenJobData``. It raises ``ValueError`` for another format,
