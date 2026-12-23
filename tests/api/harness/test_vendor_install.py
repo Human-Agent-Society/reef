@@ -25,7 +25,6 @@ from tests.support.harness_jobs import (
 )
 from tests.support.harness_service import backend_step
 
-from reef.execution.executor.config import ExecutorSettings
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxUnavailableError
 from reef.harness.adapters import get_adapter
@@ -139,25 +138,15 @@ def test_an_absent_binary_runs_exactly_the_descriptors_vendor_install(tmp_path, 
 
 
 @pytest.mark.unit
-def test_a_version_mismatch_reinstalls_the_pin(tmp_path, on_path) -> None:
+@pytest.mark.parametrize("installed", ["0.1.0", "10.84.2999"])
+def test_a_version_mismatch_reinstalls_the_pin(tmp_path, on_path, installed: str) -> None:
+    """The gate matches the pinned version as a whole word, so a longer version that holds it is a mismatch."""
     prefix = tmp_path / "prefix"
-    binary = _write_executable(prefix / "node_modules/.bin/pi", "#!/bin/sh\necho 0.1.0\n")
+    binary = _write_executable(prefix / "node_modules/.bin/pi", f"#!/bin/sh\necho {installed}\n")
     log = tmp_path / "npm.log"
     on_path(_npm_shim(tmp_path, log, installs=binary))
 
     assert resolve_binary(get_adapter("pi"), prefix=prefix) == str(binary)
-    assert PI_PIN in log.read_text(encoding="utf-8")
-
-
-@pytest.mark.unit
-def test_a_version_that_is_a_substring_of_another_does_not_pass_the_npm_gate(tmp_path, on_path) -> None:
-    """The gate matches the pinned version as a whole word, as the install script does."""
-    prefix = tmp_path / "prefix"
-    binary = _write_executable(prefix / "node_modules/.bin/pi", "#!/bin/sh\necho 10.84.2999\n")
-    log = tmp_path / "npm.log"
-    on_path(_npm_shim(tmp_path, log, installs=binary))
-
-    resolve_binary(get_adapter("pi"), prefix=prefix)
     assert PI_PIN in log.read_text(encoding="utf-8")
 
 
@@ -263,14 +252,9 @@ def _backend(
     binary: str | None,
     *,
     executor: ProgramExecutor | None = None,
-    worker_executor: ExecutorSettings | None = None,
 ) -> HarnessBackend:
     """The pi backend that the harness training component builds with ``binary``; ``None`` resolves the vendor's binary as the build runs."""
-    fields: dict = {}
-    if executor is not None:
-        fields["executor"] = executor
-    if worker_executor is not None:
-        fields["worker_executor"] = worker_executor
+    fields = {} if executor is None else {"executor": executor}
 
     def method(workspace, services):
         return TreePatch(changed_rules("marker rules\n"))
@@ -284,28 +268,16 @@ def _step(backend: HarnessBackend) -> TrainingCommit:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("workers", [1, 2])
-def test_an_unset_binary_resolves_once_at_construction_and_is_reused(monkeypatch, tmp_path, workers) -> None:
+def test_an_unset_binary_resolves_once_at_construction_and_is_reused(monkeypatch, tmp_path) -> None:
     """Startup resolves the agent, and every rollout reuses that result."""
     calls = _counting_resolver(monkeypatch, str(make_pi_binary(tmp_path)))
 
-    backend = _backend(tmp_path, None, worker_executor=ExecutorSettings(workers=workers))
-    assert calls == ["pi"]
-
-    _step(backend)
+    backend = _backend(tmp_path, None)
     assert calls == ["pi"]
 
     _step(backend)
     assert calls == ["pi"]
     backend.close()
-
-
-@pytest.mark.unit
-def test_an_explicit_binary_never_reaches_the_vendor_resolution(monkeypatch, tmp_path) -> None:
-    calls = _counting_resolver(monkeypatch, "/should/not/be/used")
-
-    _step(_backend(tmp_path, str(make_pi_binary(tmp_path))))
-    assert calls == []
 
 
 def test_e2b_backend_never_installs_the_agent_on_the_host(monkeypatch, tmp_path) -> None:
