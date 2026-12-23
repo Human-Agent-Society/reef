@@ -18,7 +18,7 @@ import re
 import sys
 import types
 from abc import ABC
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, NoReturn, Self, Union, get_args, get_origin, get_type_hints
 
@@ -89,10 +89,14 @@ class ConfigArgument:
         return ".".join(self.path) if len(self.path) > 2 else self.name
 
     @property
+    def public_name(self) -> str:
+        """The setting's name in the documentation, messages and reports: its public path, with hyphens."""
+        return ".".join(self.public_path or self.path).replace("_", "-")
+
+    @property
     def flags(self) -> tuple[str, ...]:
         """The setting's public path, with hyphens and as written in YAML."""
-        dotted = ".".join(self.public_path or self.path)
-        return tuple(dict.fromkeys((f"--{dotted.replace('_', '-')}", f"--{dotted}")))
+        return tuple(dict.fromkeys((f"--{self.public_name}", f"--{'.'.join(self.public_path or self.path)}")))
 
     @property
     def negative_flags(self) -> tuple[str, ...]:
@@ -145,7 +149,7 @@ class ConfigArgument:
             "plugins": "a list of plugin references",
             "plugin": "a name, a 'package.module:ClassName' reference, or an object with module and config",
         }.get(self.kind, f"a valid {self.kind}")
-        raise argparse.ArgumentTypeError(f"{'.'.join(self.path)} must be {expected}")
+        raise argparse.ArgumentTypeError(f"{self.public_name} must be {expected}")
 
     def add_to(self, parser: argparse.ArgumentParser) -> None:
         options: dict[str, Any] = {
@@ -164,7 +168,7 @@ class ConfigArgument:
                 action="store_const",
                 const=False,
                 default=argparse.SUPPRESS,
-                help=f"Disable {'.'.join(self.path)}.",
+                help=f"Disable {self.public_name}.",
             )
 
     def encode(self, value: Any) -> str:
@@ -172,16 +176,16 @@ class ConfigArgument:
         if value is None:
             if self.nullable:
                 return "null"
-            raise ValueError(f"{'.'.join(self.path)} does not accept null")
+            raise ValueError(f"{self.public_name} does not accept null")
         if isinstance(value, str):
             return value
         if self.kind == "str":
-            raise ValueError(f"{'.'.join(self.path)} must be a string")
+            raise ValueError(f"{self.public_name} must be a string")
         if self.kind in {"strings", "plugins", "object", "plugin"}:
             try:
                 return json.dumps(value)
             except (ValueError, TypeError) as exc:
-                raise ValueError(f"{'.'.join(self.path)} must contain JSON-compatible values") from exc
+                raise ValueError(f"{self.public_name} must contain JSON-compatible values") from exc
         if isinstance(value, bool):
             return "true" if value else "false"
         return str(value)
@@ -280,7 +284,7 @@ def parse_config_values(
             value = environ.get(argument.env, dataclasses.MISSING)
         if value is dataclasses.MISSING:
             if include_defaults and argument.required:
-                raise ValueError(f"{'.'.join(argument.path)} is required")
+                raise ValueError(f"{argument.public_name} is required")
             continue
         supplied.add(argument.name)
         if value is None and argument.nullable:
@@ -299,6 +303,29 @@ def parse_config_values(
     }
 
 
+def folded_keys(section: object, *, setting: str, known: Collection[str] | None = None) -> dict[str, Any]:
+    """The mapping ``section`` with an underscore for each hyphen of its keys; the values stay as they are.
+
+    ``setting`` names the section in errors, for example ``harness.agent``. ``known`` holds the keys that the section
+    takes, with underscores; None leaves this check to the caller. Raise ``ValueError`` for a section that is not a
+    mapping, for a key that it has in both spellings, and for a key that is not in ``known``.
+    """
+    if not isinstance(section, Mapping):
+        raise ValueError(f"{setting} must be an object")
+    folded: dict[str, Any] = {}
+    for key, value in section.items():
+        name = str(key).replace("-", "_")
+        if name in folded:
+            raise ValueError(f"{setting} names {name.replace('_', '-')} twice, in both spellings")
+        folded[name] = value
+    if known is not None:
+        unknown = sorted(str(key) for key in section if str(key).replace("-", "_") not in known)
+        if unknown:
+            takes = ", ".join(sorted(name.replace("_", "-") for name in known))
+            raise ValueError(f"{setting} does not take {', '.join(unknown)}; it takes {takes}")
+    return folded
+
+
 @dataclass(frozen=True)
 class Settings:
     """Base of a settings dataclass: ``config_option`` fields that one config mapping parses into."""
@@ -310,11 +337,7 @@ class Settings:
         ``setting`` names the config in errors, for example
         ``recipe.samples``. An unknown field is refused.
         """
-        if not isinstance(config, Mapping):
-            raise ValueError(f"{setting} must be an object")
-        folded = {str(key).replace("-", "_"): value for key, value in config.items()}
-        if len(folded) != len(config):
-            raise ValueError(f"{setting} names a field twice, in both spellings")
+        folded = folded_keys(config, setting=setting)
         arguments = config_arguments(cls, prefix=tuple(setting.split(".")))
         try:
             values = parse_config_values(arguments, folded)

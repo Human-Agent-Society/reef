@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef, evaluation_path
+from reef_client.recipe import Reef
 
 SYSTEM_PROMPT = Path(__file__).with_name("system_prompt.md").read_text(encoding="utf-8").strip()
 PROPOSAL_PROMPT = Path(__file__).with_name("proposal_prompt.md").read_text(encoding="utf-8").strip()
@@ -162,8 +162,7 @@ def run_texts(reef: Reef, evaluation: str, task: int, repeat: int, waits_until: 
     score."""
     while True:
         try:
-            # Reef.evaluation_rollout asks for no messages.
-            read = reef.request("GET", evaluation_path(evaluation, f"/rollouts/{task}/{repeat}", messages="true"))
+            read = reef.evaluation_rollout(evaluation, task, repeat, messages=True)
         except ReefClientError as exc:
             if exc.status != 404:
                 raise

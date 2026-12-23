@@ -60,13 +60,13 @@ class HarnessDeploymentSettings(Settings):
         default_factory=dict,
         help=(
             "The methods' own models by name: url, model, optional api (openai, responses or "
-            "anthropic), timeout_s, and api_key or api_key_env. The name served is refused."
+            "anthropic), timeout-s, api-key or api-key-env, and metadata. The name served is refused."
         ),
     )
     model_metadata: Mapping[str, Any] = config_option(
         default_factory=dict,
         help=(
-            "Model metadata by exact model name: context_window, a positive token count, and reasoning, a"
+            "Model metadata by exact model name: context-window, a positive token count, and reasoning, a"
             " boolean. Reef binds it only for an adapter whose model binding writes {model_metadata}, such as"
             " codex. Without an entry for the model, such an adapter's binding reads the provider's /models."
         ),
@@ -81,7 +81,7 @@ class HarnessDeploymentSettings(Settings):
     agent: Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The coding agent a method runs: adapter, binary and timeout_s. sandbox.harness-agent sets where it "
+            "The coding agent a method runs: adapter, binary and timeout-s. sandbox.harness-agent sets where it "
             "runs. An agent on the harness's own adapter without a binary runs on harness.binary. Unset runs no "
             "agent, and a job whose method needs one fails its check."
         ),
@@ -91,7 +91,7 @@ class HarnessDeploymentSettings(Settings):
 
     def __post_init__(self) -> None:
         if not self.state_dir.strip():
-            raise ValueError("harness.state_dir must be a non-empty path")
+            raise ValueError("harness.state-dir must be a non-empty path")
         if "served" in self.models:
             raise ValueError("harness.models may not name a model 'served'; that is the model under test")
 
@@ -161,7 +161,9 @@ class EvolutionSettings(Settings):
     @classmethod
     def from_config(cls, config: Mapping[str, Any], *, setting: str) -> EvolutionSettings:
         if isinstance(config, Mapping):
-            moved = sorted(key for key in (str(key).replace("-", "_") for key in config) if key in DEPLOYMENT_KEYS)
+            moved = sorted(
+                str(key).replace("_", "-") for key in config if str(key).replace("-", "_") in DEPLOYMENT_KEYS
+            )
             if moved:
                 raise ValueError(
                     f"{setting}.{moved[0]} is a setting of the deployment, not of the recipe: set harness.{moved[0]} "

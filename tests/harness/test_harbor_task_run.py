@@ -29,8 +29,9 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
-from reef.harness.harbor import uv_runtime
+from reef.harness.harbor import runner, uv_runtime
 from reef.harness.harbor.agent import (
+    AGENT_SETUP_TIMEOUT_SECONDS,
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
     MUSL_CHECK,
@@ -68,7 +69,7 @@ from reef.harness.harbor.uv_runtime import (
     uv_build_name,
 )
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskRunError
+from reef.harness.runs.run import TaskRunError, headless_env
 from reef.harness.runs.trajectory import failed_trial_error
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -125,11 +126,47 @@ def test_the_agent_plays_the_task_in_its_container_and_the_verifier_reward_score
     (agent,) = lab.agents
     kwargs = agent["kwargs"]
     assert agent["import_path"] == "reef.harness.harbor.agent:AdapterAgent"
+    assert agent["override_setup_timeout_sec"] == AGENT_SETUP_TIMEOUT_SECONDS
     assert (kwargs["package"], kwargs["version"]) == (pi.install.package, pi.install.version)
     assert kwargs["argv"] == list(pi.argv) and kwargs["sessions"] == pi.trajectory_path
     # The run's environment points the agent at the root in the container, where the tree lands.
     assert kwargs["env"]["PI_CODING_AGENT_DIR"] == f"{CONTAINER_ROOT}/pi-agent"
     assert not Path(kwargs["files_dir"]).exists()  # the staged tree goes with the run
+
+
+@pytest.mark.parametrize(("platform", "expected"), [("linux", "state/task-runs"), ("darwin", "home/.reef/runs")])
+def test_a_run_has_its_directory_under_the_work_directory_except_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
+) -> None:
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
+    work_directory = tmp_path / "state" / "task-runs"
+    run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab, work_directory=work_directory)
+
+    # Docker reads the run's files at this path, and the directory goes when the run ends.
+    (agent,) = lab.agents
+    assert Path(agent["kwargs"]["files_dir"]).parent.parent == tmp_path / expected
+    assert list((tmp_path / expected).iterdir()) == []
+
+
+@pytest.mark.parametrize("made", [True, False], ids=["the run directory", "its parent"])
+def test_a_work_directory_that_cannot_hold_the_run_is_a_launch_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, made: bool
+) -> None:
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="linux"))
+    work_directory = tmp_path / "state"
+    if made:
+
+        def refuse(**kwargs: object) -> str:
+            assert kwargs["dir"] == work_directory
+            raise PermissionError("the directory is read-only")
+
+        monkeypatch.setattr(runner.tempfile, "mkdtemp", refuse)
+    else:
+        work_directory.write_text("a file")
+    with pytest.raises(TaskRunError, match=r"cannot create a run directory in .*state"):
+        run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), work_directory=work_directory)
 
 
 def test_a_trial_that_never_ran_the_agent_is_a_failed_trial_with_its_error(tmp_path: Path) -> None:
@@ -610,6 +647,36 @@ def test_an_agent_bundle_is_one_npm_install_on_the_host_for_the_containers_platf
     # A command whose file npm did not install is no bundle.
     with pytest.raises(AgentBundleError, match="npm installed no lib/missing for the command 'gone'"):
         agent_bundle("@scope/agent", "1.2.3", "x64", "musl", tmp_path / "cache", (), {"gone": "lib/missing"})
+
+
+def test_a_bundle_build_blocks_the_same_bundle_and_no_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, resume = threading.Event(), threading.Event()
+    runs: list[str] = []
+
+    def npm(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        package = command[-1]
+        runs.append(package)
+        if package == "slow@1":
+            started.set()
+            assert resume.wait(10)
+        prefix = Path(next(argument for argument in command if argument.startswith("--prefix=")).split("=", 1)[1])
+        (prefix / "bin").mkdir(parents=True)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("reef.harness.harbor.agent_bundle.host_node", lambda cache: tmp_path / "node")
+    monkeypatch.setattr("reef.harness.harbor.agent_bundle.subprocess.run", npm)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        slow = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
+        try:
+            assert started.wait(5)
+            same = pool.submit(agent_bundle, "slow", "1", "x64", "glibc", tmp_path / "cache")
+            quick = pool.submit(agent_bundle, "quick", "1", "x64", "glibc", tmp_path / "cache")
+            assert quick.result(timeout=3).is_file()
+            assert not same.done()
+        finally:
+            resume.set()
+        assert slow.result(timeout=5) == same.result(timeout=5)
+    assert sorted(runs) == ["quick@1", "slow@1"]
 
 
 def test_a_git_agent_bundle_is_cloned_installed_editable_and_rewritten_for_the_container(
@@ -1356,8 +1423,18 @@ def test_a_tree_agent_bridges_the_port_of_its_loopback_binding(tmp_path: Path) -
     spec = tree_agent(
         python, api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0, bridge=True
     )
+    # The first setup on a host builds the agent's bundle, which Harbor's default setup limit does not cover.
+    assert spec["override_setup_timeout_sec"] == AGENT_SETUP_TIMEOUT_SECONDS > TreeAgent.DEFAULT_SETUP_TIMEOUT_SEC
     kwargs = {**spec["kwargs"], "model": "m", "base_url": "http://127.0.0.1:8901", "api_key": "reef"}
     assert TreeAgent(tmp_path / "logs", **kwargs).bridge_port == 8901
+
+
+def test_dsh_turns_its_own_sandbox_off_in_a_tasks_container_and_not_on_the_reef_host(tmp_path: Path) -> None:
+    dsh = get_adapter("dsh")
+    (tmp_path / "tree").mkdir()
+    spec = tree_agent(dsh, api="openai", tree_dir=tmp_path / "tree", files_dir=tmp_path / "files", timeout=60.0)
+    assert spec["kwargs"]["env"]["DSH_PERMISSION_MODE"] == "danger-full-access"
+    assert "DSH_PERMISSION_MODE" not in headless_env(dsh, tmp_path)
 
 
 def test_a_container_reaches_a_loopback_model_route_at_the_agent_host() -> None:
@@ -1431,6 +1508,11 @@ def test_each_adapter_writes_the_mcp_servers_of_a_task_as_its_agent_reads_them()
         "files": {"command": "files-server", "args": ["--root", "/app"]},
     }
     assert overlay("codex") == ("primary", {"mcp_servers": expected})
+    target, data = overlay("dsh")
+    assert target == "primary" and {name: row["transport"] for name, row in data["task-mcp-servers"].items()} == {
+        "search": "streamable-http",
+        "files": "stdio",
+    }
     assert overlay("hermes") == ("primary", {"mcp_servers": expected})
 
     assert task_mcp_overlays(get_adapter("pi"), []) == ()

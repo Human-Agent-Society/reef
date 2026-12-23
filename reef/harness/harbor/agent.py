@@ -89,6 +89,10 @@ SESSIONS_DIR = "sessions"
 #: The ATIF document of the run under the agent's log directory, and the pattern of it and its continuations.
 TRAJECTORY_FILE = "trajectory.json"
 TRAJECTORY_FILES = "trajectory*.json"
+#: Harbor's time limit for the setup of an adapter's agent. The first setup on a host also builds the agent's bundle
+#: there, which can take minutes, and Harbor's default of 360 s counts that time too. Harbor gives its own Hermes agent
+#: the same 1200 s.
+AGENT_SETUP_TIMEOUT_SECONDS = 1200.0
 #: The install kinds an agent can have in a task's container.
 CONTAINER_INSTALL_KINDS = frozenset({"npm", "uv", "git"})
 #: Where Reef puts uv in a task's container, under the agent user's own home.

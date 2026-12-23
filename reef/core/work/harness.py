@@ -28,8 +28,8 @@ from reef.protocol.base import JsonValue, MessageError
 #: The queue of control's harness syncs, and the kind of its items.
 HARNESS_SYNC_QUEUE = "harness_sync"
 HARNESS_SYNC_KIND = "harness_sync"
-#: The kinds of a refused import, by the HTTP status that the harness service answers: 409, 404 and 400.
-RefusalKind = Literal["conflict", "not_found", "invalid"]
+#: The kinds of a refused import, by the HTTP status that the harness service answers: 409, 404, 404 and 400.
+RefusalKind = Literal["conflict", "scenario_not_found", "not_found", "invalid"]
 REFUSAL_KINDS: tuple[RefusalKind, ...] = get_args(RefusalKind)
 #: The error of a ``base_artifact_id`` that is not a non-empty string, in the words of ``harness_artifact``.
 BASE_ARTIFACT_ERROR = "artifact_id must be a non-empty string"
@@ -178,8 +178,8 @@ class ImportRefusal(Message):
     JSON keys:
 
     - ``kind`` (string): ``"conflict"`` (the active tree and the files both changed one file; HTTP 409),
-      ``"not_found"`` (no such scenario, harness component or artifact; 404) or ``"invalid"`` (the files or the
-      scenario refuse the sync; 400).
+      ``"scenario_not_found"`` (no such scenario; 404), ``"not_found"`` (no such harness component or artifact; 404)
+      or ``"invalid"`` (the files or the scenario refuse the sync; 400).
     - ``message`` (string): the error, for the person.
 
     Purpose: control's ``HarnessSyncWorker`` stores it in a ``HarnessSyncResult``; the harness service's

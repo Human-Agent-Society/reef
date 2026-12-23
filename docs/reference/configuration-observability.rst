@@ -2,8 +2,8 @@ Observability settings
 ======================
 
 This page covers the ``observability`` section of the deployment file (``serve.yaml``): W&B experiment tracking for
-training, and OpenTelemetry tracing for records. Each one works without the other. Keys in this section take
-underscores, not hyphens. The `settings reference <configuration-settings.rst#observability>`__ lists them too.
+training, and OpenTelemetry tracing for records. Each one works without the other. The `settings reference
+<configuration-settings.rst#observability>`__ lists the keys too.
 
 .. list-table::
    :header-rows: 1
@@ -52,14 +52,14 @@ Set the W&B credentials in the environment of the Reef server, such as ``WANDB_A
      - string
      - Unset
      - The W&B user or team of the runs. Reef needs it for the URL of an offline run.
-   * - ``group_prefix``
+   * - ``group-prefix``
      - string
      - Unset
-     - The W&B group is ``<group_prefix>/<scenario>``. Without a prefix, it is the scenario name.
-   * - ``name_prefix``
+     - The W&B group is ``<group-prefix>/<scenario>``. Without a prefix, it is the scenario name.
+   * - ``name-prefix``
      - string
      - The scenario name
-     - A run is named ``<name_prefix>-segment-<N>``.
+     - A run is named ``<name-prefix>-segment-<N>``.
    * - ``tags``
      - list
      - ``[]``
@@ -72,7 +72,7 @@ Set the W&B credentials in the environment of the Reef server, such as ``WANDB_A
      - string
      - Unset
      - The directory of the local run files. Reef creates it.
-   * - ``upload_checkpoints``
+   * - ``upload-checkpoints``
      - boolean
      - ``false``
      - Uploads the files of each committed checkpoint as a W&B artifact.
@@ -126,7 +126,7 @@ Set both variables before you start Reef. ``REEF_TRACING_AUTHORIZATION`` holds t
      - ``$OTEL_EXPORTER_OTLP_HEADERS``
      - Other request headers, as a mapping of strings. It refuses ``Authorization``.
        The default applies when ``authorization`` is unset too.
-   * - ``service_name``
+   * - ``service-name``
      - string
      - ``reef``
      - The ``service.name`` of the spans.

@@ -250,7 +250,7 @@ INVALID_SETTINGS = {
     # The jobs class's job_samples sets the size of a step; the evolution section has no batch_size.
     "batch-size": ({"batch_size": 2}, "evolution: unknown config fields: batch_size"),
     "run-budget": ({"max_runs_per_step": -1}, r"evolution\.max_runs_per_step must be at least 0"),
-    "state-dir": ({"state_dir": " "}, r"harness\.state_dir must be a non-empty path"),
+    "state-dir": ({"state_dir": " "}, r"harness\.state-dir must be a non-empty path"),
     # The activation section decides whether a kept tree serves; these evolution settings are gone.
     "served-model": ({"models": {"served": {"url": "http://x", "model": "m"}}}, "may not name a model 'served'"),
     "policy": ({"evaluation": {"policy": "best"}}, r"evaluation\.policy must be one of compare, floor, none"),
@@ -259,7 +259,7 @@ INVALID_SETTINGS = {
     "floor-score": ({"evaluation": {"floor_score": 0}}, r"evaluation\.floor_score must be positive"),
     "repeats": ({"evaluation": {"repeats": 0}}, r"evaluation\.repeats must be at least 1"),
     "timeout": ({"evaluation": {"task_timeout_s": 0}}, r"evaluation\.task_timeout_s must be positive"),
-    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid_residue must be a valid bool"),
+    "residue-type": ({"evaluation": {"forbid_residue": "maybe"}}, r"evaluation\.forbid-residue must be a valid bool"),
     "collector-alone": (
         {"evaluation": {"collector": f"{SUPPORT}:NoCollection"}},
         r"collector applies only with evaluation\.collect_failures",

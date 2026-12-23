@@ -457,34 +457,34 @@ def test_a_pool_above_the_limit_of_one_value_keeps_each_task(start: Callable[...
 # ------------------------------------------------------------------------------------------- the generation service
 
 
+#: The calls of a round, in order, with bad answers to each one and what the round says of them.
+BAD_ANSWERS = {
+    "runs": ((503, "answered 503"), ("<html>not JSON</html>", "answered no JSON")),
+    "run": (
+        (502, "answered 502"),
+        ('{"id": "another", "state": "running"}', "returned another run"),
+        ('{"id": "run-1", "state": "sleeping"}', "is not a run"),
+    ),
+    "publications": (
+        (500, "answered 500"),
+        ('{"publications": [{"run_id": "run-9"}], "next": null}', "belongs to another run"),
+        ('{"publications": []}', "an incomplete page"),
+    ),
+    "archive": ((503, "answered 503"), (410, "has no download: 410"), ("no archive", "is not a task")),
+}
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("call", "answer"),
-    [
-        ("runs", 503),
-        ("run", 502),
-        ("publications", 500),
-        ("archive", 503),
-        ("runs", "<html>not JSON</html>"),
-        ("run", '{"id": "another", "state": "running"}'),
-        ("run", '{"id": "run-1", "state": "sleeping"}'),
-        ("publications", '{"publications": [{"run_id": "run-9"}], "next": null}'),
-        ("publications", '{"publications": []}'),
-        ("archive", 410),
-        ("archive", "no archive"),
-    ],
-)
-def test_a_service_that_is_down_or_answers_garbage_is_asked_again(
-    start: Callable[..., Rounds], call: str, answer: int | str
-) -> None:
+def test_a_service_that_is_down_or_answers_garbage_is_asked_again(start: Callable[..., Rounds]) -> None:
     service = NamedTasks(("one", "two"))
     rounds = start(service)
     rounds.accept(*failed_window("a", "b"))
-    rounds.platform.answers[call] = answer
-    rounds.step()
-    rounds.step()
-    assert rounds.job() is None and "at" in (rounds.resume() or {})
-    del rounds.platform.answers[call]
+    for call, answers in BAD_ANSWERS.items():
+        for answer, reason in answers:
+            rounds.platform.answers[call] = answer
+            assert reason in rounds.step().stdout, (call, answer)
+            assert rounds.job() is None and "at" in (rounds.resume() or {}), (call, answer)
+        del rounds.platform.answers[call]
     drain(rounds, lambda: rounds.job() is not None)
     assert rounds.job() == ["one", "two"] and len(service.started) == 1
 

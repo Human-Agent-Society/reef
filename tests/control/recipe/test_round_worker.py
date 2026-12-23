@@ -163,8 +163,8 @@ def test_src_gets_the_address_of_the_model_that_its_scenario_serves(
 @pytest.mark.unit
 def test_a_round_that_cannot_run_answers_why(tmp_path: Path, monkeypatch) -> None:
     sources, digest = source(tmp_path)
-    assert "reef.recipe_sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
-    assert "reef.recipe_api_url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
+    assert "reef.recipe-sources" in worker(tmp_path, None).run_round("s", work_of(digest)).error
+    assert "reef.recipe-api-url" in worker(tmp_path, sources, url=None).run_round("s", work_of(digest)).error
     missing = worker(tmp_path, sources)
     missing.environ = {}
     assert "HF_TOKEN" in missing.run_round("s", work_of(digest)).error
