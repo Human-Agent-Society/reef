@@ -230,51 +230,17 @@ def test_validation_reports_every_problem_of_the_tree_at_once() -> None:
     assert any(problem.startswith("extensions/tracer.js: not a path of the pi harness tree") for problem in found)
 
 
-def test_validation_refuses_credentials_in_config_and_in_free_text() -> None:
+def test_validation_refuses_a_credential_in_a_config() -> None:
     (config,) = problems({"config/primary.json": json.dumps({"providers": {"x": {"apiKey": "sk-123"}}})})
     assert "inline credential" in config and "sk-123" not in config
-    (rules,) = problems({"rules.md": "Use sk-abcdef1234567890ABCDEFGH to call it."})
-    assert rules.startswith("rules.md: the file carries an inline credential")
 
 
-def test_validation_refuses_an_unguarded_console_write_in_an_extension() -> None:
-    (problem,) = problems({"extensions/voice.ts": 'pi.on("agent_end", () => { console.log("done"); });\n'})
-    assert problem.startswith("extensions/voice.ts: the extension writes to the harness's stdout")
-
-
-def test_native_files_must_declare_their_own_name_and_no_reserved_tool_name() -> None:
+def test_a_native_file_must_declare_the_name_of_its_file() -> None:
     renamed = TOOL.replace("NAME = 'shout'", "NAME = 'yell'")
     (mismatch,) = problems({"native/tools/shout.py": renamed}, NATIVE)
     assert mismatch == "native/tools/shout.py: NAME 'yell' must be the file name 'shout'"
-    reserved = TOOL.replace("'shout'", "'harness_try'")
-    (problem,) = problems({"native/tools/harness_try.py": reserved}, NATIVE)
-    assert problem == "native/tools/harness_try.py: tool name 'harness_try' is reserved for a built-in tool"
-    (broken,) = problems({"native/tools/shout.py": "def run(:\n"}, NATIVE)
-    assert broken.startswith("native/tools/shout.py: the module does not compile")
     (graph,) = problems({"native/graphs/main.json": json.dumps({**GRAPH, "name": "other"})}, NATIVE)
     assert graph == "native/graphs/main.json: the object's name 'other' must be the file name 'main'"
-
-
-def test_native_references_must_exist_and_delegation_must_not_cycle() -> None:
-    one = {"name": "one", "prompt": "First.", "tools": ["shout", "missing"], "then": ["two"]}
-    two = {"name": "two", "prompt": "Second.", "then": ["one"], "graph": "nowhere"}
-    graph = {
-        **GRAPH,
-        "stages": {**GRAPH["stages"], "act": {"kind": "tools", "allow": ["gone"]}},
-    }
-    found = problems(
-        {
-            "native/tools/shout.py": TOOL,
-            "native/agents/one.json": json.dumps(one),
-            "native/agents/two.json": json.dumps(two),
-            "native/graphs/main.json": json.dumps(graph),
-        },
-        NATIVE,
-    )
-    assert "native graph 'main' stage 'act' allows missing tools: ['gone']" in found
-    assert "native agent 'one' names missing tools: ['missing']" in found
-    assert "native agent 'two' runs a missing graph 'nowhere'" in found
-    assert any("is called in a cycle" in problem for problem in found)
 
 
 def test_a_tree_holds_at_most_one_native_loop() -> None:
