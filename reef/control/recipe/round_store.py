@@ -482,6 +482,12 @@ class ScenarioRecipeRuns:
         so this record alone says which run runs: no second document can disagree with it."""
         return next((run for run in self.runs() if run.state == "running"), None)
 
+    def require_no_run(self) -> None:
+        """Raise ``RunConflictError`` while a run runs."""
+        running = self.running()
+        if running is not None:
+            raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
+
     def need_steps(self) -> bool:
         """Whether the round loop still has a step to take on the scenario: a run runs, or a run that ended keeps a
         round that is not decided, whose trial the loop cancels (``RoundLoop.close``)."""
@@ -510,9 +516,7 @@ class ScenarioRecipeRuns:
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
         permits ``src`` the ``actions`` and the ``objectives``; ``RunConflictError`` while a run runs."""
-        running = self.running()
-        if running is not None:
-            raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
+        self.require_no_run()
         run = RecipeRun(
             uuid.uuid4().hex, source, target, config, actions=tuple(sorted(actions)), objectives=tuple(objectives)
         )

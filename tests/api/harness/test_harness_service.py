@@ -96,6 +96,8 @@ def test_the_harness_service_serves_the_tree_and_control_commits_its_imports(dis
             for headers, body, status in refusals:
                 refused = await client.post("/reef/harness/import", headers=headers, json=body)
                 assert refused.status == status, await refused.text()
+            unknown = await client.get("/reef/harness/artifacts", headers={"x-reef-scenario": "missing"})
+            assert (unknown.status, (await unknown.json())["error"]["code"]) == (404, "scenario_not_found")
             # The pages and the writes stay with control.
             assert (await client.get("/reef/harness/artifacts/0/page", headers=HEADERS)).status == 404
             assert (await client.get("/reef/status")).status == 404

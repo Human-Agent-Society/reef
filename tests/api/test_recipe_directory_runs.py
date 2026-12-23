@@ -170,6 +170,11 @@ def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creat
             # An existing scenario starts the run too, one at a time.
             busy = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": start})
             assert busy.status == 409 and "run_conflict" in await busy.text()
+            # A refused run changes nothing of the scenario.
+            owned = {"name": "a", "owner": "acme", "recipe_run": start}
+            assert (await client.post("/reef/scenarios", headers=AUTH, json=owned)).status == 409
+            (listed,) = (await (await client.get("/reef/scenarios", headers=AUTH)).json())["scenarios"]
+            assert listed["owner"] == "a"
             assert (await client.post(f"{RUNS}/{run_id}/stop", headers=AUTH)).status == 200
             again = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": start})
             assert again.status == 200 and (await again.json())["recipe_run"]["run_id"] != run_id

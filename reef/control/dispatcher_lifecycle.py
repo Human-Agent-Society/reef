@@ -101,6 +101,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         *,
         serves: bool = True,
         recipe: Mapping[str, Any] | None = None,
+        owner: str | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it.
 
@@ -109,7 +110,8 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         ignores ``start``. A new
         scenario serves its start when ``serves`` is true, and nothing when it is false, until ``ScenarioServing.set_served``
         changes that; an existing scenario ignores ``serves``. A new scenario mounts ``recipe`` before its root is
-        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``). The check
+        written (``ScenarioRegistry.get_or_create``), which the caller checks first (``DispatcherSettings.check_recipe``), and
+        has the owner ``owner``, checked too (``DispatcherSettings.check_scenario_owner``). The check
         and the creation hold the scenario's lock, so of several calls for one new name only one gets True. Raise as
         ``ScenarioRegistry.get_or_create`` does when the creation is refused, and ``ValueError`` when the item's layout or
         admission check refuses it; no scenario is registered then.
@@ -117,7 +119,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         with self.registry.lock_for(scenario):
             created = not self.registry.directory.has(scenario)
             current = self.registry.get_or_create(
-                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe
+                scenario, start, allow_implicit_creation=True, serves=serves, recipe=recipe, owner=owner
             )
         if current is None:
             raise RuntimeError("scenario creation returned no scenario")

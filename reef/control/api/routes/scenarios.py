@@ -12,6 +12,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe_run
+from reef.control.recipe.round_store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ModelStart
 from reef.core.errors import ScenarioNotFoundError
@@ -163,6 +164,8 @@ def register_scenario_changes(
         except ScenarioRequestError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         dispatcher = request_handling.dispatcher
+        if owner is not None:
+            await asyncio.to_thread(dispatcher.settings.check_scenario_owner, name, owner)
         if "recipe" in payload:
             require_service_token(request)
             # A refused recipe registers no scenario.
@@ -187,7 +190,7 @@ def register_scenario_changes(
             else:
                 start = None if model is None else ModelStart(model.strip())
                 scenario, created = dispatcher.lifecycle.create_scenario(
-                    name, start, serves=serves, recipe=payload.get("recipe")
+                    name, start, serves=serves, recipe=payload.get("recipe"), owner=owner
                 )
                 if start is not None and scenario.model != start.model:
                     # An existing scenario keeps the model of its root.
@@ -195,8 +198,12 @@ def register_scenario_changes(
                         text=f"scenario {name!r} serves the model {scenario.model!r}; a scenario's model is set when it is "
                         "created"
                     )
-            if owner is not None:
-                # The default owner is the scenario's own name. A new owner loads the scenario again.
+            if run_start is not None and not created:
+                # Refuse the run before the scenario changes; the start checks again.
+                with dispatcher.lifecycle.access.locked(name) as current:
+                    scenario_recipe_runs(current).require_no_run()
+            if owner is not None and not created:
+                # A new owner loads the scenario again.
                 dispatcher.settings.set_scenario_owner(name, owner)
                 scenario = dispatcher.lifecycle.registry.require(name)
             mounted: dict[str, object] = {}

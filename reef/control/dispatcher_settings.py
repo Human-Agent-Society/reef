@@ -78,24 +78,35 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
             return None
         return registry.storage.read_settings(scenario).owner or scenario
 
+    def check_scenario_owner(self, scenario: str, owner: str) -> None:
+        """Check that ``scenario``, which need not exist, can have the owner ``owner``: the one that it has, its own
+        name when none is stored, or another while it still has the default and uses no trajectory or task item of it.
+        Raise ``ValueError`` otherwise."""
+        check_owner(owner)
+        storage = self.work.access.registry.storage
+        present = storage.read_settings(scenario).owner or scenario
+        if present == owner:
+            return
+        data = storage.data_store
+        if present != scenario or (
+            data is not None and data.uses.page(present, scenario, kinds=SAMPLE_KINDS, after=0, limit=1)
+        ):
+            raise ValueError(f"scenario {scenario!r} has the owner {present!r}; it is set at creation")
+
     def set_scenario_owner(self, scenario: str, owner: str) -> None:
         """Give ``scenario`` the owner ``owner``, and load it again, so that it reads the items of that owner.
 
         Repeating the same owner resumes an interrupted reload or copy request and otherwise does nothing.
-        A scenario gets its owner when it is created, so only a scenario that still has the default owner (its
-        own name) and uses none of its trajectory or task items can take another. A queued or running evaluation of a
+        A scenario gets its owner when it is created, so few can take another (``check_scenario_owner``). A queued or running evaluation of a
         named benchmark runs task files of the present owner, so it also holds the change back. The data service then copies the
         scenario's artifacts and records to items of ``owner``. Raise ``ValueError`` otherwise, and
         ``ScenarioNotFoundError`` for a scenario that does not exist.
         """
-        check_owner(owner)
         access = self.work.access
         with access.locked(scenario) as current:
+            self.check_scenario_owner(scenario, owner)
             settings = access.registry.storage.read_settings(scenario)
             if settings.owner != owner:
-                samples = access.registry.storage.sample_store(scenario, current.store)
-                if settings.owner != scenario or (samples is not None and samples.page(limit=1)):
-                    raise ValueError(f"scenario {scenario!r} has the owner {settings.owner!r}; it is set at creation")
                 if any(open_one.request.benchmark is not None for open_one in current.store.evaluations.active()):
                     raise ValueError(f"scenario {scenario!r} runs an evaluation of a benchmark of {settings.owner!r}")
                 settings = replace(settings, owner=owner, owner_change_step="reload")

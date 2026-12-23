@@ -114,7 +114,7 @@ class ArtifactImports:
         """The scenario ``scenario``, and True exactly when this call created it: a new scenario's root snapshot holds
         the artifact item ``item_id`` of ``owner`` in ``component``, with the item's identity (``item_identity``,
         ``DispatcherLifecycle.create_scenario``), and the scenario serves it exactly when ``serves`` is true. A new
-        scenario mounts ``recipe``, which the caller checks first, when it is not None.
+        scenario mounts ``recipe``, which the caller checks first, when it is not None, and has the owner ``owner``.
 
         The item is read and its files opened first, so an item that cannot be read registers nothing. Raise as
         ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``DispatcherLifecycle.create_scenario`` does for an item that
@@ -123,7 +123,7 @@ class ArtifactImports:
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
         start = ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
-        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves, recipe=recipe)
+        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves, recipe=recipe, owner=owner)
 
 
 def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> StoredItem:

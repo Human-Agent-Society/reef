@@ -66,8 +66,10 @@ Initial artifacts are also training starts, with ``operation: creation`` and a `
 scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner``, ``recipe`` and
 ``recipe_run``. A ``model`` must be the existing scenario's own model.
 
-**Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
-then mounts no recipe.
+**Errors:** A refused request creates no scenario. When the new scenario is registered but its first load fails, the
+scenario exists, with its start, ``owner`` and ``serves``. It mounts no recipe. Correct the cause and send the request
+again: Reef loads the scenario, applies ``recipe`` and ``recipe_run``, and answers 200. A delete is the other way out,
+but then the name is not free again.
 
 .. container:: errors
 
