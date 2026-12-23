@@ -197,19 +197,20 @@ minimal/recipe/
 `REEF_MINIMAL_STATE_DIR` 是它的状态、日志和 checkpoint 所在的目录：
 
 ```bash
-export REEF_TOKEN=reef-local
+[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
-reef serve -c recipes/minimal/examples/slime/serve.yaml
+reef serve -c recipes/minimal/examples/slime/serve.yaml \
+  --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 ```
 
-在 Linux 上，一轮的容器访问不到监听 `127.0.0.1` 的 Reef。请给 `reef serve` 加上
-`--reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900`，其中第二个地址是 Docker 网桥的地址。这样其他机器也可能访问到
-Reef，所以请用一个较长的随机 token 代替 `reef-local`。
+这两个参数用于 Linux：在 Linux 上，一轮的容器访问不到监听 `127.0.0.1` 的 Reef；第二个地址是 Docker 网桥的地址。这样其他机器也可能
+访问到 Reef，而 token 能打开所有路由，所以第一行生成一个随机 token，保存在只有你能读的文件中。使用 Docker Desktop 时，请去掉这两个参数。
 
 在第二个终端中，`/healthz` 有响应后，在 scenario `demo` 上运行该 recipe；该 scenario 部署并训练 `--model` 指定的模型：
 
 ```bash
-export REEF_TOKEN=reef-local
+export REEF_TOKEN=$(cat ~/.reef-token)
 curl -f http://127.0.0.1:8900/healthz          # the Reef server is up
 reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
   --config @recipes/minimal/examples/slime/config.json

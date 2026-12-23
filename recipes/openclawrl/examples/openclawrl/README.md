@@ -9,7 +9,8 @@ student's reactions.
 - **You will:** run a stream of 72 sessions, and measure how many sessions the agent needs before its answers match
   the student's taste.
 - **You need:** a single Linux GPU host with seven free GPUs, the
-  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training)
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image)
   on it, Docker, and `uv` (for `uvx`, which
   runs reef-eval).
 - **Time:** the stack starts in about six minutes on B200s; then the 72 sessions run in order.

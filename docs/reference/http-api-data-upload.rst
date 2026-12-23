@@ -5,8 +5,8 @@ These routes create `data items <http-api-data-items.rst>`__ of one owner, repla
 or to a URI in the background. A create stores all its items or none. An identical retry changes nothing.
 
 `Item metadata <http-api-data-items.rst#item-metadata>`__ lists the metadata keys that Reef reads. ``synced`` in a
-response says whether control read the changed items within 30 seconds. The headers, the form of an error and the common
-errors are in `HTTP API <http-api.rst>`__.
+response says whether every `sync <http-api-data-items.rst>`__ of the write ended within 30 seconds. The
+headers, the form of an error and the common errors are in `HTTP API <http-api.rst>`__.
 
 Upload trajectories
 -------------------

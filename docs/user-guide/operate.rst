@@ -11,7 +11,7 @@ Start with `Check health and status`_.
 .. code:: bash
 
    export REEF_URL=http://127.0.0.1:8900
-   export REEF_TOKEN=reef-local
+   export REEF_TOKEN=$(cat ~/.reef-token)    # the token that Use Reef made
 
 Check health and status
 -----------------------
@@ -73,11 +73,11 @@ Read the runs, or one run with its newest 20 rounds:
    * - ``running``
      - The rounds go on. They also go on after a restart of control
    * - ``finished``
-     - A script of the recipe finished the run
+     - A script of the recipe finished the run, or the deadline of its budget passed. ``reason`` says which
    * - ``stopped``
      - A person stopped the run
    * - ``failed``
-     - A round failed three times, or the run passed the deadline of its budget. ``reason`` says why
+     - A round failed three times. ``reason`` says why
 
 A scenario runs one recipe at a time: a second start answers 409 ``run_conflict``. To replace the recipe or its
 config, stop the run and start another one:
@@ -127,9 +127,10 @@ Hold new versions back
 
 Keep new versions from serving at once. How depends on what makes the version:
 
-- **A recipe directory.** Its round decides what serves, and the activation rule of the scenario does not apply. Give
-  the directory `tests <recipes/recipe-directory.rst#tests>`__: a script that chooses the candidate that serves, or
-  none.
+- **A recipe directory.** Its round decides what serves, and not the activation rule of the scenario. Give the directory
+  `tests <recipes/recipe-directory.rst#tests>`__: a script that chooses the candidate that serves, or none. The rule has
+  one effect: when it is ``always`` with ``review_kinds``, Reef refuses a proposal that changes one of these kinds.
+  Under every rule, it also refuses a proposal that changes a part with ``review: true`` in the harness adapter.
 - **A mounted recipe file, or** `POST /reef/train <../reference/http-api-training.rst#post-reef-train>`__. The
   activation rule decides. The rest of this section sets it.
 
@@ -318,9 +319,9 @@ Note the spelling of the keys in a recipe file:
      - Underscores
      - ``min_mean_score``
 
-Tinker counts optimizer steps, and Slime counts rollout iterations
-(`Training settings <../reference/configuration-training.rst>`__). On Slime with ``save`` set, Megatron also needs
-``save-interval`` in ``training.options`` of the deployment file.
+``save_interval`` counts the optimizer steps of a job. Only a task job or a dataset job on Slime counts rollout
+iterations (`Training settings <../reference/configuration-training.rst>`__). On Slime with ``save`` set, Megatron also
+needs ``save-interval`` in ``training.options`` of the deployment file.
 
 Result: ``GET /reef/scenarios/demo/jobs`` lists each job's ``checkpoints`` by ``step``.
 

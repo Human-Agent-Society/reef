@@ -503,7 +503,8 @@ def test_the_page_follows_a_filed_request_from_proposing_to_its_result_by_a_brow
             assert f'href="{link}?scenario=agents&amp;key={KEY}">Follow the request' in running
             assert (await client.get("/reef/harness/artifacts/2/page", params=QUERY)).status == 404
             response = await client.get(link, params={**QUERY, "key": "nope"})
-            assert response.status == 401 and await response.text() == "invalid service token"
+            assert response.status == 401
+            assert (await response.json())["error"]["code"] == "unauthenticated"
             assert (await client.get(link, params={"scenario": SCENARIO, "token": "secret"})).status == 401
             response = await client.get(link, params={"scenario": SCENARIO})
             assert response.status == 401

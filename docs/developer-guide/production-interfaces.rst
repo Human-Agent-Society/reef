@@ -213,7 +213,7 @@ the body of the Responses API, and ``/v1/messages`` and ``/v1/messages/count_tok
    * - ``x-reef-session-key``
      - Request header
      - No
-     - Keeps a conversation on one version of a traffic split
+     - Keeps a conversation in one bucket of a traffic split. Changed weights can give the bucket another version
    * - ``x-reef-tag-<name>``
      - Request header
      - No
@@ -321,7 +321,7 @@ deployment file, ``serve.yaml``, sets the address and the tokens
        ``harness-smoke``
 
 **Minimal example.** The scenario must exist before the first model call: ``POST /reef/scenarios`` with
-``{"name": "demo"}`` creates it. One run, from the call to the report:
+``{"name": "demo", "model": "<the provider's model>"}`` creates it. One run, from the call to the report:
 
 .. code:: bash
 
@@ -342,7 +342,8 @@ recipe serves, and routes the harness's model calls through this contract
 
 **Guarantees and limits.**
 
-- Every token opens every route. For permissions of one user or one scenario, put a gateway in front of Reef.
+- Every token opens every route, except the round routes, which take a round token. For permissions of one user or one
+  scenario, put a gateway in front of Reef.
 - Reef has no TLS setting: it serves HTTP. Put a proxy that ends TLS in front of it.
 - A stream that fails after its first event gives no receipt, so its run cannot be reported.
 

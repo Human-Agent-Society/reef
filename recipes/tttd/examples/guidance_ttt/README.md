@@ -7,7 +7,8 @@ guidance into a new program, and the task judge scores it. Only the guidance rec
 
 - **You will:** prepare one task, start its judge, and run one training update of the guidance model.
 - **You need:** Linux, Docker, the [Reef GPU
-  image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training) with four GPUs, a
+  image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  started with the [command for recipe rounds](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image) with four GPUs, a
   judge for the task, and a frozen executor (a local GPT-OSS-120B server or OpenRouter).
 
 | `GUIDANCE_TASK` | Candidate | Evaluator | Archive ranking |

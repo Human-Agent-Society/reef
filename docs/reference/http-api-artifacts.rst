@@ -119,7 +119,9 @@ Lists the files of an artifact, or downloads one.
        The life of the returned URLs in seconds, 1 to 86400.
 
 **Response:** 200. With ``path``, the bytes of the file. With ``signed=1``, ``url``, relative to Reef's address, and
-``expires_at`` in Unix seconds. Else ``scenario``, ``artifact_id`` and ``files``, a list in path order. Each file:
+``expires_at`` in Unix seconds. Reef does not check that the scenario, artifact or file exists when it makes the URL: a
+wrong one returns its error when you open the URL. Else ``scenario``, ``artifact_id`` and ``files``, a list in path
+order. Each file:
 
 .. container:: config
 
@@ -157,7 +159,8 @@ Lists the files of an artifact, or downloads one.
    400
        A missing or unknown component, ``expires_in`` outside its range, or an artifact without local files.
    404
-       An unknown scenario or artifact, or a ``path`` that the artifact does not list.
+       An unknown scenario or artifact, or a ``path`` that the artifact does not list. With ``signed=1``, only the
+       returned URL gives this error.
 
 Import an artifact
 ------------------

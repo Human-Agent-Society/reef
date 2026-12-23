@@ -187,7 +187,8 @@ Output (shortened):
 ---------------
 
 These commands start, read and stop the runs of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
-The deployment must set ``reef.recipe-sources`` and ``reef.recipe-api-url``, and its evaluation service needs Harbor.
+The deployment must set ``reef.tokens``, ``reef.recipe-sources`` and ``reef.recipe-api-url``, and its evaluation service
+needs Harbor.
 
 ``reef recipe run``
 ~~~~~~~~~~~~~~~~~~~
@@ -214,7 +215,8 @@ Starts a run of a recipe directory on a scenario, and creates the scenario when 
        hold no symbolic link, at most 5 MiB compressed, and at most 64 MiB of files.
    * - ``--model MODEL``
      - The deployment's own model, if it names one
-     - The model that a new scenario serves. An existing scenario must serve it already.
+     - The model that a new scenario serves. A new scenario needs it when the deployment names no model: a provider
+       deployment refuses a scenario without one. An existing scenario must serve the model already.
    * - ``--config JSON``, ``--config @PATH``
      - None
      - A JSON object, or ``@`` and the path of a JSON file that holds one, such as ``@config.json``. It merges into the
@@ -255,11 +257,11 @@ The command does four steps:
      - The ``permissions`` of ``recipe.yml``: the actions that the scripts may take, and the objectives that they may
        train.
 
-**Example.** Start a recipe whose ``config`` has the key ``min_score``:
+**Example.** Start a recipe whose ``config`` has the key ``min_score``, on a new scenario:
 
 .. code:: bash
 
-   reef recipe run demo my-recipe --config '{"min_score": 0.5}'
+   reef recipe run demo my-recipe --model Qwen/Qwen2.5-1.5B-Instruct --config '{"min_score": 0.5}'
 
 Output:
 
