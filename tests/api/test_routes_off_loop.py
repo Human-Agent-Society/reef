@@ -14,39 +14,51 @@ from reef.control.api.app import create_app
 
 
 @pytest.mark.unit
-def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(tmp_path: Path) -> None:
+def test_a_catalog_read_waiting_for_the_scenario_lock_leaves_the_loop_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A commit holds the scenario's lock for as long as it takes; other routes answer meanwhile."""
     dispatcher, _ = _dispatcher(tmp_path)
     held = threading.Event()
     release = threading.Event()
+    expired = threading.Event()
+    catalog_started = threading.Event()
+    list_artifacts = dispatcher.artifacts.list_artifacts
+
+    def read_catalog(scenario: str) -> tuple[dict[str, object], ...]:
+        catalog_started.set()
+        return list_artifacts(scenario)
+
+    monkeypatch.setattr(dispatcher.artifacts, "list_artifacts", read_catalog)
 
     def hold() -> None:
         with dispatcher.lifecycle.registry.lock_for("agent"):
             held.set()
-            release.wait(10)
+            if not release.wait(10):
+                expired.set()
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher))) as client, asyncio.TaskGroup() as requests:
+            catalog = requests.create_task(client.get("/reef/scenarios/agent/artifacts"))
+            try:
+                assert await asyncio.to_thread(catalog_started.wait, 5), "the catalog did not start reading"
+                assert not catalog.done()
+                health = await asyncio.wait_for(client.get("/healthz"), 2)
+                assert not expired.is_set(), "health did not answer before the lock holder timed out"
+                assert health.status == 200
+            finally:
+                release.set()
+            assert (await asyncio.wait_for(catalog, 2)).status == 200
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         assert dispatcher.lifecycle.registry.get_or_create("agent") is not None
         holder.start()
-        assert held.wait(5)
-
-        async def run() -> None:
-            client = TestClient(TestServer(create_app(dispatcher)))
-            await client.start_server()
-            try:
-                catalog = asyncio.ensure_future(client.get("/reef/scenarios/agent/artifacts"))
-                await asyncio.sleep(0.2)
-                assert not catalog.done()
-                health = await asyncio.wait_for(client.get("/healthz"), 2)
-                assert health.status == 200
-                release.set()
-                assert (await catalog).status == 200
-            finally:
-                await client.close()
-
-        asyncio.run(run())
+        try:
+            assert held.wait(5)
+            asyncio.run(run())
+        finally:
+            release.set()
+            holder.join(5)
     finally:
-        release.set()
-        holder.join(5)
         dispatcher.close()
