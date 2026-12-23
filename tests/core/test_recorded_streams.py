@@ -165,6 +165,8 @@ def test_a_report_trains_past_an_interrupted_call_but_not_on_one(end: str, sourc
         [] if sources is None else [sources]
     )
     for unit in ready:
+        # One write stores the samples and ends the interrupted call.
+        assert unit.unit.consumed_ids() == {"first", "cut", "last", "report"}
         stage.consume(unit.unit)
     # The interrupted call is released with the report, though its sample does not name it.
     assert stage.releasable_record_ids() == {"first", "cut", "report", *([] if end == "cut" else ["last"])}
@@ -211,8 +213,15 @@ def test_a_finished_messages_stream_gives_its_tool_calls() -> None:
     assert step["metrics"]["extra"]["finish_reason"] == "tool_use"
 
 
-def test_a_malformed_event_leaves_the_record_as_it_is() -> None:
-    record = cut({"choices": ["not an object"]})
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"choices": ["not an object"]},
+        {"type": "content_block_start", "index": [], "content_block": {"type": "tool_use", "input": {}}},
+    ],
+)
+def test_a_malformed_event_leaves_the_record_as_it_is(event: dict[str, Any]) -> None:
+    record = cut(event)
     assert recorded_response(record) == record
 
 
@@ -224,6 +233,18 @@ def test_each_step_of_an_unfinished_responses_reply_is_context() -> None:
     record = call("responses", "c", [("user", "hi")], cut(*items))
     with pytest.raises(ValueError, match="needs one or more agent steps to train"):
         trained_turns(make_trajectory([record]).trajectory)
+
+
+def test_an_unfinished_responses_reply_keeps_the_text_after_a_finished_message() -> None:
+    done = {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": responses_message("assistant", "one"),
+    }
+    first = {"type": "response.output_text.delta", "output_index": 0, "delta": "one"}
+    second = [{"type": "response.output_text.delta", "output_index": 1, "delta": part} for part in ("t", "w")]
+    output = recorded_response(cut(first, done, *second))["output"]
+    assert [item["content"][0]["text"] for item in output] == ["one", "tw"]
 
 
 def test_a_stream_cut_inside_a_character_keeps_its_whole_events() -> None:
