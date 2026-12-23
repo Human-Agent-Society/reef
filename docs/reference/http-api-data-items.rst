@@ -1664,7 +1664,12 @@ Hold a trajectory set
 
 Makes a scenario train on the trajectories of a set. It needs a recipe that trains on uploaded trajectories.
 
-**Request:** JSON body ``{}``.
+**Request:** JSON body, ``{}`` or:
+
+.. container:: config
+
+   ``split`` : string : train
+       Only ``train``: a trajectory always trains.
 
 **Response:** 200:
 
@@ -1687,7 +1692,7 @@ Makes a scenario train on the trajectories of a set. It needs a recipe that trai
 .. container:: errors
 
    400
-       A hold that the scenario cannot take.
+       Another ``split`` or another key, or a hold that the scenario cannot take.
 
 **Example:**
 

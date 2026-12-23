@@ -451,7 +451,12 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "via": None,
             "synced": True,
         }
-        assert (await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "eval"})).status == 400
+        # The body can name the one split of the answer.
+        again = await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "train"})
+        assert again.status == 200 and await again.json() == await one.json()
+        for body in ({"split": "eval"}, {"split": None}, {"split": "train", "more": 1}):
+            refused = await client.put(f"{sets}/day-1", headers=AUTH, json=body)
+            assert refused.status == 400 and "a trajectory set is held for training" in await refused.text()
         listed = await (await client.get(sets, headers=AUTH)).json()
         assert [(hold["name"], hold["item_count"]) for hold in listed["holds"]] == [("day-1", 1)]
 
@@ -991,9 +996,11 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         plain = {"ids": ["t2"], "patch": {"trajectory_sets": ["day/1"]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=plain)).status == 200
-        listed = (await (await client.get(sets, headers=AUTH)).json())["sets"]
-        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == sorted(
-            [("day/1", 1, None), (stored["name"], 1, "evaluation:e1")]
+        listing = await (await client.get(sets, headers=AUTH)).json()
+        assert listing.keys() == found.keys()
+        listed = listing["sets"]
+        assert [(each["kind"], each["name"], each["item_count"], each["source_key"]) for each in listed] == sorted(
+            [("trajectory_set", "day/1", 1, None), ("trajectory_set", stored["name"], 1, "evaluation:e1")]
         )
         by_name = {each["name"]: each for each in listed}
         assert by_name["day/1"]["attributes"] is None and by_name["day/1"]["created_at"] is None

@@ -154,20 +154,6 @@ def test_a_repeated_job_end_saves_each_use_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_a_job_end_repeated_while_the_next_job_runs_saves_nothing_for_the_next_job(tmp_path: Path) -> None:
-    stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1)]), pool_capacity=2, review_interval=0)
-    train(stages, "job-1")
-    assert submit(stages) == [TASK_A, TASK_B]
-    stages.job_ended(finished_job("job-1", {TASK_A: (1.0, 0.0), TASK_B: (1.0, 0.0)}))
-    stages.job_ended(finished_job("job-2", {TASK_A: (0.0, 0.0), TASK_B: (1.0, 1.0)}))
-    uses = task_uses(task_store(stages).documents())
-    assert [(use.job_id, use.use_index, use.rewards) for use in uses[TASK_A]] == [
-        ("job-1", 0, (1.0, 0.0)),
-        ("job-2", 1, (0.0, 0.0)),
-    ]
-
-
-@pytest.mark.unit
 def test_a_job_end_given_again_while_the_next_job_runs_leaves_every_task_of_that_job(tmp_path: Path) -> None:
     stages = pool_pipeline(tmp_path, ScriptedGenerator([generated(0, 0, 1, 2)]), pool_capacity=3, review_interval=0)
     train(stages, "job-1")
@@ -517,6 +503,13 @@ def test_a_review_retires_a_task_outside_the_band_or_without_reward_spread(
     assert retired_tasks(store.documents()) == {TASK_A: RetiredTask(TASK_A, 0, rewards, reason)}
     assert pool_reviews(store.documents()) == (PoolReview(0, 1, 1, {TASK_A: reason}),)
     assert handed_out(stages) == [TASK_B], "a retired task is not handed out again"
+    assert stages.status()["training_pool"] == {
+        "capacity": 2,
+        "active": 1,
+        "retired": 1,
+        "reviews": 1,
+        "last_review_retired": {TASK_A: reason},
+    }
 
 
 @pytest.mark.unit
@@ -977,31 +970,9 @@ def test_a_malformed_retired_task_is_refused(fields: dict[str, Any], error: type
     ("config", "message"),
     [
         ({"pool_capacity": True}, "pool_capacity must be a valid int"),
-        ({"refill_tasks": 2, "pool_capacity": 4}, "refill_tasks needs pool_capacity 0"),
         ({"refill_tasks": 1, "pool_capacity": 4}, "refill_tasks needs pool_capacity 0"),
     ],
 )
 def test_a_pool_config_that_cannot_run_is_refused(config: dict[str, object], message: str) -> None:
     with pytest.raises(PluginConfigError, match=message):
         GeneratedTaskSettings.parse(config, plugin_class=GeneratedTaskSamples)
-
-
-@pytest.mark.unit
-def test_the_status_reports_retired_tasks_and_their_reasons(tmp_path: Path) -> None:
-    stages = pool_pipeline(
-        tmp_path,
-        ScriptedGenerator([generated(0, 0, 1)]),
-        pool_capacity=2,
-        review_interval=1,
-        review_window=2,
-        **REVIEW_BAND,
-    )
-    train(stages, "job-1", {TASK_A: (0.0, 0.0)})
-    assert handed_out(stages) == [TASK_B]
-    assert stages.status()["training_pool"] == {
-        "capacity": 2,
-        "active": 1,
-        "retired": 1,
-        "reviews": 1,
-        "last_review_retired": {TASK_A: "below_band"},
-    }

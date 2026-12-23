@@ -20,7 +20,8 @@ Report feedback
 
 Stores a report about earlier inference records. Send one when a run ends.
 
-**Request:** a JSON object. Every key of the body is optional, and Reef drops keys that are not in this table.
+**Request:** a JSON object. Every key of the body is optional. Reef drops keys that are not in this table, and
+the response names them.
 
 .. container:: config
 
@@ -60,6 +61,9 @@ A recipe can require some of these keys: its `report type <../user-guide/recipes
 
    ``request_type`` : string
        ``report``.
+
+   ``ignored_fields`` : list of strings
+       The keys of the body that Reef dropped, such as a misspelled ``scores``. Only when it dropped one.
 
 **Example:**
 

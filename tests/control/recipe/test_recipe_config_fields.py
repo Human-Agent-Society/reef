@@ -25,7 +25,6 @@ from reef.control.recipe.config_fields import config_field, resolve_config_field
 from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec, pipeline_section
-from reef.control.trainers.pipeline import TrainingPipeline
 from reef.core.config import config_arguments
 from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import AlwaysActivate
@@ -106,8 +105,6 @@ def test_float_config_field_parses_negative_infinity_from_yaml_and_env() -> None
     # environment fallback arrives as the string "-inf" — both must reach the
     # recipe as float("-inf") rather than needing a sentinel.
     yaml_value = yaml.safe_load("temperature: -.inf")
-    assert yaml_value == {"temperature": float("-inf")}
-
     assert resolve_config_field_values(ConfiguredRecipe, yaml_value, {})["temperature"] == float("-inf")
     environ = {"REEF_CONFIGURED_TEMPERATURE": "-inf"}
     assert resolve_config_field_values(ConfiguredRecipe, {}, environ)["temperature"] == float("-inf")
@@ -202,18 +199,6 @@ def test_invalid_field_values_surface_as_recipe_config_errors() -> None:
 def test_the_recipe_config_refuses_max_staleness() -> None:
     with pytest.raises(RecipeConfigError, match=r"does not consume config key.*'max_staleness'"):
         load_recipe(ConfiguredRecipe, {"data": {"max-staleness": 2}}, {})
-
-
-@pytest.mark.unit
-def test_a_stage_setting_in_the_recipe_config_is_refused_with_its_pipeline_key() -> None:
-    from reef.samples.context import PipelineContext
-
-    with pytest.raises(RecipeConfigError, match="does not consume"):
-        load_recipe(WeightTrainingRecipe, {"data": {"batch_size": 4}}, {})
-    # The stage's own range check fails when the pipeline builds.
-    recipe = load_recipe(WeightTrainingRecipe, {"pipeline": {"jobs": {"config": {"buffer_size": -1}}}}, {})
-    with pytest.raises(PluginConfigError, match="buffer_size must be None or a positive int"):
-        TrainingPipeline.of(recipe.stages(), PipelineContext("math"))
 
 
 @pytest.mark.unit

@@ -172,15 +172,16 @@ def hold_set(
     """Make ``scenario`` of ``owner`` hold the set or collection ``name`` of ``kind``, then sync the scenario;
     return ``{owner, scenario, kind, name, split, item_count, synced}``.
 
-    The body of a benchmark or a collection is ``{"split"}``. The body of a trajectory set is ``{}``: a trajectory
-    always trains. The scenario uses each item of the set from then on, also an item that joins it later. A
-    collection gives the items of each of its benchmarks, also of a benchmark that joins it later. No item changes.
-    A scenario can hold one benchmark or collection in both splits, by two calls. Raise ``ValueError`` as
-    ``checked_hold`` does, and ``CollectionNotFoundError`` for an unknown collection.
+    The body of a benchmark or a collection is ``{"split"}``. The body of a trajectory set is ``{}`` or
+    ``{"split": "train"}``: a trajectory always trains. The scenario uses each item of the set from then on, also an
+    item that joins it later. A collection gives the items of each of its benchmarks, also of a benchmark that joins
+    it later. No item changes. A scenario can hold one benchmark or collection in both splits, by two calls. Raise
+    ``ValueError`` for another body, and as ``checked_hold`` does, and ``CollectionNotFoundError`` for an unknown
+    collection.
     """
     if kind == "trajectory_set":
-        if body:
-            raise ValueError("the body of a hold of a trajectory set is empty")
+        if body not in ({}, {"split": "train"}):
+            raise ValueError("a trajectory set is held for training: the body holds only 'split', which is train")
         split = checked_hold(data, owner, scenario, kind, "train")
     else:
         if body.keys() != {"split"}:
