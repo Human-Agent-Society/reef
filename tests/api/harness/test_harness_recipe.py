@@ -55,7 +55,7 @@ from tests.support.harness_service import (
     seed_root,
 )
 from tests.support.records import memory_records
-from tests.support.samples import data_storage, sample_store
+from tests.support.samples import sample_store
 from tests.support.strategies import resolve_task_scorer
 from tests.support.task_split import write_split_manifest
 from tests.support.trainers import recipe_trainer
@@ -617,7 +617,7 @@ def test_each_step_evaluates_on_the_eval_split_of_the_imported_tasks_as_the_step
     configured, _ = from_config(evolution_config(binary=str(make_pi_binary(tmp_path)), state_dir=str(tmp_path / "c")))
     assert "evaluation_split" not in configured.stages().jobs.config
     root = tmp_path / "tasks"
-    with closing(data_storage()) as storage, closing(storage.open("s")) as session:
+    with closing(SQLiteScenarioStorage()) as storage, closing(storage.open("s")) as session:
         samples = sample_store(storage, "s", session)
 
         def import_task(name: str, split: str) -> StoredSample:
@@ -1238,10 +1238,11 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     # The trial never ran: the environment, not the tree, failed it.
     assert scored.score.is_failed and scored.failure is not None
     assert scored.failure.stage == "trial" and scored.failure.cause == "docker build failed"
-    # A verifier that ran and wrote nothing is the agent's loss: it scores through the scorer.
+    # A verifier that ran and wrote nothing gave no score: a 0 would judge the tree for the verifier's fault.
     wrote_nothing = TaskResult(exit_code=1, stdout="", stderr="", trajectory=(row(""),), residue=())
     scored = worker.score_result(wrote_nothing, "task one", MODELS)
-    assert scored.score == RolloutScore.scored(0.0) and scored.failure is not None and scored.failure.stage == "exit"
+    assert scored.score.is_failed and scored.failure is not None
+    assert scored.failure.stage == "verifier" and scored.failure.cause == "the verifier for 'task one' wrote no reward"
 
 
 def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:

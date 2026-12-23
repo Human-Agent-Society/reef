@@ -227,3 +227,30 @@ def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_name
                 missing.add(f"{named.__module__}.{named.__name__} (named by {cls.__name__})")
             bases.append(named)
     assert sorted(missing) == []
+
+
+@pytest.mark.unit
+def test_plugin_kinds_export_wire_headers_and_task_images_variable() -> None:
+    from reef.core.http import wire
+    from reef.execution.sandbox import task_environment
+    from reef.plugins import inference_runtime, training_backend
+
+    wire_header_names = (
+        "ARTIFACT_HEADER",
+        "ATTEMPT_HEADER",
+        "BINDING_HEADER",
+        "CLIENT_RECORDS_CUT_HEADER",
+        "PARENT_HEADER",
+        "RECORD_HEADER",
+        "ROLLOUT_HEADER",
+        "SCENARIO_HEADER",
+        "SERVED_MODEL_HEADER",
+        "SESSION_KEY_HEADER",
+        "TAG_HEADER_PREFIX",
+    )
+    assert set(wire_header_names) <= set(inference_runtime.__all__)
+    for name in wire_header_names:
+        assert getattr(inference_runtime, name) is getattr(wire, name)
+    assert "TASK_IMAGES_VARIABLE" in training_backend.__all__
+    assert training_backend.TASK_IMAGES_VARIABLE is task_environment.TASK_IMAGES_VARIABLE
+    assert training_backend.TASK_IMAGES_VARIABLE == "REEF_TASK_IMAGES"

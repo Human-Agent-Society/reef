@@ -6,12 +6,14 @@ import asyncio
 import logging
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.artifact_backend_plugin import TestArtifactBackend
 from tests.support.inference_app import build_inference_app
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
@@ -25,6 +27,7 @@ from tests.support.runtime_stubs import (
 from tests.support.serving import Engines, take_inference_owner
 
 from reef.artifact.artifact import Artifact
+from reef.artifact.backend import RepositoryBackend
 from reef.artifact.components import ComponentSpec, TextFileTree
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
@@ -211,6 +214,60 @@ def test_cached_activation_is_reused_only_while_the_runtime_still_has_its_route(
     result = worker.run_item(item, threading.Event())
     assert runtime.entered.is_set() is lost_binding
     assert result["active"]["artifact_id"] == item.payload["artifact_id"]
+
+
+class HeldOpens(TestArtifactBackend):
+    """Builds in-memory backends. The open of the scenario ``held`` waits for ``release`` at ``step``: "build" while
+    the factory builds its backend, "fetch" while the backend reads the current snapshot. ``started`` is set once it
+    waits. ``fetches`` counts the reads of the current snapshot by scenario."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__()
+        self.step = step
+        self.started, self.release = threading.Event(), threading.Event()
+        self.fetches: Counter[str] = Counter()
+
+    def wait_at(self, step: str, scenario: str) -> None:
+        if (step, scenario) == (self.step, "held"):
+            self.started.set()
+            assert self.release.wait(60)
+
+    def build_backend(self, scenario: str) -> RepositoryBackend:
+        self.wait_at("build", scenario)
+        factory = self
+
+        class Backend(InMemoryRepositoryBackend):
+            def current(self) -> SnapshotRef:
+                factory.fetches[scenario] += 1
+                factory.wait_at("fetch", scenario)
+                return SnapshotRef("root", None)
+
+        return Backend(scenario)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("step", ["build", "fetch"])
+def test_the_open_of_one_scenarios_repository_holds_up_no_other_scenario(startup, step):
+    worker = startup[1]
+    worker.backends = backends = HeldOpens(step)
+    with ThreadPoolExecutor(3) as pool:
+        waiting = [pool.submit(worker.repository, "held")]
+        try:
+            assert backends.started.wait(60)
+            # A second slot asks for the scenario that opens.
+            waiting.append(pool.submit(worker.repository, "held"))
+            other = pool.submit(worker.repository, "other").result(60)
+            assert pool.submit(worker.repository, "other").result(60) is other
+            assert not any(call.done() for call in waiting)
+        finally:
+            backends.release.set()
+        opened = [call.result(60) for call in waiting]
+    # Both slots have the one repository that the worker keeps, after one read of the snapshot.
+    assert opened == [worker.repository("held")] * 2 and other is not opened[0]
+    assert backends.fetches == {"held": 1, "other": 1}
+    # The factory dropped the backend of a deleted scenario, so the worker opens the new one.
+    backends.archive_registration("other")
+    assert worker.repository("other") is not other and worker.repository("held") is opened[0]
 
 
 @pytest.mark.unit
@@ -432,6 +489,7 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
                 assert await asyncio.wait_for(work, 5)
 
             assert control.coordination.served_models.read_scenario("math") == {}
+            assert control.serving.published_routes("math") is None
             assert (await client.get(STATUS)).status == 404
 
     asyncio.run(run())
@@ -440,8 +498,9 @@ def test_a_deleted_scenario_rejects_the_old_startup_result_and_its_id_is_not_cre
 @pytest.mark.unit
 def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_ready(startup):
     control, worker, runtime, inference_app = startup
+    assert control.serving.published_routes("math") is None
     control.lifecycle.create_scenario("math")
-    assert control.coordination.served_models.read_scenario("math") == {}
+    assert control.serving.published_routes("math") == ()
     queue = control.coordination.work_queue
     previous_owner = take_inference_owner(queue, "previous-process")
     abandoned = queue.take(SERVING_QUEUE, "previous-process", [SERVING_KIND])
@@ -464,7 +523,7 @@ def test_an_inference_worker_resumes_expired_startup_and_keeps_completed_work_re
             assert ready["state"] == "ready"
             completed = control.coordination.serving_requests.current_request("math")
             assert completed.id == abandoned.id and completed.attempt_count == 2
-            assert completed.result and control.coordination.served_models.read_scenario("math")
+            assert completed.result and control.serving.published_routes("math")
             with pytest.raises(WorkLeaseLostError):
                 control.coordination.serving_requests.complete_request(
                     abandoned, "previous-process", {}, owner=previous_owner, serving_config={}, stop_delay_seconds=0

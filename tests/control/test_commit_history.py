@@ -539,7 +539,8 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert finished.algorithm_state["finished_jobs"] == 1
     assert finished.consumed_ids == frozenset()
     assert records[3].consumed_ids == frozenset({"i2", "r2", consumed_sample_id(stage_item_id("math", "r2:0"))})
-    assert records[3].high_water_sequence == 4
+    # The data store numbers the stage item of the first batch too, so r2 is the fifth stored item.
+    assert records[3].high_water_sequence == 5
     # The record's ref is exactly the serving head the scenario advanced to.
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     committed_head = scenario.repository.require_current_artifact()
@@ -554,7 +555,7 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert metadata["commit_number"] == 5
     assert metadata["algorithm_state"] == records[4].algorithm_state
     assert metadata["training_job_id"] == second_job
-    assert metadata["record_progress"] == {"high_water_sequence": 4, "high_water_offset": 4, "consumed_ids": []}
+    assert metadata["record_progress"] == {"high_water_sequence": 5, "high_water_offset": 4, "consumed_ids": []}
 
     # A fresh dispatcher over the same dirs is a process restart: nothing is
     # durable except the snapshot chain, the record store, and the commit history.

@@ -1014,6 +1014,27 @@ def test_failed_worker_start_does_not_leave_a_scenario_load_pending(tmp_path: Pa
 
 
 @pytest.mark.unit
+def test_serving_read_returns_missing_when_control_deletes_during_reload(tmp_path: Path, monkeypatch) -> None:
+    control, data = _control_and_data(tmp_path)
+    try:
+        control.lifecycle.create_scenario("math")
+        assert data.artifacts.serving_artifacts("math") is not None
+        _import_weights(control, tmp_path)
+        factory = data.lifecycle.registry.factory
+        load = factory.load_or_create
+
+        def delete_before_load(scenario: str, start=None):
+            control.lifecycle.delete_scenario(scenario)
+            return load(scenario, start)
+
+        monkeypatch.setattr(factory, "load_or_create", delete_before_load)
+        assert data.artifacts.serving_artifacts("math") is None
+    finally:
+        data.close()
+        control.close()
+
+
+@pytest.mark.unit
 def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next_read_loads_again(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1033,7 +1054,7 @@ def test_a_failed_load_of_controls_commit_fails_the_read_that_waits_and_the_next
 
         monkeypatch.setattr(factory, "load_or_create", failing_load)
         with pytest.raises(OSError, match="not reachable"):
-            data.artifacts.list_artifacts("math")
+            data.artifacts.serving_artifacts("math")
         assert artifact_id in {row["artifact_id"] for row in data.artifacts.list_artifacts("math")}
     finally:
         data.close()
@@ -1129,3 +1150,35 @@ def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(
         assert signals == [signal.SIGTERM]
     finally:
         dispatcher.close()
+
+
+@pytest.mark.unit
+def test_non_serving_inference_app_initializes_artifact_backend_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[ServiceSettings] = []
+
+    class RecordingBackend:
+        def has_registration(self, scenario: str, *, fresh: bool = False) -> bool:
+            return scenario == "math" and fresh
+
+    def fake_build_backend(config: ServiceSettings) -> RecordingBackend:
+        calls.append(config)
+        return RecordingBackend()
+
+    config = settings(tmp_path)
+    monkeypatch.setattr(service_apps, "deployment_objects", lambda cfg, env, *, runs_training: LiveObjects())
+    monkeypatch.setattr(service_apps, "build_artifact_backend", fake_build_backend)
+    app = build_service_app("inference", config, environ={})
+    assert calls == []
+
+    lazy = service_apps.LazyRegisteredScenarios(config)
+    assert calls == []
+    assert lazy.has("math") is True
+    assert lazy.has("missing") is False
+    assert calls == [config]
+
+    async def close() -> None:
+        await app.cleanup()
+
+    asyncio.run(close())

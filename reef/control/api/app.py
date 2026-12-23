@@ -550,7 +550,7 @@ def create_app(
         if dispatcher.services.runs_inference:
             replica = deployment_replica(
                 dispatcher.coordination,
-                dispatcher.record_storage,
+                dispatcher.storage,
                 dispatcher.live.runtime,
                 upstream_api_key=upstream_api_key,
                 inference_timeout_s=inference_timeout_s,
