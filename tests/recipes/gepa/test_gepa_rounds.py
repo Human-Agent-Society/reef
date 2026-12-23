@@ -1,15 +1,17 @@
 """The round script of the GEPA recipe directory, run as Reef runs it: by the real round loop, against a Reef app whose
 evaluations run on a rollout worker, with a pi harness and a model whose answers follow from the texts alone.
 
-The first test runs the search of ``tests.support.gepa_search`` with Reef's built-in harness method ``gepa`` and with
-the recipe, and compares every draw, score and decision. The other tests cover what only a round has: an attempt that
-runs again, an evaluation that fails or goes away, a child that Reef refuses, and a version that does not serve.
+The first test compares every draw, score and decision of a search with ``data/built_in_search.json``. That file holds
+the same search of Reef's earlier built-in harness method ``gepa``, whose draws reproduced upstream GEPA, before its
+removal. The other tests cover what only a round has: an attempt that runs again, an evaluation that fails or goes
+away, a child that Reef refuses, and a version that does not serve.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -30,8 +32,6 @@ from typing import Any
 from urllib.parse import urlencode
 
 import pytest
-from tests.support import gepa_search
-from tests.support.gepa_search import SEED_TEXT, TRAIN, VAL, output_for, reflect, score_of
 from tests.support.harness_jobs import IdleMethod, harness_recipe
 from tests.support.harness_service import harness_dispatcher
 from tests.support.polling import wait_until
@@ -63,17 +63,43 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.tree.tree import HarnessTree
 from reef.inference.http import InferenceProxyRuntime
-from reef.train.harness_backend.methods.gepa.archive import Archive as MethodArchive
 
 GEPA_DIRECTORY = Path(__file__).resolve().parents[3] / "recipes" / "gepa"
 RECIPE = GEPA_DIRECTORY / "recipe"
 AIME_ROUNDS = GEPA_DIRECTORY / "examples" / "aime" / "rounds"
 TOKEN = "service-token"
-#: The feedback of ``gepa_search``, as a user's own ``src/feedback.py``.
+#: What the built-in method ``gepa`` did: the search of ``test_the_rounds_walk_the_search_of_the_built_in_method``, and
+#: the draws of ``test_the_archive_draws_as_that_of_the_built_in_method``.
+BUILT_IN_SEARCH = Path(__file__).with_name("data") / "built_in_search.json"
+BUILT_IN_DRAWS = Path(__file__).with_name("data") / "built_in_draws.json"
+#: The problems of the search, and the rules that it starts from.
+TRAIN = [{"input": f"train problem {i}", "answer": "### 1"} for i in range(45)]
+VAL = [{"input": f"validation problem {i}", "answer": "### 1"} for i in range(45)]
+SEED_TEXT = "Answer the question."
+#: The feedback of the search, as a user's own ``src/feedback.py``.
 SEARCH_FEEDBACK = """
 def feedback(example):
     return "correct" if example.score >= 1.0 else f"wrong for {example.instruction}"
 """
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def output_for(text: str, task: str) -> str:
+    """What the rules ``text`` answer to ``task``: a token that encodes both, so every draw of a search shows in it."""
+    return f"work... ### {sha256(f'{text}|{task}')[:8]}"
+
+
+def score_of(output: str) -> float:
+    """About two in five answers are right, decided by the token alone."""
+    return 1.0 if int(output.rsplit("### ", 1)[-1], 16) % 5 < 2 else 0.0
+
+
+def reflect(prompt: str) -> str:
+    """A reflection model whose new rules follow from what it was shown."""
+    return f"```\nrules v{sha256(prompt)[:10]}\n```"
 
 
 def loaded(name: str, path: Path) -> ModuleType:
@@ -490,21 +516,16 @@ def rounds(tmp_path: Path, model: SearchModel) -> Iterator[Callable[..., GepaRou
             each.close()
 
 
-def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, rounds, monkeypatch) -> None:
-    prompts: list[str] = []
-    monkeypatch.setattr(gepa_search, "reflect", lambda prompt: (prompts.append(prompt), reflect(prompt))[1])
-    # Fewer validation tasks than the other users of the search take: 12 iterations then have every outcome below.
-    validation = VAL[:12]
-    monkeypatch.setattr(gepa_search, "VAL", validation)
-    (tmp_path / "method").mkdir()
-    archive, plans = gepa_search.run_method(tmp_path / "method", 12)
-    # The run ends when it spent as much as the method did in its iterations, so after the same iterations.
+def test_the_rounds_walk_the_search_of_the_built_in_method(rounds) -> None:
+    expected = json.loads(BUILT_IN_SEARCH.read_text())
+    # The run ends when it spent as much as the method did in its iterations, so after the same iterations. With this
+    # few validation tasks, they have every outcome below.
     run = rounds(
         train=len(TRAIN),
-        validation=len(validation),
+        validation=12,
         slots=8,
         feedback=SEARCH_FEEDBACK,
-        max_metric_calls=archive.metric_calls,
+        max_metric_calls=expected["metric_calls"],
     )
     summaries: list[tuple[int, int]] = []
     while run.round() is not None:
@@ -514,10 +535,9 @@ def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, round
                 summaries.append((json.loads(line)["iteration"], run.rounds))
 
     index = run.state()["archive"]
-    expected = archive.to_state()
     assert run.candidates() == [
         {
-            "artifact": candidate["texts"]["rules.md"],
+            "artifact": candidate["text"],
             "parent": candidate["parent"],
             "runs": [[score] for score in candidate["val_scores"]],
             "model": {"artifact_id": None, "name": "qwen"} if candidate["val_scores"] else None,
@@ -528,19 +548,20 @@ def test_the_rounds_walk_the_search_of_the_built_in_method(tmp_path: Path, round
         for candidate in expected["candidates"]
     ]
     assert run.proposals() == expected["proposals"]
-    assert run.endpoint.prompts == prompts
-    for name in ("served", "metric_calls", "steps", "rejections", "iteration", "order", "epoch", "rng_state"):
+    assert [sha256(prompt) for prompt in run.endpoint.prompts] == expected["prompt_sha256"]
+    for name in ("served", "metric_calls", "steps", "rejections", "iteration", "order", "epoch"):
         assert index[name] == expected[name], name
-    assert run.rules() == archive.candidates[archive.served].texts["rules.md"]
+    assert sha256(json.dumps(index["rng_state"])) == expected["rng_state_sha256"]
+    assert run.rules() == expected["candidates"][expected["served"]]["text"]
     # The search accepts, rejects, takes a parent that does not serve, and validates a child that does not serve.
     accepted = [row for row in run.proposals() if row["accepted"]]
-    assert accepted and archive.rejections and any(row["parent"] != row["served"] for row in run.proposals())
-    assert archive.served not in (0, None, len(archive.candidates) - 1)
-    assert len(plans) == 12 == len(summaries)
+    assert accepted and index["rejections"] and any(row["parent"] != row["served"] for row in run.proposals())
+    assert index["served"] not in (0, None, len(run.candidates()) - 1)
+    assert len(summaries) == expected["iterations"]
 
     # Every run that the search needs, once: the minibatches of parents and children, and each validation pass.
     children = sum(row["child_scores"] is not None for row in run.proposals())
-    assert len(run.lab.runs) == 3 * (12 + children) + len(validation) * len(archive.candidates)
+    assert len(run.lab.runs) == 3 * (expected["iterations"] + children) + 12 * len(run.candidates())
 
 
 def result_of(run: GepaRounds) -> dict[str, Any]:
@@ -1263,36 +1284,32 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     assert run.state()["archive"]["metric_calls"] == 3 * (3 + 3 + 4) + 4 + 4
 
 
-def test_the_archive_draws_as_that_of_the_built_in_method(monkeypatch) -> None:
+def test_the_archive_draws_as_that_of_the_built_in_method() -> None:
     archive_of = loaded("gepa_recipe_archive", RECIPE / "src" / "archive.py").Archive
     keys = ["commands/a.md", "rules.md", "skills/b/SKILL.md"]
-    for seed in range(40):
+    for seed, expected in enumerate(json.loads(BUILT_IN_DRAWS.read_text())):
         script = random.Random(f"script {seed}")
         train, validation, minibatch = script.randint(1, 7), script.randint(1, 5), script.randint(1, 4)
-        ours, theirs = archive_of(seed=seed), MethodArchive(rng_seed=seed)
-        ours.add_seed("0")
-        theirs.seed({"rules.md": "0"})
+        archive = archive_of(seed=seed)
+        archive.add_seed("0")
+        draws = []
         for step in range(30):
-            plan = theirs.plan(train, validation, minibatch)
-            assert ours.plan(train, validation, minibatch) == (plan["parent"], plan["minibatch"])
-            parent = plan["parent"]
-            assert ours.component(parent, keys) == theirs.next_component(parent, keys)
-            ours.pass_component(parent, keys)
+            parent, tasks = archive.plan(train, validation, minibatch)
+            draws.append([parent, tasks, keys.index(archive.component(parent, keys))])
+            archive.pass_component(parent, keys)
             if script.random() < 0.5:
-                child = ours.add_child(str(step), parent, [1.0])
-                assert child == theirs.add({"rules.md": str(step)}, parent, [1.0], step)
+                child = archive.add_child(str(step), parent, [1.0])
                 scores = [script.choice((0.0, 0.5, 1.0)) for _ in range(validation)]
                 seeds = [script.choice((0.0, 0.5, 1.0)) for _ in range(validation)]
-                served, selected = theirs.served, script.random() < 0.5
-                if theirs.candidates[served].val_scores is None:
-                    ours.record_validation(served, [[score] for score in seeds])
-                ours.record_validation(child, [[score] for score in scores])
-                theirs.settle(scores, seeds, selected, repeats=1)
-                ours.served = child if selected else served
+                served, selected = archive.served, script.random() < 0.5
+                if archive.candidates[served].runs is None:
+                    archive.record_validation(served, [[score] for score in seeds])
+                archive.record_validation(child, [[score] for score in scores])
+                archive.served = child if selected else served
             # Each round reads the archive from the state again.
-            ours = archive_of.from_index(
-                json.loads(json.dumps(ours.to_index())),
-                json.loads(json.dumps([candidate.to_json() for candidate in ours.candidates])),
+            archive = archive_of.from_index(
+                json.loads(json.dumps(archive.to_index())),
+                json.loads(json.dumps([candidate.to_json() for candidate in archive.candidates])),
             )
-            assert ours.fronts() == theirs.fronts()
-            assert [candidate.cursor for candidate in ours.candidates] == [each.cursor for each in theirs.candidates]
+        assert draws == expected["draws"], seed
+        assert [sorted(front) for front in archive.fronts().values()] == expected["fronts"], seed

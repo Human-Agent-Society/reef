@@ -250,6 +250,7 @@ def test_launcher_resolves_service_references_and_credentials(tmp_path, monkeypa
     path.write_text(yaml.safe_dump(config))
     monkeypatch.delenv("EMPTY_TOKEN", raising=False)
     monkeypatch.setenv("TEST_TOKEN", " expanded ")
+    monkeypatch.setenv("REEF_INFERENCE_HOST", "127.0.0.1")
     connection = subprocess.check_output([sys.executable, EXAMPLE_DIR / "service_connection.py", path])
     assert connection == b"http://127.0.0.1:3600\0" + expected + b"\0"
 
@@ -266,18 +267,18 @@ def test_launcher_sets_the_required_inference_host_before_checking_the_port(tmp_
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setenv("GUIDANCE_CONFIG", str(path))
     monkeypatch.setenv("GUIDANCE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("GUIDANCE_RECIPE", str(tmp_path / "unused.yaml"))
+    monkeypatch.setenv("GUIDANCE_RECIPE_CONFIG", str(tmp_path / "unused.json"))
     result = subprocess.run(["bash", EXAMPLE_DIR / "run.sh"], capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     assert "set a fixed reef.port" in result.stderr
 
 
 def test_configuration_rejects_grid_mismatch_before_startup(tmp_path, monkeypatch):
-    recipe = yaml.safe_load((EXAMPLE_DIR / "recipe.yaml").read_text())
-    recipe["recipe"]["config"]["job-parameters"]["options"]["global-batch-size"] = 999
-    path = tmp_path / "recipe.yaml"
-    path.write_text(yaml.safe_dump(recipe))
-    monkeypatch.setenv("GUIDANCE_RECIPE", str(path))
+    config = json.loads((EXAMPLE_DIR / "config.json").read_text())
+    config["job_parameters"]["options"]["global-batch-size"] = 999
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setenv("GUIDANCE_RECIPE_CONFIG", str(path))
     with pytest.raises(ValueError, match="global-batch-size"):
         RunConfig.load()
 
@@ -325,8 +326,8 @@ def test_constant_reward_step_can_commit_without_a_parameter_change():
                 "train/lora_b_l1": 0,
                 **metrics,
             },
-            position=TrainingPosition(3, 1, None),
-            served_artifact_id=None,
+            artifact_id="artifact-1",
+            position=TrainingPosition(3, 1, None, "artifact-1"),
         )
 
     args = {"expected_rollouts": 4, "actual_rollouts": 4, "retained_trajectories": 2, "lora_rank": 32}

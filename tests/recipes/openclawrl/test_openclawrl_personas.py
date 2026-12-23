@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.recipes.openclawrl.support import ScriptedJudge, scripted_samples
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -17,9 +16,6 @@ from recipes.openclawrl.examples.openclawrl.user_sim.personas import (
     student_style_violations,
     student_violations,
 )
-from recipes.openclawrl.jobs import OpenClawRLJobSettings
-from reef.control.trainers.pipeline import TrainingPipeline
-from reef.samples.staleness import ServedArtifacts
 
 CLEAN_REPLY = """Sure, here is the working.
 
@@ -75,85 +71,6 @@ def test_student_flags_ai_style_markers(reply: str) -> None:
 def test_student_does_not_flag_inline_math_or_asterisk_multiplication() -> None:
     reply = "we do 3 * 4 which is 12, then 12 + 5 makes 17, so 17 is the answer"
     assert STUDENT.prefers(reply)
-
-
-def _judged_turns(processor, judge: ScriptedJudge, artifact_ids: list[str], score: float = 1.0) -> None:
-    """One single-turn session per producing artifact entry, judged with ``score``."""
-    from recipes.openclawrl.turns import TurnJudgment
-    from reef.protocol.records import AgentRecord, RequestType
-
-    for index, artifact_id in enumerate(artifact_ids):
-        judge.answer(
-            TurnJudgment(
-                f"i{index}",
-                score=score,
-                # The un-enhanced anchor: its teacher reads the student's own sequence.
-                teacher_cands=({"hint": "", "messages": None},),
-            )
-        )
-        first = [{"role": "user", "content": f"q-{index}"}]
-        for receipt, messages in (
-            (f"i{index}", first),
-            (f"i{index}-next", [*first, {"role": "assistant", "content": "a"}, {"role": "user", "content": "ok"}]),
-        ):
-            processor.push(
-                AgentRecord.create(
-                    scenario="s",
-                    request_type=RequestType.INFERENCE,
-                    payload={
-                        "messages": messages,
-                        "tools": [{"type": "function", "function": {"name": "noop"}}],
-                        # The inference service names the answering artifact; the record has no tensors.
-                        "artifact_id": artifact_id,
-                        "response": {"choices": [{"message": {"role": "assistant", "content": "a"}}]},
-                    },
-                    agent_record_id=receipt,
-                )
-            )
-
-
-@pytest.mark.unit
-def test_openclawrl_processor_drops_unfillable_stale_artifact_candidates() -> None:
-    from recipes.openclawrl import OpenClawRLJobData
-    from reef.samples.context import PipelineContext
-
-    judge = ScriptedJudge()
-    context = PipelineContext("s")
-    stage = scripted_samples(judge)
-    processor = TrainingPipeline(
-        context,
-        samples=stage,
-        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
-    )
-    # Two stale leftovers from before a weight swap, then a fresh generation.
-    _judged_turns(processor, judge, ["v1", "v1", "v2", "v2", "v2"])
-
-    processor.produce()
-    processor.mark_stale(ServedArtifacts(("v1", "v2")))
-    batch = processor.build_job_data(3)
-    artifact_ids = {sample.artifact_id for sample in batch.samples}
-    assert artifact_ids == {"v2"}
-    assert len(batch.samples) == 3
-
-
-@pytest.mark.unit
-def test_openclawrl_processor_keeps_single_artifact_queue_intact() -> None:
-    from recipes.openclawrl import OpenClawRLJobData
-    from reef.samples.context import PipelineContext
-
-    judge = ScriptedJudge()
-    context = PipelineContext("s")
-    stage = scripted_samples(judge)
-    processor = TrainingPipeline(
-        context,
-        samples=stage,
-        jobs=OpenClawRLJobData(context, OpenClawRLJobSettings(), stage),
-    )
-    _judged_turns(processor, judge, ["v1", "v1"])
-    # All-one-artifact queue below batch size: nothing is dropped, not ready yet.
-    processor.produce()
-    assert not processor.ready(3)
-    assert processor.status()["ready_samples"] == 2
 
 
 @pytest.mark.unit

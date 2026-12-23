@@ -14,15 +14,19 @@ export OPD_TEACHER_PATH="${OPD_TEACHER_PATH:?the teacher, the pinned Qwen3-32B d
 export OPD_RUN_DIR="${OPD_RUN_DIR:-$PWD/work}"
 OPD_DATA="${OPD_DATA:-/work/data}"               # prepare.py's output
 OPD_CONFIG="${OPD_CONFIG:-$PWD/serve.yaml}"
-OPD_RECIPE="${OPD_RECIPE:-$PWD/recipe.yaml}"   # the recipe file that the campaign's scenario mounts
+OPD_RECIPE_CONFIG="${OPD_RECIPE_CONFIG:-$PWD/config.json}"  # the config of the recipe's run
 OPD_STEPS="${OPD_STEPS:-55}"
 OPD_EVAL_EVERY="${OPD_EVAL_EVERY:-5}"            # evaluate every N updates
 OPD_EVAL_TOKENS="${OPD_EVAL_TOKENS:-30720}"      # the student's 32768-token window less 2048 for the prompt
 REEF_PORT="${REEF_PORT:-8900}"                   # serve.yaml's reef.port
+REEF_SCENARIO="${REEF_SCENARIO:-opd-math}"
+# The address of this host in a round's container. Docker on Linux does not give the default name to it.
+export OPD_RECIPE_API_URL="${OPD_RECIPE_API_URL:-http://host.docker.internal:$REEF_PORT}"
 REPO_ROOT="$(cd ../../../.. && pwd)"
 
 # Prerequisites: the Slime GPU environment (docker/README.md), the models and the prepared data.
 python -c "import reef, reef_client" || { echo "run.sh: run inside the Reef GPU environment" >&2; exit 1; }
+docker info >/dev/null 2>&1 || { echo "run.sh: Docker is not running" >&2; exit 1; }
 for path in "$OPD_MODEL_PATH" "$OPD_TEACHER_PATH" "$OPD_DATA/deepmath.jsonl" "$OPD_DATA/aime24.jsonl"; do
   [ -e "$path" ] || { echo "run.sh: $path not found; see README" >&2; exit 1; }
 done
@@ -56,13 +60,17 @@ for _ in $(seq 1 720); do
 done
 [ "$ready" = 1 ] || { echo "run.sh: Reef did not become ready; see $OPD_RUN_DIR/reef.log" >&2; exit 1; }
 
-# The campaign's scenario mounts the recipe file, which trains with the opd algorithm.
-python -m reef scenario mount "${REEF_SCENARIO:-opd-math}" "$OPD_RECIPE" --url "http://127.0.0.1:$REEF_PORT"
+# The campaign's scenario runs the OPD recipe directory. A run of an earlier start of this script continues.
+reef_url="http://127.0.0.1:$REEF_PORT"
+if ! python -m reef recipe status "$REEF_SCENARIO" --url "$reef_url" 2>/dev/null | grep -q '"state": "running"'; then
+  python -m reef recipe run "$REEF_SCENARIO" "$REPO_ROOT/recipes/opd/recipe" --model "$OPD_MODEL_PATH" \
+    --config "@$OPD_RECIPE_CONFIG" --url "$reef_url"
+fi
 
 # The campaign: 64 prompts by four responses per update under the 16384-token training budget, the
 # baseline and every OPD_EVAL_EVERY-th update evaluated on all 30 AIME'24 questions, 16 samples each.
-python run.py --config "$OPD_CONFIG" --url "http://127.0.0.1:$REEF_PORT" \
-  --scenario "${REEF_SCENARIO:-opd-math}" \
+python run.py --config "$OPD_CONFIG" --url "$reef_url" \
+  --scenario "$REEF_SCENARIO" \
   --train-data "$OPD_DATA/deepmath.jsonl" --eval-data "$OPD_DATA/aime24.jsonl" \
   --output "$OPD_RUN_DIR/results" \
   --steps "$OPD_STEPS" --prompts-per-step 64 --samples-per-prompt 4 \

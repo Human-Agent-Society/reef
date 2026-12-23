@@ -7,6 +7,7 @@ A training component renders the steps into the tokens that it trains (``reef.co
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -176,7 +177,8 @@ class TrajectoryBuilder:
     ``include_records`` is true and is empty otherwise. ``record_ids`` holds the ID of each record added, in order;
     ``first`` and ``last`` are the first and the last record added, both None exactly when none was added.
     ``unfinished_entries`` is the number of entries at the end of ``entries`` that hold the last record's reply when
-    that reply is unfinished (``unfinished_reason``), else 0.
+    that reply is unfinished (``unfinished_reason``), else 0. ``last_replies`` holds the reply messages of the last
+    record when its reply is finished, which are then the end of ``history``, and is empty otherwise.
 
     Purpose: ``make_trajectory`` adds a list of records, and a reader of a stored rollout adds the records of each
     of its conversations as it reads them, so that it holds one record's body at a time (``add``). ``sample`` gives
@@ -191,6 +193,7 @@ class TrajectoryBuilder:
     first: AgentRecord | None = None
     last: AgentRecord | None = None
     unfinished_entries: int = 0
+    last_replies: list[Mapping[str, Any]] = field(default_factory=list)
 
     def add(self, record: AgentRecord) -> None:
         """Add the messages of ``record`` that the last record did not have, and its responses. The last agent step
@@ -199,7 +202,11 @@ class TrajectoryBuilder:
 
         An unfinished reply, such as one that the user interrupted, has its ``unfinished_reason`` as finish reason, so
         it trains nothing. It stays only at the end of the trajectory: the request of the next record holds what the
-        client kept of it, and that is what the model read next."""
+        client kept of it, and that is what the model read next.
+
+        A finished reply is replaced in the same way when the request of ``record`` resends only the start of it
+        (``is_start_of_reply``): the client left before the reply ended, and a proxy between it and Reef read the
+        rest."""
         stored = record.payload.get("response")
         reason = unfinished_reason(stored) if isinstance(stored, Mapping) else None
         if isinstance(stored, Mapping):
@@ -213,6 +220,10 @@ class TrajectoryBuilder:
             if not same_history_message(previous, current, provider):
                 break
             shared += 1
+        asked = len(self.history) - len(self.last_replies)
+        if shared >= asked and is_start_of_reply(request[asked:], self.last_replies, provider):
+            self.entries = self.entries[: -len(self.last_replies)]
+            shared = asked
         self.entries.extend(message_entry(message, provider, copied=True) for message in request[shared:])
         if reason is not None:
             responses = [message for message in responses if has_output(message)]
@@ -231,7 +242,8 @@ class TrajectoryBuilder:
             reply[-1][-1] = {**reply[-1][-1], "metrics": metrics}
         self.entries.extend(reply)
         self.unfinished_entries = 0 if reason is None else len(reply)
-        self.history = [*request, *(responses if reason is None else ())]
+        self.last_replies = list(responses) if reason is None else []
+        self.history = [*request, *self.last_replies]
         self.record_ids.append(record.agent_record_id)
         if self.include_records:
             self.kept.append(call_summary(record))
@@ -293,34 +305,6 @@ def make_trajectory(
     return builder.sample(reward, feedback)
 
 
-def has_image_content(payload: Mapping[str, object]) -> bool:
-    """Whether provider conversation fields or ATIF steps contain an image part.
-
-    Only conversation fields are searched; metadata, tool definitions and tool arguments are ignored.
-    """
-    pending = [
-        payload.get(key) for key in ("messages", "input", "prompt", "system", "instructions", "response", "steps")
-    ]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, list):
-            pending.extend(value)
-        elif isinstance(value, Mapping):
-            if value.get("type") in (
-                "image",
-                "image_url",
-                "input_image",
-                "computer_screenshot",
-                "image_generation_call",
-            ):
-                return True
-            pending.extend(
-                value.get(key)
-                for key in ("content", "output", "source", "message", "choices", "observation", "results")
-            )
-    return False
-
-
 def message_provider(payload: Mapping[str, Any]) -> str:
     """The provider whose message forms the request and the response messages of ``payload`` take
     (``exchange_messages``).
@@ -333,6 +317,41 @@ def message_provider(payload: Mapping[str, Any]) -> str:
     if provider is not None:
         return provider
     return OPENAI_RESPONSES if isinstance(payload.get("input"), str) else OPENAI_CHAT
+
+
+def said(messages: Iterable[Mapping[str, Any]], provider: str) -> tuple[str, list[str]]:
+    """The text of the agent's ``messages``, joined, and the JSON of each of their tool calls, in order."""
+    text = ""
+    calls: list[str] = []
+    for message in messages:
+        for element in atif_form(message, provider):
+            content = element.get("message")
+            text += content if isinstance(content, str) else ""
+            calls.extend(canonical_json(call) for call in element.get("tool_calls") or ())
+    return text, calls
+
+
+def is_start_of_reply(
+    following: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]], provider: str
+) -> bool:
+    """Whether the agent's messages at the start of ``following`` are only the start of the reply ``replies``.
+
+    They are when they hold text or a tool call, their text is a prefix of the reply's text and their tool calls are
+    the reply's first ones, and the reply has more text, other than white space at its end, or more tool calls. The
+    other fields, such as reasoning, do not count, because a client can leave them out of a reply that it kept."""
+    resent = list(
+        itertools.takewhile(
+            lambda message: all(element.get("source") == "agent" for element in atif_form(message, provider)),
+            following,
+        )
+    )
+    if not replies or not resent:
+        return False
+    text, calls = said(resent, provider)
+    whole_text, whole_calls = said(replies, provider)
+    if not (text or calls) or not whole_text.startswith(text.rstrip()) or whole_calls[: len(calls)] != calls:
+        return False
+    return len(text.rstrip()) < len(whole_text.rstrip()) or len(calls) < len(whole_calls)
 
 
 def has_output(message: Mapping[str, Any]) -> bool:

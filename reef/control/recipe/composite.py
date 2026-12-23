@@ -24,9 +24,13 @@ uses the deployment's model:
      config:
        components:
          weights:
-           implementation: recipes.tttd.recipe:TTTDRecipe
+           implementation: reef.plugins.samples:WeightTrainingRecipe
+           report: reef.plugins.samples:TeacherContextReport
            config:
-             pipeline: {jobs: {config: {job_samples: 8, buffer_size: 32}}}
+             job_parameters: {objective: sft}
+             pipeline:
+               samples: {module: reef.plugins.samples:SFTSamples}
+               jobs: {module: reef.plugins.samples:SFTJobData, config: {job_samples: 8, buffer_size: 32}}
          harness:
            implementation: reef.control.recipe.harness:HarnessEvolutionRecipe
            config:

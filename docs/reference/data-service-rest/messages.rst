@@ -3,7 +3,11 @@ Work message catalog (proposed)
 
 This page defines the work messages that the proposed Data Service REST API
 carries. It preserves the current 12 queue names, 19 kind families and typed
-payloads. It does not add REST endpoints to the running server.
+payloads.
+
+**Status: proposal.** The queues and message types exist in the code. The server
+does not expose the generic task paths that would carry them. Use the
+`running domain APIs <overview.rst>`__ for the current endpoints.
 
 Use the `task protocol <openapi.yaml>`__ for submission, claims, leases,
 cancellation, retries and change cursors. Use `shared resources <resources.rst>`__
@@ -83,7 +87,7 @@ listed service to submit or consume every kind.
    * - ``recipe_rounds``
      - control
      - evaluation
-     - Control's round loop asks the evaluation service to run one round of a recipe run as a Harbor trial.
+     - Control's round loop asks the evaluation service to run one attempt of one round of a recipe run as a Harbor trial.
    * - ``scenario_deletes``
      - control
      - control
@@ -232,8 +236,8 @@ to recover the ID and the stored selection. The public listing shows counts
 and omits sample IDs and source positions.
 
 The payload always includes ``text``, ``session``, ``artifact_id`` and ``requires``.
-The optional fields ``client``, ``parameters``, ``samples``, ``sources``, ``train_from``
-and ``isolated`` retain their current omission rules. ``isolated`` is emitted only as ``true`` and
+The optional fields ``client``, ``parameters``, ``samples``, ``sources``,
+``extra_positions``, ``train_from`` and ``isolated`` retain their current omission rules. ``isolated`` is emitted only as ``true`` and
 requires ``train_from``. Its checkpoints cannot activate automatically.
 ``RequestConsumed`` means a commit consumed this request, not merely that a
 worker returned.
@@ -253,7 +257,10 @@ already-consumed answer on a later submission.
 
 A ``training_job:{component}`` carries ``backend``, ``start``, ``data`` and
 ``parameters``, plus explicit nullable ``request``, ``component``,
-``previous_job_id``, ``train_from_artifact_id`` and ``model``. ``start`` remains
+``previous_job_id``, ``train_from_artifact_id`` and ``model``. A job also has
+``sources``, the request's sources with their counts, when the stored request has them. An
+automatic job, and a job of an older request with ``samples`` but no ``sources``, omits the
+field. ``start`` remains
 the existing backend-native or ``SnapshotStart.to_text()`` string. ``data``
 contains the five required fields ``data_id``, ``uri``, ``key``, ``sample_count``
 and ``kind``. It points to stored job data; it does not embed a dataset.
@@ -451,8 +458,11 @@ exactly one of ``agent`` and ``tree`` is nonnull, and both keys are present.
 contains ``adapter``, ``api`` and ``files``, with ``env`` omitted when empty.
 In a rollout of the ``oracle`` or ``nop`` agent without an artifact,
 ``artifact_id``, ``component`` and ``model`` are null and ``selection`` is empty.
-A rollout of a harness artifact also has ``served``, the route of the model that
-the scenario served at admission: ``artifact_id``, ``url`` and ``model_name``.
+A rollout of a harness artifact, or of the model that the scenario serves, also has
+``served``. This is the route of that model at admission: ``artifact_id``, ``url`` and
+``model_name``. A rollout of the served model has a ``model``, but its ``artifact_id`` and
+``component`` are null and its ``selection`` is empty.
+``serving_config`` holds the serving fields at admission. Older items omit it.
 
 ``log_probs``, nullable ``owner`` and ``requires_prepared_templates`` are explicit
 fields. Prepared templates are required only on ``e2b``. Optional ``task_digest``
@@ -683,6 +693,18 @@ still use task incarnation and revision checks.
      - Nonnegative integer counting unstarted rollouts, or ``false``.
      - Control's parent retry/resume operation.
    * - ``evaluations`` / ``evaluation_rollout``
+     - ``retry_stop_reason``
+     - String naming the stop that left rollouts unstarted, or ``false``.
+     - Control's parent retry/resume operation.
+   * - ``evaluations`` / ``evaluation_rollout``
+     - ``decided_stop_bypassed``
+     - Boolean; absent means false.
+     - Control's resume operation, when it overrides a decided early stop.
+   * - ``evaluations`` / ``evaluation_rollout``
+     - ``failure_cause``
+     - Object with ``attempt``, from 1, and ``cause``, a rollout failure cause.
+     - Claimed Evaluation worker, in the change that fails the attempt.
+   * - ``evaluations`` / ``evaluation_rollout``
      - ``agent_calls``
      - Object from positive decimal attempt strings to nonnegative integer counts.
      - Authenticated original attempt writer, including after lease loss.
@@ -753,37 +775,37 @@ round-trip through the actual ``Message`` classes. That check establishes wire
 shape, not the existence of the example's artifacts, backends or tasks. The
 examples above are copied from those validated fragments.
 
-.. _ArtifactCopyRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L326
-.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L436
-.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L475
-.. _DataExportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L162
-.. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L100
-.. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L296
-.. _EmptyMessage: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/messages.py#L36
-.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L145
-.. _ExportResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L268
-.. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L364
-.. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L110
-.. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py#L209
-.. _RoundWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L52
-.. _RoundTrialResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py#L138
-.. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py#L73
-.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L125
-.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L301
-.. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L239
-.. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L537
-.. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L433
-.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/training_requests.py#L33
-.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L387
-.. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L112
-.. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/scenario.py#L25
-.. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L93
-.. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L424
-.. _ServeArtifactResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L484
-.. _ServePayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L276
-.. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L330
-.. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py#L363
-.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py#L251
-.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py#L489
-.. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py#L281
-.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py#L132
+.. _ArtifactCopyRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _CheckPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py
+.. _CheckResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py
+.. _DataExportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _DataImportRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _DataSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _EmptyMessage: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/messages.py
+.. _EvaluationRollout: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py
+.. _ExportResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _GeneratedTasks: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _HarnessSyncRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py
+.. _HarnessSyncResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/harness.py
+.. _RoundWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py
+.. _RoundTrialResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/recipe_rounds.py
+.. _ItemCount: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/data.py
+.. _JobPayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py
+.. _JobResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py
+.. _MadeSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _ProducedSamples: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _RecordSelection: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _RequestConsumed: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/training_requests.py
+.. _RolloutResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py
+.. _SampleWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _ScenarioCleanupResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/scenario.py
+.. _ScheduledStop: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _ServeArtifactRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _ServeArtifactResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _ServePayload: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _ServeResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _StartupReport: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/inference.py
+.. _StoredCheckpoint: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/jobs.py
+.. _TaskTemplateResult: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/evaluation.py
+.. _TaskWork: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/work/samples.py
+.. _TrainingRequest: https://github.com/Human-Agent-Society/reef/blob/main/reef/core/training_request.py

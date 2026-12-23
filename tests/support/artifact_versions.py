@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from tests.support import records
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
@@ -10,10 +12,8 @@ from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingCompon
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.observability.base import ExperimentTracker, NullExperimentLogger
 from reef.protocol.records import AgentRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

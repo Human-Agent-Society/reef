@@ -8,6 +8,8 @@ from threading import Condition, Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true, wait_for_value
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
@@ -19,7 +21,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer_data import TrainerData
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id
@@ -31,7 +32,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 
@@ -461,7 +461,9 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert committed is not None
     assert committed["experiment/provider"] == "test"
     assert committed["experiment/run_id"] == "run-math"
-    # One event per commit: the job's submission, its checkpoint and its end.
+    # One event per commit: the job's submission, its checkpoint and its end. A thread sends the events after the
+    # commits, so the end event can come after the job status.
+    assert became_true(lambda: len(tracker.events) >= 3, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
     assert [event.metrics["training_job"]["event"] for event in tracker.events] == [
         "submitted",
         "checkpoint",

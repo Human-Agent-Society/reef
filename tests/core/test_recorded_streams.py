@@ -135,6 +135,49 @@ def test_the_run_and_the_trajectory_train_the_same_replies(dialect: str) -> None
     assert stage.releasable_record_ids() == {"cut"}
 
 
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_reply_that_the_client_kept_only_the_start_of_is_context(dialect: str) -> None:
+    """A proxy that reads an answer to its end after the client left gives Reef a finished reply."""
+    first, _, last = interrupted_conversation(dialect)
+    second = [("user", "hi"), ("assistant", "hello"), ("user", "clean the repo")]
+    read = call(dialect, "read", second, whole(dialect, "I will delete the build directory."))
+    assert turns_of(make_trajectory([first, read, last]).trajectory) == (
+        ["hello", "I will delete the", "a.py b.py"],
+        ["hello", "a.py b.py"],
+    )
+    # Without a later call, nothing says that the client left.
+    assert turns_of(make_trajectory([first, read]).trajectory)[1] == ["hello", "I will delete the build directory."]
+
+
+@pytest.mark.parametrize("kept", ["I will delete the build directory.\n", "I deleted it.", None])
+def test_a_finished_reply_trains_unless_its_start_comes_back(kept: str | None) -> None:
+    """The client kept the reply, wrote another in its place, or left it out."""
+    first, _, _ = interrupted_conversation("chat")
+    second = [("user", "hi"), ("assistant", "hello"), ("user", "clean the repo")]
+    reply = "I will delete the build directory."
+    read = call("chat", "read", second, whole("chat", reply))
+    third = [*second, *([] if kept is None else [("assistant", kept)]), ("user", "go on")]
+    trajectory = make_trajectory([first, read, call("chat", "last", third, whole("chat", "done"))]).trajectory
+    assert turns_of(trajectory)[1] == ["hello", reply, "done"]
+
+
+def test_a_reply_whose_tool_call_the_client_did_not_get_is_context() -> None:
+    tool = {"id": "c0", "type": "function", "function": {"name": "read", "arguments": '{"p":1}'}}
+    message = {"role": "assistant", "content": "Let me look.", "tool_calls": [tool]}
+    asked = [{"role": "user", "content": "hi"}]
+
+    def trained(resent: Mapping[str, Any]) -> list[int]:
+        response = {"choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}]}
+        read = AgentRecord("read", "s", RequestType.INFERENCE, {"messages": asked, "response": response}, 1.0)
+        history = [*asked, resent, {"role": "user", "content": "stop"}]
+        payload = {"messages": history, "response": whole("chat", "ok")}
+        last = AgentRecord("last", "s", RequestType.INFERENCE, payload, 2.0)
+        return trained_turns(make_trajectory([read, last]).trajectory)[1]
+
+    assert trained(message) == [1, 3]
+    assert trained({"role": "assistant", "content": "Let me look."}) == [3]
+
+
 def test_a_run_that_ends_at_an_interrupted_reply_trains_the_calls_before_it() -> None:
     context = PipelineContext(scenario="s")
     stage = TrajectorySamples.from_config({}, context=context, environ={}).make_stage(context)

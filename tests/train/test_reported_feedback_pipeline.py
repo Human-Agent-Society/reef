@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 from tests.support.records import inference, report
 from tests.support.samples import made_task
+from tests.support.step_recipe import StepReport
 
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.protocol.records import AgentRecord, RequestType
@@ -109,19 +110,18 @@ class GroupPipeline(SamplePipeline):
 
 def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
     """Ingress of a scenario with several components admits what any accepts; this trainer keeps only its own."""
-    from recipes.tttd.report import TTTDGroupedRolloutReport
     from reef.core.reports.any_component import any_component_report
     from reef.core.reports.scored_rollout import ScoredRolloutReport
 
-    alone = SamplePipeline(report_type=TTTDGroupedRolloutReport)
+    alone = SamplePipeline(report_type=StepReport)
     alone.push(inference("i1"))
     # Alone, the processor refuses a report of another shape, as ingress would have.
     with pytest.raises(ReportValidationError):
         alone.push(report("r0", "i1"))
     # Told what the scenario's ingress admits, it releases such a report as another component's.
     processor = SamplePipeline(
-        report_type=TTTDGroupedRolloutReport,
-        admitted_report_type=any_component_report((TTTDGroupedRolloutReport, ScoredRolloutReport)),
+        report_type=StepReport,
+        admitted_report_type=any_component_report((StepReport, ScoredRolloutReport)),
     )
     processor.push(inference("i1"))
     processor.push(inference("i2"))
@@ -134,14 +134,7 @@ def test_a_report_shaped_for_another_component_is_released_not_raised() -> None:
         payload={
             "score": 1.0,
             "references": ["i2"],
-            "metadata": {
-                "algorithm": "tttd",
-                "step": 0,
-                "group": 0,
-                "rollout": 0,
-                "groups_per_step": 1,
-                "rollouts_per_group": 2,
-            },
+            "metadata": {"step": 0, "group": 0, "rollout": 0},
         },
         agent_record_id="r2",
     )

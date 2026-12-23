@@ -32,6 +32,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
+from reef.core.work.data import check_owner
 from reef.evaluation.activation import activation_setting, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
@@ -87,7 +88,8 @@ class ScenarioDirectory:
     """Read the loaded and durably registered scenarios of one registry without loading them.
 
     Membership includes a name present in either source. Each listing takes a snapshot of loaded
-    instances after reading durable names. Names are unique and sorted. Only list reads bindings.
+    instances after reading durable names. Names are unique and sorted. Only list reads bindings
+    and stored owners.
     """
 
     def __init__(self, registry: ScenarioRegistry) -> None:
@@ -104,19 +106,26 @@ class ScenarioDirectory:
         registered = self.registry.factory.backend_factory.list_registrations()
         return tuple(sorted(set(registered).union(current.name for current in self.registry.loaded_scenarios())))
 
-    def list(self) -> tuple[dict[str, Any], ...]:
-        """Known scenarios: loaded ones with their binding, durable ones by name, each with the harness adapter.
+    def list(self, *, owner: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Known scenarios: loaded ones with their binding, durable ones by name, each with its owner and adapter.
 
-        The adapter is the recipe's, so a scenario still loading or one whose
-        preload failed names it too; a recipe with no harness names none.
+        When ``owner`` is not None, ``check_owner`` validates it and the result keeps only scenarios whose owner
+        equals ``owner``. Each scenario's owner is its stored ``ScenarioSettings.owner``, or its name when none is
+        stored. The adapter is the recipe's, so a scenario still loading or one whose preload failed names it too;
+        a recipe with no harness names none.
         """
+        if owner is not None:
+            check_owner(owner)
         registered = self.registry.factory.backend_factory.list_registrations()
         loaded = {current.name: current for current in self.registry.loaded_scenarios()}
         adapter = harness_adapter(self.registry.factory.live)
         rows = []
         for name in sorted(set(registered) | set(loaded)):
+            scenario_owner = self.registry.factory.storage.read_settings(name).owner or name
+            if owner is not None and scenario_owner != owner:
+                continue
             current = loaded.get(name)
-            row: dict[str, Any] = {"scenario": name, "loaded": current is not None}
+            row: dict[str, Any] = {"scenario": name, "owner": scenario_owner, "loaded": current is not None}
             if current is not None:
                 row["components"] = current.active_artifact_ids()
             if adapter is not None:

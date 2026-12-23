@@ -221,6 +221,13 @@ def rollout_reward(rewards: Mapping[str, float]) -> float | None:
     return float(value)
 
 
+def missing_reward_error(rewards: Mapping[str, object]) -> str | None:
+    """The error when ``rewards`` has entries without Harbor's primary ``reward`` entry, else None."""
+    if rewards and primary_reward(rewards) is None:
+        return f"the verifier wrote {', '.join(sorted(rewards))} and no reward entry"
+    return None
+
+
 def task_identity(task_path: Path) -> dict[str, str]:
     """What names the task in a report: its directory name and path, plus the reef digest when it carries one."""
     identity = {"name": task_path.name, "path": str(task_path)}
@@ -582,8 +589,9 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             if exited:
                 error = f"the agent made no model call: {exited}"
         reward = rollout_reward(row.rewards)
-        if row.rewards and primary_reward(row.rewards) is None and not error:
-            error = f"the verifier wrote {', '.join(sorted(row.rewards))} and no reward entry"
+        missing_reward = missing_reward_error(row.rewards)
+        if missing_reward is not None and not error:
+            error = missing_reward
         if reward is None and self.verifier_timeout_reward is not None and verifier_timed_out(row.trial_uri):
             reward = self.verifier_timeout_reward
         report_ids: tuple[str, ...] = ()

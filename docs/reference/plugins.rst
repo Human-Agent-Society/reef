@@ -258,7 +258,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Constants**
 
-``CONTEXT_WINDOW_ENV``, ``INFERENCE_ABORT_ERROR``, ``MAX_OUTPUT_TOKENS_ENV``, ``REQUEST_SESSION_KEY``, ``EngineState``.
+``ARTIFACT_HEADER``, ``ATTEMPT_HEADER``, ``BINDING_HEADER``, ``CLIENT_RECORDS_CUT_HEADER``, ``CONTEXT_WINDOW_ENV``, ``INFERENCE_ABORT_ERROR``, ``MAX_OUTPUT_TOKENS_ENV``, ``PARENT_HEADER``, ``RECORD_HEADER``, ``REQUEST_SESSION_KEY``, ``ROLLOUT_HEADER``, ``SCENARIO_HEADER``, ``SERVED_MODEL_HEADER``, ``SESSION_KEY_HEADER``, ``TAG_HEADER_PREFIX``, ``EngineState``.
 
 **Errors**
 
@@ -410,7 +410,7 @@ Import from ``reef.plugins.task_generator``.
 training_backend
 ----------------
 
-The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, or ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store.
+The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store.
 
 Import from ``reef.plugins.training_backend``.
 
@@ -441,7 +441,7 @@ Import from ``reef.plugins.training_backend``.
 
 **Constants**
 
-``CONVERSATION_FIELDS``, ``JOB_DATA_FORMAT``, ``JOB_DATA_PREFIX``, ``MANIFEST``, ``REPEATED_JOB_DATA_FORMAT``, ``SAMPLES_FILE``.
+``CONVERSATION_FIELDS``, ``IMAGE_JOB_DATA_FORMAT``, ``JOB_DATA_FORMAT``, ``JOB_DATA_PREFIX``, ``MANIFEST``, ``REPEATED_JOB_DATA_FORMAT``, ``SAMPLES_FILE``, ``TASK_IMAGES_VARIABLE``.
 
 **Errors**
 

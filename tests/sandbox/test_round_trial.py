@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -16,7 +17,7 @@ from harbor.models.verifier.result import VerifierResult
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.recipe_rounds.round_task import RoundContext, RoundNetwork, RoundTask, write_round_task
-from reef.execution.sandbox.harbor_cli import failure_output
+from reef.execution.sandbox.harbor_cli import failure_output, harbor_environment
 from reef.execution.sandbox.round_trial import RoundTokens, RoundTrialError, run_round_trial
 
 FAKE_HARBOR = '''#!{python}
@@ -40,12 +41,12 @@ for relative, text in script.get("files", {{}}).items():
 '''
 
 
-def trial_result(*, rewards=None, error=None) -> str:
+def trial_result(*, rewards=None, error=None, error_type="AgentTimeoutError") -> str:
     """A Harbor trial result as JSON, with ``rewards`` and an exception of the message ``error``."""
     exception = None
     if error is not None:
         exception = ExceptionInfo(
-            exception_type="AgentTimeoutError",
+            exception_type=error_type,
             exception_message=error,
             exception_traceback="",
             occurred_at=datetime(2026, 12, 20, tzinfo=UTC),
@@ -173,7 +174,9 @@ def test_a_failed_src_is_the_round_error(tmp_path):
     assert trial.check is not None and trial.check.activate is None
 
     files = {"agent/exit-code.txt": "2\n", "agent/oracle.txt": "training\nKeyError: 'lr'\n"}
-    harbor, _ = fake_harbor(tmp_path / "second", result=trial_result(rewards={"reward": 0.0}), files=files)
+    # Harbor's own error of the exit names the code alone; the round names what the script printed last.
+    exited = trial_result(error="Oracle solution exited with code 2", error_type="NonZeroAgentExitCodeError")
+    harbor, _ = fake_harbor(tmp_path / "second", result=exited, files=files)
     trial = run_round_trial(
         task,
         manifest,
@@ -213,6 +216,18 @@ def test_a_failed_harbor_run_names_the_end_of_both_streams():
     assert failure_output("Unknown option 'task_directory'.\n", "") == "stdout: Unknown option 'task_directory'."
     assert failure_output("table", " docker daemon is not running\n") == "docker daemon is not running | stdout: table"
     assert failure_output("", "x" * 600) == "x" * 500
+
+
+@pytest.mark.unit
+def test_an_error_of_harbors_command_line_reads_as_a_plain_traceback():
+    """Harbor's command line is a Typer application, which draws an error in a box unless its environment refuses."""
+    program = "import typer\ndef run():\n    raise ModuleNotFoundError('no dockerfile_parse')\ntyper.run(run)"
+    run = subprocess.run(
+        [sys.executable, "-c", program], env=harbor_environment(), capture_output=True, text=True, check=False
+    )
+    assert run.returncode == 1
+    text = failure_output(run.stdout, run.stderr)
+    assert text.endswith("ModuleNotFoundError: no dockerfile_parse") and "│" not in text
 
 
 @pytest.mark.unit

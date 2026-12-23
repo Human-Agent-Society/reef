@@ -9,6 +9,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.queue_transport import DEPLOYMENT, TOKENS, headers
 from tests.support.record_import import imported
 
@@ -18,6 +19,7 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.assembly import assemble_dispatcher
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.workers.served_models import ServedModelsPublisher
+from reef.core.errors import ScenarioNotFoundError
 from reef.core.http.web import service_application
 from reef.data.http_client import DataClient
 from reef.data.record_client import RemoteRecords
@@ -26,8 +28,6 @@ from reef.data.routes import register_internal_routes
 from reef.deploy.server import startup
 from reef.execution.workers import ServiceWorkers
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.scenario.task_import import DataScenarioStorage
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -45,8 +45,7 @@ def record_dispatchers(tmp_path):
             dispatcher = assemble_dispatcher(
                 factory,
                 live=LiveObjects(data_store=data),
-                scenario_storage=DataScenarioStorage(storage, data),
-                record_storage=storage,
+                scenario_storage=storage,
                 coordination=memory_coordination(),
                 components=frozenset({component}),
             ).start()
@@ -317,6 +316,11 @@ def test_split_control_imports_and_reads_use_data_http(record_dispatchers, monke
                     assert "resume_after_sequence" not in page
                     assert handled == ["append", "append", "append-batch", "read", "list"]
                     assert wakeups == ["s", "s"]
+                    assert await asyncio.to_thread(control.records.read_record, "s", "no-record") is None
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_record, "gone", "first")
+                    with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'gone'"):
+                        await asyncio.to_thread(control.records.read_records, "gone")
                 finally:
                     control.records.record_access = None
 

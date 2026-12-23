@@ -5,7 +5,9 @@ evaluates on AIME'24. Each update samples 64 prompts four times through Reef. Th
 student generated, and one optimizer step moves the student toward the teacher.
 
 - **You will:** run 55 updates and get a learning curve: the AIME'24 score of the served student every five updates.
-- **You need:** eight 80 GB GPUs with the repository's Slime GPU image (`docker/README.md`).
+- **You need:** eight 80 GB GPUs with the
+  [Reef GPU image](../../../../docs/getting-started/installation.rst#build-the-gpu-image-for-weight-training),
+  and Docker on the host of Reef for the rounds of the recipe.
 
 The teacher is four times the student's size and shares only its tokenizer. So it runs on the teacher
 engine of the deployment file's `teacher` section, not inside the actor.
@@ -16,6 +18,12 @@ Qwen3-8B/Qwen3-32B pair after SFT on about 400k examples, and reported AIME'24 m
 example starts from a published SFT checkpoint; it does not train one.
 
 ## Setup (once)
+
+Start the GPU image with the command that
+[runs recipe rounds from the image](../../../../docs/getting-started/installation.rst#run-recipe-rounds-from-the-image),
+and add the mount `-v /work:/work` to it. The host's Docker reads the files of each round below `OPD_RUN_DIR`, so this
+directory must have the same path on the host and in the image. The mount also keeps the models and the results on the
+host.
 
 `serve.yaml` puts the TP2 actor, four single-GPU serving engines and the TP2 teacher engine on separate GPUs. It
 expects the models, the data and the output under `/work`.
@@ -44,8 +52,10 @@ recipes/opd/examples/math/run.sh
 
 `run.sh` does these steps:
 
-1. It writes a new service token, starts `reef serve` with `serve.yaml`, and waits for `/healthz`.
-2. It mounts `recipe.yaml` on the campaign's scenario.
+1. It writes a service token to `$OPD_RUN_DIR/token` when there is none, starts `reef serve` with `serve.yaml`, and
+   waits for `/healthz`.
+2. It runs the recipe directory [`recipes/opd/recipe`](../../recipe) on the campaign's scenario, with the config of
+   `config.json`.
 3. It runs the campaign. After each evaluation, the driver prints the metric as one JSON line.
 
 The output goes to `$OPD_RUN_DIR/results`:
@@ -55,24 +65,41 @@ The output goes to `$OPD_RUN_DIR/results`:
 
 These variables change the run:
 
-- `OPD_DATA`: the output of `prepare.py` (default `/work/data`).
-- `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and `OPD_EVAL_REPEATS`: the schedule and the budgets.
-- `REEF_PORT` and `REEF_SCENARIO`: they must belong to this experiment.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OPD_MODEL_PATH` | required | The directory of the student. |
+| `OPD_TEACHER_PATH` | required | The directory of the teacher. |
+| `OPD_RUN_DIR` | `work` beside `run.sh` | The state, the logs and the results of the run. |
+| `OPD_DATA` | `/work/data` | The output of `prepare.py`. |
+| `OPD_STEPS` | `55` | The updates. |
+| `OPD_EVAL_EVERY` | `5` | Evaluate every so many updates. |
+| `OPD_EVAL_TOKENS` | `30720` | The most tokens of an evaluation response. |
+| `OPD_EVAL_REPEATS` | `16` | The samples of each evaluation question. |
+| `REEF_SCENARIO` | `opd-math` | The scenario of the run. Use it for this experiment only. |
+| `REEF_PORT` | `8900` | The port at which the script calls Reef. It must equal `reef.port` of `serve.yaml`. |
+| `OPD_RECIPE_API_URL` | `http://host.docker.internal:8900` | The address at which the Docker container of each round reaches Reef. |
+
+On Linux, Docker does not give the host the name `host.docker.internal`. Set `OPD_RECIPE_API_URL` to an address of the
+host that the container reaches, such as the address of Docker's bridge, `http://172.17.0.1:8900`.
 
 ### How the driver trains
 
 The driver collects the responses of a complete job before it sends any training report. It checks that every
-response came from one snapshot. Then it waits for one new snapshot. A training job consumes the receipts,
-reports and derived samples on submission and publishes the new weights at its checkpoint. The driver checks
-that both commits belong to the same job and saves them as `consumed` and `activated` in `commit-<step>.json`.
-When one commit does both, the file contains that commit under both keys.
+response came from one artifact. One round of the recipe then trains one job on these reports, and the next round
+serves the trained artifact. The driver waits until it serves. It checks that one job trained this artifact, from the
+artifact that sampled the batch, on as many samples as the batch holds. It saves the job's two commits as `submitted`
+and `checkpoint` in `commit-<step>.json`.
 
 ### Resume an interrupted run
 
-The driver refuses an existing output directory or scenario, unless `--resume` is given. `run.sh --resume` recovers
-an interrupted driver against the same live service, scenario and output directory. It reuses the completed
-responses, and generates again only the missing samples of the active selection. Resume does not restore a stopped
-trainer or its optimizer.
+The driver refuses an existing output directory, and a scenario that trained before, unless you give `--resume`:
+
+- For a Reef that still runs, run `run.py --resume` with the arguments that `run.sh` gives it.
+- `run.sh --resume` starts its own Reef on the state of `OPD_RUN_DIR`, and stops it when it ends. Use the same
+  `OPD_RUN_DIR`, scenario and settings.
+
+The driver reuses the completed responses, and generates again only the missing samples of the active selection. Resume
+does not restore a stopped trainer or its optimizer.
 
 ### Evaluate a frozen model
 
@@ -115,7 +142,8 @@ budget, prompt and scorer. The teacher control below was measured that way.
 
 ![AIME'24 avg@16 against optimizer steps](results/2026-10-13-aime24-qwen3-8b-32b/learning_curve.png)
 
-One run of 55 updates with seed 0 on eight H100s. The actor, the rollout
+One run of 55 updates with seed 0 on eight H100s. This run used an earlier form of the recipe, a recipe file, with
+the same settings. The recipe directory did not run this example yet. The actor, the rollout
 engines and the teacher engine ran on separate GPUs.
 
 AIME'24 accuracy goes from 41.0% at the SFT checkpoint to 49.4% at update 15
@@ -138,6 +166,6 @@ run.sh                          starts the Reef stack and runs the campaign
 run.py                          samples, reports and evaluates against the live service
 prepare.py                      pins the datasets and writes the prompts and the evaluation set
 serve.yaml                      the stack: TP2 actor, four serving engines and the TP2 teacher engine on eight GPUs
-recipe.yaml                     the recipe file of the opd algorithm, which run.sh mounts on the campaign's scenario
+config.json                     the config of the recipe's run: the reports of one job, and Slime's options of each job
 results/                        the learning curve of the recorded run
 ```

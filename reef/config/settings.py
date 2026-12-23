@@ -643,7 +643,7 @@ class ServiceSettings:
         public_path=("reef", "recipe_api_url"),
         help=(
             "The http or https URL at which the scripts of a recipe run reach control's recipe API from their "
-            "sandboxes (RFC #2370), such as https://reef.example.com. The evaluation service gives it to each round. "
+            "sandboxes, such as https://reef.example.com. The evaluation service gives it to each round. "
             "Unset fails every round of a recipe run with an error that names this setting."
         ),
     )
@@ -773,7 +773,7 @@ class ServiceSettings:
     harness_settings: Mapping[str, Any] | None = field(
         default=None,
         metadata=config_metadata(
-            ("The harness section as a JSON/YAML object on the command line; its keys are listed below."),
+            ("The harness section as a JSON or YAML object on the command line."),
             path=("harness",),
         ),
     )

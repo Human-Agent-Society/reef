@@ -2,33 +2,32 @@ Write a recipe
 ==============
 
 A recipe decides how a scenario learns: which runs train, when a job starts, and which version serves. This page
-builds the ``minimal`` recipe, which fine-tunes a model on the runs that pass your own check. You will write its
-manifest, its image and the script of its rounds, test it, and run it on a scenario.
+builds the ``minimal`` recipe, which fine-tunes a model on the runs that pass your own check.
 
-Reef runs a recipe in one of two forms:
+- **You will have:** a recipe directory with a manifest, an image and a script, which trains and serves a new version
+  after four runs that pass.
+- **You need, to write and test it:** a `development checkout <../contributing/development.rst#setup>`__. No GPU, no
+  Docker and no model.
+- **You need, to run it:** Docker on the host of Reef, and two GPUs or a Tinker account
+  (`the recipe's README <../../recipes/minimal/README.md>`__).
 
-- **A recipe directory** (`RFC #2370 <https://github.com/Human-Agent-Society/reef/issues/2370>`__): a manifest, an
-  image and a script. Reef runs it on a scenario in rounds, and the script calls Reef's round API. ``minimal`` is a
-  recipe directory. Write a new recipe in this form.
-- **A recipe class**: Python classes that control loads when a scenario mounts a recipe file. The other recipes of
-  the cookbook still use this form, until they move to recipe directories. `Recipe classes`_ describes it.
+The steps:
 
-Start with a `development checkout <../contributing/development.rst#setup>`__. Run the example tests from the
-repository root:
+#. Write `The manifest`_, `The image`_ and `The round script`_.
+#. `Test the recipe`_.
+#. `Run the recipe`_ on a scenario.
+#. Change a copy of it: `Start your own recipe`_.
 
-.. code:: bash
-
-   python -m pytest tests/recipes/minimal/test_minimal_recipe.py -q
-
-Expect every test to pass. They read the recipe directory as Reef reads it, and load its example deployments. You
-need Docker and a `running deployment <../user-guide/use-reef.rst>`__ only for `Run the recipe`_.
+This page explains one recipe. `The recipe directory <../user-guide/recipes/recipe-directory.rst>`__ defines the
+format: every file, key, path and variable. An older form, the recipe class, names Python classes that Reef loads when
+a scenario mounts a recipe file. Write a new recipe as a recipe directory, unless it needs an algorithm of your own: a
+recipe directory trains only the built-in ones. `Recipe classes`_ describes the older form.
 
 How a round runs
 ----------------
 
 Reef runs a recipe directory on a scenario round by round. Each round runs the script ``src`` in a container of the
-recipe's image. The script reads the scenario's records, picks the runs to train on, starts a training job, and
-proposes the trained artifact as a candidate. With ``minimal``, five runs that score 0, 1, 1, 1 and 1 go like this:
+recipe's image. With ``minimal``, five runs that score 0, 1, 1, 1 and 1 go like this:
 
 .. container:: flow
 
@@ -45,15 +44,14 @@ proposes the trained artifact as a candidate. With ``minimal``, five runs that s
        The new version serves
 
 A recipe can also have tests: a second script that runs after ``src`` and decides whether a candidate serves.
-``minimal`` has none, so the last candidate of a round serves. Each round runs with Harbor in the sandbox provider of
-the task sandboxes, Docker by default. `HTTP API: recipe runs <../reference/http-api-recipe-runs.rst>`__ gives the
-whole contract: the stages of a round, the states of the scripts, and what happens when a round fails.
+``minimal`` has none, so the last candidate of a round serves. `How a round runs
+<../user-guide/recipes/recipe-directory.rst#how-a-round-runs>`__ defines the stages.
 
 The recipe directory
 --------------------
 
-A recipe directory holds a manifest, an image and a script. In the cookbook, each recipe keeps it in ``recipe/``,
-beside its README and examples, so ``reef recipe run`` uploads the recipe alone:
+In the cookbook, each recipe keeps its recipe directory in ``recipe/``, beside its README and examples. So ``reef
+recipe run`` uploads the recipe alone:
 
 .. code:: text
 
@@ -95,17 +93,13 @@ The manifest
      actions: [register_set, train]
      objectives: [sft]
 
-- ``schema`` is ``reef.recipe/1``. ``name`` is a lower case name, and ``version`` is a string: quote a number.
-- ``target`` is the component that the recipe trains: ``weights``, ``harness`` or another component of the
-  deployment.
-- ``src.entry`` is the script below ``src/``. Harbor stops it after ``src.timeout_sec`` seconds.
-- ``config`` is a JSON object that the script reads. A run can replace its keys (`Run the recipe`_).
-- ``permissions.actions`` lists the actions of the round API that ``src`` may take, and ``permissions.objectives``
-  the built-in objectives that it may train. The action ``evaluate`` holds for the tests too. Reef refuses any other action or objective (403).
+- ``target`` is the component that the recipe trains, here the model's weights.
+- Harbor stops ``src.entry`` after ``src.timeout_sec`` seconds.
+- ``config`` is what the script reads. A run can replace its keys (`Run the recipe`_).
+- ``permissions`` lists the actions that the script may take and the objectives that it may train. Reef refuses any
+  other one (403).
 
-Optional keys add ``tests`` (``entry`` below ``tests/`` and ``timeout_sec``), the resources of the container
-(``environment``), files that a round carries to the next one (``carry``), more hosts and secrets for ``src``
-(``src.egress`` and ``src.secrets``), and limits after which the run ends (``budget``).
+`recipe.yml <../user-guide/recipes/recipe-directory.rst#recipe-yml>`__ lists every key with its default.
 
 When a run starts, Reef checks the manifest against the deployment, and imports nothing from the directory. The
 target must be a component of the deployment, and each objective a built-in of the backend that trains the target.
@@ -123,18 +117,16 @@ for ``minimal``, Python and ``reef-client``, whose ``reef_client.recipe`` the sc
    FROM python:3.12-slim
    RUN pip install --no-cache-dir "reef-client>=0.9"
 
-Install every package of the script in the image. While a round runs, the script needs only Reef's round API, the model
-that its scenario serves and the hosts of ``src.egress``. An environment that can enforce it blocks every other host.
-Docker cannot: a script in Docker reaches the whole network. To call the served model, use an OpenAI or Anthropic
-client with ``REEF_MODEL_GATEWAY_URL`` and the round's token
-(`Call the served model <../reference/http-api-recipe-runs.rst#call-the-served-model>`__).
+Install every package of the script in the image. `Network and secrets
+<../user-guide/recipes/recipe-directory.rst#network-and-secrets>`__ says which hosts a script can reach.
 
 The round script
 ~~~~~~~~~~~~~~~~
 
-Reef gives the script the address of the round API, a token of the round, and the round's context, in environment
-variables. ``Reef.from_env()`` of ``reef_client.recipe`` reads them. ``reef.config`` is the run's config, and
-``reef.round.round`` the number of the round, from 0 (`run.py <../../recipes/minimal/recipe/src/run.py>`__):
+The script uses ``Reef`` of ``reef_client.recipe`` (`Round script API <../reference/recipe-script-api.rst>`__ defines
+each method). ``Reef.from_env()`` reads the round from the environment of the container. ``reef.config`` is the run's
+config, and ``reef.round.round`` the number of the round, from 0
+(`run.py <../../recipes/minimal/recipe/src/run.py>`__):
 
 .. code:: python
 
@@ -219,38 +211,22 @@ A round that fails runs again as its next attempt, up to three attempts. So each
 the same key with the same request finds what the first call wrote, and writes nothing new. ``minimal`` keeps the
 plan of a round in its state the first time, so an attempt repeats the same calls with the same keys.
 
-The helper's methods, each a route of the round API:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Method
-     - What it does
-   * - ``records(after_sequence=..., request_type=...)``
-     - Each record of the scenario after a sequence number, oldest first. A report has its ``score``
-   * - ``register_set(records, key=...)``
-     - Writes the trajectories of the records as a trajectory set. A report gives the run that it references, with
-       its score as the reward
-   * - ``train(key=..., sets=..., objective=..., parameters=...)``
-     - Starts a training job and returns at once
-   * - ``training(key)``
-     - Where the job stands: ``state``, ``ended`` and, when it finished, ``artifact_id``
-   * - ``propose(artifact_id)``
-     - Proposes an artifact as a candidate of the round
-   * - ``resume_when(new_records=... | at=... | done=...)``
-     - Sets when the next round opens. Without it, the next round opens once the round is decided
-   * - ``finish(reason)``
-     - Ends the run once the round is decided
-   * - ``state.get``, ``state.set``, ``state.update``
-     - Read and write the script's state, which carries from one round of the run to the next
-   * - ``decide(activate=..., reason=...)``
-     - The tests only: the decision of the round
+A training job runs on after the round that started it. So this script does not wait for the job: the next round opens
+when the job ends, and proposes its artifact.
 
 Test the recipe
 ---------------
 
-``test_minimal_recipe.py`` checks the directory without Docker: ``reef recipe run`` accepts it, and its manifest
-reads as Reef reads it (``read_recipe_manifest`` of ``reef.core.recipe_rounds.manifest``).
+Two test modules need no Docker, no GPU and no server that you start. Run them from the repository root:
+
+.. code:: bash
+
+   python -m pytest tests/recipes/minimal/test_minimal_recipe.py tests/recipes/minimal/test_minimal_round_script.py -q
+
+Expect every test to pass. ``test_minimal_recipe.py`` reads the recipe directory as ``reef recipe run`` and Reef read
+it, and loads the example deployments. ``test_minimal_round_script.py`` runs the script against a Reef server in the
+test, for a job larger than one trajectory set and for a round with too few reports.
+
 ``test_minimal_rounds.py`` runs the rounds for real: Harbor runs each round in Docker against a Reef server with a
 stub trainer. It checks that the runs that passed train, and that the next round serves the new version. It needs
 Docker, Harbor and ``uv``, and runs only when you ask for it:
@@ -262,11 +238,13 @@ Docker, Harbor and ``uv``, and runs only when you ask for it:
 Run the recipe
 --------------
 
-A deployment runs recipe directories when it keeps their sources and gives the rounds an address of Reef. The
-example deployment files set both (`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__):
+A deployment runs recipe directories when it has a service token, keeps their sources, and gives the rounds an address
+of Reef. The example deployment files set all three
+(`serve.yaml <../../recipes/minimal/examples/slime/serve.yaml>`__):
 
 .. code:: yaml
 
+   tokens: ["${REEF_TOKEN:?}"]
    # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
    recipe-sources:
      module: reef.plugins.recipe_host:DirectorySources
@@ -275,30 +253,94 @@ example deployment files set both (`serve.yaml <../../recipes/minimal/examples/s
    # Each round of the recipe runs in a Docker container on this host and reaches Reef here.
    recipe-api-url: http://host.docker.internal:8900
 
-Start the deployment (`Use Reef <../user-guide/use-reef.rst>`__). Then start the recipe directory on a scenario:
+Clients send a token of ``tokens``, and Reef makes the token of each round from it.
 
-.. code:: bash
+``host.docker.internal`` is the host's name in Docker Desktop. On Linux, Docker does not give it by default, and a
+container does not reach a Reef that listens on ``127.0.0.1``. So the command below has two flags for Linux:
+``--reef.host`` makes Reef listen on every address of the host, and ``--reef.recipe-api-url`` gives the rounds the
+usual address of Docker's bridge. With Docker Desktop, leave both flags out.
 
-   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
-     --config @recipes/minimal/examples/slime/config.json
+With ``--reef.host 0.0.0.0``, other machines can reach Reef too, and its token opens every route. So the commands make
+a random token once, in a file that only you can read, and read it in each terminal.
 
-``reef recipe run`` checks ``recipe.yml``, uploads the directory, creates the scenario with the model of
-``--model`` when it does not exist, and starts a run. It prints the run: its ``run_id``, its ``config``, and the
-state ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and replaces the keys of the
-manifest's ``config``, key by key. Here it gives the Slime job parameters
-(`config.json <../../recipes/minimal/examples/slime/config.json>`__).
+.. container:: steps
 
-A scenario runs at most one recipe at a time: a second start answers 409. Read the runs of the scenario, and stop
-one:
+   #. Make the token, set the two variables that ``serve.yaml`` reads, and start the deployment inside the Reef GPU
+      image:
 
-.. code:: bash
+      .. code:: bash
 
-   reef recipe status demo
-   reef recipe stop demo RUN_ID
+         touch ~/.reef-token && chmod 600 ~/.reef-token
+         [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
+         export REEF_TOKEN=$(cat ~/.reef-token)
+         export REEF_MINIMAL_STATE_DIR="$PWD/work/minimal"
+         reef serve -c recipes/minimal/examples/slime/serve.yaml \
+           --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
 
-A run ends as ``finished`` when a script finishes it, ``stopped`` when you stop it, and ``failed`` when a round fails
-three times. ``reason`` says why. Then let your agent call and report runs, such as with the example client
-(`client.py <../../recipes/minimal/examples/client.py>`__).
+      Wait until ``http://127.0.0.1:8900/healthz`` answers.
+
+   #. In a second terminal, start the recipe directory on a scenario:
+
+      .. code:: bash
+
+         export REEF_TOKEN=$(cat ~/.reef-token)
+         reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen2.5-1.5B-Instruct \
+           --config @recipes/minimal/examples/slime/config.json
+
+      The command checks ``recipe.yml``, uploads the directory, creates the scenario with the model of ``--model``
+      when it does not exist, and starts a run. It prints the run: its ``run_id``, its ``config``, and the state
+      ``running``. ``--config`` takes a JSON object, or ``@PATH`` of a JSON file, and merges it into the manifest's
+      ``config``, key by key. Here it gives the Slime job parameters
+      (`config.json <../../recipes/minimal/examples/slime/config.json>`__).
+
+   #. Send runs and reports with the example client
+      (`client.py <../../recipes/minimal/examples/client.py>`__):
+
+      .. code:: bash
+
+         python recipes/minimal/examples/client.py
+
+      After four runs that pass, the recipe trains. The client then prints a line that starts with
+      ``a new version serves:``, and an answer of that version.
+
+   #. Read the runs of the scenario, and stop the run when you no longer need it:
+
+      .. code:: bash
+
+         reef recipe status demo
+         reef recipe stop demo RUN_ID
+
+For Tinker, use ``examples/tinker/serve.yaml`` and start the run with ``--model Qwen/Qwen3-8B`` and without
+``--config`` (`README <../../recipes/minimal/README.md>`__).
+
+A run ends as ``finished`` when a script finishes it or its deadline passes, ``stopped`` when you stop it, and
+``failed`` when a round fails three times. ``reason`` says why.
+
+When a step fails:
+
+.. list-table::
+   :header-rows: 1
+
+   * - What you see
+     - Cause
+     - What to do
+   * - ``reef recipe run`` answers 400
+     - A key of ``recipe.yml`` is wrong, or the deployment has no such ``target`` or built-in objective. The message
+       names it. Reef does not run the script to check it.
+     - Correct the manifest, or use a deployment whose backend has the objective
+   * - ``reef recipe run`` answers 409
+     - The scenario already runs a recipe
+     - Stop that run first
+   * - The script gets 403
+     - ``permissions`` does not list the action or the objective
+     - Add it to ``recipe.yml``, and start a new run
+   * - The run is ``failed``
+     - The script failed in three attempts of one round, for example because the container does not reach
+       ``reef.recipe-api-url``
+     - Read ``reason`` in ``reef recipe status demo``
+   * - The run stays ``running``, and nothing trains
+     - Fewer than ``job_samples`` reports scored ``min_score`` or more since the last job
+     - Send more runs. A report needs ``score`` and ``references``
 
 Start your own recipe
 ---------------------
@@ -308,14 +350,14 @@ of your recipe, a lower case name such as ``strict``, in place of ``<name>``.
 
 .. container:: steps
 
-   #. Copy the recipe directory:
+   #. Copy the recipe with its README and examples. The recipe directory is ``recipe/`` in the copy:
 
       .. code:: bash
 
          cp -R recipes/minimal recipes/<name>
 
    #. Change ``name`` in ``recipes/<name>/recipe/recipe.yml`` to ``<name>``. Change ``REEF_MINIMAL_STATE_DIR`` in the two
-      ``serve.yaml`` files of ``examples/``, and the paths ``recipes/minimal`` in their comments.
+      ``serve.yaml`` files of ``examples/``, and the paths ``recipes/minimal`` in the comments of all files.
 
    #. Change ``recipe/src/run.py``, and ``config`` and ``permissions`` of ``recipe/recipe.yml`` with it. Install
       each new package of the script in ``recipe/environment/Dockerfile``.
@@ -335,11 +377,9 @@ file that you leave out passes on a machine without torch and fails in CI.
 Recipe classes
 --------------
 
-The other recipes of the cookbook, such as `TTT-Discover <../../recipes/tttd/README.md>`__ and
-`OpenClaw-RL <../../recipes/openclawrl/README.md>`__, and the generic recipes of the algorithms' examples, are recipe
-classes. A scenario mounts a recipe file that names the class (`The recipe file
-<../user-guide/recipes/recipe-file.rst>`__). This section describes this form, for the recipes that still use it.
-RFC #2370 moves them to recipe directories.
+This section describes the older form. A scenario mounts a recipe file that names a recipe class (`The recipe file
+<../user-guide/recipes/recipe-file.rst>`__). In the cookbook, only `Reefine <../../recipes/beta/reefine/README.md>`__
+has a recipe class of its own. The recipe files of some examples name Reef's generic class, ``WeightTrainingRecipe``.
 
 A recipe class names one class for each step of learning, by the service that runs it:
 
@@ -348,8 +388,6 @@ A recipe class names one class for each step of learning, by the service that ru
 - ``jobs``: which samples one job trains, in which order. The default keeps the order of arrival.
 - ``algorithm``: the training algorithm of each job, such as the built-in ``sft``.
 - ``evaluation``: whether a new version serves.
-
-`TTT-Discover's recipe class <../../recipes/tttd/recipe.py>`__ names all five, each with a comment.
 
 Where to import extension types
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -439,7 +477,7 @@ To give a class a setting:
    class, ``JobsSettings`` (``from reef.plugins.samples import JobsSettings``) for a jobs class. ``JobsSettings``
    holds ``job-samples`` and ``buffer-size``: a jobs class whose settings subclass only ``PluginSettings`` fails on
    ``recipe.jobs.job-samples`` as an unknown field.
-#. Give each field a default and a help text with ``config_option(default, help=...)``.
+#. Give each field a default and a help text with ``config_option(default, help=...)`` of ``reef.core.config``.
 #. Name the dataclass in the class attribute ``settings_type``. The class reads the values in ``self.settings``.
 
 The recipe file sets ``min_score`` as ``recipe.samples.min-score`` (`Mount a recipe class`_). ``make_sample`` must
@@ -453,8 +491,7 @@ Set ``recipe.jobs.job-samples`` to the number of samples that start a job in aut
 count.
 
 The default ``DistillJobData`` keeps samples in arrival order. To reorder or group them, implement
-`Jobs.make_job_data <../user-guide/recipes/recipe-classes.rst#jobs>`__. For example,
-`TTT-Discover <../../recipes/tttd/jobs.py>`__ groups related rollouts.
+`Jobs.make_job_data <../user-guide/recipes/recipe-classes.rst#jobs>`__.
 Keep the supplied data ID when you return `JobData <../reference/python-protocols.rst#training>`__.
 
 Reef passes backend options separately as `job parameters <../user-guide/recipes/recipe-file.rst#the-recipe-section>`__.
@@ -468,7 +505,7 @@ Slime and Tinker each provide an implementation. With the samples class above, t
 train**. A higher score does not give a selected response more weight.
 
 To weight responses by score, `write an algorithm <write-an-algorithm.rst>`__.
-To train with a teacher, see the `SDFT walkthrough <../user-guide/evolve-your-model.rst>`__.
+To train with a teacher, name the built-in ``sdft`` or ``opd`` (`Algorithms <../user-guide/recipes.rst#algorithms>`__).
 
 The evaluation
 ~~~~~~~~~~~~~~
@@ -507,8 +544,7 @@ refuses ``artifact_evaluation``, so a Slime recipe uses a class that reads no sc
 The keys of ``artifact_evaluation`` are those of an evaluation request without ``artifact_id``
 (`POST .../evaluations <../reference/http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__).
 
-``AlwaysActivate`` is an activation rule that reads no scores, so each new version serves at once. A recipe that
-wants a minimum quality reads the scores of the new version. This class accepts a version whose mean score is at
+This class accepts a version whose mean score is at
 least a half (`test_evaluation.py <../../tests/recipes/minimal/test_evaluation.py>`__):
 
 .. code:: python
@@ -648,11 +684,12 @@ same classes fill the same steps. Two of them work differently:
 The base recipe already names a report class and a samples class: each reported run becomes one trace, and one trace
 starts one job. So a harness method often needs no recipe class of its own: a recipe file names it in
 ``recipe.config.evolution.method`` with ``reef.plugins.recipe_host:HarnessEvolutionRecipe``, a built-in method by
-its name, such as ``gepa``, or your class by its ``package.module:ClassName``. A new method that Reef ships is a
-built-in of the harness backend, in ``reef/train/harness_backend/methods/``. `Evolve a harness
-<../user-guide/evolve-your-harness.rst>`__ writes GEPA in full, and `its memory example
-<../user-guide/evolve-your-harness-memory.rst>`__ writes ReasoningBank. The rules of ``run`` are in `Recipe classes
-<../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
+its name, such as ``reefine``, or your class by its ``package.module:ClassName``. The rules of ``run`` are in
+`Recipe classes <../user-guide/recipes/recipe-classes.rst#harness-algorithm>`__.
+
+A recipe directory can also evolve a harness, with no training job: its script imports a new harness, asks Reef to
+evaluate it, and proposes it. `Evolve a harness <../user-guide/evolve-your-harness.rst>`__ explains GEPA, which works
+so.
 
 Where to go next
 ----------------

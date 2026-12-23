@@ -1,7 +1,12 @@
 Reef CLI
 ========
 
-The ``reef`` command has three subcommands. This page gives the synopsis, the options and an example of each.
+The ``reef`` command starts a Reef server, mounts a recipe on a scenario, and runs recipe directories. This page gives
+the usage, the arguments, the output and the errors of each command.
+
+.. code:: text
+
+   reef [--help] [--version] COMMAND ...
 
 .. list-table::
    :header-rows: 1
@@ -11,54 +16,127 @@ The ``reef`` command has three subcommands. This page gives the synopsis, the op
      - What it does
    * - `reef serve <#reef-serve>`__
      - Starts Reef from a deployment file, or from flags alone.
+   * - `reef recipe run <#reef-recipe-run>`__
+     - Starts a run of a recipe directory on a scenario of a running Reef.
+   * - `reef recipe status <#reef-recipe-status>`__
+     - Prints the recipe runs of a scenario, or one run.
+   * - `reef recipe stop <#reef-recipe-stop>`__
+     - Stops a recipe run.
    * - `reef scenario mount <#reef-scenario-mount>`__
      - Mounts a recipe file on a scenario of a running Reef.
-   * - `reef recipe <#reef-recipe>`__
-     - Runs a recipe directory on a scenario of a running Reef, reads its runs, and stops one.
 
-``reef --version`` prints the installed version. ``reef --help`` lists the commands.
+``reef --version`` (``-V``) prints the installed version, and ``reef --help`` (``-h``) lists the commands. Both exit with
+status 0. ``reef`` without a command, or with an unknown one, prints the help and exits with status 2. Each command
+takes ``--help``.
+
+Common options
+--------------
+
+``reef recipe`` and ``reef scenario mount`` call a running Reef over HTTP. They take these options:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 25 55
+
+   * - Option
+     - Default
+     - Meaning
+   * - ``--url URL``
+     - ``http://127.0.0.1:8900``
+     - The Reef server. The commands do not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
+   * - ``--token TOKEN``
+     - ``$REEF_TOKEN``
+     - The service token. Reef refuses any other token.
+
+Each HTTP request has 120 seconds. On success, a command prints Reef's answer as JSON and exits with status 0. On
+failure, it prints ``[reef] ERROR:`` with the reason to standard error and exits with status 2. These errors can come
+from each of the commands:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - Message
+     - What to do
+   * - ``cannot reach Reef at http://127.0.0.1:8900: [Errno 61] Connection refused``
+     - Start Reef, or give its address with ``--url``.
+   * - ``Reef refused ... (401): invalid service token``
+     - Set ``REEF_TOKEN`` or ``--token`` to a token of ``reef.tokens``.
+   * - ``Reef refused ... (403): ...``
+     - Use the service token. The token that you gave has fewer rights.
 
 ``reef serve``
 --------------
+
+Starts Reef and stays in the foreground until you press Ctrl-C. It reads the deployment file once, at startup (`The
+deployment file <configuration.rst>`__).
 
 .. code:: text
 
    reef serve [-c FILE] [--<section>.<key> VALUE ...] [--provider {ollama,openai}]
               [--service NAME] [--print-config]
 
-``reef serve`` starts Reef and stays in the foreground. It reads the deployment file once, at startup (`The
-deployment file <configuration.rst>`__). Press Ctrl-C to stop it.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 15 55
+
+   * - Option
+     - Default
+     - Meaning
+   * - ``-c FILE``, ``--config FILE``
+     - None
+     - The deployment file. Without it, Reef starts from flags and environment variables only.
+   * - ``--<section>.<key> VALUE``
+     - The file's value
+     - Sets one deployment key, such as ``--inference.backend`` or ``--reef.port``. ``--no-<section>.<key>`` sets a
+       boolean key to false. Recipe keys are refused (`How Reef reads values
+       <configuration.rst#how-reef-reads-values>`__).
+   * - ``--provider {ollama,openai}``
+     - None
+     - Proxies to a known provider: ``ollama`` is ``http://127.0.0.1:11434``, and ``openai`` is
+       ``https://api.openai.com``. ``openai`` needs a key in ``REEF_UPSTREAM_API_KEY`` or
+       ``--inference.upstream-api-key``. Explicit URL and key flags take priority.
+   * - ``--service NAME``
+     - All services
+     - Runs one service in this process: ``control``, ``inference``, ``samples``, ``training``, ``evaluation``,
+       ``data`` or ``harness`` (`Split the services <../user-guide/production.rst#split-the-services>`__).
+   * - ``--print-config``
+     - Off
+     - Prints each resolved setting and its source, and exits without starting processes. Secret fields show as
+       ``****``.
+   * - ``-h``, ``--help``
+     - Off
+     - Lists every flag. ``reef serve -c FILE --help`` also lists the flags of the file's components.
+
+``reef serve`` reads these environment variables:
 
 .. list-table::
    :header-rows: 1
-   :widths: 32 68
+   :widths: 30 25 45
 
-   * - Option
-     - What it does
-   * - ``-c FILE``, ``--config FILE``
-     - Reads the deployment file ``FILE``. Without it, Reef starts from flags and environment variables only.
-   * - ``--<section>.<key> VALUE``
-     - Overrides one deployment key, such as ``--inference.backend`` or ``--reef.port``. Flags take deployment
-       keys only (`How Reef reads values <configuration.rst#how-reef-reads-values>`__).
-   * - ``--provider ollama``
-     - Proxies to the local Ollama server.
-   * - ``--provider openai``
-     - Proxies to OpenAI, with the key in ``REEF_UPSTREAM_API_KEY`` or ``--inference.upstream-api-key``. Explicit
-       URL and key flags take priority over ``--provider``. Each scenario names its model when it is created.
-       ``reef serve --model`` was removed and fails with exit status 2.
-   * - ``--service NAME``
-     - Runs one service in this process: ``control``, ``inference``, ``samples``, ``training``, ``evaluation``,
-       ``data`` or ``harness``. Without it, one process runs all of them (`Split the services
-       <../user-guide/production.rst#split-the-services>`__).
-   * - ``--print-config``
-     - Prints each resolved setting and its source, and exits without starting processes. Secret fields show as
-       ``****``.
-   * - ``--help``
-     - Lists every flag. ``reef serve -c FILE --help`` also lists the flags of the file's components.
+   * - Variable
+     - Read
+     - Meaning
+   * - ``REEF_TOKEN``
+     - Without a file
+     - A service token.
+   * - ``REEF_UPSTREAM_URL``
+     - Without a file
+     - The provider's base URL, without ``/v1``.
+   * - ``REEF_UPSTREAM_API_KEY``
+     - Without a file, and with ``--provider openai``
+     - The provider's key.
+   * - ``REEF_TRACING_AUTHORIZATION``
+     - Always
+     - The ``Authorization`` header of `record tracing <configuration-observability.rst#record-tracing>`__.
+   * - Each ``${VAR}`` of the file
+     - With a file
+     - The value that the file names.
 
-Logs and PID files go to ``reef.run-dir``. The default is ``.reef/run``.
+**Result.** Reef prints the resolved settings and then the line ``reef: ready at`` with its address. Logs and PID
+files go to ``reef.run-dir`` (default ``.reef/run``).
 
-Example. From a checkout, start Reef in front of a hosted model:
+**Example.** From a checkout, start Reef in front of a hosted model:
 
 .. code:: bash
 
@@ -74,67 +152,333 @@ Output (shortened):
    [reef] resolved settings:
    [reef]   reef.host = 0.0.0.0  (file)
    [reef]   reef.port = 8900  (file)
+   [reef]   reef.tokens = ["****"]  (file)
+   ...
    [reef]   inference.upstream-url = https://api.openai.com  (file)
    [reef]   inference.upstream-api-key = ****  (file)
    ...
    [reef] reef: ready at http://127.0.0.1:8900
    [reef] stack up. logs: .reef/run/*.log
 
-Exit status:
+**Exit status:**
 
-- 2: the configuration is not valid. Reef prints ``[reef] ERROR:`` and the reason.
-- 1: a process failed to start. Reef names the process and the log directory.
+.. list-table::
+   :header-rows: 1
+   :widths: 10 45 45
+
+   * - Status
+     - Cause
+     - What to do
+   * - 0
+     - You stopped Reef, or used ``--print-config`` or ``--help``.
+     - Nothing.
+   * - 1
+     - A process failed to start, or stopped later. The message names the process and the log directory.
+     - Read the log of that process.
+   * - 2
+     - The configuration is not valid: an unknown flag or key, a missing variable, or a refused value. Reef prints
+       ``[reef] ERROR:`` and the reason.
+     - Correct the file or the flag, and check it with ``--print-config``.
+
+``reef serve`` has no ``--model``: each scenario names its model when it is created (`The model
+<../user-guide/recipes/recipe-file.rst#the-model>`__).
+
+``reef recipe``
+---------------
+
+These commands start, read and stop the runs of a `recipe directory <../user-guide/recipes/recipe-directory.rst>`__.
+The deployment must set ``reef.tokens``, ``reef.recipe-sources`` and ``reef.recipe-api-url``, and its evaluation service
+needs Harbor.
+
+``reef recipe run``
+~~~~~~~~~~~~~~~~~~~
+
+Starts a run of a recipe directory on a scenario, and creates the scenario when it does not exist.
+
+.. code:: text
+
+   reef recipe run SCENARIO DIRECTORY [--model MODEL] [--config JSON | --config @PATH] [--url URL] [--token TOKEN]
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Argument or option
+     - Default
+     - Meaning
+   * - ``SCENARIO``
+     - Required
+     - The scenario's name.
+   * - ``DIRECTORY``
+     - Required
+     - The recipe directory: ``recipe.yml``, ``environment/Dockerfile``, ``src/`` and, optionally, ``tests/``. It must
+       hold no symbolic link, at most 5 MiB compressed, and at most 64 MiB of files.
+   * - ``--model MODEL``
+     - The deployment's own model, if it names one
+     - The model that a new scenario serves. A new scenario needs it when the deployment names no model: a provider
+       deployment refuses a scenario without one. An existing scenario must serve the model already.
+   * - ``--config JSON``, ``--config @PATH``
+     - None
+     - A JSON object, or ``@`` and the path of a JSON file that holds one, such as ``@config.json``. It merges into the
+       ``config`` of ``recipe.yml`` key by key, in nested objects too. Other values replace.
+   * - ``--url URL``, ``--token TOKEN``
+     - `Common options`_
+     - The Reef server and the service token.
+
+The command does four steps:
+
+#. It checks ``recipe.yml``.
+#. It packs the directory without caches such as ``__pycache__`` and ``.git``, and uploads it to
+   ``PUT /reef/recipe-sources/{sha256}``. The same files give the same digest.
+#. It creates the scenario when it does not exist.
+#. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``.
+
+**Result.** The run:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Field
+     - Meaning
+   * - ``run_id``
+     - The ID that ``reef recipe status`` and ``reef recipe stop`` take.
+   * - ``source``
+     - The SHA-256 digest of the uploaded directory.
+   * - ``target``
+     - What the recipe changes: ``weights`` or ``harness``.
+   * - ``config``
+     - The ``config`` of ``recipe.yml`` with the keys of ``--config``.
+   * - ``state``
+     - ``running``, ``finished`` (a script finished the run), ``stopped`` (a person stopped it) or ``failed``.
+   * - ``reason``
+     - Why the run ended, or null.
+   * - ``actions``, ``objectives``
+     - The ``permissions`` of ``recipe.yml``: the actions that the scripts may take, and the objectives that they may
+       train.
+
+**Example.** Start a recipe whose ``config`` has the key ``min_score``, on a new scenario:
+
+.. code:: bash
+
+   reef recipe run demo my-recipe --model Qwen/Qwen2.5-1.5B-Instruct --config '{"min_score": 0.5}'
+
+Output:
+
+.. code:: json
+
+   {
+     "run_id": "0b1028caa3914e1d9e1a2a41c23f5e39",
+     "source": "cd7fe426ac543e75bb6d721aa292f9013062e14ceef16cd9f49b181608f0ee02",
+     "target": "weights",
+     "config": {
+       "min_score": 0.5
+     },
+     "state": "running",
+     "reason": null,
+     "actions": [
+       "train"
+     ],
+     "objectives": [
+       "sft"
+     ]
+   }
+
+For a recipe that you can run as it is, see the `minimal recipe <../../recipes/minimal/README.md>`__.
+
+**Errors** (exit status 2), beside those of `Common options`_:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - Message
+     - What to do
+   * - ``my-recipe holds no recipe.yml: it is no recipe directory``
+     - Give the directory that holds ``recipe.yml``.
+   * - ``my-recipe/recipe.yml: ...``
+     - Correct the key or value that the message names.
+   * - ``--config is a JSON object or @PATH of a JSON file: ...``
+     - Correct the JSON or the path.
+   * - ``(409): run_conflict: the scenario runs recipe run <run_id>: stop it first``
+     - Stop that run with ``reef recipe stop``. A scenario runs one recipe at a time.
+   * - ``(409): scenario 'demo' serves the model ...; a scenario's model is set when it is created``
+     - Leave out ``--model``, or use another scenario.
+   * - ``(501): this deployment keeps no recipe sources: set reef.recipe_sources``
+     - Set ``reef.recipe-sources`` in the deployment file, and restart Reef.
+
+``reef recipe status``
+~~~~~~~~~~~~~~~~~~~~~~
+
+Prints the runs of a scenario, or one run with its newest 20 rounds. Use it to see what a recipe decided and why a run
+ended.
+
+.. code:: text
+
+   reef recipe status SCENARIO [RUN_ID] [--url URL] [--token TOKEN]
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Argument or option
+     - Default
+     - Meaning
+   * - ``SCENARIO``
+     - Required
+     - The scenario's name.
+   * - ``RUN_ID``
+     - All runs
+     - The run to print, with its rounds.
+   * - ``--url URL``, ``--token TOKEN``
+     - `Common options`_
+     - The Reef server and the service token.
+
+**Result.** Without ``RUN_ID``, an object with ``runs``, a list of runs with the fields of `reef recipe run
+<#reef-recipe-run>`__. With ``RUN_ID``, that run and ``rounds``. `Read a recipe run
+<http-api-recipe-runs.rst#read-a-recipe-run>`__ defines the fields of a round.
+
+**Example.** Print one run, before its first round:
+
+.. code:: bash
+
+   reef recipe status demo 0b1028caa3914e1d9e1a2a41c23f5e39
+
+Output (shortened):
+
+.. code:: text
+
+   {
+     "run_id": "0b1028caa3914e1d9e1a2a41c23f5e39",
+     ...
+     "state": "running",
+     "reason": null,
+     ...
+     "rounds": []
+   }
+
+**Errors** (exit status 2), beside those of `Common options`_:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - Message
+     - What to do
+   * - ``(404): unknown scenario 'demo'``
+     - Check the scenario's name.
+   * - ``(404): scenario 'demo' has no recipe run '...'``
+     - List the runs with ``reef recipe status demo``.
+
+``reef recipe stop``
+~~~~~~~~~~~~~~~~~~~~
+
+Stops a recipe run. Use it before you start another recipe on the same scenario. Control cancels the current round. A
+training or an evaluation that the run started goes on.
+
+.. code:: text
+
+   reef recipe stop SCENARIO RUN_ID [--url URL] [--token TOKEN]
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Argument or option
+     - Default
+     - Meaning
+   * - ``SCENARIO``
+     - Required
+     - The scenario's name.
+   * - ``RUN_ID``
+     - Required
+     - The run to stop.
+   * - ``--url URL``, ``--token TOKEN``
+     - `Common options`_
+     - The Reef server and the service token.
+
+**Result.** The run, with the fields of `reef recipe run <#reef-recipe-run>`__.
+
+**Example:**
+
+.. code:: bash
+
+   reef recipe stop demo 0b1028caa3914e1d9e1a2a41c23f5e39
+
+Output (shortened):
+
+.. code:: text
+
+   {
+     "run_id": "0b1028caa3914e1d9e1a2a41c23f5e39",
+     ...
+     "state": "stopped",
+     "reason": "a person stopped the run",
+     ...
+   }
+
+**Errors** (exit status 2), beside those of `Common options`_:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 55 45
+
+   * - Message
+     - What to do
+   * - ``(404): ...``
+     - Check the scenario and the run with ``reef recipe status``.
+   * - ``(409): run_conflict: recipe run <run_id> does not run``
+     - Nothing: the run ended already.
 
 ``reef scenario mount``
 -----------------------
+
+Mounts a recipe file on a scenario, and creates the scenario when it does not exist. Use it for a recipe that names
+Python classes (`Mount a recipe on a scenario
+<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__). For a recipe directory, use `reef recipe run
+<#reef-recipe-run>`__.
 
 .. code:: text
 
    reef scenario mount SCENARIO RECIPE_FILE [--model MODEL] [--url URL] [--token TOKEN]
 
-``reef scenario mount`` mounts the recipe file ``RECIPE_FILE`` on the scenario ``SCENARIO`` of a running Reef. It
-creates the scenario when it does not exist (`Mount a recipe on a scenario
-<../user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__).
-
 .. list-table::
    :header-rows: 1
-   :widths: 25 50 25
+   :widths: 20 20 60
 
    * - Argument or option
-     - What it is
      - Default
+     - Meaning
    * - ``SCENARIO``
-     - The scenario's name.
      - Required
+     - The scenario's name.
    * - ``RECIPE_FILE``
+     - Required
      - A YAML file with a ``recipe`` section and, optionally, ``activation`` and ``pipeline`` sections and a
        ``model`` key (`The recipe file <../user-guide/recipes/recipe-file.rst>`__). The command expands its
        ``${VAR}`` references from the environment.
-     - Required
    * - ``--model MODEL``
-     - The model that a new scenario serves, such as a provider's model name, in place of the recipe file's
-       ``model`` (`The model <../user-guide/recipes/recipe-file.rst#the-model>`__). An existing scenario must serve
-       it already (409). A deployment that trains only its own model, such as Spindle, refuses another model.
-     - The recipe file's ``model``. Without a model, Reef refuses a new scenario unless the deployment names its
-       own model.
-   * - ``--url URL``
-     - The Reef server. The command does not read ``REEF_URL``: pass ``--url "$REEF_URL"`` for another server.
-     - ``http://127.0.0.1:8900``
-   * - ``--token TOKEN``
-     - The service token.
-     - ``$REEF_TOKEN``
+     - The file's ``model``
+     - The model that a new scenario serves, such as a provider's model name (`The model
+       <../user-guide/recipes/recipe-file.rst#the-model>`__). Without a model, Reef refuses a new scenario unless the
+       deployment names its own model. An existing scenario must serve the model already. A deployment that trains
+       only its own model, such as Spindle, refuses another model.
+   * - ``--url URL``, ``--token TOKEN``
+     - `Common options`_
+     - The Reef server and the service token.
 
 The command sends the recipe to ``POST /reef/scenarios`` (`Create a scenario
 <http-api-scenarios.rst#post-reef-scenarios>`__).
 
-Example. Mount the recipe file of `SFT <../user-guide/recipes/sft.rst>`__:
+**Result.** The scenario, and ``recipe``, the recipe object as Reef stores it.
+
+**Example.** Mount the recipe file of `SFT <../user-guide/recipes/sft.rst>`__:
 
 .. code:: bash
 
    reef scenario mount my-scenario recipe.yaml
 
-On success, the command prints the scenario and the stored recipe as JSON, and exits with status 0. Output
-(shortened: Reef stores the recipe object as the file gives it):
+Output (shortened):
 
 .. code:: json
 
@@ -149,82 +493,22 @@ On success, the command prints the scenario and the stored recipe as JSON, and e
      }
    }
 
-On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with status 2:
+**Errors** (exit status 2), beside those of `Common options`_:
 
 .. list-table::
    :header-rows: 1
-   :widths: 40 60
+   :widths: 60 40
 
-   * - Cause
-     - Example message
-   * - The file has a section other than ``recipe``, ``activation``, ``pipeline`` and ``model``
-     - ``recipe file serve.yaml holds inference, reef, storage: a recipe file holds recipe, activation, pipeline
-       and model; the deployment file holds the rest``
-   * - The file has no ``recipe`` section
-     - ``recipe file recipe.yaml needs a recipe section``
-   * - Reef refuses the recipe: 400 for a recipe that fails a check
-     - ``Reef refused the recipe (400): scenario 'demo' refused the recipe: cannot import recipe reference
+   * - Message
+     - What to do
+   * - ``recipe file serve.yaml holds inference, reef, storage: a recipe file holds recipe, activation, pipeline
+       and model``
+     - Give the recipe file, not the deployment file.
+   * - ``recipe file recipe.yaml needs a recipe section``
+     - Add the ``recipe`` section.
+   * - ``Reef refused the recipe (400): scenario 'demo' refused the recipe: cannot import recipe reference
        'recipes.missing.recipe:MissingRecipe': No module named 'recipes.missing'``
-   * - Reef refuses the token: 401 for an unknown token, 403 for a token that is not the service token
-     - ``Reef refused the recipe (401): invalid service token``
-   * - The command cannot reach Reef at ``--url``
-     - ``cannot reach Reef at http://127.0.0.1:8900: [Errno 61] Connection refused``
-
-``reef recipe``
----------------
-
-.. code:: text
-
-   reef recipe run SCENARIO DIRECTORY [--model MODEL] [--config JSON | --config @PATH] [--url URL] [--token TOKEN]
-   reef recipe status SCENARIO [RUN_ID] [--url URL] [--token TOKEN]
-   reef recipe stop SCENARIO RUN_ID [--url URL] [--token TOKEN]
-
-``reef recipe run`` starts a run of the recipe directory ``DIRECTORY``, which holds ``recipe.yml``, on the scenario
-``SCENARIO`` of a running Reef (`HTTP API: recipe runs <http-api-recipe-runs.rst>`__). It does four steps:
-
-#. It reads ``recipe.yml`` and stops at a key or value that Reef refuses.
-#. It packs the directory as a ``tar.gz``, without caches such as ``__pycache__`` and ``.git``, and uploads it to
-   ``PUT /reef/recipe-sources/{sha256}``. The same files give the same digest.
-#. It creates the scenario when it does not exist, with ``--model`` as its model.
-#. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``, with ``--config`` merged into the
-   ``config`` of ``recipe.yml``.
-
-``reef recipe status`` prints the runs of the scenario, or the run ``RUN_ID``. ``reef recipe stop`` stops the run
-``RUN_ID``. Each command takes the service token. The Reef server must keep recipe sources (``reef.recipe-sources``)
-and run rounds (``reef.recipe-api-url``, and the evaluation service with Harbor).
-
-.. list-table::
-   :header-rows: 1
-   :widths: 25 50 25
-
-   * - Argument or option
-     - What it is
-     - Default
-   * - ``SCENARIO``
-     - The scenario's name.
-     - Required
-   * - ``DIRECTORY``
-     - The recipe directory: ``recipe.yml``, ``environment/Dockerfile``, ``src/`` and, optionally, ``tests/``.
-     - Required (``run``)
-   * - ``--model MODEL``
-     - The model that a new scenario serves. An existing scenario must serve it already (409).
-     - None: the deployment's own model, if it names one
-   * - ``--config``
-     - A JSON object, or ``@PATH`` of a JSON file that holds one, merged into the ``config`` of ``recipe.yml``.
-     - None
-   * - ``--url URL``
-     - The Reef server.
-     - ``http://127.0.0.1:8900``
-   * - ``--token TOKEN``
-     - The service token.
-     - ``$REEF_TOKEN``
-
-Example. Run the `minimal recipe <../../recipes/minimal/README.md>`__ on Tinker:
-
-.. code:: bash
-
-   reef recipe run demo recipes/minimal/recipe --model Qwen/Qwen3-8B
-
-On success, each command prints Reef's answer as JSON, such as the run with its ``run_id`` and the state
-``running``, and exits with status 0. On a refusal, or when Reef is not reached, it prints ``[reef] ERROR:`` with
-Reef's message, and exits with status 2.
+     - Correct what the message names. Reef checked the recipe and mounted nothing.
+   * - ``Reef refused the recipe (409): scenario 'demo' serves the model ...; a scenario's model is set when it is
+       created``
+     - Leave out ``--model``, or use another scenario.

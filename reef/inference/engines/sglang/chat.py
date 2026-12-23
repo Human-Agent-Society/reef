@@ -11,11 +11,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
+    ANTHROPIC_MESSAGES_PATH,
+    CHAT_COMPLETIONS_PATH,
     CapturedGeneration,
     ChatCall,
-    EngineAnswerError,
     NativeGenerateClient,
     TokenNativeChatHandler,
     finite_log_prob,
@@ -29,8 +31,9 @@ from reef.inference.chat_streaming import (
     StreamingToolParser,
     argument_text,
     sse_json_events,
+    stream_error_frame,
 )
-from reef.inference.contracts import InferenceArtifact, InferenceStream
+from reef.inference.contracts import EngineAnswerError, InferenceArtifact, InferenceStream
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 
 SGLANG_GENERATE_PATH = "/generate"
@@ -300,7 +303,7 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
     It is a ``TokenNativeChatHandler`` whose default client is ``SGLangGenerateClient``, and it adds conditions to
     streams. A stream's ``stream_interval`` defaults to 1, every decode step, and keeps a value that the sampling
     parameters set. The handler reads the events with a ``NativeStreamCapture``. A stream without a finish reason
-    raises ``ValueError`` and records no response.
+    emits an SSE error frame, raises ``ValueError``, and records no response.
     """
 
     def __init__(
@@ -375,6 +378,7 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
             enabled=self.SPLIT_REASONING, force_reasoning=self.reasoning_is_pre_opened(call.prompt_ids)
         )
         wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
+        path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
         try:
             for frame in relay.writer.start():
                 yield frame
@@ -399,6 +403,14 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
             stream.record_response = provider_response
             for frame in frames:
                 yield frame
+        except UpstreamStatusError as exc:
+            # Emit an explicit SSE error event after start(), then raise ValueError so the inference replica records
+            # the failure message instead of letting UpstreamStatusError escape after HTTP 200 headers went out.
+            yield stream_error_frame(path, str(exc))
+            raise ValueError(str(exc)) from exc
+        except ValueError as exc:
+            yield stream_error_frame(path, str(exc))
+            raise
         finally:
             await upstream.close()
 

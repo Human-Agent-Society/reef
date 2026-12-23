@@ -262,6 +262,42 @@ def test_vllm_facade_streams_anthropic_messages_from_the_buffered_turn() -> None
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("arguments", ["{not-json", "[]"])
+def test_vllm_buffered_anthropic_stream_rejects_unusable_tool_call_with_502(arguments: str) -> None:
+    class FakeVLLMParser:
+        def extract_tool_calls(self, text: str, request):
+            return SimpleNamespace(
+                tools_called=True,
+                content=None,
+                tool_calls=[SimpleNamespace(function=SimpleNamespace(name="bash", arguments=arguments))],
+            )
+
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(
+            base_url,
+            model_path="model",
+            tokenizer=FakeTokenizer(),
+            tool_call_parser="hermes",
+            client=FixedParserClient(VLLMToolCallParser(FakeVLLMParser(), object())),
+        )
+        with pytest.raises(UpstreamStatusError, match="the engine's answer is not usable") as failure:
+            await backend.inference_stream(
+                live_artifact(),
+                "/v1/messages",
+                {
+                    "model": "served-model",
+                    "messages": [{"role": "user", "content": "run"}],
+                    "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                    "max_tokens": 2,
+                    "stream": True,
+                },
+            )
+        assert failure.value.status == 502 and failure.value.is_unusable_answer
+
+    asyncio.run(serve(generate_response(), run))
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
 def test_vllm_facade_streams_an_engine_abort_that_the_service_detects(path) -> None:
     async def run(base_url, received):

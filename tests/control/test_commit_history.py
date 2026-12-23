@@ -19,6 +19,8 @@ from threading import Event, Thread
 
 import pytest
 from tests.support.component_trainers import checked_commit
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.harness_jobs import harness_recipe
 from tests.support.harness_service import harness_repository
 from tests.support.policy_recipe import TestPolicyRecipe
@@ -33,7 +35,6 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.workers import training as training_workers
@@ -47,7 +48,6 @@ from reef.storage.scenario import commits
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitHistoryError, CommitRecord, active_snapshot, encode_commit
 from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
 from reef.train.types.results import TrainingCommit
@@ -539,7 +539,8 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert finished.algorithm_state["finished_jobs"] == 1
     assert finished.consumed_ids == frozenset()
     assert records[3].consumed_ids == frozenset({"i2", "r2", consumed_sample_id(stage_item_id("math", "r2:0"))})
-    assert records[3].high_water_sequence == 4
+    # The data store numbers the stage item of the first batch too, so r2 is the fifth stored item.
+    assert records[3].high_water_sequence == 5
     # The record's ref is exactly the serving head the scenario advanced to.
     scenario = dispatcher.lifecycle.registry.get_or_create("math")
     committed_head = scenario.repository.require_current_artifact()
@@ -554,7 +555,7 @@ def test_each_commit_appends_one_atomic_record_and_a_restart_recovers_from_the_l
     assert metadata["commit_number"] == 5
     assert metadata["algorithm_state"] == records[4].algorithm_state
     assert metadata["training_job_id"] == second_job
-    assert metadata["record_progress"] == {"high_water_sequence": 4, "high_water_offset": 4, "consumed_ids": []}
+    assert metadata["record_progress"] == {"high_water_sequence": 5, "high_water_offset": 4, "consumed_ids": []}
 
     # A fresh dispatcher over the same dirs is a process restart: nothing is
     # durable except the snapshot chain, the record store, and the commit history.

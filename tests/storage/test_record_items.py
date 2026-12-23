@@ -12,10 +12,12 @@ from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.model_calls import CallSummary
 from reef.core.trajectory.atif import make_trajectory
 from reef.protocol.records import AgentRecord, RequestType
+from reef.storage.data import item_kinds as item_kinds_module
 from reef.storage.data.item_kinds import copied_record
 from reef.storage.data.items import ScenarioArchivedError
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
+from reef.storage.scenario import record_items as record_items_module
 from reef.storage.scenario.record_items import (
     ItemRecordStore,
     RunCallStore,
@@ -363,3 +365,60 @@ def test_trajectory_checks_existence_without_reading_record_content(item_records
     assert item_records.trajectory("math", "call-1") == ("call-1",)
     assert item_records.trajectory("math", "missing") == ()
     assert content_flags == [False, False]
+
+
+@pytest.mark.unit
+def test_append_many_hashes_fresh_record_once_and_skips_empty_read_many(item_records, monkeypatch: pytest.MonkeyPatch):
+    data = item_records.data
+    record_items_digest = record_items_module.record_digest
+    item_kinds_digest = item_kinds_module.record_digest
+    conflict_loop_digests = 0
+    store_write_digests = 0
+    read_many_calls: list[list[str]] = []
+    real_read_many = data.read_many
+
+    def spy_conflict_digest(content):
+        nonlocal conflict_loop_digests
+        conflict_loop_digests += 1
+        return record_items_digest(content)
+
+    def spy_store_digest(content):
+        nonlocal store_write_digests
+        store_write_digests += 1
+        return item_kinds_digest(content)
+
+    def spy_read_many(owner: str, item_ids, *, content: bool = True):
+        ids = list(item_ids)
+        read_many_calls.append(ids)
+        return real_read_many(owner, ids, content=content)
+
+    monkeypatch.setattr(record_items_module, "record_digest", spy_conflict_digest)
+    monkeypatch.setattr(item_kinds_module, "record_digest", spy_store_digest)
+    monkeypatch.setattr(data, "read_many", spy_read_many)
+
+    fresh = plain("fresh")
+    assert item_records.append(fresh) == fresh
+    assert conflict_loop_digests == 0
+    assert store_write_digests == 1
+    assert read_many_calls == []
+
+    # Same ID with identical content (different created_at) still passes as a retry without reading back.
+    batch_first = plain("batch-item")
+    batch_retry = replace(batch_first, created_at=999.0)
+    assert item_records.append_many([batch_first, batch_retry]) == (
+        AppendResult(batch_first, True),
+        AppendResult(batch_first, False),
+    )
+    assert conflict_loop_digests == 2
+    assert store_write_digests == 2
+    assert read_many_calls == []
+
+    # Same ID with differing content raises RecordConflictError.
+    with pytest.raises(RecordConflictError):
+        item_records.append_many([plain("conflict"), replace(plain("conflict"), payload={"value": "other"})])
+    assert item_records.read("math", "conflict") is None
+
+    # Retrying an already-stored record calls read_many with that ID.
+    read_many_calls.clear()
+    assert item_records.append_many([replace(fresh, created_at=456.0)]) == (AppendResult(fresh, False),)
+    assert read_many_calls == [["math/fresh"]]
