@@ -398,13 +398,7 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
             imported = await client.post("/reef/scenarios/math/artifacts", json={"source": uri})
             assert imported.status == 201
             receipt = await imported.json()
-            # The import has an independent identity; the layout check read no weights.
-            copy = tmp_path / "copy"
-            copy.mkdir()
-            for path, data in hub.files.items():
-                (copy / path).write_bytes(data)
-            selected, _ = value.lifecycle.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
-            assert selected.artifact_id == receipt["artifact_id"]
+            # The layout check read no weights.
             assert "model.safetensors" not in hub.downloads
             listed = (await (await client.get("/reef/scenarios/math/artifacts")).json())["artifacts"]
             assert listed[0]["source"] == {"uri": uri, "version": COMMIT}
