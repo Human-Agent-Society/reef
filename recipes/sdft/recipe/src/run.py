@@ -18,7 +18,8 @@ Each round does two things, in this order:
 
 A report without a demonstration teaches nothing: its teacher would read the student's own question. It takes no place
 in a job, and the cursor moves past it. The title of the job's trajectory set gives the number of these reports. When
-no report of the run has a demonstration, and a job's number of them came, the run ends with that reason.
+the first ``job_samples`` reports of the run all have no demonstration, the run ends with that reason. After one report
+with a demonstration, the run goes on.
 
 The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
 remove records, and the next round reads what the scenario still keeps. A round that fails runs again as its next
@@ -37,6 +38,8 @@ DEMONSTRATION_TEMPLATE = (
 )
 #: The most records that one register_set takes.
 SET_RECORDS = 1000
+#: The most characters of a report's ID in a title or a reason. The client chooses the ID, and Reef limits both texts.
+ID_CHARACTERS = 200
 
 reef = Reef.from_env()
 config = reef.config
@@ -130,12 +133,17 @@ def teacher_records(report_ids: list[str]) -> tuple[list[dict], int]:
 
 
 def make_plan() -> dict:
-    """What this round does, from the state that the rounds before left: the key of the last job, the cursor,
-    ``through``, the sequence of the last report that a job took or that the rounds passed, and the versions that
-    served. ``undemonstrated`` lists the number of the reports without a demonstration since the last job, and the ID
-    of the first one; ``passed`` is that list for the reports up to the cursor alone."""
+    """What this round does, from the state that the rounds before left: the key of the last job, the versions that
+    served, and what the run knows of its reports:
+
+    - ``through``: the cursor, the sequence of the last report that a job took or that the rounds passed;
+    - ``undemonstrated``: the number of the reports without a demonstration up to the cursor, since those that the last
+      job counted, and the ID of the first one;
+    - ``demonstrated``: whether a report that the run read had a demonstration. Until then, no report waits for a job,
+      so ``undemonstrated`` counts every report of the run."""
     plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
-    plan["passed"] = reef.state.get("passed", [0, None])
+    plan["undemonstrated"] = reef.state.get("undemonstrated", [0, None])
+    plan["demonstrated"] = reef.state.get("demonstrated", False)
     versions = plan["versions"] = served_versions()
     training_key = reef.state.get("training")
     if training_key is not None:
@@ -148,33 +156,32 @@ def make_plan() -> dict:
             # chooses the reports of that job, against the version that serves then.
             return {**plan, "propose": training.artifact_id}
     reports: list[str] = []
-    count, first = plan["passed"]
-    # Whether each report read so far has no demonstration.
-    only_undemonstrated = True
+    count, first = plan["undemonstrated"]
+    # Whether the cursor stays: a report after it may still train in a later job.
+    held = False
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
     for report in reef.records(after_sequence=plan["through"], request_type="report"):
         plan["read"] = report["sequence"]
         kept = kept_record(report["agent_record_id"])
-        if kept is not None and not has_demonstration(kept):
-            count, first = count + 1, first or report["agent_record_id"]
-            if only_undemonstrated:
-                # No report before it waits for a job: the cursor moves past it, and no later round reads it again.
-                plan["through"], plan["passed"] = plan["read"], [count, first]
+        if kept is None:
+            # Retention removed it since the list was read.
             continue
-        only_undemonstrated = False
+        if not has_demonstration(kept):
+            count, first = count + 1, first or report["agent_record_id"][:ID_CHARACTERS]
+            if not held:
+                plan["through"], plan["undemonstrated"] = plan["read"], [count, first]
+            continue
+        plan["demonstrated"] = held = True
         if stale(report, versions):
             continue
         reports.append(report["agent_record_id"])
         if len(reports) == job_samples:
             # The job takes these reports: the cursor moves past the last one, and the next round reads on from it.
-            plan["train"], plan["through"] = reports, plan["read"]
-            plan["undemonstrated"], plan["passed"] = [count, first], [0, None]
+            plan["train"], plan["through"], plan["undemonstrated"] = reports, plan["read"], [count, first]
             return plan
-    plan["undemonstrated"] = [count, first]
-    # A run that trained goes on: a new run would read, and train, the reports of its jobs again.
-    plan["finish"] = only_undemonstrated and count >= job_samples and not reef.state.get("trained", False)
-    plan["missing"] = job_samples - len(reports)
+    # How many more reports the run needs: for a job, or to end while no report has a demonstration.
+    plan["missing"] = job_samples - (len(reports) if plan["demonstrated"] else count)
     return plan
 
 
@@ -196,7 +203,7 @@ undemonstrated, first_undemonstrated = plan["undemonstrated"]
 without = f"{undemonstrated} without a demonstration in metadata.teacher_context, the first {first_undemonstrated}"
 if undemonstrated:
     print(f"reports left out: {without}")
-if plan.get("finish"):
+if plan["train"] is None and plan["missing"] <= 0:
     reef.finish(
         f"no report has a demonstration, so nothing trains; reports left out: {without}. Send reports with the "
         "demonstration, then start the recipe again"
@@ -223,23 +230,19 @@ if plan["train"] is not None and "sets" not in plan:
     # Kept before the job starts, so that each attempt starts the same job, also when retention removes a report.
     plan["sets"] = sets
     reef.state.set(f"round-{number}", plan)
+# The counts up to the cursor; a job that starts takes them into its title.
+known = {key: plan[key] for key in ("through", "undemonstrated", "demonstrated", "versions")}
 if plan["train"] is None:
-    reef.state.update(training=None, through=plan["through"], passed=plan["passed"], versions=plan["versions"])
+    reef.state.update(training=None, **known)
     # The next round opens once a report came after the last one read for each report that is missing, and reads
     # again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif not plan["sets"]:
     # No report trains, such as reports of a call without a reply, or that retention removed. The cursor moves past
     # them all the same.
-    reef.state.update(training=None, through=plan["through"], passed=plan["passed"], versions=plan["versions"])
+    reef.state.update(training=None, **known)
     reef.resume_when(new_records=job_samples, after_sequence=plan["through"], request_type="report")
 else:
     reef.train(key=f"round-{number}-job", sets=plan["sets"], objective="sdft", parameters=job_parameters)
-    reef.state.update(
-        training=f"round-{number}-job",
-        trained=True,
-        through=plan["through"],
-        passed=plan["passed"],
-        versions=plan["versions"],
-    )
+    reef.state.update(training=f"round-{number}-job", **known | {"undemonstrated": [0, None]})
     reef.resume_when(done=f"round-{number}-job")

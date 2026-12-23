@@ -5,6 +5,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -70,9 +71,18 @@ def test_the_run_config_reads_the_grid_and_the_steps_of_both_stacks():
             {"groups_per_step": 1},
             "batch-size 6 of serve-tinker.yaml must be at most groups_per_step 1 x rollouts_per_group 3 = 3",
         ),
+        # The files agree on a grid that the recipe refuses.
+        (
+            "serve-tinker",
+            {},
+            {"groups_per_step": 3, "rollouts_per_group": 2},
+            "rollouts_per_group is an integer from 3, not 2",
+        ),
     ],
 )
-def test_the_run_config_refuses_files_that_disagree(tmp_path, stack, stack_values, recipe_values, error):
+def test_the_run_config_refuses_files_that_disagree_or_that_the_recipe_refuses(
+    tmp_path, stack, stack_values, recipe_values, error
+):
     settings = yaml.safe_load((EXAMPLE / f"{stack}.yaml").read_text())
     settings["training"]["config"].update(stack_values)
     (tmp_path / f"{stack}.yaml").write_text(yaml.safe_dump(settings))
@@ -81,6 +91,24 @@ def test_the_run_config_refuses_files_that_disagree(tmp_path, stack, stack_value
     (tmp_path / config_name).write_text(json.dumps({**recipe, **recipe_values}))
     with pytest.raises(ValueError, match=re.escape(error)):
         RunConfig.load(tmp_path / f"{stack}.yaml")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("values", "error"),
+    [
+        ({"groups_per_step": 0}, "groups_per_step is an integer from 1, not 0"),
+        ({"rollouts_per_group": 2}, "rollouts_per_group is an integer from 3, not 2"),
+        ({"steps": True}, "steps is an integer from 1, not True"),
+        ({"max_new_tokens": "26000"}, "max_new_tokens is an integer from 1, not '26000'"),
+        ({"enable_thinking": "false"}, "enable_thinking is true or false, not 'false'"),
+        ({"groups_per_step": 334}, "groups_per_step times rollouts_per_group is at most 1000"),
+    ],
+)
+def test_the_run_config_refuses_a_value_outside_its_domain(values, error):
+    config = RunConfig(groups_per_step=1, rollouts_per_group=3, steps=1, max_new_tokens=1, enable_thinking=False)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        replace(config, **values)
 
 
 def test_puct_records_top_children_and_backpropagates_visits():

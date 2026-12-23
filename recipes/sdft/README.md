@@ -78,13 +78,14 @@ The client sends one report for each model call, to `POST /reef/report` or with 
 A report trains nothing in these cases:
 
 - It has no demonstration: `teacher_context` is missing, blank, or no string. Such a report takes no place in a job. The
-  title of the job's trajectory set gives the number of these reports and the ID of the first one.
+  title of the job's trajectory set gives the number of these reports since the last job, and the first 200
+  characters of the ID of the first one.
 - It does not reference exactly one call.
 - The call has no reply, or the token limit cut its reply.
 
-When no report of a run has a demonstration, the run ends after `job_samples` of them, before its first job. Its
-`reason`, which `reef recipe status` prints, says so. Send reports with the demonstration first, and then start the
-recipe again. A run that trained a job before does not end: it waits for reports with a demonstration.
+When the first `job_samples` reports of a run all have no demonstration, the run ends. Its `reason`, which
+`reef recipe status` prints, says so. Send reports with the demonstration first, and then start the recipe again. After
+one report with a demonstration, also one that did not train, the run does not end for this reason: it waits for more.
 
 [Report feedback](../../docs/reference/http-api-records.rst#report-feedback) gives the whole request and its errors.
 

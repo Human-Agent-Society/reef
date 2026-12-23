@@ -66,7 +66,8 @@ harness stops before its first model call when the two numbers differ.
 The step grid has one source: `groups_per_step` and `rollouts_per_group` in `config.json`.
 `harness/config.py` reads them, so the harness sends exactly the coordinates that the recipe waits for. Under `job_parameters.options` of the same file, Slime's
 `rollout-batch-size` must equal the groups, `n-samples-per-prompt` the rollouts per group, and `global-batch-size`
-their product. The harness stops before its first model call when `global-batch-size` is another number.
+their product. The harness stops before its first model call when `global-batch-size` is another number, and when the
+recipe does not accept the grid.
 
 A one-step plumbing smoke sets the grid to 2 x 3, and `enable_thinking: false` in the stack's `training.config`, so
 that a short completion is not spent in the reasoning channel before it writes a program. Give the training
