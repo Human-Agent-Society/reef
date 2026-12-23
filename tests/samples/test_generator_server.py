@@ -1228,3 +1228,34 @@ def test_concurrent_duplicate_writes_accept_only_one_task(tmp_path: Path) -> Non
         return sorted(status for status, _ in responses)
 
     assert run_with(built, body) == [201, 409]
+
+
+def test_remove_task_evicts_absent_dir_and_keeps_hash_on_failed_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from reef.samples.generator import server as server_module
+
+    built, _, _, _ = service(tmp_path)
+    task = distinct_task(0)
+    assert built.store_task(task)[0] == 201
+    assert len(built.known_hashes()) == 1
+
+    real_rmtree = shutil.rmtree
+    target = tmp_path / "tasks" / task.name
+
+    def fail_rmtree(path: Path | str, *args: object, **kwargs: object) -> None:
+        if Path(path) == target:
+            raise OSError("permission denied")
+        real_rmtree(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server_module.shutil, "rmtree", fail_rmtree)
+        with pytest.raises(OSError, match="permission denied"):
+            built.remove_task(task.name)
+        assert built.store_task(replace(task, name="duplicate-after-failed-delete"))[0] == 409
+
+    real_rmtree(tmp_path / "tasks" / task.name)
+    assert built.remove_task(task.name) is False
+    assert built.store_task(replace(task, name="rewritten-after-absent-delete"))[0] == 201

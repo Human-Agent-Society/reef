@@ -569,13 +569,30 @@ class GeneratorServer:
     def remove_task(self, name: str) -> bool:
         """Delete task directory ``name`` under ``tasks_root`` and evict it from ``name_hashes``.
 
-        Returns True when the directory existed and was removed, or False when no directory existed.
+        Returns True when the directory existed and was removed, or False when no directory existed (still evicting
+        any stale cached entry). Propagates ``OSError`` from ``shutil.rmtree`` and reconciles ``name_hashes`` with
+        the directory's remaining state before re-raising.
         """
         path = self.tasks_root / name
         with self.task_cache_lock:
             if not path.is_dir():
+                if self.name_hashes is not None:
+                    self.name_hashes.pop(name, None)
                 return False
-            shutil.rmtree(path, True)
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                if self.name_hashes is not None:
+                    if not path.is_dir():
+                        self.name_hashes.pop(name, None)
+                    else:
+                        try:
+                            self.name_hashes[name] = content_hash(read_harbor_task(path))
+                        except HarborTaskError:
+                            self.name_hashes.pop(name, None)
+                        except OSError:
+                            pass
+                raise
             if self.name_hashes is not None:
                 self.name_hashes.pop(name, None)
             return True

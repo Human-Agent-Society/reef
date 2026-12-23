@@ -364,3 +364,78 @@ def test_generation_caches_split_sources_and_runs_assigned_split_off_the_event_l
     loop_thread, off_loop_thread_count = asyncio.run(exercise())
     assert off_loop_thread_count >= 1
     assert any(thread_id != loop_thread for _, thread_id in calls)
+
+
+def test_generation_serializes_split_assignment_through_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import reef.samples.generated_tasks.generation as generation_module
+    from reef.testing.generated_tasks import generated_task_store
+
+    class SharedSourceGenerator(TaskGenerator):
+        def __init__(self, both_validated: asyncio.Event) -> None:
+            self.validated = 0
+            self.both_validated = both_validated
+
+        @classmethod
+        def from_config(
+            cls, config: Mapping[str, Any], *, scenario: str, environ: Mapping[str, str], state: GeneratorState
+        ) -> Self:
+            return cls(asyncio.Event())
+
+        async def generate(self, request: TaskGenerationRequest) -> tuple[HarborTask, ...]:
+            first = replace(task_for("harbor-00000-000", "d0", 9600), source_agent_record_ids=("x",))
+            second = replace(task_for("harbor-00000-001", "d1", 9601), source_agent_record_ids=("x", "y"))
+            return (first, second)
+
+        async def validate(self, task: HarborTask) -> TaskValidationResult:
+            self.validated += 1
+            if self.validated == 2:
+                self.both_validated.set()
+            await asyncio.wait_for(self.both_validated.wait(), timeout=5.0)
+            return TaskValidationResult(())
+
+        async def record_results(self, results: tuple[GeneratedTaskResult, ...], *, generation: int) -> None:
+            return None
+
+    real_assigned_split = generation_module.assigned_split
+    guard = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def tracked_assigned_split(store, task, *, seed, eval_fraction, source_cache=None):
+        nonlocal in_flight, max_in_flight
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            threading.Event().wait(0.05)
+            return real_assigned_split(store, task, seed=seed, eval_fraction=eval_fraction, source_cache=source_cache)
+        finally:
+            with guard:
+                in_flight -= 1
+
+    monkeypatch.setattr(generation_module, "assigned_split", tracked_assigned_split)
+
+    async def exercise() -> set[str]:
+        with generated_task_store(tmp_path / "scenario", "s") as store:
+            runner = GenerationRunner(
+                "s",
+                store,
+                SharedSourceGenerator(asyncio.Event()),
+                description="shell tasks",
+                generation_attempts=1,
+                generation_failure_limit=1,
+                generation_deadline_seconds=30.0,
+                eval_fraction=0.5,
+                split_seed=0,
+                validation_concurrency=2,
+            )
+            await runner.generated(GenerationJob(receipt=generation_receipt(0), generation=0))
+            stored = store.tasks()
+            assert len(stored) == 2
+            return {entry.split for entry in stored}
+
+    splits = asyncio.run(exercise())
+    assert max_in_flight == 1
+    assert len(splits) == 1
