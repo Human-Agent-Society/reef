@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from contextlib import closing
 from dataclasses import replace
 
@@ -16,13 +17,19 @@ from reef.storage.data.job_data import (
     JOB_FILE,
     SAMPLES_FILE,
     JobDataRef,
+    JobTask,
     LocalJobData,
+    WrittenJobData,
     job_data_key,
     job_data_samples,
+    job_header,
     job_task_files,
+    job_tasks,
     read_job_data,
+    verify_job_data,
     write_job_data,
     write_job_data_batches,
+    write_job_data_rows,
 )
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.tasks import TaskStoreError
@@ -85,6 +92,55 @@ def test_a_directory_keeps_the_samples_in_order_and_names_each_task_in_the_task_
     with pytest.raises(ValueError, match="the task file store does not keep the task directory"):
         write_job_data(JobData("loose", (TaskSample(task_dir(tmp_path / "c", "add")),)), tmp_path / "loose")
     assert not (tmp_path / "loose").exists()
+
+
+def test_the_header_is_one_typed_value(tmp_path):
+    samples = JobData("s:data:1", (policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0),))
+    written = write_job_data(samples, tmp_path / "job")
+    assert job_header(tmp_path / "job") == written == WrittenJobData(job_data_key(samples), 1, "trajectory")
+    assert read_job_data(tmp_path / "job", ()).data_id == written.key
+
+
+KEY = "0" * 64
+HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("{", "is not JSON"),
+        ("[" * 100000, "is not JSON"),
+        (json.dumps([HEADER]), "is not a JSON object"),
+        (json.dumps({**HEADER, "format": 1}), "no job data directory of format 2"),
+        (json.dumps({**HEADER, "format": 2.0}), "no job data directory of format 2"),
+        (json.dumps({key: value for key, value in HEADER.items() if key != "kind"}), "exactly the keys"),
+        (json.dumps({**HEADER, "extra": 1}), "exactly the keys"),
+        (json.dumps({**HEADER, "key": "A" * 64}), "64 lowercase hexadecimal"),
+        (json.dumps({**HEADER, "key": KEY[:-1]}), "64 lowercase hexadecimal"),
+        (json.dumps({**HEADER, "sample_count": True}), "sample_count must be a non-negative int"),
+        (json.dumps({**HEADER, "sample_count": -1}), "sample_count must be a non-negative int"),
+        (json.dumps({**HEADER, "kind": "image"}), "kind must be trajectory, task or None"),
+        (json.dumps({**HEADER, "sample_count": 1, "kind": None}), "0 exactly when its kind is None"),
+        (json.dumps({**HEADER, "sample_count": 0, "kind": "task"}), "0 exactly when its kind is None"),
+    ],
+)
+def test_a_malformed_header_is_refused(tmp_path, text, message):
+    write_job_data(JobData("s:data:1", ()), tmp_path / "job")
+    (tmp_path / "job" / JOB_FILE).write_text(text)
+    with pytest.raises(ValueError, match=message):
+        job_header(tmp_path / "job")
+    with pytest.raises(ValueError, match=message):
+        verify_job_data(tmp_path / "job")
+    with pytest.raises(ValueError, match=message):
+        read_job_data(tmp_path / "job", ())
+
+
+def test_written_job_data_requires_zero_count_exactly_when_kind_is_none():
+    assert WrittenJobData(KEY, 0, None).kind is None
+    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
+        WrittenJobData(KEY, 1, None)
+    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
+        WrittenJobData(KEY, 0, "task")
 
 
 def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of_its_files(tmp_path):
@@ -252,3 +308,101 @@ def test_format_two_task_directory_keeps_the_original_digest(tmp_path):
     assert (directory / "samples.jsonl").read_text() == line
     assert job_data_key(data) == key
     assert list(job_data_samples(directory, [sample.task_path])) == [sample]
+
+
+def test_a_launcher_finds_each_task_and_checks_a_copy_through_the_public_names(tmp_path):
+    from reef.plugins.training_backend import JOB_DATA_FORMAT, JobTask, job_tasks, verify_job_data
+
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    first = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    second = stored_task(task_files, "one", task_dir(tmp_path / "b", "sub", "exit 1"))
+    written = write_job_data_batches(FixedBatches(((first,), (second,))), tmp_path / "written", workers=2)
+    assert JOB_DATA_FORMAT == 2
+    # The launcher copies the directory across storage, checks the copy, and finds each task in its own mount.
+    copy = shutil.copytree(tmp_path / "written", tmp_path / "copy")
+    mount = task_files.partition_directory("one")
+    header = verify_job_data(copy)
+    task_directories = [mount / task.files.digest / task.name for task in job_tasks(copy)]
+    assert header == written
+    assert job_tasks(copy) == (JobTask(first.files, "add"), JobTask(second.files, "sub"))
+    assert [(path / "tests" / "test.sh").read_text() for path in task_directories] == ["exit 0", "exit 1"]
+    write_job_data_rows((), tmp_path / "empty")
+    assert job_tasks(tmp_path / "empty") == ()
+
+
+def test_a_copy_that_differs_from_its_header_fails_the_check(tmp_path):
+    samples = tuple(policy_trajectory(f"t{index}", (1, 2), (1,), (-0.1,), float(index)) for index in range(2))
+    write_job_data(JobData("s:data:1", samples), tmp_path / "job")
+    lines = (tmp_path / "job" / SAMPLES_FILE).read_text().splitlines(keepends=True)
+    for text, message in (
+        (lines[0], "holds 1 samples, and the header names 2"),
+        (lines[0] + lines[1].replace('"t1"', '"t9"'), "do not have the key"),
+        (lines[1] + lines[0], "do not have the key"),
+        (lines[0] + lines[1][:-5], "line 2 is not JSON"),
+        (lines[0] + "[]\n", "line 2 is not a JSON object"),
+    ):
+        (tmp_path / "job" / SAMPLES_FILE).write_text(text)
+        with pytest.raises(ValueError, match=message):
+            verify_job_data(tmp_path / "job")
+
+
+@pytest.mark.parametrize("name", ["../escape", "", ".", "..", "a/b", "a\\b", "a\0b", 3])
+def test_a_task_name_is_one_safe_path_component(tmp_path, name):
+    files = TaskFiles("one", "0" * 64)
+    with pytest.raises(ValueError, match="one safe path component"):
+        JobTask(files, name)
+    # A directory whose line names such a task is refused when it is read.
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    write_job_data(
+        JobData("s:data:1", (stored_task(task_files, "one", task_dir(tmp_path / "a", "add")),)), tmp_path / "job"
+    )
+    line = json.loads((tmp_path / "job" / SAMPLES_FILE).read_text())
+    line["files"]["name"] = name
+    (tmp_path / "job" / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
+    with pytest.raises(ValueError, match="line 1 names no valid task"):
+        job_tasks(tmp_path / "job")
+
+
+def test_a_task_names_a_digest_of_the_task_file_store():
+    with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
+        JobTask(TaskFiles("one", "digest"), "add")
+    with pytest.raises(TypeError, match="must be a TaskFiles"):
+        JobTask(("one", "0" * 64), "add")
+
+
+def test_deeply_nested_sample_json_raises_value_error(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    job = tmp_path / "job"
+    write_job_data(JobData("s:data:1", (task,)), job)
+    depth = 100000
+    (job / SAMPLES_FILE).write_text("[" * depth + "]" * depth + "\n")
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 names no valid task: RecursionError"):
+        job_tasks(job)
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 names no valid task files: RecursionError"):
+        job_task_files(job)
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 is not JSON"):
+        verify_job_data(job)
+
+
+def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "a\\b"))
+    job = tmp_path / "job"
+    write_job_data(JobData("s:data:1", (task,)), job)
+    assert job_task_files(job) == (task.files,)
+    with pytest.raises(ValueError, match="line 1 names no valid task"):
+        job_tasks(job)
+    # A tampered header kind must fail verify_job_data instead of making readers silently return empty.
+    header = json.loads((job / JOB_FILE).read_text())
+    (job / JOB_FILE).write_text(json.dumps({**header, "kind": "trajectory"}))
+    with pytest.raises(ValueError, match="line 1 has kind 'task', and the header names 'trajectory'"):
+        verify_job_data(job)
+    (job / JOB_FILE).write_text(json.dumps(header))
+    # A tampered digest must be rejected by job_task_files so path lookup cannot escape the store.
+    line = json.loads((job / SAMPLES_FILE).read_text())
+    for bad_digest in ("../../escape", "digest"):
+        line["files"]["digest"] = bad_digest
+        (job / SAMPLES_FILE).write_text(json.dumps(line) + "\n")
+        with pytest.raises(ValueError, match="64 lowercase hexadecimal"):
+            job_task_files(job)

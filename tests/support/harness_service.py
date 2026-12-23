@@ -8,6 +8,7 @@ scenario.
 training component (``drive_job``); ``backend_step`` drives one step of a
 backend alone, through the phases the job runs. ``catalog`` is the
 scenario's catalog rows, without the commits that only follow a job.
+``train_request`` is the body of a ``/reef/train`` request.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tests.support.component_trainers import advance_job
 from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
@@ -96,6 +98,11 @@ def mode_mount(training_mode: str) -> dict[str, Any]:
         "implementation": "reef.control.recipe.harness:HarnessEvolutionRecipe",
         "config": {"training_mode": training_mode},
     }
+
+
+def train_request(text: str, *, session: str = "3f1c2a9d0b7e", artifact_id: str = "rel-0") -> dict[str, str]:
+    """The body of a ``/reef/train`` request: the request ``text`` of ``session`` about the artifact ``artifact_id``."""
+    return {"text": text, "session": session, "artifact_id": artifact_id}
 
 
 def harness_dispatcher(
@@ -213,7 +220,7 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.jobs.advance_job()
+        result = advance_job(trainer.jobs)
         if result is None:
             if not submitted:
                 return None

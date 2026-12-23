@@ -107,7 +107,8 @@ def test_a_shared_runtime_trains_each_scenario_on_the_one_training_component(tmp
             "code-i1",
         ]
         for scenario, version in (("math", "w1"), ("code", "w2")):
-            head = dispatcher.artifacts.current_artifact(scenario).materialize()
+            current = dispatcher.lifecycle.registry.get_or_create(scenario)
+            head = current.repository.materialize(current.repository.require_current_artifact())
             assert (Path(head.local_path) / VERSION_FILE).read_text() == version
     finally:
         dispatcher.close()

@@ -47,15 +47,6 @@ def reference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflinePipelin
     return offline_pipeline(EXAMPLE / "serve.yaml", path)
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def by_reply(samples) -> dict[str, tuple]:
     """The teacher request and the weight of each sample, by its reply, which is unique in the test."""
     return {

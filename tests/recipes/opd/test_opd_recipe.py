@@ -39,15 +39,6 @@ def reference(monkeypatch: pytest.MonkeyPatch) -> OfflinePipeline:
     return offline_pipeline(MATH / "serve.yaml", MATH / "recipe.yaml")
 
 
-@pytest.fixture
-def reef(tmp_path: Path):
-    served = ServedReef(tmp_path / "reef")
-    try:
-        yield served
-    finally:
-        served.close()
-
-
 def question_of(trajectory) -> str:
     return trajectory["steps"][0]["message"]
 

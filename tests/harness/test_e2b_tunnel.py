@@ -775,6 +775,9 @@ def test_a_run_longer_than_e2bs_ceiling_opens_within_it_and_keeps_its_sandbox_al
     extended: list[int] = []
 
     class Sandbox:
+        def __init__(self):
+            self.connection_config = SimpleNamespace(request_timeout=None)
+
         def set_timeout(self, seconds):
             extended.append(seconds)
 
@@ -816,6 +819,7 @@ class CreatedSandbox:
 
     def __init__(self, traffic_access_token: str | None) -> None:
         self.traffic_access_token = traffic_access_token
+        self.connection_config = SimpleNamespace(request_timeout=None)
         self.files = Mock()
         self.commands = Mock()
 
