@@ -24,6 +24,7 @@ import pytest
 from harbor.agents.terminus_2 import Terminus2
 from harbor.utils.import_path import import_class
 
+from reef.execution.sandbox.process import SandboxCapacityError
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.harness.harbor.terminus import ContextEndedTerminus2
 from reef.storage.durable_files import write_json
@@ -31,6 +32,7 @@ from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
 from reef.train.slime_backend.rollout_state import (
+    TASK_ROLLOUTS_FILE,
     PartialRolloutRecord,
     RolloutCursorState,
     SampleFields,
@@ -39,6 +41,7 @@ from reef.train.slime_backend.rollout_state import (
     TaskRolloutResult,
     apply_fields,
     check_rollout_can_train,
+    check_rollout_failure_rate,
     read_task_rollout_results,
     removed_fields,
     task_job_metrics,
@@ -50,7 +53,7 @@ from reef.train.slime_backend.rollouts import (
     generate_task_rollout,
     rollout_context_tokens,
 )
-from reef.train.task_rollouts import HarborSettings
+from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
@@ -770,16 +773,67 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
         TaskRolloutResult("t", "add", 0, 1.0, True, ""),
         TaskRolloutResult("t", "add", 0, 0.5, False, "no assembly"),
         TaskRolloutResult("t", "add", 0, None, False, "no sandbox"),
+        TaskRolloutResult("t", "sort", 1, None, False, "quota", "provider_credit"),
+        TaskRolloutResult("t", "sort", 1, None, False, "timeout", "verifier_failed"),
+        TaskRolloutResult("t", "sort", 1, None, False, "no quota", "provider_credit"),
     ]
-    assert task_job_metrics(["add", "sort"], results) == {
+    metrics = task_job_metrics(["add", "sort"], results)
+    assert metrics == {
         "rollout_rewards": {"add": [1.0, 0.5], "sort": []},
         "rollout_samples": 1,
-        "removed_rollouts": 2,
-        "failed_rollouts": 1,
-        "scored_share": 2 / 3,
+        "removed_rollouts": 5,
+        "failed_rollouts": 4,
+        "failed_by_cause": {"harness_error": 1, "provider_credit": 2, "verifier_failed": 1},
+        "scored_share": 2 / 6,
     }
-    # A job whose rollouts did not end has no share.
-    assert task_job_metrics(["add"], [])["scored_share"] is None
+    assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
+    # A job whose rollouts did not end has no share and no causes.
+    empty = task_job_metrics(["add"], [])
+    assert empty["scored_share"] is None and empty["failed_by_cause"] == {}
+
+
+@pytest.mark.unit
+def test_read_task_rollout_results_accepts_lines_without_cause(tmp_path: Path) -> None:
+    legacy_line = {
+        "token": "t",
+        "task": "add",
+        "group_index": 0,
+        "reward": None,
+        "assembled": False,
+        "error": "legacy failure",
+    }
+    modern_line = {**legacy_line, "error": "no credit", "cause": "provider_credit"}
+    (tmp_path / TASK_ROLLOUTS_FILE).write_text(
+        json.dumps(legacy_line) + "\n" + json.dumps(modern_line) + "\n",
+        encoding="utf-8",
+    )
+    assert read_task_rollout_results(tmp_path) == (
+        TaskRolloutResult("t", "add", 0, None, False, "legacy failure", None),
+        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
+    )
+
+
+@pytest.mark.unit
+def test_check_rollout_failure_rate_raises_with_non_training_metrics() -> None:
+    results = [
+        TaskRolloutResult("t", "add", 0, 1.0, True, ""),
+        TaskRolloutResult("t", "add", 0, None, False, "no credit", "provider_credit"),
+        TaskRolloutResult("t", "sort", 1, None, False, "verifier timeout", "verifier_failed"),
+    ]
+    check_rollout_failure_rate(results, max_failed_fraction=None, task_names=["add", "sort"])
+    check_rollout_failure_rate([], max_failed_fraction=0.1, task_names=["add", "sort"])
+    check_rollout_failure_rate(results, max_failed_fraction=2 / 3, task_names=["add", "sort"])
+    with pytest.raises(TooManyRolloutsFailedError, match="2 of 3") as caught:
+        check_rollout_failure_rate(results, max_failed_fraction=0.5, task_names=["add", "sort"])
+    metrics = caught.value.metrics
+    assert metrics == {
+        "rollout_rewards": {"add": [1.0], "sort": []},
+        "removed_rollouts": 2,
+        "failed_rollouts": 2,
+        "failed_by_cause": {"provider_credit": 1, "verifier_failed": 1},
+        "scored_share": 1 / 3,
+    }
+    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
 
 
 @pytest.mark.unit
@@ -788,12 +842,79 @@ def test_the_jobs_metrics_report_each_tasks_rewards_and_the_removed_rollouts() -
     [
         (("t", "add", 0, None, True, ""), "has a reward"),
         (("t", "add", 0, 1.0, True, "failed"), "has a reward"),
+        (("t", "add", 0, 1.0, True, "", "verifier_failed"), "no failure cause"),
         (("t", "add", 0, 1.0, False, ""), "needs its error"),
+        (("t", "add", 0, None, False, "boom", "unknown_cause"), "cause must be one of"),
     ],
 )
 def test_a_result_that_contradicts_itself_is_refused(result_fields: tuple[Any, ...], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         TaskRolloutResult(*result_fields)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "expected_cause"),
+    [
+        (402, "provider_credit"),
+        (401, "provider_access"),
+        (403, "provider_access"),
+        (429, "provider_throttled"),
+        (500, "provider_unavailable"),
+    ],
+)
+def test_session_records_failure_cause_for_provider_http_errors(
+    tmp_path: Path, sessions, status: int, expected_cause: str
+) -> None:
+    class CatchingHttpLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            try:
+                post(agent, [{"role": "user", "content": "first"}])
+            except urllib.error.HTTPError as error:
+                return RolloutRow(rewards={}, error=f"HTTP {error.code}")
+            return RolloutRow(rewards={"reward": 1.0})
+
+    source = source_of(tmp_path)
+    run_one(sessions(source, CatchingHttpLab(), answer=(status, "error")), source)
+    (recorded,) = read_task_rollout_results(Path(source.job_directory))
+    assert recorded.reward is None and recorded.cause == expected_cause
+
+
+@pytest.mark.unit
+def test_session_records_failure_cause_for_verifier_and_sandbox_failures(tmp_path: Path, sessions) -> None:
+    source = source_of(tmp_path)
+    run_one(sessions(source, AgentLab(reward=None)), source)
+    (no_reward,) = read_task_rollout_results(Path(source.job_directory))
+    assert no_reward.reward is None and no_reward.cause == "verifier_failed"
+
+    scored_unreadable_source = source_of(tmp_path / "scored")
+    run_one(sessions(scored_unreadable_source, AgentLab(reward=1.0, turns=0)), scored_unreadable_source)
+    (scored_unreadable,) = read_task_rollout_results(Path(scored_unreadable_source.job_directory))
+    assert scored_unreadable.reward == 1.0 and not scored_unreadable.assembled and scored_unreadable.cause is None
+
+    class CapacityLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            raise SandboxCapacityError("no capacity")
+
+    capacity_source = source_of(tmp_path / "capacity")
+    run_one(sessions(capacity_source, CapacityLab()), capacity_source)
+    (capacity_result,) = read_task_rollout_results(Path(capacity_source.job_directory))
+    assert capacity_result.reward is None and capacity_result.cause == "sandbox_capacity"
+
+    sandbox_trial = tmp_path / "sandbox-trial"
+    sandbox_trial.mkdir()
+    (sandbox_trial / "result.json").write_text(
+        json.dumps({"exception_info": {"exception_type": "SandboxBuildFailedError"}})
+    )
+
+    class BuildErrorLab(AgentLab):
+        async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+            return RolloutRow(rewards={}, error="build failed", trial_uri=sandbox_trial.as_uri())
+
+    build_source = source_of(tmp_path / "build")
+    run_one(sessions(build_source, BuildErrorLab()), build_source)
+    (build_result,) = read_task_rollout_results(Path(build_source.job_directory))
+    assert build_result.reward is None and build_result.cause == "sandbox_start_failed"
 
 
 @pytest.mark.unit
@@ -826,8 +947,18 @@ def test_sample_fields_that_slime_could_not_train_are_refused(overrides: dict[st
 
 @pytest.mark.unit
 def test_the_job_record_reads_back(tmp_path) -> None:
-    source = source_of(tmp_path, sandbox="modal", concurrency=3, agent={"name": "pi"}, verifier_timeout_reward=None)
+    source = source_of(
+        tmp_path,
+        sandbox="modal",
+        concurrency=3,
+        agent={"name": "pi"},
+        verifier_timeout_reward=None,
+        max_failed_fraction=0.5,
+    )
     assert TaskJobSource.from_record(json.loads(json.dumps(source.to_record()))) == source
+    legacy = json.loads(json.dumps(source.to_record()))
+    legacy["harbor"].pop("max_failed_fraction")
+    assert TaskJobSource.from_record(legacy).harbor.max_failed_fraction is None
     with pytest.raises(ValueError, match="distinct names"):
         TaskJobSource("j", "t", (("a", "/a"), ("a", "/b")), HarborSettings(), "/job", 1.0, 0)
     with pytest.raises(ValueError, match="absolute"):

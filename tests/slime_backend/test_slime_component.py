@@ -869,7 +869,11 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
     for step, data_id in ((0, "plain"), (1, "count-1")):
         status = stack.run(SKIP_OBJECTIVE, step=step, batch=JobData(data_id, batch_for(step).samples))
         # A skip trains nothing and saves nothing, whatever state the objective proposed.
-        assert (status.state, status.checkpoints, status.metrics) == ("finished", (), {"skipped": 1})
+        assert (status.state, status.checkpoints, status.metrics) == (
+            "finished",
+            (),
+            {"skipped": 1, "trained_steps": 0},
+        )
     assert (stack.group.train_calls, stack.group.saved) == ([], [])
 
 
@@ -879,7 +883,8 @@ def test_a_skipped_job_saves_no_checkpoint_and_the_next_job_continues_the_start(
 @pytest.mark.unit
 def test_the_workers_of_a_runner_train_only_their_own_loss_family(tmp_path, stacks) -> None:
     supervised = stacks(tmp_path)
-    assert supervised.run("sft", step=0).state == "finished"
+    trained = supervised.run("sft", step=0)
+    assert trained.state == "finished" and trained.metrics["trained_steps"] == trained.checkpoints[-1].step
     job = TrainingJob(
         "job-1", "slime", supervised.start, job_data_ref(batch_for(1)), parameters(REWARD_OBJECTIVE), scenario="s"
     )

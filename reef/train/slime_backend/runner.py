@@ -64,6 +64,7 @@ from reef.train.slime_backend.rollout_group import (
 from reef.train.slime_backend.rollout_state import (
     TaskJobSource,
     check_rollout_can_train,
+    check_rollout_failure_rate,
     read_task_rollout_results,
     task_job_metrics,
 )
@@ -276,7 +277,7 @@ class SlimeJobRunner(SlimeJobs):
         payload = prepared.payload
         if payload is None:
             # The objective skipped the job's data: the job saves no checkpoint.
-            return {**prepared.metrics, **rollout_metrics}
+            return {**prepared.metrics, **rollout_metrics, "trained_steps": 0}
         algorithm = self.algorithm
         algorithm.validate_payload(payload)
         if saved:
@@ -311,6 +312,7 @@ class SlimeJobRunner(SlimeJobs):
                         step_offset=first,
                     )
         metrics: dict[str, Any] = {**prepared.metrics, **rollout_metrics}
+        trained_steps = done
         for first, last in runs:
             if self.stopping(directory):
                 break
@@ -338,6 +340,8 @@ class SlimeJobRunner(SlimeJobs):
                 write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout.rollout_id, "step": last})
                 schedule_state = self.train_and_save(job, directory, rollout, steps)
                 metrics["rollout_id"] = rollout.rollout_id
+            trained_steps = last
+        metrics["trained_steps"] = trained_steps
         return metrics
 
     def recovered_schedule(self, rollout: SlimeRound, owned: bool) -> LearningRateScheduleState | None:
@@ -543,8 +547,10 @@ class SlimeJobRunner(SlimeJobs):
 
         Each rollout runs Slime's sequence: the engines take the workers' weights, generate the rollout and release
         their memory, and the workers train it. Every ``save_interval`` rollouts (None: only the last) and the last
-        save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose prompt groups cannot
-        train fails the job (``check_rollout_can_train``).
+        save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose unscored fraction
+        exceeds ``tasks.harbor.max_failed_fraction`` raises ``TooManyRolloutsFailedError`` before training
+        (``check_rollout_failure_rate``), and a rollout whose prompt groups cannot train fails the job
+        (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the completed rollout count of the job.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.
@@ -558,6 +564,7 @@ class SlimeJobRunner(SlimeJobs):
             if "rollout/raw_reward" in previous_metrics:
                 metrics["rollout/raw_reward"] = previous_metrics["rollout/raw_reward"]
         results_read = 0
+        trained_steps = done
         for index in range(done, total):
             if self.stopping(directory):
                 break
@@ -575,6 +582,11 @@ class SlimeJobRunner(SlimeJobs):
             if tasks is not None:
                 results = [r for r in read_task_rollout_results(directory) if r.token == tasks.token]
                 new_results = results[results_read:]
+                check_rollout_failure_rate(
+                    new_results,
+                    max_failed_fraction=tasks.harbor.max_failed_fraction,
+                    task_names=[name for name, _ in tasks.tasks],
+                )
                 check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
                 results_read = len(results)
                 task_reward = fmean(result.reward for result in new_results if result.reward is not None)
@@ -588,6 +600,7 @@ class SlimeJobRunner(SlimeJobs):
                 rollout_metrics["rollout/raw_reward"] = task_reward
             metrics.update(rollout_metrics)
             step = index + 1
+            trained_steps = step
             if step % interval and step != total:
                 self.next_rollout_id = rollout_id + 1
                 continue
@@ -604,6 +617,7 @@ class SlimeJobRunner(SlimeJobs):
                 write_json(directory / ROLLOUT_FILE, {"rollout_id": rollout_id, "step": step, "reward": reward})
                 self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
             metrics["rollout_id"] = rollout_id
+        metrics["trained_steps"] = trained_steps
         return metrics
 
     def record_rollout(

@@ -37,9 +37,13 @@ from harbor.environments.docker.docker import DockerEnvironment
 from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
+from reef.core.tasks.harbor import primary_reward
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.sandbox.task_environment import task_images_from_environ
-from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner
+from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, TaskRolloutRunner, trial_exception_type
 from reef.observability.wandb import release_console_writes
+from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
@@ -59,7 +63,13 @@ from reef.train.slime_backend.rollout_state import (
     assembled_fields,
     removed_fields,
 )
-from reef.train.task_rollouts import ROLLOUT_SCENARIO, ChatEndpoint, rollout_assembly, rollout_sample
+from reef.train.task_rollouts import (
+    NO_VERIFIER_REWARD_ERROR,
+    ROLLOUT_SCENARIO,
+    ChatEndpoint,
+    rollout_assembly,
+    rollout_sample,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +257,40 @@ def use_thread_logging_workers() -> None:
         logging_worker.GLOBAL_LOGGING_WORKER = ThreadLoggingWorker()  # type: ignore[misc]  # replaced on purpose
 
 
+def training_rollout_failure_cause(rollout: TaskRollout) -> str:
+    """Return the ``ROLLOUT_FAILURE_CAUSES`` name explaining why an unscored ``TaskRollout`` failed.
+
+    Checks captured model call failures in the order of ``training_rollout``, then the Harbor trial exception
+    recorded in ``rollout.trial_uri``, then missing verifier rewards, and otherwise returns ``OTHER_FAILURE_CAUSE``.
+    """
+    statuses = rollout.model_call_statuses
+    for status in reversed(statuses):
+        if status == 402:
+            return "provider_credit"
+        if status == 401:
+            return "provider_access"
+    if statuses and statuses[-1] == 403:
+        return "provider_access"
+    if statuses and statuses[-1] == 429:
+        return "provider_throttled"
+    if statuses and statuses[-1] >= 500:
+        return "provider_unavailable"
+    if rollout.aborted_calls:
+        return "provider_unavailable"
+    if statuses and statuses[-1] == 200 and not rollout.model_calls_answered[-1]:
+        return "provider_unavailable"
+    exception_type = trial_exception_type(rollout.trial_uri)
+    if exception_type in SANDBOX_CAPACITY_ERRORS:
+        return "sandbox_capacity"
+    if exception_type in SANDBOX_REQUEST_ERRORS:
+        return "sandbox_start_failed"
+    if exception_type in TRIAL_EXCEPTION_CAUSES:
+        return TRIAL_EXCEPTION_CAUSES[exception_type]
+    if rollout.error == NO_VERIFIER_REWARD_ERROR or (rollout.rewards and primary_reward(rollout.rewards) is None):
+        return "verifier_failed"
+    return OTHER_FAILURE_CAUSE
+
+
 class HarborRolloutSession:
     """The Harbor rollouts of one driver of one task job, in Slime's rollout manager.
 
@@ -315,6 +359,7 @@ class HarborRolloutSession:
                 group_index,
                 removed_fields(f"the environment of {task} did not start: {build_error}", self.top_k),
                 None,
+                cause="sandbox_start_failed",
             )
         return await self.on_own_loop(self.rollout(task, task_path, group_index, sampling_params))
 
@@ -355,10 +400,25 @@ class HarborRolloutSession:
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
         except Exception as exc:
             logger.warning("a rollout of task %s failed", task, exc_info=True)
-            return self.finish(task, group_index, removed_fields(f"the rollout raised: {exc!r}", self.top_k), None)
+            exception_name = type(exc).__name__
+            if exception_name in SANDBOX_CAPACITY_ERRORS:
+                cause = "sandbox_capacity"
+            elif exception_name in SANDBOX_REQUEST_ERRORS:
+                cause = "sandbox_start_failed"
+            else:
+                cause = OTHER_FAILURE_CAUSE
+            return self.finish(
+                task, group_index, removed_fields(f"the rollout raised: {exc!r}", self.top_k), None, cause=cause
+            )
         rollout = task_rollouts.training_rollout(rollout)
         if rollout.reward is None:
-            return self.finish(task, group_index, removed_fields(rollout.error, self.top_k), None)
+            return self.finish(
+                task,
+                group_index,
+                removed_fields(rollout.error, self.top_k),
+                None,
+                cause=training_rollout_failure_cause(rollout),
+            )
         reward = rollout.reward
         sample = rollout_sample(rollout, task, self.assembly, self.source.job_id)
         fields = (
@@ -368,20 +428,28 @@ class HarborRolloutSession:
         )
         if fields is None:
             if reward is None:
-                error = "the verifier returned no finite primary reward"
+                error = NO_VERIFIER_REWARD_ERROR
             else:
                 error = rollout.error or "the rollout's model calls do not assemble into a sample"
             return self.finish(task, group_index, removed_fields(error, self.top_k), reward)
         return self.finish(task, group_index, fields, reward)
 
-    def finish(self, task: str, group_index: int, fields: SampleFields, reward: float | None) -> SampleFields:
+    def finish(
+        self,
+        task: str,
+        group_index: int,
+        fields: SampleFields,
+        reward: float | None,
+        cause: str | None = None,
+    ) -> SampleFields:
         """Append the rollout's result and return ``fields`` unchanged.
 
         Store None for a failed trial or a completed trial without a verifier score. A scored trial retains its
-        numeric reward even when its tokens could not be assembled into a sample.
+        numeric reward even when its tokens could not be assembled into a sample. When ``fields.remove_sample`` is
+        False, ``cause`` must be None.
         """
         result = TaskRolloutResult(
-            self.source.token, task, group_index, reward, not fields.remove_sample, fields.error
+            self.source.token, task, group_index, reward, not fields.remove_sample, fields.error, cause
         )
         with self.results_lock, open(self.results_path, "a", encoding="utf-8") as results:
             results.write(json.dumps(asdict(result)) + "\n")

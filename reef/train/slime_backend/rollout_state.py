@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
-from reef.train.task_rollouts import HarborSettings
+from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
@@ -480,8 +481,10 @@ class TaskRolloutResult:
     completed without a score. An unscored trial contributes no sample and no value to the reward mean.
     ``assembled`` holds exactly when the rollout's sample trains, which requires a score.
     ``error`` explains why the sample did not train and is empty for a sample that trains.
-    ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
-    Slime rollout and report ``rollout_rewards``.
+    ``cause`` is a name of ``ROLLOUT_FAILURE_CAUSES`` giving why an unscored rollout failed, or None (including
+    records written before ``cause`` existed); an assembled rollout always has ``cause`` None.
+    Purpose: ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
+    Slime rollout, enforce ``max_failed_fraction``, and report ``rollout_rewards`` and ``failed_by_cause``.
     """
 
     token: str
@@ -490,12 +493,17 @@ class TaskRolloutResult:
     reward: float | None
     assembled: bool
     error: str
+    cause: str | None = None
 
     def __post_init__(self) -> None:
         if self.assembled and (self.reward is None or self.error):
             raise ValueError("a sample that trains has a reward and no error")
+        if self.assembled and self.cause is not None:
+            raise ValueError("a sample that trains has no failure cause")
         if not self.assembled and not self.error:
             raise ValueError("a sample that does not train needs its error")
+        if self.cause is not None and self.cause not in ROLLOUT_FAILURE_CAUSES:
+            raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES} or None, got {self.cause!r}")
 
 
 def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
@@ -504,6 +512,35 @@ def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
     if not path.exists():
         return ()
     return tuple(TaskRolloutResult(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines())
+
+
+def check_rollout_failure_rate(
+    results: Sequence[TaskRolloutResult],
+    *,
+    max_failed_fraction: float | None,
+    task_names: Sequence[str],
+) -> None:
+    """Raise ``TooManyRolloutsFailedError`` when unscored rollouts exceed ``max_failed_fraction``.
+
+    Returns without raising when ``max_failed_fraction`` is None or ``results`` is empty. Otherwise counts results
+    with ``reward is None`` and raises when ``failed / len(results) > max_failed_fraction``. The error carries the
+    metrics from ``task_job_metrics(task_names, results)`` without ``TooManyRolloutsFailedError.TRAINING_METRICS``.
+    """
+    if max_failed_fraction is None or not results:
+        return
+    failed = sum(result.reward is None for result in results)
+    fraction = failed / len(results)
+    if fraction <= max_failed_fraction:
+        return
+    # Each rollout's error stays in its trial: the job's error is the reason of every task of the job.
+    raise TooManyRolloutsFailedError(
+        f"too many rollouts failed: {failed} of {len(results)} ({fraction:.0%}), over the limit of {max_failed_fraction:.0%}",
+        {
+            key: value
+            for key, value in task_job_metrics(task_names, results).items()
+            if key not in TooManyRolloutsFailedError.TRAINING_METRICS
+        },
+    )
 
 
 def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size: int) -> None:
@@ -523,12 +560,18 @@ def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size:
 
 def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
     """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
-    ``failed_rollouts`` counts the rollouts with no reward, and ``scored_share`` is the share of the rollouts that
-    have one, or None when no rollout ended."""
+
+    ``failed_rollouts`` counts the rollouts with no reward, ``failed_by_cause`` counts those unscored rollouts by
+    ``result.cause`` (or ``OTHER_FAILURE_CAUSE`` when None) sorted by cause name, and ``scored_share`` is the share
+    of the rollouts that have a reward, or None when no rollout ended.
+    """
     rewards: dict[str, list[float]] = {name: [] for name in task_names}
+    cause_counts: Counter[str] = Counter()
     for result in results:
         if result.reward is not None:
             rewards[result.task].append(result.reward)
+        else:
+            cause_counts[result.cause or OTHER_FAILURE_CAUSE] += 1
     samples = sum(result.assembled for result in results)
     failed = sum(result.reward is None for result in results)
     return {
@@ -536,5 +579,6 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
         "rollout_samples": samples,
         "removed_rollouts": len(results) - samples,
         "failed_rollouts": failed,
+        "failed_by_cause": dict(sorted(cause_counts.items())),
         "scored_share": (len(results) - failed) / len(results) if results else None,
     }

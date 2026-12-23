@@ -48,6 +48,8 @@ ROLLOUT_SCENARIO = "task-rollout"
 REALIGN_THRESHOLD = 32768
 #: The OpenAI chat route that an agent's model calls take; the rollout chats answer it.
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
+#: The error recorded when a rollout has no finite primary verifier reward.
+NO_VERIFIER_REWARD_ERROR = "the verifier returned no finite primary reward"
 
 
 @dataclass(frozen=True)
@@ -61,8 +63,10 @@ class HarborSettings:
     or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
     ``verifier_timeout_reward`` is the reward of a rollout whose verifier timed out, or None to leave it unscored.
     ``scaffold_tolerance`` is a non-negative int, the most tokens at the end of a prompt that the next prompt's history
-    may drop (a thinking template's scaffold) while the response after them still trains. Purpose: a training
-    component makes it from its own job parameters, and reads it where it runs the rollouts.
+    may drop (a thinking template's scaffold) while the response after them still trains.
+    ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a finite number greater than
+    0 and less than 1, or None for no limit. Purpose: a training component makes it from its own job parameters, and
+    reads it where it runs the rollouts.
     """
 
     agent: Mapping[str, Any] | None = None
@@ -72,6 +76,7 @@ class HarborSettings:
     verifier_timeout_reward: float | None = None
     scaffold_tolerance: int = 8
     step_deadline_seconds: float | None = None
+    max_failed_fraction: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         for name, value, least in (
@@ -99,6 +104,14 @@ class HarborSettings:
             or deadline <= 0
         ):
             raise ValueError("step_deadline_seconds must be a positive finite number or None")
+        fraction = self.max_failed_fraction
+        if fraction is not None and (
+            isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not math.isfinite(fraction)
+            or not 0 < fraction < 1
+        ):
+            raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
 
 
 def remaining_step_seconds(deadline: float | None, *, now: float | None = None) -> float | None:
@@ -147,23 +160,15 @@ class RolloutSettings(HarborSettings):
     """``HarborSettings`` of a component that runs a fixed number of rollouts of each task before it trains.
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
-    ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a number greater than 0 and
-    less than 1, or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
 
     rollouts_per_task: int = field(kw_only=True)
-    max_failed_fraction: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         count = self.rollouts_per_task
         if isinstance(count, bool) or not isinstance(count, int) or count < 2:
             raise ValueError(f"rollouts_per_task must be an int of at least 2, got {count!r}")
-        fraction = self.max_failed_fraction
-        if fraction is not None and (
-            isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 < fraction < 1
-        ):
-            raise ValueError(f"max_failed_fraction must be a number between 0 and 1, or None, got {fraction!r}")
         super().__post_init__()
 
 
@@ -398,7 +403,7 @@ def training_rollout(rollout: TaskRollout) -> TaskRollout:
             rollout, reward=None, error=rollout.error or "the final model call ended without a complete answer"
         )
     if rollout.reward is None and not rollout.error:
-        return replace(rollout, error="the verifier returned no finite primary reward")
+        return replace(rollout, error=NO_VERIFIER_REWARD_ERROR)
     return rollout
 
 

@@ -31,6 +31,7 @@ from reef.train.slime_backend.objectives.importance_sampling import ImportanceSa
 from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 from reef.train.slime_backend.rollout_state import TASK_ROLLOUTS_FILE, TaskJobSource
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 OBJECTIVE = "slime_dataset"
 FAMILY = "reef.train.slime_backend.objectives.native:SlimeNativeAlgorithm"
@@ -139,9 +140,17 @@ def task_stack(tmp_path, monkeypatch):
     stack.component.close()
 
 
-def task_job(stack: Stack, root: Path, *, count: int = 3, save_interval: int | None = None) -> TrainingJob:
+def task_job(
+    stack: Stack,
+    root: Path,
+    *,
+    count: int = 3,
+    save_interval: int | None = None,
+    harbor_overrides: dict[str, Any] | None = None,
+) -> TrainingJob:
     tasks = tuple(task(root / "tasks", f"task-{index}") for index in range(count))
-    job_parameters: dict[str, Any] = {"objective": OBJECTIVE, "harbor": HARBOR}
+    harbor = {**HARBOR, **(harbor_overrides or {})}
+    job_parameters: dict[str, Any] = {"objective": OBJECTIVE, "harbor": harbor}
     if save_interval is not None:
         job_parameters["save_interval"] = save_interval
     return TrainingJob(
@@ -180,6 +189,8 @@ def test_a_task_job_runs_slimes_loop_over_its_tasks_and_reports_their_rewards(tm
     assert (record["skip_rollouts"], record["harbor"]["sandbox"]) == (0, "modal")
     assert status.metrics["rollout_rewards"] == {"task-0": [1.0] * 4, "task-1": [], "task-2": []}
     assert (status.metrics["rollout_samples"], status.metrics["removed_rollouts"]) == (4, 0)
+    assert status.metrics["failed_by_cause"] == {}
+    assert status.metrics["trained_steps"] == 2
 
 
 @pytest.mark.unit
@@ -259,6 +270,43 @@ def test_a_rollout_with_no_group_to_train_fails_the_job_before_the_workers_train
 
 
 @pytest.mark.unit
+def test_a_rollout_over_max_failed_fraction_fails_before_training_with_metrics(tmp_path, task_stack) -> None:
+    stack, events, group = task_stack
+    # Group 0 still has 2 assembled samples, so check_rollout_can_train would allow it.
+    group.queue_outcomes([(0, 1.0), (0, 1.0), (1, None)])
+    job = task_job(stack, tmp_path, count=2, harbor_overrides={"max_failed_fraction": 0.25})
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(TooManyRolloutsFailedError, match="1 of 3") as caught:
+        stack.component.run(job, directory)
+    assert stack.group.train_calls == []
+    assert events == ["sync", "generate:0", "release"]
+    metrics = caught.value.metrics
+    assert metrics == {
+        "rollout_rewards": {"task-0": [1.0, 1.0], "task-1": []},
+        "removed_rollouts": 1,
+        "failed_rollouts": 1,
+        "failed_by_cause": {"harness_error": 1},
+        "scored_share": 2 / 3,
+    }
+    assert not (metrics.keys() & TooManyRolloutsFailedError.TRAINING_METRICS)
+
+
+@pytest.mark.unit
+def test_a_slime_job_reports_zero_trained_steps_when_stopped_before_training(
+    tmp_path, task_stack, monkeypatch
+) -> None:
+    stack, events, _ = task_stack
+    job = task_job(stack, tmp_path, count=2)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(stack.component, "stopping", lambda directory: True)
+    metrics = stack.component.run(job, directory)
+    assert metrics["trained_steps"] == 0
+    assert events == [] and stack.group.train_calls == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
 def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_path, task_stack, monkeypatch, failure):
     stack, events, group = task_stack
@@ -301,6 +349,7 @@ def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, mo
     assert [rollout for rollout, _ in stack.group.train_calls] == [1]
     assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1, 2]
     assert metrics["rollout_samples"] == 4, "both drivers' rollouts report"
+    assert metrics["trained_steps"] == 2
 
 
 @pytest.mark.unit
