@@ -217,7 +217,7 @@ def test_tttd_has_advantages_for_the_groups_that_a_round_trains(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("most_calls", "set_sizes"), [(6, [3, 3]), (12, [6])])
+@pytest.mark.parametrize(("most_calls", "set_sizes"), [(6, [3, 3]), (11, [3, 3]), (12, [6])])
 def test_a_job_whose_calls_one_set_cannot_hold_registers_several(
     reef: ServedReef, tmp_path: Path, most_calls: int, set_sizes: list[int]
 ) -> None:
@@ -284,11 +284,17 @@ def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef,
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ({"type": "object"}, {"type": "object", "required": ["path"]}),
+        # Equal in Python, and not as JSON text, as register_set compares them.
+        ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1}),
+    ],
+)
 def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes_the_next_sibling(
-    reef: ServedReef, tmp_path: Path
+    reef: ServedReef, tmp_path: Path, parameters: tuple[dict, dict]
 ) -> None:
-    # Equal in Python, and not as JSON text, as register_set compares them.
-    parameters = ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1})
     accept_attempt(reef, "a", None, 0.1)
     for name, schema in zip(("i-x0", "i-x1"), parameters, strict=True):
         messages = [{"role": "user", "content": f"Work on x in {name}."}]
