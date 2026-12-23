@@ -603,6 +603,8 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
         "(Path(sys.argv[1]) / 'driver-result.json').write_text(json.dumps(payload))\n"
         "raise SystemExit(1)\n"
     )
+    # The component reads the result of this driver, not one that an earlier driver left.
+    (directory / DRIVER_RESULT_FILE).unlink()
     component.start_jobs()
     try:
         component.submit(sft_job(component))
@@ -612,14 +614,22 @@ def test_a_metrics_failure_is_written_by_the_driver_and_restored_by_the_componen
             status.error == "TooManyRolloutsFailedError: too many rollouts failed: 1 of 2 (50%), over the limit of 25%"
         )
         assert status.metrics == metrics
+        assert (component.job_directory("job-0") / DRIVER_LOG).exists()
     finally:
         component.close()
 
 
 @pytest.mark.unit
-def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tmp_path, parsed) -> None:
+def test_a_restart_keeps_the_refusal_that_the_driver_wrote_and_runs_no_driver(tmp_path, parsed, monkeypatch) -> None:
     metrics = {"rollout_rewards": {"task-0": [1.0]}, "failed_rollouts": 3, "trained_steps": 1}
     component = Component(SETTINGS)
+    # The restored refusal needs no model: the scenario's model is not on this host after the restart.
+    monkeypatch.setattr(component, "model_of", lambda job: "org/scenario-model")
+
+    def unavailable(model):
+        raise RuntimeError(f"{model} is not on this host")
+
+    monkeypatch.setattr(slime_component, "model_directory", unavailable)
     # The driver refused the job, and the component stopped before it recorded the job's result.
     write_json(
         component.job_directory("job-0") / DRIVER_RESULT_FILE,

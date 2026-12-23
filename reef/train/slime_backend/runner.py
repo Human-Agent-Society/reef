@@ -555,9 +555,9 @@ class SlimeJobRunner(SlimeJobs):
         save a checkpoint, whose step counts the job's rollouts. With ``tasks``, a rollout whose cumulative unscored
         fraction (including earlier resumed drivers) exceeds ``tasks.harbor.max_failed_fraction`` raises
         ``TooManyRolloutsFailedError`` before training (``check_rollout_failure_rate``) while preserving any earlier
-        saved checkpoints, and a rollout whose prompt groups cannot train fails the job (``check_rollout_can_train``).
-        ``metrics["trained_steps"]`` reports the completed rollout count of the job, including when the loop raises
-        ``JobFailedWithMetricsError``.
+        saved checkpoints, and a rollout whose prompt groups cannot train fails the job with
+        ``JobFailedWithMetricsError`` (``check_rollout_can_train``). ``metrics["trained_steps"]`` reports the
+        completed rollout count of the job, including when the loop raises ``JobFailedWithMetricsError``.
 
         If sync or generation raises, attempt engine release before re-raising that failure. Log any release
         failure in this case. After successful generation, a release failure stops the rollout before training.
@@ -596,7 +596,11 @@ class SlimeJobRunner(SlimeJobs):
                         max_failed_fraction=tasks.harbor.max_failed_fraction,
                         task_names=[name for name, _ in tasks.tasks],
                     )
-                    check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
+                    try:
+                        check_rollout_can_train(new_results, group_size=2 if has_group_baseline(self.args) else 1)
+                    except RuntimeError as exc:
+                        # The job stops on its rollouts, not on a failure of its processes: it reports what it trained.
+                        raise JobFailedWithMetricsError(str(exc), {}) from exc
                     results_read = len(results)
                     task_reward = fmean(result.reward for result in new_results if result.reward is not None)
                 else:

@@ -24,6 +24,7 @@ from reef.protocol.training.job_data import JobData
 from reef.storage.data.job_data import LocalJobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
+from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import rollout_group as rollout_group_module
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
@@ -328,6 +329,20 @@ def test_max_failed_fraction_refuses_later_batch_with_trained_steps_and_cumulati
         "scored_share": 4 / 7,
         "trained_steps": 1,
     }
+
+
+@pytest.mark.unit
+def test_a_later_rollout_with_no_group_to_train_reports_the_steps_trained_before(tmp_path, task_stack) -> None:
+    stack, _, group = task_stack
+    # Batch 1 trains and saves step 1. No rollout of batch 2 gives a sample.
+    group.queue_outcomes([(0, 1.0), (0, 1.0)], [(0, None), (0, None)])
+    job = task_job(stack, tmp_path, count=4, save_interval=1)
+    directory = stack.component.job_directory(job.job_id)
+    directory.mkdir(parents=True)
+    with pytest.raises(JobFailedWithMetricsError, match="no prompt group has 2 samples") as caught:
+        stack.component.run(job, directory)
+    assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == [1]
+    assert caught.value.metrics == {"trained_steps": 1}
 
 
 @pytest.mark.unit

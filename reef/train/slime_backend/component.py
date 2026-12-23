@@ -382,6 +382,10 @@ class SlimeTrainingComponent(SlimeJobs):
         owner = save_root_scenario(root)
         if owner is not None and owner != job.scenario:
             raise RuntimeError(f"the save root {root} trains scenario {owner!r}, not {job.scenario!r}")
+        # A refusal is the job's result: a restart before the job recorded it runs the job no more and needs no model.
+        earlier = read_json(directory / DRIVER_RESULT_FILE)
+        if earlier is not None and earlier.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
+            raise TooManyRolloutsFailedError(earlier["error"], earlier["metrics"])
         model = self.model_of(job)
         root.mkdir(parents=True, exist_ok=True)
         write_json(root / SCENARIO_FILE, {"scenario": job.scenario, **({} if model is None else {"model": model})})
@@ -397,10 +401,6 @@ class SlimeTrainingComponent(SlimeJobs):
                     f"a scenario trains another model than the deployment's of the types {sorted(LAYOUT_MODEL_TYPES)}, "
                     f"or training.options writes its layout: {', '.join(sorted(LAYOUT_FLAGS))}"
                 )
-        # A refusal is the job's result: a restart before the job recorded it must not run the job again.
-        earlier = read_json(directory / DRIVER_RESULT_FILE)
-        if earlier is not None and earlier.get("error_type") == TOO_MANY_ROLLOUTS_FAILED:
-            raise TooManyRolloutsFailedError(earlier["error"], earlier["metrics"])
         write_json(directory / DRIVER_FILE, settings_to_json(self.save_root_settings(root, model_dir)))
         (directory / DRIVER_RESULT_FILE).unlink(missing_ok=True)
         with open(directory / DRIVER_LOG, "ab") as log:
