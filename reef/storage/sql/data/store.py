@@ -321,8 +321,11 @@ class SQLiteDataStore(SQLDataStore):
                 raise ReefError("the data store is closed")
             with self.connection.begin():
                 # Another process can hold the file: take the write lock now, within the busy timeout, so a read
-                # never has to upgrade to a write, which SQLite refuses at once under contention.
-                begin = "BEGIN" if read_only else "BEGIN IMMEDIATE"
+                # never has to upgrade to a write, which SQLite refuses at once under contention. A read of segment
+                # files takes it too, so another store's reclaim cannot delete a file this snapshot still names.
+                begin = (
+                    "BEGIN" if read_only and (self.segments is None or segment_access is None) else "BEGIN IMMEDIATE"
+                )
                 self.connection.exec_driver_sql(begin)
                 yield self.connection
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -603,3 +604,24 @@ def test_local_segment_store_read_opens_each_segment_file_once(tmp_path, monkeyp
     monkeypatch.setattr(Path, "open", counting_open)
     assert store.read("acme", [places[2], places[0], places[1]]) == (b'{"c":3}', b'{"a":1}', b'{"b":2}')
     assert opens == 1
+
+
+def test_a_sqlite_segment_read_keeps_another_stores_reclaim_out_until_it_ends(tmp_path):
+    # Two stores of one host share the file; only the database lock keeps a reclaim of the one from deleting a
+    # segment file that a read of the other has selected but not opened yet.
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    segments = LocalSegmentStore(tmp_path / "segments")
+    with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files, segments)) as reader:
+        other = sqlite3.connect(tmp_path / "data" / "data-store.sqlite3", timeout=0, isolation_level=None)
+        try:
+            with (
+                reader.transaction(read_only=True, segment_access="read"),
+                pytest.raises(sqlite3.OperationalError, match="locked"),
+            ):
+                other.execute("BEGIN IMMEDIATE")
+            with reader.transaction(read_only=True):
+                # A read of rows alone leaves the writers of other stores free.
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+        finally:
+            other.close()
