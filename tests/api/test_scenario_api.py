@@ -236,6 +236,8 @@ def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_fin
     # The store does not answer the discard: the scenario stays deleted, and its item waits for the next sweep.
     value.lifecycle.sweeper.sweep()
     assert [state for state, _ in cleanup_items(value, "delivery")] == ["failed"]
+    # The next sweep opens a new backend: another service can have removed the files of this one.
+    assert "delivery" not in factory.local_scenarios()
     assert not value.scenarios.has("delivery")
     with pytest.raises(ScenarioDeletedError):
         value.lifecycle.create_scenario("delivery")

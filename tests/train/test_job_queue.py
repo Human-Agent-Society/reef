@@ -951,6 +951,39 @@ def test_a_job_of_a_deleted_scenario_does_not_run_on_and_leaves_no_content(
 
 
 @pytest.mark.integration
+def test_a_discard_that_fails_leaves_no_clone_of_the_deleted_scenario(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    backends = GitLFSRepositoryBackend.factory(
+        tmp_path / "artifacts.git", work_dir=tmp_path / "training", cache_dir=tmp_path / "cache"
+    )
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    backends("s").register(Artifact.local(root), metadata={})
+    backends.archive_registration("s")
+
+    def fails(contents: GitLFSContents) -> None:
+        raise ArtifactPublicationError("command failed: git push")
+
+    monkeypatch.setattr(GitLFSContents, "discard_all", fails)
+    queue = memory_coordination(lease_seconds=30).work_queue
+    queue.append(NewWork(JOBS_QUEUE, "j1", "s", job_kind("steps"), JobPayload.of(job("j1")).to_json()))
+    data_store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files"))
+    worker = TrainingJobWorker(
+        StepComponent(tmp_path / "jobs"), queue, data_store, backends, checks=ACCEPT_ALL, worker_id="training-1"
+    )
+    item = queue.take(JOBS_QUEUE, "training-1", [job_kind("steps")])
+    assert item is not None
+    with pytest.raises(ArtifactPublicationError, match="git push"):
+        worker.refuses_deleted_scenario(item)
+    worker.stop()
+    assert backends.local_scenarios() == ()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("is_reachable", [True, False], ids=("scenario exists", "artifact store away"))
 def test_a_job_fails_with_the_error_of_its_store(
     is_reachable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
