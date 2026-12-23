@@ -161,10 +161,13 @@ class ReportCandidate(RecordSet):
 
     Values: a record set whose records are the inferences of ``context``, in
     reference order, and then the report. ``set_id`` is the report ID.
+    ``left_out`` holds the IDs of the calls of the report's trajectories that are
+    not in ``context``, because their reply is unfinished (``is_unfinished_call``).
     Purpose: ``ReportSamples`` forms it and makes its samples (``make_samples``).
     """
 
     context: ReportContext
+    left_out: tuple[str, ...] = ()
 
     def records(self) -> tuple[AgentRecord, ...]:
         return (*self.context.inferences, self.context.report)
@@ -201,6 +204,11 @@ class ReportSet(RecordSetUnit):
 
     def record_sets(self) -> tuple[RecordSet, ...]:
         return tuple(entry.candidate for entry in self.entries)
+
+    def consumed_ids(self) -> frozenset[str]:
+        """The records of the unit and the calls that its candidates left out: they end with the report."""
+        left_out = (record_id for entry in self.entries for record_id in entry.candidate.left_out)
+        return super().consumed_ids().union(left_out)
 
 
 def report_set(unit: RecordSetUnit) -> ReportSet:
@@ -465,7 +473,8 @@ class ReportStage(SampleStage):
         # The report is live before its samples are made: a contract failure must not let
         # buffer release drop its inputs or turn a retry into a successful no-op.
         self.reports[record.agent_record_id] = ReportState(record, ReportStatus.FORMED, calls)
-        self.form(ReportCandidate(set_id=record.agent_record_id, context=context))
+        left_out = tuple(call for call in calls if call not in context.references)
+        self.form(ReportCandidate(set_id=record.agent_record_id, context=context, left_out=left_out))
 
     def handle_other_report(self, report: AgentRecord) -> None:
         """End a valid report that this method does not train on. A subclass can keep it for another use."""
@@ -584,7 +593,7 @@ class ReportStage(SampleStage):
         A ready group holds every entry of its key (``refresh_group``), so storing it empties the group.
         """
         for entry in report_set(unit).entries:
-            # The state's calls also hold the unfinished calls that the context leaves out.
+            # The state's calls also hold the calls that the candidate left out.
             calls = self.reports[entry.report_id].calls
             self.reports[entry.report_id] = ReportState(entry.context.report, ReportStatus.STORED, calls)
             self.stored_sources.update(calls)
