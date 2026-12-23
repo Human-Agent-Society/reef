@@ -78,7 +78,8 @@ def test_a_waiting_selection_reads_every_new_record_so_requests_add_one_item():
 
 
 @pytest.mark.unit
-def test_the_worker_makes_the_samples_and_comes_back_while_background_work_runs():
+def test_the_worker_makes_the_samples_and_comes_back_while_background_work_runs(monkeypatch):
+    monkeypatch.setattr("reef.samples.service.worker.BACKGROUND_POLL_SECONDS", 600.0)
     queue = memory_coordination().work_queue
     producers = Producers(background=True)
     worker = SamplesWorker(queue, producers, worker_id="samples-1")
@@ -96,7 +97,7 @@ def test_the_worker_makes_the_samples_and_comes_back_while_background_work_runs(
         "due_in_seconds": None,
         "record_sequences": None,
     }
-    assert items[1].available_at > items[0].created_at
+    assert items[1].available_at >= items[0].created_at + 600.0
     producers.background = False
     assert worker.run_once() is False  # the next look waits for its time
 
