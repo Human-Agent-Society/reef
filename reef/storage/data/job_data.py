@@ -7,7 +7,8 @@ request for its own accounting, and a component reads only the data and the job'
 
 Format 2 of a directory:
 
-- ``job.json``: ``{"format": 2, "key": str, "sample_count": int, "kind": "trajectory" | "task" | null}``.
+- ``job.json``: ``{"format": 2, "key": str, "sample_count": int, "kind": "trajectory" | "task" | null}``, with
+  exactly these keys (``WrittenJobData``, ``job_header``).
 - ``samples.jsonl``: one sample per line, in job order, as ``JobData.to_dict`` gives it, except that a task has no
   ``task_path``, and its ``files`` holds ``{"partition", "digest", "name"}``: the directory's name in the task file
   store (``TaskFiles``), and the name of the directory itself.
@@ -20,7 +21,8 @@ in Reef's own process or host reads ``JobDataRef.path`` and ``JobDataRef.task_pa
 read makes the local copy of the directory, and takes each task's local directory from the task file store. A
 component that converts each sample on its own reads them one at a time with ``job_data_samples``. A
 component that runs the job elsewhere mounts or copies the URI there and takes the task directories from its own
-access to the store, by the ``files`` of each line. It reads neither path, so Reef makes no local copy for it.
+access to the store, by the ``files`` of each line (``job_tasks``). It reads neither path, so Reef makes no local copy
+for it. After a copy across storage, it can check the copy against its header (``verify_job_data``).
 
 ``key`` is ``job_data_key`` of the samples, so two jobs of the same samples share one directory. A directory does
 not change after it is written. Control writes the directory of a job of many samples in batches: several threads
@@ -46,6 +48,7 @@ from typing import IO, Any
 
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import (
+    FILES_DIGEST_PATTERN,
     SAMPLE_KINDS,
     Sample,
     SampleKind,
@@ -243,13 +246,6 @@ def sample_text(entry: Mapping[str, object], *, sort_keys: bool) -> str:
     return json.dumps(entry, sort_keys=sort_keys, allow_nan=False, separators=(",", ":"))
 
 
-def task_files_from_lines(lines: Iterable[str]) -> tuple[TaskFiles, ...]:
-    """Read the file store references in the same order as the job's tasks."""
-    return tuple(
-        TaskFiles(entry["partition"], entry["digest"]) for entry in (json.loads(line)["files"] for line in lines)
-    )
-
-
 def decode_samples(lines: Iterable[str], task_paths: Sequence[Path], directory: Path) -> Iterator[Sample]:
     """Restore a local path per task and stream the samples without reading any files."""
     paths = iter(task_paths)
@@ -414,13 +410,86 @@ def job_header(directory: Path) -> WrittenJobData:
     return parse_job_header((directory / JOB_FILE).read_text(encoding="utf-8"), directory)
 
 
-def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
-    """The name in the task file store of each task of the job data directory ``directory``, in job order; empty
-    for a job of trajectories. ``ValueError`` for another format."""
+@dataclass(frozen=True)
+class JobTask:
+    """One task of a job data directory, as its line in ``samples.jsonl`` names it.
+
+    Values: ``files`` names the task's directory in the task file store, and its ``digest`` is 64 lowercase
+    hexadecimal characters. ``name`` is the name of the task's directory: one path component that is not empty, not
+    ``.`` or ``..``, and holds no ``/``, ``\\`` or NUL character. The files of the task are in the directory ``name``
+    of the store's directory of ``files``.
+
+    Purpose: ``job_tasks`` makes it from the lines of a directory. A component that runs the job elsewhere reads it
+    to find each task in its own copy of the task file store, such as ``mount / task.files.digest / task.name``.
+    """
+
+    files: TaskFiles
+    name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.files, TaskFiles):
+            raise TypeError("JobTask.files must be a TaskFiles")
+        if FILES_DIGEST_PATTERN.fullmatch(self.files.digest) is None:
+            raise ValueError("JobTask.files.digest must be 64 lowercase hexadecimal characters")
+        if (
+            not isinstance(self.name, str)
+            or self.name in ("", ".", "..")
+            or any(character in self.name for character in "/\\\0")
+        ):
+            raise ValueError(f"JobTask.name must be one safe path component, got {self.name!r}")
+
+
+def job_tasks(directory: Path) -> tuple[JobTask, ...]:
+    """Each task of the job data directory ``directory``, in job order; empty for a job of trajectories or of no
+    sample. ``ValueError`` for another format, or for a line whose ``files`` is not a valid ``JobTask``."""
     if job_header(directory).kind != "task":
         return ()
+    tasks = []
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
-        return task_files_from_lines(lines)
+        for number, line in enumerate(lines, start=1):
+            try:
+                files = json.loads(line)["files"]
+                tasks.append(JobTask(TaskFiles(files["partition"], files["digest"]), files["name"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} names no valid task: {exc!r}") from exc
+    return tuple(tasks)
+
+
+def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
+    """The name in the task file store of each task of the job data directory ``directory``, in job order
+    (``job_tasks``)."""
+    return tuple(task.files for task in job_tasks(directory))
+
+
+def verify_job_data(directory: Path) -> WrittenJobData:
+    """The header of the job data directory ``directory``, after a check that ``samples.jsonl`` agrees with it.
+
+    The check reads one line at a time. The number of lines must be the header's ``sample_count``, and the SHA-256
+    of the ``key_encoding`` of each line, in order, must be the header's ``key``. ``ValueError`` for another format,
+    for a line that is not a JSON object, or for a count or a key that differs.
+
+    A component calls it after it copies a directory across storage. Reef's own reads do not call it.
+    """
+    header = job_header(directory)
+    digest = hashlib.sha256()
+    sample_count = 0
+    with (directory / SAMPLES_FILE).open("rb") as lines:
+        for line in lines:
+            sample_count += 1
+            try:
+                entry = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not JSON: {exc}") from exc
+            if not isinstance(entry, dict):
+                raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not a JSON object")
+            digest.update(key_encoding(entry))
+    if sample_count != header.sample_count:
+        raise ValueError(
+            f"{directory}/{SAMPLES_FILE} holds {sample_count} samples, and the header names {header.sample_count}"
+        )
+    if digest.hexdigest() != header.key:
+        raise ValueError(f"the samples of {directory} do not have the key {header.key} of the header")
+    return header
 
 
 def job_data_samples(directory: Path, task_paths: Sequence[Path]) -> Iterator[Sample]:
@@ -577,6 +646,7 @@ __all__ = [
     "SAMPLES_FILE",
     "JobDataReader",
     "JobDataRef",
+    "JobTask",
     "LocalJobData",
     "SampleBatches",
     "WrittenJobData",
@@ -584,11 +654,14 @@ __all__ = [
     "job_data_kind",
     "job_data_samples",
     "job_file",
+    "job_header",
     "job_task_files",
+    "job_tasks",
     "key_encoding",
     "read_job_data",
     "sample_line",
     "sample_lines",
+    "verify_job_data",
     "write_job_data",
     "write_job_data_batches",
     "write_job_data_rows",
