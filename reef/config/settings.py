@@ -290,7 +290,7 @@ class ServiceSettings:
             "Models outside Reef by name: url, model, optional api (openai, responses or anthropic), timeout-s, "
             "api-key or api-key-env, and metadata. The src script of each recipe round, of every scenario, can call "
             "them, and Reef adds the key. They are not the models of harness.models. A name has letters, digits, "
-            "'.', '_' and '-', and starts with a letter or a digit. The names active and served are refused."
+            "'_' and '-', and starts with a letter or a digit. The names active and served are refused."
         ),
     )
     inference_connection_limit: int | None = config_option(
@@ -298,7 +298,8 @@ class ServiceSettings:
         public_path=("inference", "connection_limit"),
         help=(
             "Most provider connections in use at once in one connection pool; a positive integer. An inference "
-            "service has one pool for its model routes and, with a routing manifest, one for routed calls. Idle "
+            "service has one pool for its model routes and, with a routing manifest, one for routed calls. The "
+            "calls to inference.models have a pool of their own without a limit. Idle "
             "connections do not count. A call waits for a free connection within its own timeout. Default: no limit."
         ),
     )

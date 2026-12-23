@@ -21,6 +21,7 @@ from reef.config.settings import ServiceSettings
 from reef.control.api.app import get_dispatcher
 from reef.deploy.server.services import build_service_app
 from reef.deploy.server.startup import build_app
+from reef.inference.connections import ProviderConnections
 
 TOKEN = "service-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -85,7 +86,7 @@ async def stream(request: web.Request) -> web.StreamResponse:
     return response
 
 
-def service(tmp_path: Path, layout: str, models: dict[str, dict]) -> web.Application:
+def service(tmp_path: Path, layout: str, models: dict[str, dict], **values: object) -> web.Application:
     settings = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
         artifact_work_dir=str(tmp_path / "work"),
@@ -96,6 +97,7 @@ def service(tmp_path: Path, layout: str, models: dict[str, dict]) -> web.Applica
         },
         tokens=(TOKEN,),
         inference_models=models,
+        **values,
     )
     environ = {"JUDGE_KEY": KEY}
     if layout == "inference service":
@@ -401,6 +403,8 @@ def test_a_chat_call_without_a_conversion_is_refused_before_the_provider(tmp_pat
         for body, message in (
             ({**CHAT, "stream": True}, "cannot stream"),
             ({"messages": []}, "messages must be a list"),
+            ({"messages": [{"role": ["user"], "content": "x"}]}, "a role of"),
+            ({"messages": [{"role": {"name": "user"}, "content": "x"}]}, "a role of"),
             ({"messages": [{"role": "critic", "content": "x"}]}, "a role of"),
             ({"messages": [{"role": "user", "content": [{"type": "input_audio"}]}]}, "'input_audio'"),
             ({**CHAT, "tools": [{"type": "web_search"}]}, "only tools of the type 'function'"),
@@ -435,7 +439,8 @@ def test_an_answer_without_a_conversion_is_a_bad_gateway(tmp_path: Path, api: st
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("status", "expected"), [(400, 400), (401, 401), (404, 404), (422, 422), (429, 429), (500, 502), (503, 502)]
+    ("status", "expected"),
+    [(400, 400), (401, 401), (404, 404), (422, 422), (425, 425), (429, 429), (500, 502), (503, 502)],
 )
 @pytest.mark.parametrize(
     ("api", "streamed"), [("openai", False), ("openai", True), ("anthropic", False), ("responses", False)]
@@ -459,7 +464,9 @@ def test_an_error_of_the_provider_keeps_its_message_without_the_key(
         assert len(provider.requests) == 1
 
     run_calls(tmp_path, provider_of(refuse), calls, api=api)
-    assert "sk-" not in caplog.text
+    # The log says which model failed and how, not what the provider wrote.
+    assert "sk-" not in caplog.text and "Incorrect key" not in caplog.text
+    assert f"model judge failed (HTTP {expected})" in caplog.text
 
 
 @pytest.mark.integration
@@ -472,6 +479,128 @@ def test_an_error_body_with_status_200_does_not_hold_the_key(tmp_path: Path) -> 
         assert await answer.json() == {"error": {"message": "no credits for ***"}}
 
     run_calls(tmp_path, provider_of(refuse), calls)
+
+
+#: The key as a JSON text can write it: ``json.loads`` gives the key back.
+ESCAPED_KEY = KEY.replace("-", "\\u002d")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("api", ["openai", "anthropic", "responses"])
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (f'{{"error": {{"message": "bad key {ESCAPED_KEY}"}}}}', "bad key ***"),
+        # A JSON text inside the message, whose escapes a reader can decode once more.
+        (json.dumps({"error": {"message": f'{{"key": "{ESCAPED_KEY}"}}'}}), "[Reef left out the provider's text]"),
+        (json.dumps({"error": {"message": KEY.replace("-", "%2D")}}), "[Reef left out the provider's text]"),
+        (f'{{"error": {{"code": 7, "in": ["{ESCAPED_KEY}", {{"{KEY}": "x"}}]}}}}', '"in": ["***", {"***": "x"}]'),
+        (f'{{"detail": "bad key {KEY}"}}', "bad key ***"),
+        (f"<p>bad key {ESCAPED_KEY}</p>", "[Reef left out the provider's text]"),
+        (f'["{KEY}"]', "[Reef left out the provider's text]"),
+    ],
+)
+def test_an_error_has_the_decoded_message_without_the_key(tmp_path: Path, api: str, body: str, message: str) -> None:
+    async def refuse(request: web.Request) -> web.StreamResponse:
+        return web.Response(status=400, text=body, content_type="application/json")
+
+    async def calls(client: TestClient, provider: Provider) -> None:
+        answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json=CHAT)
+        text = await answer.text()
+        assert (answer.status, message in text) == (400, True), text
+        assert "provider-key" not in text and "u002d" not in text and "%2D" not in text
+
+    run_calls(tmp_path, provider_of(refuse), calls, api=api)
+
+
+@pytest.mark.integration
+def test_an_error_body_with_status_200_is_built_from_its_decoded_values(tmp_path: Path) -> None:
+    body = f'{{"error": {{"message": "no credits", "sent": [{{"key": "{ESCAPED_KEY}", "{ESCAPED_KEY}": 1}}]}}}}'
+
+    async def refuse(request: web.Request) -> web.StreamResponse:
+        return web.Response(text=body, content_type="application/json")
+
+    async def calls(client: TestClient, provider: Provider) -> None:
+        answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json=CHAT)
+        assert await answer.json() == {"error": {"message": "no credits", "sent": [{"key": "***", "***": 1}]}}
+
+    run_calls(tmp_path, provider_of(refuse), calls)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("route", ["chat/completions", "messages"])
+@pytest.mark.parametrize(
+    "failure", [f'{{"error": {{"message": "bad", "sent": {{"key": "{ESCAPED_KEY}"}}}}}}', f"bad key {KEY}"]
+)
+def test_a_failed_event_of_a_stream_is_built_from_its_decoded_values(tmp_path: Path, route: str, failure: str) -> None:
+    async def fail(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        # An event that reports no failure stays as it is, also with the text of the key.
+        chunk = {**STREAM[0], "choices": [{"index": 0, "delta": {"content": KEY}}]}
+        await response.write(f"data: {json.dumps(chunk)}\n\nevent: error\ndata: {failure}\n\n".encode())
+        return response
+
+    async def calls(client: TestClient, provider: Provider) -> None:
+        body = {"max_tokens": 8, "messages": QUESTION, "stream": True}
+        answer = await client.post(f"{BASE}/judge/v1/{route}", headers=AUTH, json=body)
+        received = b""
+        with pytest.raises(aiohttp.ClientError):
+            async for chunk in answer.content.iter_any():
+                received += chunk
+        assert received.count(KEY.encode()) == 1 and b"u002d" not in received, received
+        if route == "chat/completions":
+            assert b'"key": "***"' in received or b"Reef left out" in received
+
+    run_calls(tmp_path, provider_of(fail), calls)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("api", "sent"), [("responses", {"store": False}), ("anthropic", {})])
+def test_store_reaches_a_responses_provider(tmp_path: Path, api: str, sent: dict) -> None:
+    async def calls(client: TestClient, provider: Provider) -> None:
+        body = {**CHAT, "store": False}
+        answer = await client.post(f"{BASE}/judge/v1/chat/completions", headers=AUTH, json=body)
+        assert answer.status == 200, await answer.text()
+        assert {name: value for name, value in provider.requests[0][2].items() if name == "store"} == sent
+
+    run_calls(tmp_path, provider_of(answer_in_its_api), calls, api=api)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", ["inference service", "one process"])
+def test_named_models_have_connections_of_their_own_until_the_app_stops(
+    tmp_path: Path, layout: str, monkeypatch
+) -> None:
+    closed: list[int | None] = []
+    close = ProviderConnections.close
+
+    async def recorded_close(connections: ProviderConnections) -> None:
+        if connections.session is not None:
+            closed.append(connections.connection_limit)
+        await close(connections)
+
+    monkeypatch.setattr(ProviderConnections, "close", recorded_close)
+
+    async def run() -> None:
+        both_arrived = asyncio.Barrier(2)
+
+        async def answer_together(request: web.Request) -> web.StreamResponse:
+            await both_arrived.wait()
+            return web.json_response(COMPLETION)
+
+        provider = provider_of(answer_together)
+        async with provider.server:
+            entry = {"url": provider.url, "model": "m", "api-key-env": "JUDGE_KEY", "timeout-s": 10}
+            # The limit is that of the served model. With it, the second call would wait for the first.
+            app = service(tmp_path, layout, {"judge": entry}, inference_connection_limit=1)
+            async with TestClient(TestServer(app)) as client:
+                url = f"{BASE}/judge/v1/chat/completions"
+                answers = await asyncio.gather(*(client.post(url, headers=AUTH, json=CHAT) for _ in range(2)))
+                assert [answer.status for answer in answers] == [200, 200] and closed == []
+
+    asyncio.run(run())
+    assert sorted(closed, key=str) == [1, None]
 
 
 @pytest.mark.integration

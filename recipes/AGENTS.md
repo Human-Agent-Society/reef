@@ -259,7 +259,8 @@ Declare each key that a script reads in `config` of `recipe.yml`, with an empty 
 A recipe that calls one model uses the keys `model` and `model_timeout_s`. A recipe that calls several models has one
 such key for each, such as `judge_model` and `extract_model`. The value is `active`, the model that the scenario serves,
 or a name of `inference.models` in the deployment file. A recipe has no key for the address, the key or the API of a
-model: Reef holds them. The script calls `$REEF_MODELS_URL/<name>/v1/chat/completions` with the round token.
+model: Reef holds them. The script sends each call with the round token. For `active`,
+it calls `reef.model_url + "/v1/chat/completions"`. For a name, it calls `$REEF_MODELS_URL/<name>/v1/chat/completions`.
 
 ## `recipe.yaml`
 

@@ -26,8 +26,9 @@ Upload the Harbor tasks as a benchmark
 ([Upload tasks](../../docs/reference/http-api-data-upload.rst#upload-tasks)), then hold it in `train` with
 `PUT /reef/namespaces/{owner}/scenarios/{scenario}/benchmarks/{name}` and the body `{"split": "train"}`.
 
-The proposer is a model outside Reef that speaks Chat Completions (`api: openai`, the default). Give it a name under
-`inference.models` in the deployment file:
+The proposer is a model outside Reef. Its `api` is `openai` (the default), `responses` or `anthropic`: the recipe always
+sends Chat Completions to Reef, which converts the call. Give the model a name under `inference.models` in the deployment
+file:
 
 ```yaml
 inference:

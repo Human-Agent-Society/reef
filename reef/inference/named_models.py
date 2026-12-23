@@ -8,9 +8,9 @@ The key stays in the inference service. The entries are open to the recipe round
 
 from __future__ import annotations
 
-import json
 import math
 import re
+import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,17 +19,16 @@ from reef_client.provider_protocol import ANTHROPIC_PATHS, SSEFrameDecoder, prov
 
 from reef.core.errors import MissingResourceError, UpstreamStatusError
 from reef.inference.chat_conversion import PROVIDER_CALLS
-from reef.inference.chat_streaming import sse_failure
+from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceArtifact, InferenceStream, converted_apis
 from reef.inference.dialects import CHAT_COMPLETIONS_PATH, MESSAGES_PATH, RESPONSES_PATH, ModelCall, model_call
-from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders, retry_after_seconds, upstream_limit
+from reef.inference.key_redaction import KeyRedaction
 from reef.inference.model_entry import ModelEntry
 
-MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 #: Names that already mean a model of the scenario: the artifact that serves, and the model under test of a harness.
 RESERVED_MODEL_NAMES = ("active", "served")
-#: What an error message shows in place of the key of a model.
-HIDDEN_KEY = "***"
 
 
 class UnknownNamedModelError(MissingResourceError):
@@ -46,8 +45,8 @@ def named_model_entry(name: object, config: Mapping[str, Any], environ: Mapping[
     """
     if not isinstance(name, str) or MODEL_NAME.fullmatch(name) is None:
         raise ValueError(
-            f"inference.models names a model {name!r}; a name has letters, digits, '.', '_' and '-', and starts with "
-            "a letter or a digit"
+            f"inference.models names a model {name!r}; a name has letters, digits, '_' and '-', and starts with a "
+            "letter or a digit"
         )
     if name in RESERVED_MODEL_NAMES:
         raise ValueError(f"inference.models may not name a model {name!r}; that name means the scenario's own model")
@@ -99,8 +98,8 @@ class NamedModelHandler(HttpInferenceHandler):
     """Send calls to one model of ``inference.models``.
 
     It differs from ``HttpInferenceHandler`` in what keeps the key at the provider. It follows no redirect, which could
-    send the key to another address: a redirect is an error. An error of the provider that repeats the key, as an
-    error status, a JSON body with an ``error`` or a failed event of a stream, has ``HIDDEN_KEY`` in its place. Another
+    send the key to another address: a redirect is an error. ``redaction`` (``KeyRedaction``) builds the text of each
+    error of the provider from its decoded message, and a JSON body with an ``error`` from its decoded values. Another
     answer stays as it is: a local provider can take a key that is an ordinary word.
     A stream is an event stream without a content encoding; another answer to a streamed call is a 502.
     """
@@ -115,28 +114,29 @@ class NamedModelHandler(HttpInferenceHandler):
             native_apis=(entry.api,),
         )
         self.label = label
-        self.api_key = entry.api_key
+        self.redaction = KeyRedaction(entry.api_key)
 
     def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {**super().post_arguments(artifact, path, payload), "allow_redirects": False}
 
-    def without_key(self, text: str) -> str:
-        """``text`` with ``HIDDEN_KEY`` for each occurrence of the key."""
-        return text if self.api_key is None else text.replace(self.api_key, HIDDEN_KEY)
-
     def status_error(self, status: int, body: str, retry_after: str | None = None) -> UpstreamStatusError:
         if status < 400:
-            # The body of a redirect says nothing that a script can use.
-            body = "a redirect, which Reef does not follow; correct the url of the model"
-        return super().status_error(status, self.without_key(body), retry_after)
+            message = "a redirect, which Reef does not follow; correct the url of the model"
+        else:
+            message = self.redaction.message(body)
+        wait_seconds = retry_after_seconds(retry_after, time.time())
+        return UpstreamStatusError(
+            f"{self.label} returned {status}: {message}",
+            status=status if status >= 400 else 502,
+            retry_after_seconds=wait_seconds,
+            limit=upstream_limit(status, body, retry_after=wait_seconds),
+        )
 
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> dict[str, Any]:
         answer = await super().post_json(path, payload, artifact=artifact)
-        if answer.get("error") is None:
-            return answer
-        return json.loads(self.without_key(json.dumps(answer, ensure_ascii=False)))
+        return answer if answer.get("error") is None else self.redaction.value(answer)
 
     async def post_stream(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
@@ -152,26 +152,25 @@ class NamedModelHandler(HttpInferenceHandler):
                 status=502,
                 is_unusable_answer=True,
             )
-        return InferenceStream(
-            status=stream.status, headers=stream.headers, chunks=self.frames(stream.chunks), close=stream.close
-        )
+        return stream
 
-    async def frames(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        """The events of ``chunks``, without the key in an event that reports a failure."""
+    def visible_error(self, error: UpstreamStatusError) -> UpstreamStatusError:
+        """``error`` of a call as the client reads it. The text of an unusable answer can quote the answer, so the key
+        is taken out of it; ``status_error`` made the text of an error status."""
+        if not error.is_unusable_answer:
+            return error
+        return UpstreamStatusError(self.redaction.text(str(error)), status=error.status, is_unusable_answer=True)
+
+    async def visible_events(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+        """The events of ``chunks``, a stream for the client, each as ``KeyRedaction.event`` gives it."""
         decoder = SSEFrameDecoder()
         async for chunk in chunks:
             for frame in decoder.feed(chunk):
-                yield self.frame_without_key(frame)
+                yield self.redaction.event(frame)
         rest, remainder = decoder.finalize()
-        for frame in rest:
-            yield self.frame_without_key(frame)
-        if remainder:
-            yield self.frame_without_key(remainder)
-
-    def frame_without_key(self, frame: bytes) -> bytes:
-        if self.api_key is None or sse_failure(frame) is None:
-            return frame
-        return frame.replace(self.api_key.encode(), HIDDEN_KEY.encode())
+        for frame in (*rest, remainder):
+            if frame:
+                yield self.redaction.event(frame)
 
 
 class NamedModel:
@@ -214,23 +213,34 @@ class NamedModel:
 class NamedModels:
     """The models of ``inference.models``.
 
-    Values: ``models`` maps each name to its ``NamedModel``.
+    Values: ``models`` maps each name to its ``NamedModel``. ``is_routed`` is true in a deployment with
+    ``reef.routing-manifest``, which serves none of them. ``connections`` is the session of their calls, without a
+    limit, so a slow call takes no connection of the served model (``inference.connection-limit``).
     Purpose: a process that serves inference makes one at start, and its replica looks up the model of each call.
+    ``add_inference_routes`` opens ``connections`` when the app starts and closes them when it stops.
     """
 
-    def __init__(self, models: Mapping[str, NamedModel]) -> None:
+    def __init__(self, models: Mapping[str, NamedModel], *, is_routed: bool = False) -> None:
         self.models = dict(models)
+        self.is_routed = is_routed
+        self.connections = ProviderConnections()
+        for model in self.models.values():
+            model.handler.use_connections(self.connections)
 
     @classmethod
-    def from_config(cls, entries: Mapping[str, Any], environ: Mapping[str, str]) -> NamedModels:
+    def from_config(
+        cls, entries: Mapping[str, Any], environ: Mapping[str, str], *, is_routed: bool = False
+    ) -> NamedModels:
         """The models of the setting ``entries``, with the keys that ``environ`` holds. Raise ``ValueError`` as
-        ``named_model_entry``."""
-        return cls(
-            {name: NamedModel(name, named_model_entry(name, config, environ)) for name, config in entries.items()}
-        )
+        ``named_model_entry``, also for a routed deployment."""
+        models = {name: NamedModel(name, named_model_entry(name, config, environ)) for name, config in entries.items()}
+        return cls(models, is_routed=is_routed)
 
     def get(self, name: str) -> NamedModel:
-        """The model ``name``, or ``UnknownNamedModelError``, which lists the names."""
+        """The model ``name``. ``UnknownNamedModelError`` for another name, which lists the names, and for every name in
+        a routed deployment."""
+        if self.is_routed:
+            raise UnknownNamedModelError("a deployment with reef.routing-manifest does not serve inference.models")
         found = self.models.get(name)
         if found is None:
             known = ", ".join(sorted(self.models)) or "none"

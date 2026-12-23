@@ -307,7 +307,7 @@ calls it by that name. Reef adds the address, the model ID and the key, so the s
          model: gpt-5
          api-key-env: OPENAI_API_KEY
 
-- A name has letters, digits, ``.``, ``_`` and ``-``, and starts with a letter or a digit. Reef refuses ``active`` and
+- A name has letters, digits, ``_`` and ``-``, and starts with a letter or a digit. Reef refuses ``active`` and
   ``served``.
 - An entry has the keys of ``harness.models`` (`The models <configuration-harness.rst#the-models>`__). ``timeout-s`` is
   the time limit of a whole call, with its stream.
@@ -315,6 +315,9 @@ calls it by that name. Reef adds the address, the model ID and the key, so the s
   ``responses`` (`the conversions <http-api-inference.rst#call-a-named-model>`__).
 - The process that serves inference reads ``api-key-env`` when it starts: ``reef serve``, or the inference service when
   it runs on its own. It does not start when the variable has no value.
+- These calls have connections of their own. ``inference.connection-limit`` does not limit them, and they take no
+  connection of the served model.
+- A deployment with ``reef.routing-manifest`` checks the entries but serves none of them: a call returns 404.
 - The setting is separate from ``harness.models``. The ``harness`` section starts the training of a harness, and only
   its methods call its models. ``inference.models`` starts no training.
 

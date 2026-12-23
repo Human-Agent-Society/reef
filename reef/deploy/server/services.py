@@ -156,7 +156,9 @@ class InferenceApp(ServiceApp):
                     for_codex=deployment_adapter(settings) == "codex",
                     connection_limit=settings.inference_connection_limit,
                     scenarios=scenarios,
-                    named_models=NamedModels.from_config(settings.inference_models, environ),
+                    named_models=NamedModels.from_config(
+                        settings.inference_models, environ, is_routed=settings.routing_manifest is not None
+                    ),
                 ),
             )
             if settings.routing_manifest is not None:

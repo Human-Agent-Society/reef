@@ -312,6 +312,10 @@ def named_model(name, **entry):
             "harness.agent takes adapter, binary and timeout-s, not timeout-ss",
         ),
         ({"harness": {"agent": {"timeout-s": 30, "timeout_s": 30}}}, "harness.agent names timeout-s twice"),
+        (
+            named_model("gpt-5.6", url="http://u"),
+            "inference.models names a model 'gpt-5.6'; a name has letters, digits, '_' and '-'",
+        ),
         (named_model("a/b", url="http://u"), "inference.models names a model 'a/b'; a name has letters, digits"),
         (named_model("active", url="http://u"), "inference.models may not name a model 'active'"),
         (named_model("served", url="http://u"), "inference.models may not name a model 'served'"),

@@ -82,7 +82,8 @@ After the last generation, the run is `finished`. A new run starts from generati
 before.
 
 To use a Designer outside Reef, give the model a name under `inference.models` in the
-[deployment file](../../../docs/reference/configuration.rst). It must speak Chat Completions (`api: openai`, the default):
+[deployment file](../../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call:
 
 ```yaml
 inference:

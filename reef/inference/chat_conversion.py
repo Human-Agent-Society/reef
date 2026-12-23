@@ -38,7 +38,6 @@ SERVICE_FIELDS = frozenset(
         "prompt_cache_key",
         "safety_identifier",
         "service_tier",
-        "store",
         "stream",
         "stream_options",
         "user",
@@ -89,7 +88,8 @@ class ChatConversionCall(ModelCall):
     def check_message(self, message: object) -> None:
         """Refuse a ``message`` with another role or content than the conversion takes. LiteLLM downloads an image
         with an ``http`` URL in this process, so only the provider may read a URL, and only an ``https`` one."""
-        if not isinstance(message, Mapping) or message.get("role") not in ROLES:
+        role = message.get("role") if isinstance(message, Mapping) else None
+        if not isinstance(message, Mapping) or not isinstance(role, str) or role not in ROLES:
             raise self.refused(f"each message has a role of {', '.join(sorted(ROLES))}")
         content = message.get("content")
         if content is None or isinstance(content, str):
@@ -205,6 +205,8 @@ class MessagesProviderCall(ChatConversionCall):
 
     def extensions(self) -> dict[str, Any]:
         fields = super().extensions()
+        # The Messages API stores no answer that a caller could ask for, and refuses the field.
+        fields.pop("store", None)
         effort = self.recorded.get("reasoning_effort")
         if effort == "none":
             return {"thinking": {"type": "disabled"}, **fields}

@@ -71,6 +71,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any
 
 import aiohttp
@@ -87,6 +88,7 @@ from reef.core.errors import (
     UpstreamStatusError,
     inference_aborted,
 )
+from reef.core.http.errors import raised_answer, translate_model_error
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -836,15 +838,15 @@ class InferenceReplica:
         ``UnknownNamedModelError`` (404) for another name, and 400 for a body or an API that the model cannot take. A
         provider's 4xx keeps its status and message. A 5xx, a redirect, an answer that is no JSON object and a failed
         connection are 502, and a call beyond the model's time limit is 504. The limit covers the whole stream.
+        The log gets the name and the status of a failed call, never the text of the provider or of the request.
         """
         named = self.named_models.get(name)
         payload = await read_object(request)
-        named.handler.use_connections(self.connections)
-        call = named.call(path, payload)
         # The handler sends nothing about the artifact: this value only fills the argument of the call.
         artifact = InferenceArtifact(name)
         deadline = asyncio.get_running_loop().time() + named.timeout_seconds
         try:
+            call = named.call(path, payload)
             if payload.get("stream") is not True:
                 async with asyncio.timeout_at(deadline):
                     response = await answer_while_connected(request, call.send(artifact))
@@ -853,6 +855,16 @@ class InferenceReplica:
                 return web.json_response(response)
             async with asyncio.timeout_at(deadline):
                 upstream = await call.open_stream(artifact)
+        except UpstreamStatusError as exc:
+            # The middleware logs the text of an error that it translates, so the answer is made here.
+            answer = translate_model_error(named.handler.visible_error(exc))
+            if answer is None:
+                raise
+            if exc.status == HTTPStatus.TOO_EARLY:
+                # The script reads it as "try again"; the other model routes answer 400 for it.
+                answer.set_status(exc.status)
+            logger.warning("model %s failed (HTTP %d)", name, answer.status)
+            raise raised_answer(answer) from exc
         # A timeout of the connection is both a TimeoutError and a ClientError.
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=f"model {name!r} did not answer in time") from exc
@@ -875,7 +887,7 @@ class InferenceReplica:
             await response.prepare(request)
             async with asyncio.timeout_at(deadline):
                 relay = SSERelay(path, response, for_codex=False, captured_stream=False)
-                async for chunk in upstream.chunks:
+                async for chunk in named.handler.visible_events(upstream.chunks):
                     if await relay.feed(chunk):
                         break
                 if relay.terminal is None:

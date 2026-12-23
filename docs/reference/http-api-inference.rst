@@ -546,9 +546,13 @@ So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``
 - The Messages API needs a limit for the answer. Without ``max_tokens`` or ``max_completion_tokens``, Reef sends 32000.
   A model that allows fewer tokens refuses that, so name a limit for it.
 - Messages have text and images. An image has a ``data:`` or an ``https:`` URL. Tools are functions.
-- A field that the API does not have, such as ``logprobs``, goes to the provider, which can refuse it.
+- ``store`` goes to a Responses provider. The Messages API has no such field, so Reef leaves it out there.
+- Reef also leaves out ``metadata``, ``prompt_cache_key``, ``safety_identifier``, ``service_tier`` and ``user``.
+- Another field that the API does not have, such as ``logprobs``, goes to the provider, which can refuse it.
 
-**Response:** 200 with the provider's body, and none of its other headers.
+**Response:** 200 with an answer in the format of ``route``, whatever ``api`` the entry has. ``chat/completions``
+always returns a chat completion. Where the table says *Unchanged*, this is the provider's own body. The provider's
+other headers do not reach the caller.
 
 **Example:**
 
@@ -580,12 +584,16 @@ So ``chat/completions`` reaches every model. For ``anthropic`` and ``responses``
        ``round_closed``: a round token whose round no longer runs ``src``.
    404
        A name that ``inference.models`` does not have; the message lists the names. Or another ``route``.
+       Each name, in a deployment with ``reef.routing-manifest``.
    502
        The provider answers 5xx, a redirect or no JSON object, or Reef cannot reach it.
    504
        The provider does not answer within ``timeout-s`` of the entry.
 
-Another status from 400 to 499 is the provider's own, with its message. A key in the message shows as ``***``.
+The provider's 401, 402, 403, 404, 408, 409, 422, 425 and 429 keep their status, and another 4xx becomes 400. The answer
+has the first 400 characters of the provider's message. The entry's key shows as ``***``. Reef leaves out a message
+that is not JSON or that has the key in an escaped form. The log of the service has the name of the model and the
+status, not the message.
 
 A stream that fails after its first event ends with a closed connection. The client reads a transport error.
 

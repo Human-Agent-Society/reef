@@ -80,7 +80,8 @@ Deployment file ([`serve.yaml`](examples/aime/rounds/serve.yaml),
 ### A reflection model outside Reef
 
 To use a model outside Reef, give it a name under `inference.models` in the
-[deployment file](../../docs/reference/configuration.rst). It must speak Chat Completions (`api: openai`, the default):
+[deployment file](../../docs/reference/configuration.rst). Its `api` is `openai`
+(the default), `responses` or `anthropic`. The recipe always sends Chat Completions to Reef, which converts the call:
 
 ```yaml
 inference:

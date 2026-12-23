@@ -457,6 +457,7 @@ def test_a_routed_deployment_serves_only_chat_reports_and_health(tmp_path: Path)
         ("POST", "/reef/scenarios/coding/artifacts"),
         ("POST", "/reef/scenarios/coding/artifacts/artifact-1/v1/chat/completions"),
         ("POST", "/reef/scenarios/coding/update"),
+        ("POST", "/reef/scenarios/coding/models/judge/v1/chat/completions"),
         ("GET", "/reef/scenarios/coding/samples"),
         ("GET", "/reef/scenarios/coding/buffer"),
         ("POST", "/reef/scenarios/coding/buffer/insert"),

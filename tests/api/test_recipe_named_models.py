@@ -74,11 +74,13 @@ ANSWERS: dict[str, tuple[str, dict[str, Any]]] = {
 
 
 class Provider(ThreadingHTTPServer):
-    """A provider of all three APIs. It answers with ``status``, and keeps the path and the body of each request."""
+    """A provider of all three APIs. It answers with ``status``, or first with each of ``first_statuses``, and keeps the
+    path and the body of each request."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), ProviderHandler)
         self.status = 200
+        self.first_statuses: list[int] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
 
 
@@ -92,8 +94,9 @@ class ProviderHandler(BaseHTTPRequestHandler):
         self.server.requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
         answers = dict(ANSWERS.values())
         failure = {"error": {"message": f"the prompt is too long for {KEY}"}}
-        body = json.dumps(answers[self.path] if self.server.status == 200 else failure).encode()
-        self.send_response(self.server.status)
+        status = self.server.first_statuses.pop(0) if self.server.first_statuses else self.server.status
+        body = json.dumps(answers[self.path] if status == 200 else failure).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -166,7 +169,7 @@ def test_a_recipe_reads_the_answer_of_a_provider_of_each_api(ask: Callable[[str]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("status", [400, 401, 429, 500])
+@pytest.mark.parametrize("status", [400, 401, 425, 429, 500])
 def test_a_recipe_names_the_reason_of_a_refusal_without_the_key(
     ask: Callable[[str], str], provider: Provider, status: int
 ) -> None:
@@ -178,6 +181,18 @@ def test_a_recipe_names_the_reason_of_a_refusal_without_the_key(
         text = str(refused.value)
         assert f"HTTP {502 if status == 500 else status}" in text and "the prompt is too long" in text, text
         assert KEY not in text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ask", ["gepa", "meta_harness"], indirect=True)
+def test_a_recipe_repeats_a_call_that_came_too_early(
+    ask: Callable[[str], str], provider: Provider, monkeypatch
+) -> None:
+    monkeypatch.setattr(sys.modules["recipe_model_script"], "RETRY_WAITS", (0.0,))
+    for api in ANSWERS:
+        provider.first_statuses = [425]
+        assert ask(api) == "A lesson."
+    assert len(provider.requests) == 2 * len(ANSWERS)
 
 
 @pytest.mark.integration
