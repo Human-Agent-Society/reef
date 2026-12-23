@@ -19,7 +19,7 @@ from reef.execution.sandbox.process import (
     SandboxRequestError,
     SandboxUnavailableError,
 )
-from reef.execution.sandbox.remote import probe_command, protected_command, remote_root, unpack
+from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, probe_command, protected_command, remote_root, unpack
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
@@ -318,6 +318,61 @@ def test_open_kills_sandbox_and_skips_forwarding_when_check_sandbox_refuses(monk
         CheckingE2BExecutor(api_key="test-key", template="custom", forward_ports=(8000,)).open()
     sandbox.kill.assert_called_once()
     assert forward_calls == []
+
+
+class RecordingSession(E2BSession):
+    """A deployment's session: it records the ports that ``open`` forwards to it and whether it was closed."""
+
+    def __init__(self, sandbox, *, env=None):
+        super().__init__(sandbox, env=env)
+        self.forwarded: list[tuple[int, int]] = []
+        self.close_calls = 0
+
+    def forward(self, port, target):
+        if port == 0:
+            raise ProgramLaunchError("the relay refused the port")
+        self.forwarded.append((port, target))
+
+    def close(self):
+        self.close_calls += 1
+        super().close()
+
+
+class RecordingE2BExecutor(E2BExecutor):
+    def new_session(self, sandbox):
+        return RecordingSession(sandbox, env=self.env)
+
+
+def test_open_forwards_the_ports_to_the_session_that_new_session_returns(monkeypatch, e2b_sdk):
+    sandbox = Mock()
+    fake = fake_sandbox_class([e2b_sdk.module.ServiceBusyException("busy"), sandbox])
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake)
+    session = RecordingE2BExecutor(
+        api_key="test-key", template="custom", forward_ports=(9000, 9001), env={"SETTING": "on"}
+    ).open()
+    try:
+        assert isinstance(session, RecordingSession) and session.sandbox is sandbox
+        assert session.env == {"SETTING": "on"}
+        assert session.forwarded == [(9000, TUNNEL_PORT_BASE), (9001, TUNNEL_PORT_BASE + 1)]
+        assert len(fake.create_calls) == 2
+    finally:
+        session.close()
+
+
+def test_open_closes_the_session_of_new_session_when_forwarding_fails(monkeypatch, e2b_sdk):
+    sandbox = Mock()
+    sessions = []
+
+    class KeepingE2BExecutor(RecordingE2BExecutor):
+        def new_session(self, created):
+            sessions.append(super().new_session(created))
+            return sessions[-1]
+
+    monkeypatch.setattr(e2b_sdk.module, "Sandbox", fake_sandbox_class([sandbox]))
+    with pytest.raises(ProgramLaunchError, match="relay refused"):
+        KeepingE2BExecutor(api_key="test-key", template="custom", forward_ports=(9000, 0)).open()
+    assert len(sessions) == 1 and sessions[0].close_calls == 1
+    sandbox.kill.assert_called_once()
 
 
 @pytest.mark.parametrize("name", ["metadata", "idempotency_key"])
