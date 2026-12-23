@@ -247,6 +247,11 @@ def test_an_unfinished_responses_reply_keeps_the_text_after_a_finished_message()
     assert [item["content"][0]["text"] for item in output] == ["one", "tw"]
 
 
+def test_a_responses_reply_cut_after_its_terminal_event_keeps_the_items_of_that_event() -> None:
+    answer = {"object": "response", "status": "completed", "output": [responses_message("assistant", "one")]}
+    assert recorded_response(cut({"type": "response.completed", "response": answer})) == answer
+
+
 def test_a_stream_cut_inside_a_character_keeps_its_whole_events() -> None:
     body = sse(*text_events("chat", "ok")) + 'data: {"choices":[{"delta":{"content":"é'.encode()[:-1]
     record = stream_record(FakeStream(), body, complete=False, error=CLIENT_DISCONNECT_ERROR)

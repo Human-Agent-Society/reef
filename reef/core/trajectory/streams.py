@@ -51,7 +51,9 @@ def folded_response(response: Mapping[str, Any], *, unfinished: bool) -> Mapping
             if event.get("type") not in CONTENT_BLOCK_EVENTS or event.get("index", 0) not in open_tools:
                 fold.add(event)
         folded = fold.response
-        if unfinished and folded is not None and isinstance(folded.get("output"), list):
+        # A terminal event that holds output items holds the whole reply.
+        is_whole = fold.terminal_response is not None and bool(fold.terminal_response.get("output"))
+        if unfinished and not is_whole and folded is not None and isinstance(folded.get("output"), list):
             folded = {**folded, "output": [*finished_items(events), *open_text_items(events)]}
     except (AttributeError, KeyError, TypeError):
         # Reef relays any bytes that an engine sends. A malformed event must not stop the reader of the records.
