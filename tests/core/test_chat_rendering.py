@@ -305,3 +305,30 @@ def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> N
     assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
     rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
     assert left_out == (1,) and len(rendered.samples) == 1
+
+
+def test_the_times_that_one_trajectory_trains_render_once() -> None:
+    class CountingTemplate(CharTemplate):
+        calls = 0
+
+        def render(self, *args: Any, **kwargs: Any) -> Any:
+            type(self).calls += 1
+            return super().render(*args, **kwargs)
+
+    document = trajectory(step("user", "hi"), step("agent", "yo"))
+    once = JobData("d", (TrajectorySample(document, group_id="g"),))
+    rendered_job_data(once, CountingTemplate())
+    calls = CountingTemplate.calls
+    assert calls > 0
+    copies = tuple(
+        TrajectorySample(document, group_id=group, source_agent_record_ids=(f"record of {group}",))
+        for group in ("g", "g#2", "g#3")
+    )
+    data, left_out = rendered_job_data(JobData("d", copies), CountingTemplate())
+    assert CountingTemplate.calls == 2 * calls
+    assert left_out == ()
+    assert [sample.group_id for sample in data.samples] == ["g", "g#2", "g#3"]
+    assert [sample.source_agent_record_ids for sample in data.samples] == [
+        sample.source_agent_record_ids for sample in copies
+    ]
+    assert data.samples[0].training["tokens"] == data.samples[2].training["tokens"]

@@ -187,7 +187,7 @@ def replay_selection(
         bool(saved.samples) != bool(sets) or any(source.kind != "set" or source.repeat != 1 for source in sets)
     ):
         raise RecordConflictError(f"request {request.id!r} already has different content")
-    return replace(request, samples=saved.samples, sources=saved.sources)
+    return replace(request, samples=saved.samples, sources=saved.sources, extra_positions=saved.extra_positions)
 
 
 def resolve_selection(
@@ -195,9 +195,11 @@ def resolve_selection(
 ) -> TrainingRequest:
     """Resolve selectors once. Keep an ID once even when several sources select it.
 
-    A source with a fraction as ``repeat`` keeps that share of its members (``member_share``). ``ValueError`` for an
+    The fractional part of a source's ``repeat`` chooses a share of its members (``member_share``). Below 1, the source
+    keeps only that share. Above 1, the share trains one time more (``TrainingRequest.extra_positions``). ``ValueError`` for an
     empty source, and for sources that would split a comparison group: two sources that select a trajectory or members
-    of one group need the same ``repeat``, and a fraction takes no group that another source selects too."""
+    of one group need the same ``repeat``, and a fractional ``repeat`` takes no group that another source selects too.
+    """
     if not sets:
         return request
     indexes: dict[str, int] = {}
@@ -207,6 +209,7 @@ def resolve_selection(
     tasks = task_members(samples, sets) if sets[0].kind != "set" else {}
     # The ``repeat`` of each group (``trajectory_members``) that the sources so far select.
     repeats: dict[str, int | float] = {}
+    extra: dict[int, None] = {}
     for source in sets:
         if source.kind == "set":
             groups = dict(trajectory_members(samples, source))
@@ -215,23 +218,28 @@ def resolve_selection(
                 raise ValueError(
                     f"set {source.name!r} shares trajectories or groups with a set that has another repeat"
                 )
-            if source.repeat < 1 and any(group.startswith("group:") for group in selected & repeats.keys()):
+            if source.repeat % 1 and any(group.startswith("group:") for group in selected & repeats.keys()):
                 raise ValueError(
                     f"set {source.name!r} shares a comparison group with another set, so no share can train"
                 )
             repeats.update(dict.fromkeys(selected, source.repeat))
-            ids: Iterable[str] = member_share(groups, source.repeat, request.id) if source.repeat < 1 else groups
+            # 2.3 % 1 is not 1.3 % 1 in binary, and equal fractions choose equal shares.
+            fraction = source.repeat if source.repeat < 1 else round(source.repeat % 1, 9)
+            share = member_share(groups, fraction, request.id) if source.repeat % 1 else []
+            ids: Iterable[str] = share if source.repeat < 1 else groups
         else:
-            ids = tasks[source]
+            ids, share = tasks[source], []
         positions = tuple(indexes.setdefault(item, len(indexes)) for item in ids)
         if not positions:
             raise ValueError(f"no training samples for {source}")
         members.append((source, positions))
-    return replace(request, samples=tuple(indexes), sources=tuple(members))
+        if source.repeat > 1:
+            extra.update(dict.fromkeys(indexes[item] for item in share))
+    return replace(request, samples=tuple(indexes), sources=tuple(members), extra_positions=tuple(extra))
 
 
 def member_share(groups: Mapping[str, str], share: float, seed: str) -> list[str]:
-    """The trajectories that a job trains for ``share``, a fraction between 0 and 1, in the order of ``groups``.
+    """The trajectories of the ``share``, a fraction between 0 and 1, in the order of ``groups``.
 
     ``groups`` maps each trajectory ID to its group (``trajectory_members``). The digest of ``seed`` and the group's
     name orders the groups, so equal arguments give an equal result. The result holds the whole groups of the shortest
