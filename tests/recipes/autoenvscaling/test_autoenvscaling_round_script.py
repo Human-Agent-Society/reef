@@ -537,7 +537,6 @@ def test_the_attempt_after_a_stop_takes_the_end_of_a_job_once(
 @pytest.mark.parametrize(
     ("config", "message"),
     [
-        ({"seeds": ""}, "config needs seeds"),
         ({"min_job_tasks": 3}, "in order for a job"),
         ({"pool_capacity": 1}, "a smaller pool never fills a job"),
         ({"band_low": 0.8}, "band_low and band_high are in order"),
@@ -549,6 +548,17 @@ def test_the_attempt_after_a_stop_takes_the_end_of_a_job_once(
 def test_a_config_that_cannot_run_is_refused(start: Callable[..., Rounds], config: dict, message: str) -> None:
     rounds = start([seed("a")], **config)
     assert message in rounds.step(is_failing=True).stderr and rounds.progress() == {}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("config", "missing"), [({"seeds": ""}, "seeds"), ({"seeds": None}, "seeds")])
+def test_a_run_without_a_required_key_ends_in_its_first_round_with_the_reason(
+    start: Callable[..., Rounds], config: dict[str, Any], missing: str
+) -> None:
+    rounds = start([seed("a")], **config)
+    rounds.step()
+    state, reason = rounds.run_state()
+    assert state == "finished" and reason is not None and reason.startswith(f"config needs {missing}: ")
 
 
 @pytest.mark.integration

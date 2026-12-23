@@ -143,7 +143,7 @@ def test_a_deployment_file_cannot_name_a_storage_class(tmp_path):
         "storage:\n  record_backend:\n    module: reef.storage.sql.scenario.postgres:PostgresScenarioStorage\n"
         "  record_database_url: postgresql://user:secret@example.invalid/db\n"
     )
-    with pytest.raises(ValueError, match=r"record_backend must be a string"):
+    with pytest.raises(ValueError, match=r"record-backend must be a string"):
         service_config_from_mapping(translate_layout(load_config(path)))
 
 

@@ -6,19 +6,21 @@
 # root, where commands render as user invocable skills (dsh has
 # no other command surface). DSH_TELEMETRY_MODE stops the OTLP session
 # telemetry. The default workspace-write permission runs tools inside the
-# working directory with no approval prompt, so no danger mode is needed.
+# working directory with no approval prompt. It needs bubblewrap or Landlock,
+# which a task's container has not, and dsh refuses every command without
+# them: there the container is the boundary (container_env).
 # The profile patch is a YAML list of plugin entries; config nodes write it
 # as an object keyed by plugin id and the renderer emits the list.
 name: dsh
 binary: dsh
 # The vendor's install channel at the pinned version. Harness evolution startup
 # installs it for the runs unless harness.binary names a binary. The pin
-# follows the alpha tag: the source line that was mapped and the binary that
-# was measured.
+# follows the latest tag. The package asks for Node 24; the smoke tests hold on
+# Reef's Node 22 too.
 install:
   kind: npm
   package: "@deepseek-ai/dsh"
-  version: "0.1.2-alpha.5"
+  version: "0.3.0-rc.4"
   binary_path: "node_modules/.bin/dsh"
 renderer: reef.harness.adapters.dsh.render:DshAdapterRenderer
 # What Reef may evolve: each kind of file, at the path where dsh reads it. A config/<target>.json
@@ -41,7 +43,8 @@ sessions: {format: deepseek-session-jsonl, path: dsh/sessions}
 # How to point dsh at a model endpoint, per API dialect: a hand declared
 # llm-pi-ai route selected by agent-default-model, its key named by
 # apiKeyEnv and supplied through the .env file. Each profile's patch carries
-# the route.
+# the route. contextWindow is where dsh compacts the conversation, and a
+# maxTokens set on the entry is also the reply budget dsh asks for on each call.
 # Reef renders the set matching its model binding's api into evaluation
 # runs; the served tree never carries a provider or a key.
 model:
@@ -58,6 +61,8 @@ model:
                 baseURL: "{base_url}/v1"
                 models:
                   - id: "{model}"
+                    contextWindow: "{context_window}"
+                    maxTokens: "{max_output_tokens}"
         agent-default-model:
           config:
             provider: reef
@@ -74,6 +79,8 @@ model:
                 baseURL: "{base_url}/v1"
                 models:
                   - id: "{model}"
+                    contextWindow: "{context_window}"
+                    maxTokens: "{max_output_tokens}"
         agent-default-model:
           config:
             provider: reef
@@ -94,6 +101,8 @@ model:
                 baseURL: "{base_url}"
                 models:
                   - id: "{model}"
+                    contextWindow: "{context_window}"
+                    maxTokens: "{max_output_tokens}"
         agent-default-model:
           config:
             provider: reef
@@ -110,6 +119,8 @@ model:
                 baseURL: "{base_url}"
                 models:
                   - id: "{model}"
+                    contextWindow: "{context_window}"
+                    maxTokens: "{max_output_tokens}"
         agent-default-model:
           config:
             provider: reef
@@ -127,9 +138,19 @@ run:
     argv: ["--profile", "headless", "--", "--", "{task}"]
     env:
       DSH_TELEMETRY_MODE: "DISABLED"
+    container_env:
+      DSH_PERMISSION_MODE: danger-full-access
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
     # The tree's skills render there too, and the tree's skill wins on one name.
     skills: dsh/skills
+    # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the renderer turns each entry
+    # into a dsh-mcp-client plugin of the headless profile. dsh has no SSE client. It gives a tool call 60 seconds
+    # when no timeout is set, which ends a long command of a task's server.
+    mcp:
+      target: primary
+      key: task-mcp-servers
+      stdio: {transport: stdio, command: "{command}", args: "{args}", toolCallTimeoutMs: 3600000}
+      streamable-http: {transport: streamable-http, url: "{url}", toolCallTimeoutMs: 3600000}
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
 # file must pass. A tree's config/<target>.json merges into one of them. The defaults and checks
 # are optional: a new adapter can start with the paths alone.
@@ -161,6 +182,9 @@ config:
       - key: "."
         match: Each(Value(IsObject()))
         reason: a patch entry is an object holding config, disabled, or inject
+      - key: task-mcp-servers
+        match: IsAbsent()
+        reason: Reef writes the MCP servers of a task
       - key: "*.name"
         match: IsAbsent()
         reason: a patch entry keeps its own package
@@ -188,12 +212,12 @@ config:
       - key: llm-pi-ai.config.providers.reef.apiKeyEnv
         match: AnyOf(IsAbsent(), Eq("REEF_API_KEY"))
         reason: Reef's model binding writes it
-      # DeepSeek's own adapter, whose config is its endpoint: Reef never
-      # binds it. The plugins after it choose a call's provider, endpoint,
+      # DeepSeek's own adapters, whose config is their endpoint: Reef never
+      # binds them. The plugins after it choose a call's provider, endpoint,
       # credential or model: the title call, a subagent, a declared agent,
       # the compaction summary and the web search model. ** reaches the key
       # under an object or under each object of a list.
-      - key: llm-deepseek
+      - key: [llm-deepseek, llm-deepseek-account]
         match: Each(Key(Eq("disabled")))
         reason: Reef's model binding chooses the provider, the endpoint, the credential and the model
       - key: [

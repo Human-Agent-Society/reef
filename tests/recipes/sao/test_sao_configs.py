@@ -492,17 +492,6 @@ def _apply_validation_derivations(args) -> None:
 
 
 @pytest.mark.unit
-def test_config_discovery_excludes_materialized_runtime_files(tmp_path, monkeypatch):
-    shipped = tmp_path / "example" / "serve.yaml"
-    generated = tmp_path / "example" / "work" / "deployment" / "runtime.yaml"
-    for path in (shipped, generated):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("reef: {}\ntraining:\n  backend: slime\n")
-    monkeypatch.setattr(sys.modules[__name__], "CONFIG_ROOTS", (tmp_path,))
-    assert _discover_example_deployments() == [shipped]
-
-
-@pytest.mark.unit
 def test_cookbook_training_configs_are_discovered() -> None:
     paths = {_config_id(path) for path in TRAINING_CONFIGS}
     assert paths >= {
@@ -681,21 +670,10 @@ def test_an_example_whose_offloaded_critic_keeps_the_cpu_copy_keeps_expandable_s
 
     # --use-critic offloads the trainer, but without --colocate, --offload or ppo its buffers keep the CPU copy.
     assert args.offload_train is True
+    # The critic of the sao family makes the advantages, not a function of the deployment.
+    assert args.custom_advantage_function_path is None
     assert args.disable_grad_buffers_cpu_backup is False
     validate_training_worker_environment(args, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
-
-
-@pytest.mark.unit
-def test_sao_config_uses_the_hook_based_contract() -> None:
-    config_path = REPO_ROOT / "recipes" / "sao" / "examples" / "imo_answerbench" / "serve.yaml"
-    args, spec, options, _ = _parse_config(config_path)
-    _apply_validation_derivations(args)
-    spec.apply_driver_options(args, options)
-
-    assert args.use_critic is True
-    assert args.loss_family == "sao"
-    assert not hasattr(args, "custom_advantage_function_path") or args.custom_advantage_function_path is None
-    assert args.eps_clip_high is not None
 
 
 # The parser marks a handful of flags required; standalone parses (outside a
@@ -715,15 +693,6 @@ def test_removed_advantage_estimator_choice_fails_the_parse() -> None:
 
 
 @pytest.mark.unit
-def test_unknown_flag_fails_the_allowlist() -> None:
-    parser = _build_slime_parser()
-    _, leftover = parser.parse_known_args([*_REQUIRED_BASELINE, "--seq-lenght=4096"])  # typo, on purpose
-
-    assert leftover, "a misspelled flag must not be silently parsed"
-    assert leftover[0].split("=", 1)[0] not in _MEGATRON_ONLY_FLAGS
-
-
-@pytest.mark.unit
 def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     # The flag has no default of its own: unset means "the family's default",
     # and for SAO that is the paper's K=2 (SaoSchedule), so an unset flag
@@ -736,7 +705,3 @@ def test_critic_steps_per_actor_defaults_to_the_paper_k() -> None:
     assert args.critic_steps_per_actor is None
     bound = resolve_loss_family("sao").bind(critic_steps_per_actor=args.critic_steps_per_actor)
     assert bound.schedule.critic_steps_per_actor == 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

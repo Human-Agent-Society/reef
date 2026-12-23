@@ -21,7 +21,14 @@ from reef.core.tasks.harbor import HarborTaskError, primary_reward, task_instruc
 from reef.execution.sandbox.environment import run_sync
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters.descriptor import AdapterDescriptor, InstallSpec
-from reef.harness.harbor.agent import CONTAINER_ROOT, SESSIONS_DIR, AdapterAgent, TreeAgent, can_run_in_task_container
+from reef.harness.harbor.agent import (
+    AGENT_SETUP_TIMEOUT_SECONDS,
+    CONTAINER_ROOT,
+    SESSIONS_DIR,
+    AdapterAgent,
+    TreeAgent,
+    can_run_in_task_container,
+)
 from reef.harness.harbor.rollouts import COMMAND_FILE, ReefEvalLab, TaskLab, TaskRolloutError
 from reef.harness.runs.run import TaskResult, TaskRunError, headless_env, write_rendered
 from reef.harness.runs.trajectory import reader_for
@@ -39,7 +46,7 @@ def adapter_agent_kwargs(
         "version": install.version,
         "binary": descriptor.binary,
         "argv": list(descriptor.argv),
-        "env": headless_env(descriptor, Path(CONTAINER_ROOT)),
+        "env": {**headless_env(descriptor, Path(CONTAINER_ROOT)), **descriptor.container_env},
         "writable_paths": list(descriptor.writable_paths),
         "sessions": descriptor.trajectory_path,
         "trajectory_format": descriptor.trajectory_format,
@@ -73,6 +80,7 @@ def tree_agent(
         raise ValueError(f"adapter {descriptor.name!r} cannot play a Harbor task directory in the task's container")
     return {
         "import_path": f"{TreeAgent.__module__}:{TreeAgent.__name__}",
+        "override_setup_timeout_sec": AGENT_SETUP_TIMEOUT_SECONDS,
         "kwargs": {
             **adapter_agent_kwargs(descriptor, install, files_dir, timeout, deps=deps),
             "adapter": descriptor.name,
@@ -165,6 +173,7 @@ def run_harbor_task(
         tree_dir.mkdir(exist_ok=True)
         agent = {
             "import_path": f"{AdapterAgent.__module__}:{AdapterAgent.__name__}",
+            "override_setup_timeout_sec": AGENT_SETUP_TIMEOUT_SECONDS,
             "kwargs": adapter_agent_kwargs(descriptor, install, tree_dir, timeout),
         }
         runner = lab or ReefEvalLab(work / "lab")
