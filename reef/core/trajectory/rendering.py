@@ -419,10 +419,11 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
     return result
 
 
-def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory | None:
-    """Return one recorded call's prompt and reply, or None for a failed, ambiguous or incomplete record.
+def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajectory:
+    """One recorded call's prompt and reply, by the token IDs that the engine returned.
 
     A token limit leaves a genuine sampled prefix. Using its IDs avoids adding a closing tag or a stop token.
+    ``SampleLeftOutError``: the call failed, or its record is ambiguous or incomplete.
     """
     steps = trajectory.get("steps")
     if (
@@ -433,21 +434,26 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
         or steps[-1].get("is_copied_context", False) is not False
         or any(step["source"] == "agent" and step.get("is_copied_context") is not True for step in steps[:-1])
     ):
-        return None
+        raise SampleLeftOutError("the call asked for token IDs, and its trajectory does not end in its one reply")
     reply = steps[-1]
     reason = step_finish_reason(reply)
     if reason in ABNORMAL_FINISH_REASONS and reason not in TRUNCATED_FINISH_REASONS:
-        return None
+        raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
     metrics = reply.get("metrics")
-    if not isinstance(metrics, Mapping):
-        return None
-    prompt = metrics.get("prompt_token_ids")
-    completion = metrics.get("completion_token_ids")
-    if not isinstance(prompt, list) or not prompt or not isinstance(completion, list) or not completion:
-        return None
+    prompt, completion = (
+        (metrics.get("prompt_token_ids"), metrics.get("completion_token_ids"))
+        if isinstance(metrics, Mapping)
+        else (None, None)
+    )
+    if (
+        not isinstance(prompt, list)
+        or not isinstance(completion, list)
+        or not prompt
+        or not completion
+        or any(type(token) is not int or token < 0 for token in [*prompt, *completion])
+    ):
+        raise SampleLeftOutError("the call asked for token IDs, and its record has no valid ones")
     tokens = [*prompt, *completion]
-    if any(type(token) is not int or token < 0 for token in tokens):
-        return None
     return RenderedTrajectory(tokens, [1] * len(completion))
 
 
@@ -480,10 +486,7 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
             raise SampleLeftOutError(str(exc)) from exc
         use_sampled_ids = payload.get("return_token_ids") is True
     if use_sampled_ids:
-        sequence = sampled_student_sequence(sample.trajectory)
-        if sequence is None:
-            raise SampleLeftOutError("the call asked for token IDs, and its record has no valid ones")
-        segments: tuple[RenderedTrajectory, ...] = (sequence,)
+        segments: tuple[RenderedTrajectory, ...] = (sampled_student_sequence(sample.trajectory),)
     else:
         try:
             segments = render_trajectory(sample_template, sample.trajectory)
@@ -510,16 +513,21 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
         fields["teacher_tokens"] = teacher_tokens
     if candidates:
         rendered_candidates = []
+        failures: Counter[str] = Counter()
         for hint, request in candidates:
             # A candidate whose prompt the template cannot render drops, as a failed hint does.
             try:
                 candidate_tokens = request.teacher_tokens(sample_template, rendered)
-            except ValueError:
+            except ValueError as exc:
+                failures[str(exc)] += 1
                 continue
-            if candidate_tokens is not None:
+            if candidate_tokens is None:
+                failures[f"its sequence is longer than its max_tokens, {request.max_tokens}"] += 1
+            else:
                 rendered_candidates.append({"hint": hint, "teacher_tokens": candidate_tokens})
         if not rendered_candidates:
-            raise SampleLeftOutError("no teacher candidate renders within its limits")
+            causes = "; ".join(f"{cause} ({count})" for cause, count in failures.most_common())
+            raise SampleLeftOutError(f"no teacher candidate can be used: {causes}")
         fields["teacher_candidates"] = rendered_candidates
     return [sample.with_training(**fields)]
 
