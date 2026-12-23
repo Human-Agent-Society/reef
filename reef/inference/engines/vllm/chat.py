@@ -13,6 +13,8 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import aiohttp
+
 from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
@@ -490,8 +492,9 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
             # the failure message instead of letting UpstreamStatusError escape after HTTP 200 headers went out.
             yield stream_error_frame(path, str(exc))
             raise ValueError(str(exc)) from exc
-        except ValueError as exc:
-            yield stream_error_frame(path, str(exc))
+        except (ValueError, aiohttp.ClientError, TimeoutError) as exc:
+            message = "the engine's stream timed out" if isinstance(exc, TimeoutError) and not str(exc) else str(exc)
+            yield stream_error_frame(path, message)
             raise
         finally:
             await upstream.close()

@@ -7,6 +7,7 @@ import json
 import threading
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -17,7 +18,7 @@ from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import sse_failure
-from reef.inference.contracts import InferenceArtifact, full_weight_name
+from reef.inference.contracts import InferenceArtifact, InferenceStream, full_weight_name
 from reef.inference.engines.vllm.chat import (
     IncrementalTokenDecoder,
     ParsedToolCall,
@@ -686,8 +687,26 @@ def test_vllm_stream_delivers_first_delta_before_later_chunks(path: str) -> None
             )
             iterator = stream.chunks.__aiter__()
             seen: list[bytes] = []
+
+            def has_visible_delta(frames: list[bytes]) -> bool:
+                for frame in frames:
+                    for line in frame.decode().splitlines():
+                        if not line.startswith("data: ") or line == "data: [DONE]":
+                            continue
+                        payload = json.loads(line[6:])
+                        if path == "/v1/chat/completions":
+                            choices = payload.get("choices") or []
+                            if choices and choices[0].get("delta", {}).get("content") == "<20>":
+                                return True
+                        elif payload.get("type") == "content_block_delta" and payload.get("delta") == {
+                            "type": "text_delta",
+                            "text": "<20>",
+                        }:
+                            return True
+                return False
+
             try:
-                while not any(b"<20>" in frame for frame in seen):
+                while not has_visible_delta(seen):
                     seen.append(await asyncio.wait_for(anext(iterator), timeout=5.0))
                 # The first token delta arrived while the server is still gated before chunk 2.
                 assert stream.record_response is None
@@ -990,3 +1009,75 @@ def test_incremental_token_decoder_handles_split_utf8_and_sentencepiece_spaces()
     capture = VLLMStreamCapture()
     assert capture.accept({"request_id": "r1", "choices": []}) == ([], [])
     assert not capture.seen
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize(
+    ("failure", "expected_message"),
+    [
+        (aiohttp.ClientPayloadError("upstream dropped"), "upstream dropped"),
+        (TimeoutError(), "the engine's stream timed out"),
+    ],
+    ids=["client-error", "timeout"],
+)
+def test_vllm_stream_emits_error_frame_on_upstream_read_failure(
+    path: str, failure: Exception, expected_message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[bool] = []
+
+    async def failing_chunks():
+        first = {
+            "request_id": "r1",
+            "output_mode": "tokens",
+            "choices": [
+                {
+                    "index": 0,
+                    "token_ids": [20],
+                    "logprobs": {"content": [{"token_id": 20, "logprob": -0.25}]},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(first)}\n\n".encode()
+        raise failure
+
+    async def close_upstream() -> None:
+        closed.append(True)
+
+    async def fake_inference_stream(self, artifact, target_path, payload):
+        return InferenceStream(
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            chunks=failing_chunks(),
+            close=close_upstream,
+        )
+
+    monkeypatch.setattr(HttpInferenceHandler, "inference_stream", fake_inference_stream)
+
+    async def run() -> tuple[list[bytes], InferenceStream]:
+        backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=FakeTokenizer())
+        stream = await backend.inference_stream(
+            live_artifact(),
+            path,
+            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
+        )
+        frames: list[bytes] = []
+        with pytest.raises(type(failure)):
+            async for frame in stream.chunks:
+                frames.append(frame)
+        return frames, stream
+
+    frames, stream = asyncio.run(run())
+    assert closed == [True]
+    assert stream.record_response is None
+    error_payloads = [
+        json.loads(line[6:])
+        for frame in frames
+        for line in frame.decode().splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    expected_type = "api_error" if path == "/v1/messages" else "server_error"
+    assert any(
+        payload.get("error") == {"type": expected_type, "message": expected_message} for payload in error_payloads
+    )
