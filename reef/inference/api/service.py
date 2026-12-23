@@ -70,7 +70,13 @@ from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.core.errors import (
+    CLIENT_DISCONNECT_ERROR,
+    INFERENCE_ABORT_ERROR,
+    STREAM_CANCELLED_ERROR,
+    UpstreamStatusError,
+    inference_aborted,
+)
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
     ATTEMPT_HEADER,
@@ -682,7 +688,7 @@ class InferenceReplica:
             if response is None:
                 raise
             complete = False
-            error = "the client disconnected"
+            error = CLIENT_DISCONNECT_ERROR
         except (aiohttp.ClientError, ValueError, RuntimeLoadMismatchError, TimeoutError) as exc:
             if response is None or not response.prepared:
                 # Setup failed before the client response started: the error is the answer.
@@ -692,7 +698,7 @@ class InferenceReplica:
         except asyncio.CancelledError:
             client_cut = True
             complete = False
-            error = "the stream was cancelled"
+            error = STREAM_CANCELLED_ERROR
             raise
         finally:
             await upstream.close()
