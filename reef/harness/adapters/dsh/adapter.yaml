@@ -15,8 +15,8 @@ name: dsh
 binary: dsh
 # The vendor's install channel at the pinned version. Harness evolution startup
 # installs it for the runs unless harness.binary names a binary. The pin
-# follows the latest tag. The package asks for Node 24; the smoke tests hold on
-# Reef's Node 22 too.
+# follows the latest tag. The package asks for Node 24.22.3 or later, which
+# NODE_VERSION (reef.harness.harbor.node_runtime) satisfies.
 install:
   kind: npm
   package: "@deepseek-ai/dsh"
