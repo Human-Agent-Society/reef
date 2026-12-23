@@ -692,6 +692,11 @@ def test_a_task_names_its_benchmarks_and_a_query_keeps_the_tasks_of_one(store, t
         "lite": ("add",),
         "unknown": (),
     }
+    # Chunking keeps every benchmark and its sequence order when a call exceeds one SQL IN list.
+    many_benchmarks = [f"empty-{index}" for index in range(1005)] + ["full", "lite"]
+    many_result = store.benchmark_item_ids("acme", many_benchmarks)
+    assert many_result["full"] == ("add", "sort") and many_result["lite"] == ("add",)
+    assert many_result["empty-0"] == () and len(many_result) == len(many_benchmarks)
     store.create("acme", [task("abs", benchmarks=["full"])])
     assert store.benchmark_item_ids("acme", ["full"]) == {"full": ("add", "sort", "abs")}
     assert store.delete("acme", "abs")

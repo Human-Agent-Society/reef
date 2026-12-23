@@ -14,6 +14,7 @@ from reef.storage.data.items import ItemGroup
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.tables import batches
 
 #: The name of the lock that serializes the writes of the holds of an owner, of its collections and of the benchmarks
 #: of its items. No scenario has this name.
@@ -212,26 +213,27 @@ class ItemSets(ScenarioHolds):
 
     def benchmark_item_ids(self, owner: str, benchmarks: Sequence[str]) -> dict[str, tuple[str, ...]]:
         """The IDs of the task items of each benchmark of ``benchmarks`` that ``owner`` stores, in the order of
-        their sequences (``DataStore.benchmark_item_ids``). One query reads the items of all the benchmarks."""
+        their sequences (``DataStore.benchmark_item_ids``). Reads benchmarks in ``batches`` inside one snapshot."""
         check_owner(owner)
         found: dict[str, list[str]] = {benchmark: [] for benchmark in benchmarks}
         if not found:
             return {}
         items, members = self.database.items_table, self.database.item_sets_table
-        statement = (
-            select(members.c.name, items.c.item_id)
-            .join(items, and_(items.c.owner == members.c.owner, items.c.sequence == members.c.sequence))
-            .where(
-                members.c.owner == owner,
-                members.c.kind == "benchmark",
-                members.c.name.in_(found),
-                items.c.kind == "task",
-            )
-            .order_by(members.c.sequence)
-        )
         with self.database.transaction(read_only=True) as connection:
-            for benchmark, item_id in connection.execute(statement):
-                found[benchmark].append(item_id)
+            for chunk in batches(list(found)):
+                statement = (
+                    select(members.c.name, items.c.item_id)
+                    .join(items, and_(items.c.owner == members.c.owner, items.c.sequence == members.c.sequence))
+                    .where(
+                        members.c.owner == owner,
+                        members.c.kind == "benchmark",
+                        members.c.name.in_(chunk),
+                        items.c.kind == "task",
+                    )
+                    .order_by(members.c.sequence)
+                )
+                for benchmark, item_id in connection.execute(statement):
+                    found[benchmark].append(item_id)
         return {benchmark: tuple(item_ids) for benchmark, item_ids in found.items()}
 
     def set_count(self, connection: Connection, owner: str, kind: str, name: str) -> int:
