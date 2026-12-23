@@ -23,6 +23,7 @@ from typing import Any, Self
 
 import pytest
 from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
@@ -32,11 +33,6 @@ from tests.support.threshold_pipeline import ThresholdJobData, ThresholdSamples
 from tests.support.trainers import give_requests
 from tests.support.trajectories import policy_trajectory
 
-from recipes.sdpo.jobs import SiblingDemonstrationJobData
-from recipes.sdpo.report import GridRolloutReport
-from recipes.sdpo.samples import GridSamples
-from recipes.tttd import TTTDGroupedRolloutReport
-from recipes.tttd.recipe import TTTDRecipe
 from reef.control.recipe.stages import PipelineSpec
 from reef.control.trainers.pipeline import TrainingPipeline
 from reef.control.trainers.trainer import Trainer
@@ -54,7 +50,6 @@ from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
 from reef.samples.reports import GroupDecision, ReportContext, ReportGrouping, ReportSamples
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.scenario.record_items import ItemRecordStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
 
@@ -106,9 +101,7 @@ def describe_item(item: Sample) -> dict[str, object]:
         "group": item.group_id,
         "reward": json_value(metadata.get("reward")),
         "training": described,
-        "recipe": {
-            name: json_value(metadata[name]) for name in ("tttd", "grid", "task", "teacher") if name in metadata
-        },
+        "recipe": {name: json_value(metadata[name]) for name in ("task", "teacher") if name in metadata},
     }
 
 
@@ -303,7 +296,6 @@ THRESHOLD_STAGES = PipelineSpec(samples=ThresholdSamples, jobs=ThresholdJobData)
 SLOT_GROUP_STAGES = PipelineSpec(samples=SlotGroupSamples, jobs=ThresholdJobData)
 ORDERED_MIX_STAGES = PipelineSpec(samples=OrderedMixSamples, jobs=ThresholdJobData)
 DISTILL_STAGES = PipelineSpec(samples=DistillSamples, jobs=DistillJobData)
-GRID_STAGES = PipelineSpec(samples=GridSamples, jobs=SiblingDemonstrationJobData)
 #: The harness-evolution pipeline of reported traces.
 TRACE_STAGES = PipelineSpec(samples=ReportSamples, jobs=TraceJobData)
 
@@ -418,43 +410,6 @@ def ordered_steps() -> list[Step]:
     ]
 
 
-def tttd_inference(step: int, group: int, rollout: int, artifact_id: str) -> AgentRecord:
-    return replace(
-        inference(f"i-{step}-{group}-{rollout}"),
-        artifact_id=artifact_id,
-    )
-
-
-def tttd_report(step: int, group: int, rollout: int, score: float) -> AgentRecord:
-    return report(
-        f"r-{step}-{group}-{rollout}",
-        f"i-{step}-{group}-{rollout}",
-        score=score,
-        algorithm="ttt-discover",
-        comparison_set=f"tttd-step-{step}-group-{group}",
-        step=step,
-        group=group,
-        rollout=rollout,
-        groups_per_step=2,
-        rollouts_per_group=3,
-    )
-
-
-def tttd_steps() -> list[Step]:
-    steps: list[Step] = []
-    for step, mixed in ((0, True), (1, False)):
-        for group in range(2):
-            for rollout in range(3):
-                artifact_id = "v2" if mixed and (group, rollout) == (1, 1) else "v1"
-                steps += [
-                    tttd_inference(step, group, rollout, artifact_id),
-                    tttd_report(step, group, rollout, float(rollout)),
-                ]
-        if step == 1:
-            steps.insert(len(steps) - 2, RELOAD)
-    return steps
-
-
 def distill_inference(record_id: str, question: str = "What is the boiling point of water?") -> AgentRecord:
     return AgentRecord.create(
         scenario="s",
@@ -488,49 +443,6 @@ def distill_steps() -> list[Step]:
         distill_report("r1", "i1", "Water boils at 100 degrees."),
         distill_inference("i2"),
         distill_report("r2", "i2", "Water boils at 100 degrees."),
-    ]
-
-
-def sdpo_records(step: int, rollout: int, *, score: float, question: str = "What is 2+2?") -> list[AgentRecord]:
-    name = f"s{step}r{rollout}"
-    record = AgentRecord.create(
-        scenario="s",
-        request_type=RequestType.INFERENCE,
-        agent_record_id=name,
-        payload={
-            "messages": [{"role": "user", "content": question}],
-            "tools": [{"type": "function", "function": {"name": "lookup"}}],
-            "tokens": [5, 6, 7, 1, 2, 3],
-            "loss_mask": [1, 1, 1],
-            "rollout_log_probs": [-0.1, -0.2, -0.3],
-            "response": {"choices": [{"message": {"role": "assistant", "content": f"Answer from {name}"}}]},
-        },
-        artifact_id="slime-v3",
-    )
-    body = GridRolloutReport(step=step, group=0, rollout=rollout, score=score, teacher_context="").to_dict(
-        references=(name,)
-    )
-    return [
-        record,
-        AgentRecord.create(
-            scenario="s",
-            request_type=RequestType.REPORT,
-            agent_record_id=f"report-{name}",
-            references=(name,),
-            payload=body,
-        ),
-    ]
-
-
-def sdpo_steps() -> list[Step]:
-    return [
-        *sdpo_records(0, 0, score=1.0),
-        *sdpo_records(0, 1, score=0.0),
-        # Siblings asked different questions: the step is discarded.
-        *sdpo_records(1, 0, score=1.0),
-        *sdpo_records(1, 1, score=0.0, question="What is 3+3?"),
-        *sdpo_records(2, 1, score=0.0),
-        *sdpo_records(2, 0, score=1.0),
     ]
 
 
@@ -568,14 +480,6 @@ def trace_steps(mode_requests: bool) -> list[Step]:
 
 def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
     """Every stream, built fresh: a run keeps its own record store and commits."""
-    grid = {"groups_per_step": 2, "rollouts_per_group": 3}
-    sdpo = stage_configs(
-        samples={
-            "groups_per_step": 1,
-            "rollouts_per_group": 2,
-            "max_teacher_tokens": 18432,
-        },
-    )
     distill = stage_configs(samples={"max_teacher_tokens": 30})
     return {
         "ungrouped": (ungrouped_stream(), ungrouped_steps()),
@@ -588,12 +492,7 @@ def streams() -> dict[str, tuple[StreamRun, list[Step]]]:
             StreamRun(ORDERED_MIX_STAGES, job_samples=3),
             ordered_steps(),
         ),
-        "tttd": (
-            StreamRun(TTTDRecipe.pipeline_spec(), stage_configs(samples=grid), TTTDGroupedRolloutReport),
-            tttd_steps(),
-        ),
         "distill_overflow": (StreamRun(DISTILL_STAGES, distill, TeacherContextReport), distill_steps()),
-        "sdpo": (StreamRun(GRID_STAGES, sdpo, GridRolloutReport), sdpo_steps()),
         "computed_exact_version": (StreamRun(TOY_COMPUTED_STAGES, job_samples=2), computed_steps()),
         "computed_window": (
             StreamRun(TOY_COMPUTED_STAGES, max_artifact_lag=1, job_samples=2),

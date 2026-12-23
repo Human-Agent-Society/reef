@@ -4,20 +4,23 @@
 Each round does two things, in this order:
 
 1. When the round before started a training job, propose its artifact once the job finished. A recipe without tests
-   serves the last candidate of a round, so each new version serves.
+   serves the last candidate of a round, so each new version serves once Reef decides the round. The round that
+   proposes starts no job: the next round finds the new version as its serving artifact.
 2. Read the reports after the cursor, the last report that a job took, with the place of each in its step's grid:
-   its step, its group and its rollout. Once one step holds a rollout at each place, and one artifact sampled all of
-   them, train the built-in ``tttd`` objective on the step: each rollout is one sample, the reply of its call with its
-   score as its reward, and each group is one comparison set, without the groups whose rollouts all have the same
-   score, as the reference leaves them out. Move the cursor past the last report read. The
-   reports of a step that did not complete before it are left: they are of an older version. The next round opens
-   when the job ends; without a job, it opens when a report came after the last one read for each place that the
-   most complete step is missing, and reads again from the cursor.
+   its step, its group and its rollout. A stale rollout takes no place: one whose call no version made that served
+   at most ``max_artifact_lag`` versions before the serving one. So a step with such a rollout does not train, in
+   whole or in part. Once one step holds a rollout at each place, and one artifact sampled all of them, train the
+   built-in ``tttd`` objective on the step: each rollout is one sample, the reply of its call with its score as its
+   reward, and each group is one comparison set, without the groups whose rollouts all have the same score, as the
+   reference leaves them out. Move the cursor past the last report read. The reports of a step that did not complete
+   before it are left: they are of an older version. The next round opens when the job ends; without a job, it opens
+   when a report came after the last one read for each place that the most complete step is missing, and reads again
+   from the cursor.
 
-The script keeps only the cursor from one round to the next, no record ID: retention may remove records, and the
-next round reads what the scenario still keeps. A round that fails runs again as its next attempt. The round's plan
-is kept in the script's state the first time, so an attempt repeats the same calls with the same keys, and Reef
-answers each repeat with what the first call did.
+The script keeps the cursor and the versions that served from one round to the next, no record ID: retention may
+remove records, and the next round reads what the scenario still keeps. A round that fails runs again as its next
+attempt. The round's plan is kept in the script's state the first time, so an attempt repeats the same calls with
+the same keys, and Reef answers each repeat with what the first call did.
 """
 
 import math
@@ -33,8 +36,11 @@ config = reef.config
 groups_per_step = int(config.get("groups_per_step", 8))
 rollouts_per_group = int(config.get("rollouts_per_group", 64))
 grid = {"groups_per_step": groups_per_step, "rollouts_per_group": rollouts_per_group}
+max_artifact_lag = int(config.get("max_artifact_lag", 0))
 job_parameters = dict(config.get("job_parameters", {}))
 number = reef.round.round
+if max_artifact_lag < 0:
+    raise SystemExit("max_artifact_lag is from 0")
 if rollouts_per_group < 3:
     # With two different scores in a group, the winner's advantage can approach one trillion.
     raise SystemExit("rollouts_per_group is at least 3")
@@ -61,16 +67,14 @@ def kept_record(record_id: str) -> dict | None:
         raise
 
 
-def one_artifact(reports: list[dict]) -> bool:
-    """Whether one artifact sampled the calls of ``reports``, and the scenario keeps each: the scores of rollouts of
-    several versions do not compare, and a rollout whose call is gone does not train."""
-    artifacts = set()
-    for report in reports:
-        called = kept_record(report["references"][0])
-        if called is None:
-            return False
-        artifacts.add(called.get("artifact_id"))
-    return len(artifacts - {None}) <= 1
+def served_versions() -> list[str]:
+    """The versions that the rounds of this run found serving, oldest first, the serving one last: at most
+    ``max_artifact_lag + 1`` of them. Empty while the runtime has none: no sample is stale then."""
+    versions = list(reef.state.get("versions", []))
+    serving = reef.round.serving_artifact
+    if serving is not None and (not versions or versions[-1] != serving):
+        versions.append(serving)
+    return versions[-(max_artifact_lag + 1) :]
 
 
 def training_groups(reports: dict[tuple[int, int], dict]) -> list[list[dict]]:
@@ -83,8 +87,9 @@ def training_groups(reports: dict[tuple[int, int], dict]) -> list[list[dict]]:
 
 def make_plan() -> dict:
     """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
-    ``through``, the sequence of the last report that a job took."""
+    ``through``, the sequence of the last report that a job took, and the versions that served."""
     plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
+    versions = plan["versions"] = served_versions()
     training_key = reef.state.get("training")
     if training_key is not None:
         training = reef.training(training_key)
@@ -92,11 +97,15 @@ def make_plan() -> dict:
             # The next round opens when the job ends; this one only waits on.
             return {**plan, "wait": training_key}
         if training.state == "finished" and training.artifact_id is not None:
-            plan["propose"] = training.artifact_id
+            # The candidate serves once Reef decides this round, and the next job trains on from it. The next round
+            # chooses the reports of that job, against the version that serves then.
+            return {**plan, "propose": training.artifact_id}
     # The report at each place of each step's grid, by step, then by (group, rollout); the first report of a place
     # counts.
     steps: dict[int, dict[tuple[int, int], dict]] = {}
-    # The complete steps that several versions sampled, or one of whose calls is gone: they never train.
+    # The versions that sampled the rollouts of each step.
+    artifacts: dict[int, set[str | None]] = {}
+    # The complete steps that several versions sampled, and the steps one of whose calls is gone: they never train.
     mixed: set[int] = set()
     # The last report read: a round without a job waits for reports after it.
     plan["read"] = plan["through"]
@@ -117,14 +126,24 @@ def make_plan() -> dict:
             continue
         if not (0 <= group < groups_per_step and 0 <= rollout < rollouts_per_group):
             continue
-        if step in mixed:
+        if step in mixed or (group, rollout) in steps.get(step, {}):
+            continue
+        called = kept_record(report["references"][0])
+        if called is None:
+            # A rollout whose call is gone does not train, and neither does its step.
+            mixed.add(step)
+            continue
+        artifact = called.get("artifact_id")
+        if versions and artifact not in versions:
+            # A stale rollout takes no place: a step that an older version sampled does not complete.
             continue
         places = steps.setdefault(step, {})
-        places.setdefault((group, rollout), report)
+        places[group, rollout] = report
+        artifacts.setdefault(step, set()).add(artifact)
         if len(places) < groups_per_step * rollouts_per_group:
             continue
-        if not one_artifact(list(places.values())):
-            # A step of several versions, or one of whose calls is gone, never trains.
+        if len(artifacts[step] - {None}) > 1:
+            # The scores of rollouts of several versions do not compare: the step never trains.
             mixed.add(step)
             continue
         plan["train"] = [
@@ -154,23 +173,29 @@ if plan.get("wait") is not None:
     raise SystemExit(0)
 if plan["propose"] is not None:
     reef.propose(plan["propose"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
+    # The next round opens once the reports after the cursor can fill a job.
+    reef.resume_when(
+        new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
+    )
+    raise SystemExit(0)
 made = None
 if plan["train"] is not None:
     # Each record names its comparison set: the training job compares the rewards within each.
     made = reef.register_set(plan["train"], key=f"round-{number}-step")
 if made is None:
-    reef.state.update(training=None, through=plan["through"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     # The next round opens once a report came after the last one read for each place that the most complete step is
     # missing, and reads again from the cursor.
     reef.resume_when(new_records=plan["missing"], after_sequence=plan["read"], request_type="report")
 elif made.trajectory_count != len(plan["train"]):
     # Some of the step's reports gave no trajectory, such as reports that retention removed (made.skipped):
     # a comparison set of a part of its rollouts does not train. The cursor moves past the step all the same.
-    reef.state.update(training=None, through=plan["through"])
+    reef.state.update(training=None, through=plan["through"], versions=plan["versions"])
     reef.resume_when(
         new_records=groups_per_step * rollouts_per_group, after_sequence=plan["through"], request_type="report"
     )
 else:
     reef.train(key=f"round-{number}-job", sets=[made], objective="tttd", parameters=job_parameters)
-    reef.state.update(training=f"round-{number}-job", through=plan["through"])
+    reef.state.update(training=f"round-{number}-job", through=plan["through"], versions=plan["versions"])
     reef.resume_when(done=f"round-{number}-job")

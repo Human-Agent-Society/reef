@@ -11,7 +11,7 @@ dependencies = [
     # Reef supplies Harbor in this environment. The "harbor" extra of reef-eval pins a version that Reef refuses.
     "reef-eval>=0.1.1",
     "harbor[e2b]",
-    "litellm==1.100.4",
+    "litellm==1.101.3",
     "openai==2.54.0",
     "e2b==2.46.4",
 ]

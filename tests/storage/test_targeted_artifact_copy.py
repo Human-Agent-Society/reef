@@ -88,7 +88,7 @@ def test_copy_scenario_artifacts_filters_before_read_many(idle_dispatcher, monke
 
     dispatcher = idle_dispatcher
     job = ArtifactCopy(dispatcher.lifecycle.access, replace(dispatcher.data, store=Store()), None)
-    monkeypatch.setattr(dispatcher.record_storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
+    monkeypatch.setattr(dispatcher.storage, "read_settings", lambda scenario: SimpleNamespace(owner="owner"))
     monkeypatch.setattr(dispatcher.lifecycle.registry, "require", lambda scenario: Current())
 
     # Targeted copy reads and creates only a2.

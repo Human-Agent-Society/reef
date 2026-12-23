@@ -41,6 +41,7 @@ from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactFormat
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples import SampleKind
+from reef.protocol.training.modalities import TEXT_ONLY, check_modalities
 from reef.storage.data.training_job import TrainingJob
 
 
@@ -206,6 +207,11 @@ class TrainingBackendFacts(ABC):
       backend runs, or None, the default, for a backend that runs only its built-in algorithms.
     - ``trains_scenario_models``: whether the backend trains each scenario from the model that the scenario names
       (``model_start``). False, the default: every scenario starts from the model of the backend's configuration.
+    - ``modalities``: what the backend's jobs can train on (``reef.protocol.training.modalities``), ``text`` alone by
+      default. Control refuses a trajectory with another modality at its upload, and Reef refuses a job with one
+      before the component gets it (``TrainingComponent.check_modalities``). A backend whose jobs name a training
+      image states every modality that an image can train on, and refuses in ``check_job`` a job with one that its
+      own image does not state.
 
     Relation to the component: let ``component`` be the backend's ``TrainingComponent`` of the same settings. It
     holds a value equal to these facts as ``component.facts``, and states the backend's name, its snapshots'
@@ -247,6 +253,7 @@ class TrainingBackendFacts(ABC):
     start_files: tuple[str, ...] | None
     algorithm_backend: str | None = None
     trains_scenario_models: bool = False
+    modalities: frozenset[str] = TEXT_ONLY
 
     def check_data(self) -> None:
         """Raise ``TypeError`` naming the type and the member when a data member is missing or outside its domain.
@@ -257,12 +264,13 @@ class TrainingBackendFacts(ABC):
         """
         owner = type(self).__name__
         try:
-            name, artifact_format, builtin_algorithms, start_files, algorithm_backend = (
+            name, artifact_format, builtin_algorithms, start_files, algorithm_backend, modalities = (
                 self.name,
                 self.artifact_format,
                 self.builtin_algorithms,
                 self.start_files,
                 self.algorithm_backend,
+                self.modalities,
             )
             flags = {
                 "shares_scenarios": self.shares_scenarios,
@@ -292,6 +300,10 @@ class TrainingBackendFacts(ABC):
             raise TypeError(f"{owner}.start_files must be None or a tuple of non-empty paths, got {start_files!r}")
         if algorithm_backend is not None and (not isinstance(algorithm_backend, str) or not algorithm_backend):
             raise TypeError(f"{owner}.algorithm_backend must be None or a non-empty string, got {algorithm_backend!r}")
+        try:
+            check_modalities(modalities, f"{owner}.modalities")
+        except ValueError as exc:
+            raise TypeError(str(exc)) from exc
 
     @property
     @abstractmethod
@@ -491,6 +503,16 @@ class TrainingComponent(ABC):
         ``TaskSample`` values here.
         """
         return
+
+    def check_modalities(self, job: TrainingJob) -> None:
+        """Raise ``ValueError`` for a job whose data has a modality that the backend does not train on. Reef calls it
+        before ``check_job``."""
+        refused = sorted(job.data.modalities - self.facts.modalities)
+        if refused:
+            raise ValueError(
+                f"the job's trajectories hold {refused}, and the {self.facts.name} backend trains on "
+                f"{sorted(self.facts.modalities)}"
+            )
 
     def check_task_jobs(self, parameters: Mapping[str, Any]) -> None:
         """Raise ``ValueError`` unless the component can train jobs whose data are ``TaskSample`` values, with ``parameters``.

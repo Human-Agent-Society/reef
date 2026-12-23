@@ -17,7 +17,8 @@ from reef.control.trainers.sample_selection import SampleSelection
 from reef.core.training_request import TrainingRequest
 from reef.protocol.samples import Sample
 from reef.protocol.training.job_data import JobData
-from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples
+from reef.storage.data.job_data import JobDataRef, SampleBatches, StoredJobData, WrittenSamples, job_task_files
+from reef.storage.data.job_directories import JobDirectories
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples, consumed_sample_id
 
@@ -133,12 +134,15 @@ class PipelineStores:
 
     Values: ``task_storage`` opens the trainer's generated task stores, or is None without a scenario session.
     ``samples`` is the trainer's samples, or None: the pipeline then keeps its samples in memory.
+    ``job_directories`` keeps the job data directories that batched requests write, or is None to use
+    ``samples.data.job_directories``.
     Purpose: ``Trainer.build`` passes them to the pipeline factory. The recipe never gets
     them: its stages read through ``PipelineContext``, and control carries out the decisions that write the stores.
     """
 
     task_storage: TaskStorage | None = None
     samples: TrainerSamples | None = None
+    job_directories: JobDirectories | None = None
 
 
 type PlanJob = Callable[[JobSlotFree | TrainingRequested], tuple[RecipeDecision, ...]]
@@ -168,12 +172,19 @@ class PipelineJobData:
     """
 
     def __init__(
-        self, scenario: str, facts: RecipeFacts, untrained: SampleSelection, requests: PipelineRequests
+        self,
+        scenario: str,
+        facts: RecipeFacts,
+        untrained: SampleSelection,
+        requests: PipelineRequests,
+        *,
+        job_directories: JobDirectories | None = None,
     ) -> None:
         self.scenario = scenario
         self.facts = facts
         self.untrained = untrained
         self.requests = requests
+        self.job_directories = job_directories
         #: The job data handed out and not yet acknowledged. While it exists the pipeline is ready, hands out the
         #: same object, and must not reshuffle what it references.
         self.pending: JobReservation | None = None
@@ -334,7 +345,14 @@ class PipelineJobData:
             )
 
         plan_batches = PlanBatches.of(store, plan, request, data_id)
-        directory = store.data.job_directories.write_batches(data_id, plan_batches)
+        directories = store.data.job_directories if self.job_directories is None else self.job_directories
+        directory = directories.write_batches(data_id, plan_batches)
+        if directories.task_files is not store.data.task_files:
+            for task in dict.fromkeys(job_task_files(directory.path)):
+                source = store.data.task_files.stored_path(task.partition, task.digest)
+                with store.data.task_files.hold(source):
+                    if not directories.task_files.contains(task.partition, task.digest, source.name):
+                        directories.task_files.write(task.partition, source)
         written_samples = WrittenSamples(directory.kind, directory.sample_count)
         data = StoredJobData(data_id, (), request=request, written_samples=written_samples)
         reservation = JobReservation(data, plan.taken_sample_ids, start.parameters, directory)

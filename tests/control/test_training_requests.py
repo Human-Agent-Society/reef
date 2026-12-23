@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from tests.support.component_trainers import advance_job
+from tests.support.coordination import memory_coordination
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT, RecordingComponent
 from tests.support.samples_service import make_samples
@@ -29,7 +30,6 @@ from reef.protocol.base import MessageError
 from reef.protocol.training.job_data import JobData
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.records import RecordConflictError
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.train.jobs.base import Jobs
 
 

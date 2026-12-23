@@ -22,7 +22,7 @@ from reef.control.recipe.round_loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission
 from reef.control.scenario.factory import RecipeLoader, ScenarioFactory
-from reef.control.scenario.live_objects import LiveObjects, deployment_checks, refuses_images
+from reef.control.scenario.live_objects import LiveObjects, deployment_checks, refuses_images, trained_modalities
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.serving import ScenarioServing
 from reef.control.trainers.memory_store import memory_data_store
@@ -174,7 +174,6 @@ def assemble_service_workers(
     registry: ScenarioRegistry,
     access: ScenarioAccess,
     backend_factory: ArtifactBackend,
-    record_storage: ScenarioStorage,
     record_retention_lock: Lock,
     local_workers: LocalTrainingWorkers,
     local_artifact_dir: Path | None,
@@ -256,7 +255,7 @@ def assemble_service_workers(
                 LocalSampleProducers(registry, local_workers) if services.runs_control else None,
                 worker_id=instance_id("samples"),
                 maker=(
-                    SampleMaker(StoredSampleSources(record_storage), stage_environ, sample_workers)
+                    SampleMaker(StoredSampleSources(registry.storage), stage_environ, sample_workers)
                     if services.runs_samples
                     else None
                 ),
@@ -269,7 +268,7 @@ def assemble_service_workers(
                     queue,
                     None,
                     worker_id=instance_id("task-generation"),
-                    generation=TaskGeneration(StoredSampleSources(record_storage), stage_environ),
+                    generation=TaskGeneration(StoredSampleSources(registry.storage), stage_environ),
                     slots=GENERATION_SLOTS,
                 )
             )
@@ -290,7 +289,6 @@ def assemble_dispatcher(
     allow_implicit_creation: bool = True,
     experiment_tracker: ExperimentTracker | None = None,
     scenario_storage: ScenarioStorage,
-    record_storage: ScenarioStorage | None = None,
     record_access: RecordAccess | None = None,
     hold_local_cycles: bool = False,
     scenario_idle_unload_seconds: float | None = None,
@@ -315,10 +313,16 @@ def assemble_dispatcher(
     queue = coordination.work_queue
     workers = ServiceWorkers()
     live = LiveObjects() if live is None else live
-    record_storage = scenario_storage if record_storage is None else record_storage
     data_store = live.data_store
-    # The store of the job data directories of the training jobs: the data store, or one in memory.
-    job_directory_store: DataStore = memory_data_store() if data_store is None else data_store
+    # The store of the job data directories of the training jobs: the deployment's data store when supplied, else
+    # the store of the items that the scenarios train on, or one in memory.
+    job_directory_store: DataStore
+    if data_store is not None:
+        job_directory_store = data_store
+    elif scenario_storage.data_store is not None:
+        job_directory_store = scenario_storage.data_store
+    else:
+        job_directory_store = memory_data_store()
 
     # Training. Every job component's jobs go through the jobs queue: the weight trainer's and a harness's
     # alike. The training service runs one worker for each of them.
@@ -408,7 +412,6 @@ def assemble_dispatcher(
         registry=registry,
         access=access,
         backend_factory=backend_factory,
-        record_storage=record_storage,
         record_retention_lock=lifecycle.record_retention_lock,
         local_workers=local_workers,
         local_artifact_dir=local_artifact_dir,
@@ -430,14 +433,13 @@ def assemble_dispatcher(
         coordination=coordination,
         workers=workers,
         storage=scenario_storage,
-        record_storage=record_storage,
         job_directory_store=job_directory_store,
         job_components=job_components,
         live=trainer_live,
         experiment_tracker=experiment_tracker,
         lifecycle=lifecycle,
         scenarios=registry.directory,
-        data=DataAccess(data_store, queue, settings, refuses_images(live)),
+        data=DataAccess(data_store, queue, settings, trained_modalities(live)),
         evaluation_reads=EvaluationReads(settings, queue, data_store),
         serving=serving,
         records=records,

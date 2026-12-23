@@ -18,7 +18,12 @@ from reef.core.evaluation.collection import COLLECTION_AVERAGES, CollectionAvera
 
 
 class CollectionNotFoundError(MissingResourceError):
-    """A collection name that the owner does not store."""
+    """A collection name that the owner does not store.
+
+    Its code is ``collection_not_found``.
+    """
+
+    code = "collection_not_found"
 
 
 def check_names(value: object, name: str) -> tuple[str, ...]:

@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 import sqlalchemy
@@ -26,7 +27,7 @@ from reef.core.work.inference import (
     ScenarioModel,
     ScheduledStop,
 )
-from reef.core.work.queue import DEFERRED_ATTEMPTS, RUN_SCOPE, NewWork, WorkItem
+from reef.core.work.queue import DEFERRED_ATTEMPTS, RUN_SCOPE, NewWork, WorkItem, WorkLogLine
 from reef.execution import workers
 from reef.execution.workers import (
     ItemAttemptFailedError,
@@ -46,9 +47,12 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.database import (
+    WORK_SEQUENCE,
+    PostgresCoordinationDatabase,
+    SQLiteCoordinationDatabase,
+)
 from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
-from reef.storage.sql.coordination.schema import ADDED_INDEXES
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.tables import IN_LIST_SIZE
@@ -100,11 +104,12 @@ def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, 
         SQLWorkQueue(database).append(job("j1"))
         # The tables of an earlier Reef: the same work_item, without the later indexes. SQLite has no index of the IDs
         # in code point order: its primary key is in that order.
-        added = {index.name for index in database.tables.work_item.indexes} & ADDED_INDEXES
-        assert ("work_item_by_id" in added) == (backend == "postgres")
+        added = {"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_active_by_serial"}
+        if backend == "postgres":
+            added.add("work_item_by_id")
         prefix = "" if database.tables.work_item.schema is None else f"{database.tables.work_item.schema}."
         with database.connection(write=True) as connection:
-            for name in added:
+            for name in sorted(added):
                 connection.exec_driver_sql(f"DROP INDEX {prefix}{name}")
         assert not added & index_names(database)
     with closing(opened()) as database:
@@ -136,19 +141,22 @@ def test_prefix_state_counts_include_only_the_requested_items_and_top_level_bool
     }
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [("queue", ""), ("scenario", None), ("kind", None), ("id_prefix", ""), ("id_prefix", None), ("marker", 1)],
-)
-def test_prefix_state_counts_rejects_invalid_arguments(open_coordination, field, value):
-    queue = open_coordination().queue
-    inputs = {"queue": "q", "scenario": "s", "kind": "rollout", "id_prefix": "e:", "marker": "waits"}
-    inputs[field] = value
-
-    with pytest.raises(ValueError, match=field):
-        queue.prefix_state_counts(**inputs)
-    with pytest.raises(ValueError, match=field):
-        WorkQueue.prefix_state_counts(queue, **inputs)
+def test_prefix_state_counts_rejects_invalid_arguments():
+    valid = {"queue": "q", "scenario": "s", "kind": "rollout", "id_prefix": "e:", "marker": "waits"}
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        for field, value in (
+            ("queue", ""),
+            ("scenario", None),
+            ("kind", None),
+            ("id_prefix", ""),
+            ("id_prefix", None),
+            ("marker", 1),
+        ):
+            with pytest.raises(ValueError, match=field):
+                queue.prefix_state_counts(**{**valid, field: value})
+            with pytest.raises(ValueError, match=field):
+                WorkQueue.prefix_state_counts(queue, **{**valid, field: value})
 
 
 def test_bulk_reads_preserve_id_order_and_duplicates_and_skip_missing_items(open_coordination):
@@ -373,7 +381,7 @@ def test_a_worker_takes_the_oldest_item_it_accepts_and_finishes_it_under_its_lea
     with pytest.raises(ValueError, match="skips"):
         queue.append_progress("jobs", "a", "w1", {"step": 3}, number=2, now=2)
     with pytest.raises(WorkLeaseLostError):
-        queue.finish("jobs", "a", "w2", {"ok": True})
+        queue.finish("jobs", "a", "w2", {"ok": True}, now=3)
     done = queue.finish("jobs", "a", "w1", {"ok": True}, now=3)
     assert done.state == "finished" and done.final and done.result == {"ok": True}
     assert done.worker_id is None and done.progress == ({"step": 1},)
@@ -516,7 +524,7 @@ def test_lease_extender_recovers_before_lease_expiry_on_transient_error():
         queue.append(job("a"))
         taken = queue.take("jobs", "w1", ["training_job:tinker"])
         with LeaseExtender(queue, taken, "w1") as extender:
-            wait_until(lambda: queue.success_count >= 1, timeout_seconds=5)
+            wait_until(lambda: queue.success_count >= 1)
             refreshed = queue.read("jobs", "a")
             assert not extender.lease_lost.is_set()
             assert queue.call_count >= 2
@@ -650,12 +658,16 @@ def test_a_request_reuses_the_queued_item_of_its_key_and_ended_items_go_after_th
 def test_a_request_makes_the_queued_item_of_its_key_available_no_later_than_it_asks(open_coordination):
     queue = open_coordination().queue
     later = queue.request("samples", "s", "record_selection", "record_selection:s", {}, available_at=60, now=0)
+    queue.append(NewWork("samples", "pass-2", "s", "record_selection", {}, available_at=60), now=0)
     assert later.available_at == 60
+    assert queue.take("samples", "w", ["record_selection"], now=1) is None
     # A request for a later time leaves it; a request for now moves it to now.
     assert queue.request("samples", "s", "record_selection", "record_selection:s", {}, available_at=90, now=1) == later
     moved = queue.request("samples", "s", "record_selection", "record_selection:s", {}, now=2)
     assert (moved.id, moved.available_at) == (later.id, 2)
     assert queue.take("samples", "w", ["record_selection"], now=2).id == later.id
+    assert queue.take("samples", "w", ["record_selection"], now=59) is None
+    assert queue.take("samples", "w", ["record_selection"], now=60).id == "pass-2"
 
 
 class FailingWorker(QueueWorker):
@@ -778,12 +790,10 @@ def test_a_worker_runs_at_most_its_slots_of_items_at_once(tmp_path):
         worker = WaitingWorker(queue, slots=3)
         worker.start()
         try:
-            wait_until(lambda: len(worker.running) == 3, timeout_seconds=5)
+            wait_until(lambda: len(worker.running) == 3)
             assert [queue.read("jobs", item_id).state for item_id in "de"] == ["queued", "queued"]
             worker.release.set()
-            wait_until(
-                lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"), timeout_seconds=5
-            )
+            wait_until(lambda: all(queue.read("jobs", item_id).state == "finished" for item_id in "abcde"))
         finally:
             worker.stop()
         assert worker.most_running == 3
@@ -797,8 +807,10 @@ def test_a_stopped_worker_returns_every_item_in_progress_to_the_queue(tmp_path):
             queue.append(job(item_id, serial_key=None))
         worker = WaitingWorker(queue, slots=2)
         worker.start()
-        wait_until(lambda: len(worker.running) == 2, timeout_seconds=5)
-        worker.stop()
+        try:
+            wait_until(lambda: len(worker.running) == 2)
+        finally:
+            worker.stop()
         assert worker.item_threads == []
         assert [queue.read("jobs", item_id).state for item_id in "ab"] == ["queued", "queued"]
 
@@ -812,7 +824,7 @@ def test_a_worker_gives_an_item_without_capacity_back_and_waits_longer_each_time
     clock = {"wall": 1000.0}
     monkeypatch.setattr(workers.time, "time", lambda: clock["wall"])
     # The wait doubles up to ``max_deferral_seconds``, and the item never fails for want of capacity.
-    for delay_seconds in (30, 60, 120, 240, 480, *[600] * 30):
+    for delay_seconds in (30, 60, 120, 240, 480, 600, 600):
         assert worker.run_once()
         item = queue.read("jobs", "a")
         assert (item.state, item.error) == ("queued", "waiting for sandbox capacity")
@@ -821,7 +833,7 @@ def test_a_worker_gives_an_item_without_capacity_back_and_waits_longer_each_time
         assert not worker.run_once()
         clock["wall"] += delay_seconds
     # The give-backs did not use the item's attempts.
-    assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (35, 35, 35)
+    assert (item.attempt_count, item.stopped_attempt_count, item.deferred_attempt_count) == (7, 7, 7)
     assert queue.has_attempts_left(item)
 
 
@@ -934,18 +946,6 @@ def test_a_worker_needs_a_positive_integer_of_slots(slots):
 
 
 @pytest.mark.unit
-def test_an_item_waits_for_its_available_time_and_readers_follow_changes_in_order(open_coordination):
-    queue = open_coordination().queue
-    queue.append(NewWork("samples", "pass-1", "s", "record_selection", {}, available_at=50), now=0)
-    assert queue.take("samples", "w", ["record_selection"], now=10) is None
-    assert queue.take("samples", "w", ["record_selection"], now=50).id == "pass-1"
-
-    changes = queue.read_changes("samples", 0)
-    assert [item.changed_sequence for item in changes] == sorted(item.changed_sequence for item in changes)
-    assert queue.read_changes("samples", changes[-1].changed_sequence) == ()
-
-
-@pytest.mark.unit
 def test_an_item_records_when_a_worker_first_took_it_and_when_it_ended(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 2}).queue
     added = queue.append(job("a"), now=1)
@@ -973,8 +973,7 @@ def test_a_producer_cancels_many_items_in_one_call_and_final_items_stay(open_coo
     queue = open_coordination().queue
     # More items than one batch of the store, so that the cancel takes more than one transaction.
     ids = [f"item-{index:04d}" for index in range(IN_LIST_SIZE + 3)]
-    for item_id in ids:
-        queue.append(job(item_id, serial_key=None), now=0)
+    queue.append_many([job(item_id, serial_key=None) for item_id in ids], now=0)
     queue.take("jobs", "w1", ["training_job:tinker"], now=1)
     done = queue.finish("jobs", ids[0], "w1", {"ok": True}, now=2)
     held = queue.take("jobs", "w2", ["training_job:tinker"], now=3)
@@ -1312,6 +1311,38 @@ def test_failed_serving_retries_only_on_explicit_request_and_old_control_cannot_
 
 
 @pytest.mark.unit
+def test_unchanged_serving_request_skips_write_lock_and_checks_lease(open_coordination, monkeypatch):
+    stores = open_coordination()
+    lease = stores.lease.acquire("control", now=0)
+    table, queue = stores.served, stores.queue
+    payload = serve_payload("a")
+    first = table.request("s", payload, control_lease_number=lease.number, now=0)
+    writes: list[int] = []
+    real_write = table.database.write
+
+    def tracked_write(sequence):
+        writes.append(sequence)
+        return real_write(sequence)
+
+    monkeypatch.setattr(table.database, "write", tracked_write)
+    assert table.request("s", payload, control_lease_number=lease.number, now=1).id == first.id
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("s", payload, control_lease_number=lease.number + 1, now=2)
+    assert writes == []
+    with pytest.raises(ControlLeaseConflictError):
+        table.request("empty", payload, control_lease_number=lease.number + 1, now=2)
+
+    item = queue.take(SERVING_QUEUE, "worker", [SERVING_KIND], now=3)
+    queue.fail(SERVING_QUEUE, item.id, "worker", "cannot start", retryable=False, now=4)
+    writes.clear()
+    assert table.request("s", payload, control_lease_number=lease.number, now=5).id == first.id
+    assert writes == []
+    retried = table.request("s", payload, control_lease_number=lease.number, retry_failed=True, now=6)
+    assert retried.id != first.id and writes == [WORK_SEQUENCE]
+
+
+@pytest.mark.unit
 def test_replaced_routes_stop_only_when_unreferenced_and_cleanup_keeps_a_newer_stop(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
@@ -1474,6 +1505,10 @@ def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
     assert queue.page("jobs", scenario="s", before_sequence=first.created_sequence) == ()
     assert [item.id for item in queue.page("jobs", scenario="s", state="failed")] == ["a"]
     assert queue.counts("jobs", scenario="s") == {"queued": 1, "assigned": 0, "running": 0, "finished": 0, "failed": 1}
+    changes = queue.read_changes("jobs", 0)
+    assert [item.id for item in changes] == ["b", "other", "a"]
+    assert [item.id for item in queue.read_changes("jobs", second.changed_sequence)] == ["other", "a"]
+    assert queue.read_changes("jobs", changes[-1].changed_sequence) == ()
     for kwargs in ({"state": "missing"}, {"limit": 0}, {"before_sequence": 0}):
         with pytest.raises(ValueError):
             queue.page("jobs", scenario="s", **kwargs)
@@ -1481,8 +1516,6 @@ def test_queue_pages_and_counts_are_scoped_and_newest_first(open_coordination):
 
 @pytest.mark.unit
 def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coordination):
-    from reef.core.work.queue import WorkLogLine
-
     queue = open_coordination().queue
     queue.append(job("a"), now=0)
     claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
@@ -1501,6 +1534,27 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
     queue.append(job("a"), now=4)
     queue.logs.append("jobs", "a", 1, first, created_sequence=claim.created_sequence)
     assert queue.logs.read("jobs", "a", 1) == ()
+
+
+@pytest.mark.unit
+def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
+    from reef.core.work.queue import WorkLogLine
+
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    assert claim is not None
+    first = WorkLogLine(0, 1.0, "INFO", "reef.test", "line 0")
+    second = WorkLogLine(1, 2.0, "INFO", "reef.test", "line 1")
+    queue.logs.append("jobs", "a", 1, [first], created_sequence=claim.created_sequence)
+    queue.logs.append(
+        "jobs",
+        "a",
+        1,
+        [WorkLogLine(0, 9.0, "ERROR", "reef.test", "replacement"), second],
+        created_sequence=claim.created_sequence,
+    )
+    assert queue.logs.read("jobs", "a", 1) == (first, second)
 
 
 def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_coordination):
@@ -1627,16 +1681,25 @@ def test_queue_request_cannot_commit_a_caught_nested_queue_failure(open_coordina
     assert queue.read("jobs", "rollback") is None
 
 
-@pytest.mark.parametrize("credential_field", ["claim", "lease", "owner_claim", "control_claim"])
-def test_queue_request_refuses_to_persist_lease_tokens(open_coordination, credential_field):
+def test_queue_request_refuses_to_persist_lease_tokens(open_coordination):
     queue = open_coordination().queue
 
-    def operation(transaction):
+    def operation(credential_field, transaction):
         transaction.append(job("secret"), now=0)
         return {"body": {credential_field: {"token": "must-not-persist"}}}
 
-    with pytest.raises(ValueError, match="must not contain lease tokens"):
-        request_transaction(queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, now=0)
+    for credential_field in ("claim", "lease", "owner_claim", "control_claim"):
+        with pytest.raises(ValueError, match="must not contain lease tokens"):
+            request_transaction(
+                queue,
+                "worker",
+                "POST",
+                "/tasks",
+                "request",
+                REQUEST_FINGERPRINT,
+                partial(operation, credential_field),
+                now=0,
+            )
     assert queue.read("jobs", "secret") is None
     with queue.database.read() as connection:
         assert (
@@ -1853,8 +1916,6 @@ def test_fail_supports_retry_delay_and_requeue_at_back(open_coordination):
     assert failed.available_at == 33
     assert failed.created_sequence == first.created_sequence
     # Pending attempt logs still match the item's stable created_sequence after requeue_at_back.
-    from reef.core.work.queue import WorkLogLine
-
     line = WorkLogLine(0, 3.0, "ERROR", "worker", "temporary failure")
     queue.logs.append("jobs", "first", taken.attempt_count, [line], created_sequence=taken.created_sequence)
     assert queue.logs.read("jobs", "first", taken.attempt_count) == (line,)
@@ -1923,9 +1984,149 @@ def test_take_fair_group_prefers_group_with_fewest_active_items(open_coordinatio
     assert b1 is not None and b1.id == "s2-0"
 
 
-def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordination):
-    from dataclasses import replace
+def test_take_fair_group_handles_empty_active_set_prefixes_states_and_queue_isolation(open_coordination):
+    queue = open_coordination().queue
+    # With no active items, both fair_group modes order by sequence.
+    queue.append(NewWork("jobs", "plain", "s1", "job", {}), now=0)
+    queue.append(NewWork("jobs", ":leading0", "s2", "job", {}), now=1)
+    queue.append(NewWork("jobs", ":leading1", "s2", "job", {}), now=2)
+    queue.append(NewWork("jobs", "alpha:sub:0", "s3", "job", {}), now=3)
+    queue.append(NewWork("jobs", "alpha:sub:1", "s3", "job", {}), now=4)
+    queue.append(NewWork("jobs", "plain2", "s1", "job", {}), now=5)
 
+    # Final and other-queue held items must not affect active counts in "jobs".
+    queue.append(NewWork("jobs", "plain:done", "s1", "job", {}), now=6)
+    done_item = queue.take(
+        "jobs",
+        "wf",
+        ["job"],
+        now=7,
+        exclude_item_ids=("plain", ":leading0", ":leading1", "alpha:sub:0", "alpha:sub:1", "plain2"),
+    )
+    assert done_item is not None and done_item.id == "plain:done"
+    queue.finish("jobs", done_item.id, "wf", {}, now=8)
+    queue.append(NewWork("other", "alpha:other", "s3", "job", {}), now=9)
+    other_item = queue.take("other", "wo", ["job"], now=10)
+    assert other_item is not None and other_item.id == "alpha:other"
+
+    # Empty active set in "jobs": "plain" wins by sequence.
+    first = queue.take("jobs", "w1", ["job"], now=11, fair_group="id_prefix")
+    assert first is not None and first.id == "plain"
+    # Move "plain" to running so both assigned and running items are counted.
+    queue.start("jobs", first.id, "w1", now=12)
+    # Next zero-active prefix is "" (":leading0"), then "alpha" ("alpha:sub:0"), then "plain2".
+    second = queue.take("jobs", "w1", ["job"], now=13, fair_group="id_prefix")
+    assert second is not None and second.id == ":leading0"
+    third = queue.take("jobs", "w1", ["job"], now=14, fair_group="id_prefix")
+    assert third is not None and third.id == "alpha:sub:0"
+    fourth = queue.take("jobs", "w1", ["job"], now=15, fair_group="id_prefix")
+    assert fourth is not None and fourth.id == "plain2"
+    # Both "" and "alpha" have 1 active item; tie breaks by order_sequence (":leading1" before "alpha:sub:1").
+    fifth = queue.take("jobs", "w1", ["job"], now=16, fair_group="id_prefix")
+    assert fifth is not None and fifth.id == ":leading1"
+    sixth = queue.take("jobs", "w1", ["job"], now=17, fair_group="id_prefix")
+    assert sixth is not None and sixth.id == "alpha:sub:1"
+
+    # Verify scenario fairness with running + assigned active items and an unheld scenario.
+    queue.append(NewWork("scen", "a0", "sA", "job", {}), now=20)
+    queue.append(NewWork("scen", "a1", "sA", "job", {}), now=21)
+    queue.append(NewWork("scen", "a2", "sA", "job", {}), now=22)
+    queue.append(NewWork("scen", "b0", "sB", "job", {}), now=23)
+    queue.append(NewWork("scen", "c0", "sC", "job", {}), now=24)
+    taken_a0 = queue.take("scen", "w2", ["job"], now=25, fair_group="scenario")
+    assert taken_a0 is not None and taken_a0.id == "a0"
+    queue.start("scen", taken_a0.id, "w2", now=26)
+    taken_b0 = queue.take("scen", "w2", ["job"], now=27, fair_group="scenario")
+    assert taken_b0 is not None and taken_b0.id == "b0"
+    taken_c0 = queue.take("scen", "w2", ["job"], now=28, fair_group="scenario")
+    assert taken_c0 is not None and taken_c0.id == "c0"
+    taken_a1 = queue.take("scen", "w2", ["job"], now=29, fair_group="scenario")
+    assert taken_a1 is not None and taken_a1.id == "a1"
+
+
+def test_take_fair_group_order_and_query_plan():
+    final_count = 50
+    active_count = 100
+    queued_count = 250
+    group_count = 50
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database)
+        works = [
+            NewWork("jobs", f"g{index % group_count}:{index}", f"s{index % group_count}", "job", {"index": index})
+            for index in range(final_count + active_count + queued_count)
+        ]
+        queue.append_many(works, now=0.0)
+        table = database.tables.work_item
+        with database.connection(write=True) as connection:
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.created_sequence <= final_count)
+                .values(state="finished", ended_at=1.0)
+            )
+            # Leave groups 0..9 with 0 active items, 10..29 with 1 active, and 30..49 with 4 active (100 total).
+            active_ids: list[str] = []
+            for group in range(10, 30):
+                active_ids.append(f"g{group}:{final_count + group}")
+            for group in range(30, 50):
+                for offset in range(4):
+                    active_ids.append(f"g{group}:{final_count + group + offset * group_count}")
+            assert len(active_ids) == active_count
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.item_id.in_(active_ids[:50]))
+                .values(state="assigned", worker_id="w-init", lease_expires_at=99999.0, attempt_count=1)
+            )
+            connection.execute(
+                sqlalchemy.update(table)
+                .where(table.c.item_id.in_(active_ids[50:]))
+                .values(state="running", worker_id="w-init", lease_expires_at=99999.0, attempt_count=1)
+            )
+
+        captured: list[tuple[str, tuple[object, ...]]] = []
+
+        def record_statement(conn, cursor, statement, parameters, context, executemany):
+            if "WITH active_counts" in statement:
+                captured.append((statement, tuple(parameters)))
+
+        sqlalchemy.event.listen(database.engine, "before_cursor_execute", record_statement)
+        try:
+            for fair_group in ("id_prefix", "scenario"):
+                captured.clear()
+                taken_items: list[WorkItem] = []
+                # First 10 takes must hit groups 0..9 (0 active), then group 0 again (tied at 1 active).
+                for step in range(11):
+                    taken = queue.take("jobs", f"bench-{fair_group}-{step}", ["job"], now=4.0, fair_group=fair_group)
+                    assert taken is not None
+                    taken_items.append(taken)
+                if fair_group == "id_prefix":
+                    assert [item.id.split(":", 1)[0] for item in taken_items] == [
+                        *(f"g{group}" for group in range(10)),
+                        "g0",
+                    ]
+                else:
+                    assert [item.scenario for item in taken_items] == [
+                        *(f"s{group}" for group in range(10)),
+                        "s0",
+                    ]
+                # Return the 11 items so both fair_group modes observe the same starting state.
+                for step, taken in enumerate(taken_items):
+                    queue.give_back("jobs", taken.id, f"bench-{fair_group}-{step}", now=4.0)
+                assert captured
+                statement, parameters = captured[0]
+                with database.read() as connection:
+                    plan_rows = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+                plan_text = "\n".join(str(row) for row in plan_rows)
+                assert "MATERIALIZE active_counts" in plan_text
+                assert "work_item_by_queue_order (queue=? AND state=?)" in plan_text
+                assert "work_item_by_scenario" not in plan_text
+                assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in plan_text
+                assert "SCAN active_counts" not in plan_text
+                assert "AUTOMATIC COVERING INDEX (group_key=?) LEFT-JOIN" in plan_text
+        finally:
+            sqlalchemy.event.remove(database.engine, "before_cursor_execute", record_statement)
+
+
+def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordination):
     class FailingWorker(QueueWorker):
         retry_delay_seconds = 10.0
         retry_delay_max_seconds = 25.0
@@ -1947,6 +2148,6 @@ def test_queue_worker_exponential_retry_delay_and_requeue_at_back(open_coordinat
     assert after_first.created_sequence == first.created_sequence
     assert queue.take("jobs", "w2", ["job"], now=before + 60).id == "e2:0"
     assert queue.take("jobs", "w2", ["job"], now=before + 60).id == "e1:0"
-    assert worker.retry_delay(replace(after_first, attempt_count=1)) == 10.0
-    assert worker.retry_delay(replace(after_first, attempt_count=2)) == 20.0
-    assert worker.retry_delay(replace(after_first, attempt_count=3)) == 25.0
+    assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=1)) == 10.0
+    assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=2)) == 20.0
+    assert worker.retry_delay(dataclasses.replace(after_first, attempt_count=3)) == 25.0

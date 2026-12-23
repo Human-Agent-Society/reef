@@ -134,7 +134,6 @@ def test_failed_method_records_remain_linked_after_reload_and_retry(tmp_path: Pa
                 await async_wait_until(
                     lambda expected=expected: len(catalog(dispatcher.lifecycle.registry.get_or_create(SCENARIO)))
                     >= expected,
-                    timeout_seconds=10.0,
                     interval_seconds=0.05,
                     message="the training request did not commit",
                 )

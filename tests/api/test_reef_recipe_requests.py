@@ -6,6 +6,7 @@ from threading import Barrier
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
 from tests.support.inference import wait_for_inference
 
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
@@ -17,7 +18,6 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.inference.contracts import InferenceHandler
 from reef.inference.http import InferenceProxyRuntime
 from reef.protocol.records import RequestType
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 

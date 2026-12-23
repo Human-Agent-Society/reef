@@ -190,10 +190,12 @@ class LiveObjects:
       lock (``reef.control.trainers.recipe_calls.RecipeCalls``), or ``None`` in a process that makes none.
     - ``data_service`` is where recipe code reads a scenario's stores, the data service
       (``reef.storage.scenario.data_service.DataServiceReads``), or ``None`` to read them in this process.
-    - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe_sources``), or
+    - ``recipe_sources`` keeps the uploaded recipe directories that a recipe run names (``reef.recipe-sources``), or
       is None when the deployment keeps none.
+    - ``recipe_api_url`` is the http or https URL at which the scripts of a round reach control
+      (``reef.recipe-api-url``), or None when the deployment sets none.
     - ``recipe_host`` is where each trainer's recipe runs (``reef.control.recipe.host.RecipeHost``, the deployment's
-      ``reef.recipe_host``): in this process by default.
+      ``reef.recipe-host``): in this process by default.
     - ``samples_in_process`` is whether this process also runs the samples service. Its trainers then make the
       samples of a class that calls no model themselves, and send only the sets of a class that calls one
       (``reef.samples.base.Samples.model_call_concurrency``).
@@ -222,6 +224,7 @@ class LiveObjects:
     data_service: DataServiceReads | None = None
     recipe_host: RecipeHost = field(default_factory=InProcessHost)
     recipe_sources: RecipeSources | None = None
+    recipe_api_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.runtime is not None and not isinstance(self.runtime, InferenceRuntime):
@@ -334,8 +337,15 @@ def harness_adapter(live: LiveObjects) -> str | None:
 
 
 def refuses_images(live: LiveObjects) -> bool:
-    """Whether the deployment trains weights. Weight training currently supports text only."""
+    """Whether the deployment refuses a record that holds an image: a record trains on its text only, so every
+    deployment that trains weights does."""
     return live.training_facts is not None
+
+
+def trained_modalities(live: LiveObjects) -> frozenset[str] | None:
+    """What the deployment's weight jobs can train on (``TrainingBackendFacts.modalities``), or None for a deployment
+    that trains no weights and so keeps any content."""
+    return None if live.training_facts is None else live.training_facts.modalities
 
 
 def check_recipe_objects(recipe: Recipe, live: LiveObjects) -> None:
@@ -407,7 +417,7 @@ def check_source_recipes(recipe: Recipe, live: LiveObjects, scenario: str) -> No
         if not isinstance(host, ProcessHost):
             raise RecipeConfigError(
                 f"the recipe names recipe source {source}, and this deployment runs recipes in the control process: "
-                "a recipe of a source runs in a process of its own (reef.recipe_host)"
+                "a recipe of a source runs in a process of its own (reef.recipe-host)"
             )
         if host.sources is None or not host.sources.contains(source):
             raise RecipeConfigError(
@@ -734,5 +744,6 @@ __all__ = [
     "harness_served_model",
     "refuses_images",
     "scenario_components",
+    "trained_modalities",
     "weight_component_name",
 ]

@@ -12,6 +12,9 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
    * - Kind
      - What it is
      - Base classes
+   * - `activation`_
+     - An activation rule: whether a version that training made serves at once, after its evaluation, or never.
+     - 1
    * - `artifact_backend`_
      - An artifact backend: where the versions of a model or a harness are kept, and how an artifact is read and checked.
      - 5
@@ -37,17 +40,44 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - A samples class and a jobs class: how the records of a scenario become samples, and samples become jobs.
      - 7
    * - `sandbox`_
-     - The sandboxes of a rollout: how a deployment tracks them and takes them over when a worker stops.
-     - 2
+     - The sandboxes of a run: the cloud provider that starts them, and their handoff when a worker stops.
+     - 4
    * - `task_generator`_
      - A task generator: what makes new tasks for a scenario and learns from their results.
      - 2
    * - `training_backend`_
      - A training backend: what turns a job of samples into a new artifact.
      - 4
+   * - `training_manager`_
+     - A training manager: what a scenario in ``auto`` mode trains, and when.
+     - 1
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
      - 1
+
+activation
+----------
+
+Control asks the scenario's ``ActivationRule`` twice: ``activates`` when a training step publishes a version, and ``activates_evaluated`` when an evaluation of a version finishes. A rule that names a side in ``sides`` waits for the evaluation, so it overrides ``activates_evaluated``: Reef refuses one that does not. The ``activation`` section of a recipe file names the rule and its config. A decision that needs no config, or that reads only the scores, can be a plain ``Evaluation`` of ``reef.protocol.evaluation.selection``, which a recipe class names.
+
+Import from ``reef.plugins.activation``.
+
+**Base classes to implement**
+
+- ``ActivationRule``: Decides whether Reef activates an artifact that training made. It is the ``Evaluation`` that Reef asks for a weight recipe, and the rule that a deployment names in its ``activation`` section.
+  Abstract: ``activates``.
+
+**Built-in classes to build on or to select**
+
+``AlwaysActivate``, ``EvaluatedActivation``, ``NeverActivate``.
+
+**Other classes and values**
+
+``ConfiguredPlugin``, ``MadeArtifact``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``.
+
+**Errors**
+
+``PluginConfigError``.
 
 artifact_backend
 ----------------
@@ -258,7 +288,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Constants**
 
-``CONTEXT_WINDOW_ENV``, ``INFERENCE_ABORT_ERROR``, ``MAX_OUTPUT_TOKENS_ENV``, ``REQUEST_SESSION_KEY``, ``EngineState``.
+``ARTIFACT_HEADER``, ``ATTEMPT_HEADER``, ``BINDING_HEADER``, ``CLIENT_RECORDS_CUT_HEADER``, ``CONTEXT_WINDOW_ENV``, ``INFERENCE_ABORT_ERROR``, ``MAX_OUTPUT_TOKENS_ENV``, ``PARENT_HEADER``, ``RECORD_HEADER``, ``REQUEST_SESSION_KEY``, ``ROLLOUT_HEADER``, ``SCENARIO_HEADER``, ``SERVED_MODEL_HEADER``, ``SESSION_KEY_HEADER``, ``TAG_HEADER_PREFIX``, ``EngineState``.
 
 **Errors**
 
@@ -267,7 +297,7 @@ Import from ``reef.plugins.inference_runtime``.
 recipe_host
 -----------
 
-Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe and each recipe directory that a recipe run names; the built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe_sources``).
+Control gives each event of a scenario (``RecipeEvent``) to its recipe (``RecipeAlgorithm``) and carries out the decisions (``RecipeDecision``) that the recipe returns; the recipe reads the scenario through ``ControlQueries``. A ``RecipeHost`` says where each recipe runs: in control's process, in a child process, or, for a ``ProcessHost`` of a deployment, in a process that the deployment starts and reaches through a ``RecipeConnection``. ``RecipeSources`` keeps the source of each mounted recipe and each recipe directory that a recipe run names; the built-in ``DirectorySources`` keeps them as files of a directory (``reef.recipe-sources``).
 
 Import from ``reef.plugins.recipe_host``.
 
@@ -350,7 +380,7 @@ Import from ``reef.plugins.samples``.
 sandbox
 -------
 
-A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. An agent run on E2B runs in an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness recipe, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
 
 Import from ``reef.plugins.sandbox``.
 
@@ -360,14 +390,22 @@ Import from ``reef.plugins.sandbox``.
   Abstract: ``move_requested``, ``record``, ``stop``.
 - ``SandboxHandoff``: Optional provider interface for tracking a rollout's sandboxes and recovering them after a worker exits.
   Abstract: ``attempt``, ``recover``.
+- ``RemoteExecutor``: Launch each process in a cloud sandbox of one provider; ``open`` keeps one sandbox for several.
+  Abstract: ``from_config``, ``has_image``, ``open``, ``preflight``, ``reap``, ``with_program``.
+- ``RemoteSession``: One running cloud sandbox: launch processes in it, pull what they wrote, close it when done.
+  Abstract: ``launch``, ``public_url``, ``read_file``, ``run``, ``start``, ``stop``, ``write_file``.
+
+**Built-in classes to build on or to select**
+
+``E2BExecutor``, ``E2BSession``.
 
 **Functions**
 
-``e2b_trial_environment``, ``environment_config``, ``remote_executor``, ``remote_root``, ``task_template_alias``, ``trial_sandbox_metadata``.
+``e2b_trial_environment``, ``environment_config``, ``protected_command``, ``remote_command``, ``remote_executor``, ``remote_root``, ``task_template_alias``, ``trial_sandbox_metadata``.
 
 **Other classes and values**
 
-``E2BExecutor``, ``E2BSession``, ``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessScope``.
+``E2BTrialEnvironment``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``SandboxProgram``.
 
 **Constants**
 
@@ -375,7 +413,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Errors**
 
-``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateNotPreparedError``.
+``HandoffRecordError``, ``InternalError``, ``ProgramLaunchError``, ``ProgramTimeoutError``, ``SandboxCapacityError``, ``SandboxCreateError``, ``SandboxRequestError``, ``SandboxUnavailableError``, ``TemplateNotPreparedError``.
 
 task_generator
 --------------
@@ -410,7 +448,7 @@ Import from ``reef.plugins.task_generator``.
 training_backend
 ----------------
 
-The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, or ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store.
+The training service gives each job to the ``TrainingComponent`` of the deployment's backend, and reads the checkpoints that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it reads the options of the backend and says which component and which serving the deployment gets. A component reads the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``, ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once, or ``IMAGE_JOB_DATA_FORMAT`` when a trajectory holds an image. A component that runs the job elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the task file store by ``job_tasks``. These reads need no data store.
 
 Import from ``reef.plugins.training_backend``.
 
@@ -441,11 +479,35 @@ Import from ``reef.plugins.training_backend``.
 
 **Constants**
 
-``CONVERSATION_FIELDS``, ``JOB_DATA_FORMAT``, ``JOB_DATA_PREFIX``, ``MANIFEST``, ``REPEATED_JOB_DATA_FORMAT``, ``SAMPLES_FILE``.
+``CONVERSATION_FIELDS``, ``IMAGE_JOB_DATA_FORMAT``, ``JOB_DATA_FORMAT``, ``JOB_DATA_PREFIX``, ``MANIFEST``, ``REPEATED_JOB_DATA_FORMAT``, ``SAMPLES_FILE``, ``TASK_IMAGES_VARIABLE``.
 
 **Errors**
 
 ``ArtifactConflictError``, ``ArtifactError``, ``ArtifactMaterializationError``, ``ArtifactNotFoundError``, ``ArtifactPublicationError``, ``ArtifactSourceError``, ``DeployConfigError``, ``JobCheckPendingError``, ``JobFailedWithMetricsError``.
+
+training_manager
+----------------
+
+Control shows the manager one trainer's state, a ``ManagerView``, at an interval, and runs the actions that ``actions`` returns: ``Train`` files a training request, ``TrainFrom`` sets the training start, and ``Cancel`` cancels a job. Reef checks each action when it runs, as it checks a person's request. ``training.manager`` in the deployment file names the manager.
+
+Import from ``reef.plugins.training_manager``.
+
+**Base classes to implement**
+
+- ``TrainingManager``: Decides what the scenarios in ``auto`` mode train.
+  Abstract: ``actions``.
+
+**Other classes and values**
+
+``Cancel``, ``ConfiguredPlugin``, ``ManagedJob``, ``ManagerView``, ``Plugin``, ``PluginReference``, ``Train``, ``TrainFrom``.
+
+**Constants**
+
+``ManagerAction``.
+
+**Errors**
+
+``PluginConfigError``.
 
 work_queue
 ----------

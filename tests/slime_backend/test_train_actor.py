@@ -326,7 +326,7 @@ def test_an_actor_switches_to_a_jobs_learning_rate_schedule(monkeypatch: pytest.
 @pytest.mark.unit
 @pytest.mark.parametrize("tag", ["ref", "distill_teacher", "actor"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkeypatch, tag, enabled):
+def test_external_checkpoint_clears_the_adapter_only_for_the_reference(monkeypatch, tag, enabled):
     module = _load_train_actor(monkeypatch)
     actor = object.__new__(module.ReefMegatronTrainRayActor)
     actor.args = types.SimpleNamespace()
@@ -341,7 +341,8 @@ def test_external_checkpoint_clears_student_adapter_only_for_frozen_roles(monkey
     actor.weights_backuper = types.SimpleNamespace(backup=lambda role: calls.append(("backup", role)))
     actor.load_other_checkpoint(tag, "/teacher")
     expected = [("load", tag)]
-    if enabled and tag in ("ref", "distill_teacher"):
+    # A teacher loads with ``load_frozen_checkpoint`` and keeps the adapters of its own checkpoint.
+    if enabled and tag == "ref":
         expected += [("zero", actor.model), ("backup", tag)]
     assert calls == expected
 

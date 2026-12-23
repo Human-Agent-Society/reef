@@ -1,7 +1,6 @@
 """The method of ReasoningBank on one run: label it, write memory items from it, and add them to the bank.
 
-Based on Ouyang et al., "ReasoningBank: Scaling Agent Self-Evolving with Reasoning Memory" (arXiv 2509.25140). The
-prompts, the checks and the limits are those of Reef's built-in harness method ``reasoning_bank``.
+Based on Ouyang et al., "ReasoningBank: Scaling Agent Self-Evolving with Reasoning Memory" (arXiv 2509.25140).
 """
 
 import json

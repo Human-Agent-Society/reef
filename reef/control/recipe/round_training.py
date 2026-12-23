@@ -11,7 +11,7 @@ training backend reported for the whole job; ``round_metrics`` says which of the
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -115,13 +115,16 @@ class TrainingProgress:
         }
 
 
-def training_progress(current: Scenario, queue: WorkQueue, request_id: str) -> TrainingProgress | None:
+def training_progress(
+    current: Scenario, queue: WorkQueue, request_id: str, history: Sequence[CommitRecord] | None = None
+) -> TrainingProgress | None:
     """The progress of the training request ``request_id`` of ``current``, or None when Reef keeps nothing of it.
 
-    The newest job of the request decides once a commit submitted one; before that, the request's queue item. The
-    caller holds the scenario's lock.
+    The newest job of the request decides once a commit submitted one; before that, the request's queue item.
+    ``history`` holds the scenario's commits when the caller already read them, and None makes this call read them.
+    The caller holds the scenario's lock.
     """
-    records = current.store.history()
+    records = current.store.history() if history is None else history
     jobs = [(job_id, job) for job_id, job in committed_jobs(records).items() if job.request_id == request_id]
     if jobs:
         job_id, job = jobs[-1]
@@ -138,10 +141,13 @@ def training_progress(current: Scenario, queue: WorkQueue, request_id: str) -> T
     return TrainingProgress(request_id, "queued")
 
 
-def train_action_progress(current: Scenario, queue: WorkQueue, run_id: str, key: str) -> TrainingProgress | None:
+def train_action_progress(
+    current: Scenario, queue: WorkQueue, run_id: str, key: str, history: Sequence[CommitRecord] | None = None
+) -> TrainingProgress | None:
     """The progress of the ``train`` action ``key`` of the run ``run_id``, or None when the run filed no such request,
-    or Reef keeps nothing of it any more. The caller holds the scenario's lock."""
-    return training_progress(current, queue, round_request_id(run_id, key))
+    or Reef keeps nothing of it any more. ``history`` is that of ``training_progress``. The caller holds the
+    scenario's lock."""
+    return training_progress(current, queue, round_request_id(run_id, key), history)
 
 
 __all__ = ["TrainingProgress", "round_request_id", "train_action_progress", "training_progress"]

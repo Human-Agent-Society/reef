@@ -30,7 +30,11 @@ def example_paths():
     return {
         # Guidance's launcher supplies these paths before resolving its deployment.
         "GUIDANCE_MODEL_PATH": os.environ.get("GUIDANCE_MODEL_PATH") or "/tmp/reef-test-model",
+        "REEF_INFERENCE_HOST": os.environ.get("REEF_INFERENCE_HOST") or "127.0.0.1",
         "GUIDANCE_STATE_DIR": os.environ.get("GUIDANCE_STATE_DIR") or "/tmp/reef-test-guidance",
+        # The OpenClaw-RL launcher's state root and host address.
+        "OPENCLAWRL_RUN_DIR": os.environ.get("OPENCLAWRL_RUN_DIR") or "/tmp/reef-openclawrl",
+        "OPENCLAWRL_HOST_IP": os.environ.get("OPENCLAWRL_HOST_IP") or "127.0.0.1",
         # The paths that the AutoEnvScaling Slime example reads from the shell.
         "REEF_AUTOENVSCALING_MODEL_PATH": os.environ.get("REEF_AUTOENVSCALING_MODEL_PATH") or "/tmp/reef-model",
         "REEF_AUTOENVSCALING_STATE_DIR": os.environ.get("REEF_AUTOENVSCALING_STATE_DIR") or "/tmp/reef-aes",
@@ -122,7 +126,7 @@ def deployment_layout(config):
 def load_harness_deployment(path):
     """The resolved config of the harness example deployment file at ``path``, with the recipe sections of its
     recipe file (``recipe_file_of``) at the top level, as ``recipe_config_from_file_layout`` reads them."""
-    from reef.control.recipe.config import recipe_config_from_file_layout
+    from tests.support.recipe_files import recipe_config_from_file_layout
 
     return {**load_deployment(path), **recipe_config_from_file_layout(load_config(recipe_file_of(path)))}
 

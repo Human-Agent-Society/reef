@@ -22,6 +22,7 @@ from reef.core.plugins import PluginConfigError
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy
+from reef.evaluation.harness.scoring import VerifierFailedError
 from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.runs.run import TaskResult
 from reef.harness.tree.tree import HarnessTree
@@ -183,7 +184,9 @@ def test_on_terminus_the_health_task_runs_as_the_shipped_task_directory(tmp_path
     scorer = AnswerScorer()
     assert scorer.score(HEALTH_TASK_DIRECTORY, ran({"reward": 1.0})) == 1.0
     assert scorer.score(HEALTH_TASK_DIRECTORY, ran({"reward": 0.0})) == 0.0
-    assert scorer.score(HEALTH_TASK_DIRECTORY, ran({}, "the container never built")) == 0.0
+    # A verifier that wrote no reward gives no score of 0: the run fails.
+    with pytest.raises(VerifierFailedError, match="wrote no reward: the container never built"):
+        scorer.score(HEALTH_TASK_DIRECTORY, ran({}, "the container never built"))
     # The reply's last line is not the score of a task directory: a Harbor run has no assistant reply.
     assert scorer.score("[health] x", ran({"reward": 1.0})) == 0.0
 

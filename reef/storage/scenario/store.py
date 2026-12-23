@@ -17,9 +17,11 @@ from typing import Any, Literal
 from reef.core.serving_config import ServingConfig
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
+from reef.storage.data.store import DataStore
 from reef.storage.data.tasks import TaskStorage
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
 from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
 
@@ -249,6 +251,11 @@ class ScenarioStore(ABC):
         """Return the commit number of the last new training start and the training count after it."""
 
     @abstractmethod
+    def observe(self, observer: CommitObserver) -> None:
+        """Give ``observer`` each commit that this session lands from now on (``append_commit``), after the observers
+        that the session has. The session does not close it: its owner does."""
+
+    @abstractmethod
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         """Persist the commit numbered ``expected_commit_number + 1`` with its consumption progress.
 
@@ -314,6 +321,17 @@ class ScenarioStorage(ABC):
     def open(self, scenario: str) -> ScenarioStore:
         """Open an independently owned session for this scenario. Raise ``ScenarioDeletedError`` for a scenario
         that ``archive`` archived, so that no late writer makes a new store of a deleted scenario."""
+
+    def prepare_scenario(self, scenario: str) -> None:
+        """Prepare the data of ``scenario`` before control loads it, such as its owner and its imported tasks. A
+        storage without a data store has nothing to prepare."""
+        return
+
+    @property
+    def data_store(self) -> DataStore | None:
+        """The data store that keeps the scenarios' records and the items that they train on, or None. Training jobs
+        use this store when the deployment supplies no separate data store."""
+        return None
 
     def sample_store(self, scenario: str, session: ScenarioStore) -> SampleStore | None:
         """The data items that ``scenario`` trains on, with the training state of its open ``session`` (RFC #1140).

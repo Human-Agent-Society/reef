@@ -296,7 +296,7 @@ def test_opening_a_database_of_version_24_moves_the_older_recipes(durable):
     }
     harness = {
         "implementation": "reef.plugins.recipe_host:HarnessEvolutionRecipe",
-        "config": {"evolution": {"method": "reef.train.harness_backend.methods.gepa:GEPA"}},
+        "config": {"evolution": {"method": "reef.train.harness_backend.methods.reefine:ReefineMethod"}},
     }
     with closing(durable.open()) as storage:
         storage.write_settings("harness", ScenarioSettings(recipe=harness))

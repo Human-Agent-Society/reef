@@ -11,6 +11,8 @@ from threading import Event
 from typing import Any
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubTrainingComponent, live_objects
@@ -22,7 +24,6 @@ from reef.artifact.backend import DefaultStart
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.recipe.stages import PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import CommitPendingError
 from reef.core.training_jobs import SavedCheckpoint
@@ -31,7 +32,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 from reef.train.types.results import TrainingCommit

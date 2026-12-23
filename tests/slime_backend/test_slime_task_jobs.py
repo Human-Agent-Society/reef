@@ -391,6 +391,9 @@ def test_failed_generation_releases_engines_and_keeps_the_original_error(tmp_pat
 def test_a_resumed_task_job_skips_the_rollouts_it_saved(tmp_path, task_stack, monkeypatch) -> None:
     stack, _, group = task_stack
     job = task_job(stack, tmp_path, count=4, save_interval=1)
+    # An earlier Reef accepted this key of Tinker's rollouts for a Slime job; the job goes on without it.
+    harbor = {**HARBOR, "step_deadline_seconds": 30}
+    job = replace(job, parameters={**job.parameters, "harbor": harbor})
     directory = stack.component.job_directory("job-0")
     directory.mkdir(parents=True)
     # The first driver stops after its first checkpoint, one of the job's two rollouts.

@@ -5,15 +5,19 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import ssl
 import tarfile
 import threading
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import certifi
+import httpx
 import pytest
 from aiohttp.test_utils import TestClient
-from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
+from tests.support.coordination import memory_coordination
+from tests.support.runtime_stubs import StubFacts, StubInferenceRuntime, live_objects
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
@@ -34,6 +38,7 @@ from reef.control.workers.data_sync import DataSyncWorker
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_SYNC_QUEUE
 from reef.core.work.queue import WorkItem
+from reef.data.http_client import DataClient
 from reef.deploy.server.startup import data_credentials
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.records import ServiceRecordReader, TrainerRecords
@@ -45,10 +50,12 @@ from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreRe
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
+    ServiceSampleListing,
     ServiceTaskReads,
+    ServiceTaskStoreReads,
     StaticDataServiceCredentials,
+    read_json,
 )
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -213,6 +220,40 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
             assert refused.status == 400, body
         for query in ("?split=train", "?scenario=math&split=test", "?request_type=report"):
             assert (await client.get(base + query, headers=AUTH)).status == 400, query
+
+    served(dispatcher, check)
+
+
+def test_a_delete_of_several_items_takes_them_out_of_their_scenario_until_a_restore(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def samples(client: TestClient) -> list[str]:
+        page = await (await client.get("/reef/scenarios/math/samples", headers=AUTH)).json()
+        return sorted(sample["sample_id"] for sample in page["samples"])
+
+    async def check(client: TestClient) -> None:
+        response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert response.status == 201, await response.text()
+        base = "/reef/namespaces/acme/data"
+        await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario="math", base=base)
+        refusals = (
+            ({"ids": ["t1", "gone"]}, 404),
+            ({"ids": []}, 400),
+            ({"ids": [1]}, 400),
+            ({"ids": ["t1"], "x": 1}, 400),
+        )
+        for body, status in refusals:
+            assert (await client.post(f"{base}/delete", headers=AUTH, json=body)).status == status, body
+        assert await samples(client) == ["t1", "t2", "t3"]
+
+        gone = await client.post(f"{base}/delete", headers=AUTH, json={"ids": ["t1", "t2"]})
+        assert (gone.status, await gone.json()) == (200, {"owner": "acme", "deleted": 2, "synced": True})
+        assert await samples(client) == ["t3"]
+        restored = await client.post(
+            "/reef/namespaces/acme/deleted-items/restore", headers=AUTH, json={"ids": ["t1", "t2"]}
+        )
+        assert restored.status == 200, await restored.text()
+        assert await samples(client) == ["t1", "t2", "t3"]
 
     served(dispatcher, check)
 
@@ -398,7 +439,12 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
             "item_count": 1,
             "synced": True,
         }
-        assert (await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "eval"})).status == 400
+        # The body can name the one split of the answer.
+        again = await client.put(f"{sets}/day-1", headers=AUTH, json={"split": "train"})
+        assert again.status == 200 and await again.json() == await one.json()
+        for body in ({"split": "eval"}, {"split": None}, {"split": "train", "more": 1}):
+            refused = await client.put(f"{sets}/day-1", headers=AUTH, json=body)
+            assert refused.status == 400 and "a trajectory set is held for training" in await refused.text()
         listed = await (await client.get(sets, headers=AUTH)).json()
         assert [(hold["name"], hold["item_count"]) for hold in listed["holds"]] == [("day-1", 1)]
 
@@ -718,7 +764,12 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
         assert again.status == 200 and await again.json() == stored
         found = await (await client.get(f"{sets}?source_key=evaluation:e1", headers=AUTH)).json()
-        assert found == {"owner": "acme", "sets": [{key: stored[key] for key in stored if key != "owner"}]}
+        assert found == {
+            "owner": "acme",
+            "sets": [{key: stored[key] for key in stored if key != "owner"}],
+            "next": None,
+            "next_name": None,
+        }
         assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
         assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
         # A read by names answers the stored sets among them.
@@ -734,10 +785,12 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         plain = {"ids": ["t2"], "patch": {"trajectory_sets": ["day/1"]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=plain)).status == 200
-        listed = (await (await client.get(sets, headers=AUTH)).json())["sets"]
-        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == [
-            ("day/1", 1, None),
-            (stored["name"], 1, "evaluation:e1"),
+        listing = await (await client.get(sets, headers=AUTH)).json()
+        assert listing.keys() == found.keys()
+        listed = listing["sets"]
+        assert [(each["kind"], each["name"], each["item_count"], each["source_key"]) for each in listed] == [
+            ("trajectory_set", "day/1", 1, None),
+            ("trajectory_set", stored["name"], 1, "evaluation:e1"),
         ]
         assert listed[0]["attributes"] is None and listed[0]["created_at"] is None
         assert listed[1]["attributes"] == body["attributes"] and listed[1]["created_at"] == stored["created_at"]
@@ -841,6 +894,35 @@ def test_a_weight_recipe_refuses_each_new_item_that_holds_an_image(tmp_path: Pat
         assert "item 't' holds an image" in await refused.text()
         assert dispatcher.data.store.query("acme", ItemFilter()) == ()
         assert (await client.post(data, headers=AUTH, json=record_item_body("r3", "q", {}))).status == 201
+
+    served(dispatcher, check)
+
+
+def test_a_backend_that_trains_on_images_takes_a_trajectory_with_its_images(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(StubFacts, "modalities", frozenset({"text", "image"}))
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+    data = "/reef/namespaces/acme/data"
+
+    def document(name: str, path: str) -> bytes:
+        image = {"type": "image", "source": {"media_type": "image/png", "path": path}}
+        steps = [
+            {"step_id": 1, "source": "user", "message": [image]},
+            {"step_id": 2, "source": "agent", "message": "a"},
+        ]
+        trajectory = {"schema_version": "ATIF-v1.4", "session_id": name, "agent": {"name": "a"}, "steps": steps}
+        return (json.dumps(trajectory) + "\n").encode()
+
+    async def check(client: TestClient) -> None:
+        inline = document("t", "data:image/png;base64,AAAA")
+        stored = await upload_trajectories(client, AUTH, lines=inline, base=data)
+        assert stored.status == 201, await stored.text()
+        for path in ("https://example.com/a.png", "a.png"):
+            refused = await upload_trajectories(client, AUTH, lines=document("u", path), base=data)
+            assert refused.status == 400
+            assert "item 'u' holds an image that cannot train" in await refused.text()
+        # A record keeps no image, because the recipes read its text only.
+        refused = await client.post(data, headers=AUTH, json=record_item_body("r1", [IMAGE_PART], {}))
+        assert refused.status == 400 and "does not train on images of records" in await refused.text()
 
     served(dispatcher, check)
 
@@ -979,7 +1061,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
     live = replace(
         live_objects(UploadComponent(recipe.batches, recipe.start), runtime),
         data_service=DataServiceReads(
-            url="http://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
+            url="https://data.internal:8000/", credentials=StaticDataServiceCredentials("data-token")
         ),
     )
     dispatcher = dispatcher_for(tmp_path, recipe, live=live)
@@ -991,7 +1073,7 @@ def test_a_deployment_that_names_the_data_service_gives_the_stages_its_reads(tmp
         assert isinstance(reads, ServiceTaskReads)
         opened = reads.open("generated-tasks")
         assert (opened.url, opened.credentials.credential("math"), opened.scenario) == (
-            "http://data.internal:8000",
+            "https://data.internal:8000",
             "data-token",
             "math",
         )
@@ -1022,7 +1104,7 @@ class ScenarioCredentials(DataServiceCredentials):
 def test_each_read_sends_the_credential_that_the_deployment_gives_for_its_scenario(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
     settings = ServiceSettings(
-        data_url="http://data.internal",
+        data_url="https://data.internal",
         data_credentials={"module": f"{__name__}:ScenarioCredentials", "config": {"scenarios": ["math"]}},
     )
     credentials = data_credentials(settings, {})
@@ -1084,3 +1166,68 @@ def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_servi
         assert asked and set(asked) == {"math"}
 
     served(dispatcher, check)
+
+
+@pytest.mark.parametrize(
+    ("url", "error"),
+    [
+        ("http://data.internal", "requires HTTPS outside loopback"),
+        ("http://10.0.0.5:8000", "requires HTTPS outside loopback"),
+        ("https://user:secret@data.internal", "unambiguous"),
+        ("https://data.internal/?debug=1", "unambiguous"),
+        ("ftp://data.internal", "unambiguous"),
+        ("", "non-empty"),
+    ],
+)
+def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
+    credentials = StaticDataServiceCredentials(TOKEN)
+    with pytest.raises(ValueError, match=error):
+        DataServiceReads(url, credentials)
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskReads(url, credentials, "math")
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskStoreReads(url, credentials, "math", "generated-tasks")
+    with pytest.raises(ValueError, match=error):
+        ServiceSampleListing(url, credentials, "math")
+    with pytest.raises(ValueError, match=error):
+        DataClient(url, token=TOKEN)
+
+
+@pytest.mark.parametrize(
+    ("url", "kept"),
+    [
+        ("https://data.internal:8000/", "https://data.internal:8000"),
+        (" https://data.internal/reef-data/ ", "https://data.internal/reef-data"),
+        ("http://localhost:8000", "http://localhost:8000"),
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("http://[::1]:8000", "http://[::1]:8000"),
+    ],
+)
+def test_a_data_service_url_over_https_or_loopback_is_kept(url: str, kept: str) -> None:
+    assert DataServiceReads(url, StaticDataServiceCredentials(TOKEN)).url == kept
+
+
+def test_a_data_service_read_ignores_proxies_and_trusts_the_configured_certificates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token goes to the data service, not to a proxy of the environment. A private certificate authority in
+    ``SSL_CERT_FILE`` still signs the service's certificate."""
+    bundle = Path(certifi.where()).read_text()
+    first = bundle[bundle.index("-----BEGIN CERTIFICATE-----") : bundle.index("-----END CERTIFICATE-----") + 25]
+    authority = tmp_path / "authority.pem"
+    authority.write_text(first + "\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority))
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    requests = []
+
+    def get(url: str, **options: object) -> httpx.Response:
+        requests.append(options)
+        return httpx.Response(200, json={"tasks": []}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    read_json("https://data.example", TOKEN, "/reef/v1/tasks", {})
+    [options] = requests
+    assert options["trust_env"] is False
+    certificates = options["verify"]
+    assert isinstance(certificates, ssl.SSLContext)
+    assert len(certificates.get_ca_certs()) == 1

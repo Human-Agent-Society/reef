@@ -198,7 +198,7 @@ def benchmark_tasks(settings: Settings) -> list[list[str]]:
     except ReefClientError as exc:
         if exc.status not in (400, 404):
             raise
-        raise SettingsError(f"the scenario does not use the benchmark {settings.benchmark!r}: {exc.body}") from exc
+        raise SettingsError(f"the scenario does not use the benchmark {settings.benchmark!r}: {exc.message}") from exc
     held_out = [task["name"] for task in tasks if list(task["splits"]) != ["train"]]
     if held_out:
         raise SettingsError(
@@ -338,7 +338,7 @@ def propose_tree(search: Search, settings: Settings) -> bool:
         except ReefClientError as exc:
             if exc.status not in (400, 413):
                 raise
-            raise ValueError(exc.body) from exc
+            raise ValueError(exc.message) from exc
     except ValueError as exc:
         search.refuse(str(exc))
         return True
@@ -426,7 +426,7 @@ def propose(search: Search) -> bool:
     except ReefClientError as exc:
         if exc.status != 400:
             raise
-        print(f"the new tree does not serve: {exc.body}")
+        print(f"the new tree does not serve: {exc.message}")
         search.proposed = None
         return True
     return False

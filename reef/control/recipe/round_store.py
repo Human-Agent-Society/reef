@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
-from reef.control.scenario.scenario import Scenario
+from reef.control.scenario.scenario import RunReports, Scenario
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import RoundPhase
 from reef.core.recipe_rounds.round_values import RoundSummary
@@ -109,8 +109,8 @@ class RoundResume:
             raise RoundStoreError("script is src or tests, beside done")
 
     def document(self) -> dict[str, JsonValue]:
-        """The condition as the JSON object that the store keeps and the round route answers: its one condition,
-        with the three counts beside ``new_records``."""
+        """The condition as the JSON object that the store keeps: its one condition, with the three counts beside
+        ``new_records``."""
         if self.new_records is not None:
             document: dict[str, JsonValue] = {"new_records": self.new_records, "after_sequence": self.after_sequence}
             if self.request_type is not None:
@@ -125,6 +125,14 @@ class RoundResume:
             # not open the round while the evaluation runs, as it would with "done".
             return {"evaluation": self.done, "script": self.script, "at": NEVER}
         return {"done": self.done}
+
+    def answer(self) -> dict[str, JsonValue]:
+        """The condition as the JSON object that the round routes answer: ``document``, without the ``at`` that it adds
+        for an evaluation. That time never comes and is for an older release alone."""
+        document = self.document()
+        if self.script is not None:
+            document.pop("at")
+        return document
 
     @classmethod
     def from_document(cls, document: JsonValue) -> RoundResume:
@@ -308,8 +316,9 @@ class RoundRecord:
     """One attempt of one round of a scenario's recipe, as the round store keeps it.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1. ``stage`` is ``src`` while ``src``
-    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` and
-    ``serving_artifact`` are the artifacts of the round's context, each None while the runtime has none.
+    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` is
+    the training start when the attempt opened, also when it did not serve, and ``serving_artifact`` the active
+    artifact then, also while its runtime was stopped (``RoundContext``); each is None while the scenario had none.
     ``candidates`` holds the distinct non-empty artifact IDs that ``src`` proposed, in order, at most
     ``MAX_CANDIDATES``. ``resume`` is the condition of the next round that a script set, or None: the next round
     opens once this round is decided. ``finish_reason`` is the non-empty reason, at most ``MAX_REASON_CHARACTERS``
@@ -350,8 +359,8 @@ class RoundRecord:
             raise RoundStoreError("a round's activation commit is an integer from 0")
 
     def document(self) -> dict[str, JsonValue]:
-        """The record as the JSON object that the store keeps and the routes answer. ``activation_commit`` is left
-        out while it is None, so the scripts of a round, which end before control decides it, never see it."""
+        """The record as the JSON object that the store keeps. ``activation_commit`` is left out while it is None, so
+        the scripts of a round, which end before control decides it, never see it."""
         document: dict[str, JsonValue] = {
             "round": self.round,
             "attempt": self.attempt,
@@ -365,6 +374,10 @@ class RoundRecord:
         if self.activation_commit is not None:
             document["activation_commit"] = self.activation_commit
         return document
+
+    def answer(self) -> dict[str, JsonValue]:
+        """The record as the JSON object that the routes answer: ``document`` with ``RoundResume.answer``."""
+        return self.document() | {"resume": None if self.resume is None else self.resume.answer()}
 
     @classmethod
     def from_document(cls, document: dict[str, JsonValue]) -> RoundRecord:
@@ -403,9 +416,9 @@ class RecipeRun:
     its manifest): each candidate of a round is an artifact of it. ``config`` is the manifest's ``config`` with the
     config that started the run merged in. ``actions`` and ``objectives`` are the manifest's ``permissions.actions``,
     sorted, and ``permissions.objectives``: the actions that ``src`` may take and the objectives that ``train`` may
-    name. ``state``
-    is ``running`` until the run ends: ``finished`` (a script finished it), ``stopped`` (a person stopped it) or
-    ``failed``. ``reason`` explains an ended run, and is None while it runs.
+    name. ``report_schema`` is the JSON Schema of client reports that the manifest's ``report`` names, or None for a
+    recipe that takes every report. ``state`` is ``running`` until the run ends: ``finished`` (a script finished it),
+    ``stopped`` (a person stopped it) or ``failed``. ``reason`` explains an ended run, and is None while it runs.
     Purpose: ``ScenarioRecipeRuns`` keeps it; the run routes answer it, and the round loop runs the running one.
     """
 
@@ -417,6 +430,7 @@ class RecipeRun:
     reason: str | None = None
     actions: tuple[str, ...] = ()
     objectives: tuple[str, ...] = ()
+    report_schema: dict[str, JsonValue] | None = None
 
     def __post_init__(self) -> None:
         if not RUN_ID_PATTERN.fullmatch(self.run_id):
@@ -439,6 +453,7 @@ class RecipeRun:
             "reason": self.reason,
             "actions": list(self.actions),
             "objectives": list(self.objectives),
+            "report_schema": None if self.report_schema is None else object_copy(self.report_schema),
         }
 
     @classmethod
@@ -447,6 +462,10 @@ class RecipeRun:
         config = document["config"]
         if not isinstance(config, dict):
             raise RoundStoreError("a stored run's config is an object")
+        # A run of a release before the report schemas has none, and takes every report.
+        report_schema = document.get("report_schema")
+        if report_schema is not None and not isinstance(report_schema, dict):
+            raise RoundStoreError("a stored run's report_schema is an object or null")
         return cls(
             run_id=str(document["run_id"]),
             source=str(document["source"]),
@@ -457,30 +476,43 @@ class RecipeRun:
             # A run of a release before the actions permits none.
             actions=text_tuple(document.get("actions", [])),
             objectives=text_tuple(document.get("objectives", [])),
+            report_schema=report_schema,
         )
+
+
+def read_run(store: TaskStore, run_id: str) -> RecipeRun | None:
+    """The run ``run_id`` in ``store``, a scenario's task store ``recipe-runs``, or None when it holds no such run."""
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        return None
+    document = store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
+    return None if document is None else RecipeRun.from_document(json.loads(document))
 
 
 class ScenarioRecipeRuns:
     """The recipe runs of one scenario, in the scenario's task store ``recipe-runs``: one record for each run.
 
     At most one record has the state ``running``: ``start`` checks it under the scenario's lock, which the caller holds
-    around each call.
+    around each call. ``reports`` is the loaded scenario's ``run_reports``.
     """
 
-    def __init__(self, store: TaskStore) -> None:
+    def __init__(self, store: TaskStore, reports: RunReports) -> None:
         self.store = store
+        self.reports = reports
 
     def read(self, run_id: str) -> RecipeRun | None:
         """The run ``run_id``, or None when the scenario has no such run."""
-        if not RUN_ID_PATTERN.fullmatch(run_id):
-            return None
-        document = self.store.state_document(f"{RUN_KEY_PREFIX}{run_id}")
-        return None if document is None else RecipeRun.from_document(json.loads(document))
+        return read_run(self.store, run_id)
 
     def running(self) -> RecipeRun | None:
         """The run whose state is ``running``, or None. Each start and end writes one run's record and nothing else,
         so this record alone says which run runs: no second document can disagree with it."""
         return next((run for run in self.runs() if run.state == "running"), None)
+
+    def require_no_run(self) -> None:
+        """Raise ``RunConflictError`` while a run runs."""
+        running = self.running()
+        if running is not None:
+            raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
 
     def need_steps(self) -> bool:
         """Whether the round loop still has a step to take on the scenario: a run runs, or a run that ended keeps a
@@ -507,14 +539,20 @@ class ScenarioRecipeRuns:
         *,
         actions: Iterable[str] = (),
         objectives: Sequence[str] = (),
+        report_schema: dict[str, JsonValue] | None = None,
     ) -> RecipeRun:
         """Start a run of the recipe source ``source``, which trains the component ``target``, with ``config``, and
-        permits ``src`` the ``actions`` and the ``objectives``; ``RunConflictError`` while a run runs."""
-        running = self.running()
-        if running is not None:
-            raise RunConflictError(f"the scenario runs recipe run {running.run_id}: stop it first")
+        permits ``src`` the ``actions`` and the ``objectives``. While it runs, Reef takes only reports that match
+        ``report_schema``, or every report for None. ``RunConflictError`` while a run runs."""
+        self.require_no_run()
         run = RecipeRun(
-            uuid.uuid4().hex, source, target, config, actions=tuple(sorted(actions)), objectives=tuple(objectives)
+            uuid.uuid4().hex,
+            source,
+            target,
+            config,
+            actions=tuple(sorted(actions)),
+            objectives=tuple(objectives),
+            report_schema=report_schema,
         )
         return self.write(run)
 
@@ -526,7 +564,9 @@ class ScenarioRecipeRuns:
         return self.write(replace(stored, state=state, reason=reason))
 
     def write(self, run: RecipeRun) -> RecipeRun:
-        """Store ``run`` under its ID, and return it."""
+        """Store ``run`` under its ID, and return it. The next report reads the runs again (``running_report_schema``),
+        also when the write fails."""
+        self.reports.is_known, self.reports.schema = False, None
         self.store.write_state_document(key=f"{RUN_KEY_PREFIX}{run.run_id}", document=json.dumps(run.document()))
         return run
 
@@ -553,6 +593,12 @@ class ScenarioRounds:
         if document is None:
             return None
         return RoundRecord.from_document(json.loads(document))
+
+    def newest(self, count: int) -> tuple[RoundRecord, ...]:
+        """The records of the ``count`` highest rounds, in increasing order of round; ``count`` is from 1."""
+        keys = self.store.state_document_keys(prefix=f"{self.prefix}round/")[-count:]
+        documents = (self.store.state_document(key) for key in keys)
+        return tuple(RoundRecord.from_document(json.loads(item)) for item in documents if item is not None)
 
     def open(self, round: int, attempt: int, start_artifact: str | None, serving_artifact: str | None) -> RoundRecord:
         """Open ``attempt`` of ``round`` in the ``src`` stage, and return its record.
@@ -657,6 +703,11 @@ class ScenarioRounds:
         """Store the summary of the decided round ``summary.round``, which later rounds read (``summaries``)."""
         key = f"{self.prefix}summary/{summary.round:09d}"
         self.store.write_state_document(key=key, document=json.dumps(summary.document(for_tests=True)))
+
+    def summary(self, round: int) -> RoundSummary | None:
+        """The summary of ``round``, or None while it is not decided."""
+        document = self.store.state_document(f"{self.prefix}summary/{round:09d}")
+        return None if document is None else RoundSummary.from_document(json.loads(document))
 
     def summaries(self) -> tuple[RoundSummary, ...]:
         """The summary of each decided round, in increasing order of round."""
@@ -783,7 +834,19 @@ def optional_text(value: JsonValue) -> str | None:
 
 def scenario_recipe_runs(current: Scenario) -> ScenarioRecipeRuns:
     """The recipe runs of the scenario ``current``. The caller holds the scenario's lock."""
-    return ScenarioRecipeRuns(current.store.tasks.open(RUNS_STORE_NAME))
+    return ScenarioRecipeRuns(current.store.tasks.open(RUNS_STORE_NAME), current.run_reports)
+
+
+def running_report_schema(current: Scenario) -> dict[str, JsonValue] | None:
+    """The JSON Schema that the running run of ``current`` checks reports with, or None when no run runs or its recipe
+    names none. The first call after a load or a change of a run reads the store; the others read memory. Only the
+    process that runs control may call it, since it alone changes the runs. The caller holds the scenario's lock."""
+    reports = current.run_reports
+    if not reports.is_known:
+        run = scenario_recipe_runs(current).running()
+        reports.schema = None if run is None else run.report_schema
+        reports.is_known = True
+    return reports.schema
 
 
 def scenario_recipe_rounds(current: Scenario, run_id: str) -> ScenarioRounds:

@@ -35,7 +35,6 @@ GUIDES = (
     REPO_ROOT / "docs" / "developer-guide" / "write-a-recipe.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-model.rst",
     REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness.rst",
-    REPO_ROOT / "docs" / "user-guide" / "evolve-your-harness-memory.rst",
 )
 # The files whose lines the YAML blocks of the guides show: the deployment files, the recipe files and the manifests
 # of the recipe directories.
@@ -45,10 +44,8 @@ DEPLOYMENT_FILES = (
     RECIPE / "recipe.yml",
     REPO_ROOT / "recipes" / "sdft" / "examples" / "quickstart" / "serve.yaml",
     REPO_ROOT / "recipes" / "sdft" / "recipe" / "recipe.yml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "serve.yaml",
-    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "recipe.yaml",
-    REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "serve.yaml",
-    REPO_ROOT / "recipes" / "reasoning_bank" / "examples" / "recipe.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "examples" / "aime" / "rounds" / "serve.yaml",
+    REPO_ROOT / "recipes" / "gepa" / "recipe" / "recipe.yml",
 )
 ENVIRONMENT = {"REEF_TOKEN": "test-token", "TINKER_API_KEY": "test-key", "REEF_MINIMAL_STATE_DIR": "/tmp/reef-minimal"}
 

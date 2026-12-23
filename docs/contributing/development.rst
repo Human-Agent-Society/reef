@@ -1,23 +1,56 @@
 Development
 ===========
 
-Set up a checkout and check your change before review. Use the
+This page sets up a checkout of Reef and checks your change before review. At the end you have a Python environment
+that runs Reef's tests from your checkout. Use the
 `codebase map <https://github.com/Human-Agent-Society/reef/blob/main/reef/README.md>`__ to find the owning package.
+
+You need:
+
+- Python 3.12 or newer, and ``uv``. CI uses 3.12.
+- Git LFS, for the artifact and checkpoint tests.
+- Node.js 22, only to check the documentation.
+- A GPU only for work on Slime or on a real engine.
 
 Setup
 -----
 
-Use ``uv`` and Python 3.12 or newer. CI uses 3.12.
-Install Git LFS for artifact and checkpoint tests.
-Reuse an existing ``.venv`` or set up a new checkout with these commands.
+Run these steps from the repository root. With an existing ``.venv``, skip step 2.
 
-.. code:: bash
+.. container:: steps
 
-   git submodule update --init --recursive
-   uv venv --python 3.12
-   source .venv/bin/activate
-   uv pip install -e ".[dev]" -e ./third_party/reef-client
-   pre-commit install
+   #. Get the submodules, which include ``reef-client``:
+
+      .. code:: bash
+
+         git submodule update --init --recursive
+
+   #. Create the environment:
+
+      .. code:: bash
+
+         uv venv --python 3.12
+
+   #. Activate it, and install Reef, its development tools and ``reef-client``:
+
+      .. code:: bash
+
+         source .venv/bin/activate
+         uv pip install -e ".[dev]" -e ./third_party/reef-client
+
+   #. Install the Git hooks, which check each commit:
+
+      .. code:: bash
+
+         pre-commit install
+
+   #. Run one test file to check the environment:
+
+      .. code:: bash
+
+         .venv/bin/python -m pytest tests/artifact/test_reef_artifacts.py -q
+
+      The last line of the output says that every test passed, such as ``25 passed in 0.68s``.
 
 For Slime work, use the supported environment in
 `docker/README.md <https://github.com/Human-Agent-Society/reef/blob/main/docker/README.md>`__
@@ -34,14 +67,9 @@ Keep ``--no-deps`` to preserve the container's CUDA-compatible stack.
 Checks
 ------
 
-Activate ``.venv`` and start with the smallest test that exercises the change:
-
-.. code:: bash
-
-   .venv/bin/python -m pytest tests/artifact/test_reef_artifacts.py -q
-
-Keep test files in ``tmp_path`` and allocate ports dynamically. Follow the
-`test directory map <https://github.com/Human-Agent-Society/reef/blob/main/tests/AGENTS.md>`__.
+Activate ``.venv`` and start with the smallest test that exercises the change. Give pytest its file, as in the last
+step of `Setup`_. The `test directory map <https://github.com/Human-Agent-Society/reef/blob/main/tests/AGENTS.md>`__
+says which directory owns a behavior. Keep test files in ``tmp_path`` and allocate ports dynamically.
 
 Before requesting review for Python changes, run:
 
@@ -52,8 +80,32 @@ Before requesting review for Python changes, run:
    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
      .venv/bin/python -m pytest tests/ -n 8
 
-Full collection requires the training dependencies. Use ``-n 0`` to diagnose a failure serially.
-See the `CI workflow <https://github.com/Human-Agent-Society/reef/blob/main/.github/workflows/ci.yml>`__ for environment details.
+The full suite needs the training packages, but no GPU. CI installs a CPU build of torch, Ray, and Slime without its
+dependencies. For the same environment, follow the install steps of the job ``test-suites`` in the
+`CI workflow <https://github.com/Human-Agent-Society/reef/blob/main/.github/workflows/ci.yml>`__.
+
+Generated pages
+---------------
+
+Scripts write some reference pages and the layer diagram from the code. Do not edit these by hand. After a change
+below, run the script and commit its output:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - You changed
+     - Run
+   * - A deployment or recipe setting
+     - ``python .github/scripts/check_settings_reference.py --write``
+   * - A service, a work queue or its messages
+     - ``python .github/scripts/check_service_reference.py --write``
+   * - A module of ``reef/plugins``, or the docstring of a class that it lists
+     - ``python .github/scripts/check_plugin_reference.py --write``
+   * - The packages of ``reef/``, after you update ``reef/README.md``
+     - ``python .github/scripts/check_codebase_structure.py --write``
+
+Without ``--write``, each script only checks, and fails when its page is out of date.
 
 Integration checks
 ------------------
@@ -81,3 +133,24 @@ Use Node.js 22. Run these commands from the repository root.
 
 The checks validate links and documented contracts. Inspect changed pages
 with ``npm run dev`` after editing their structure or layout.
+
+When a check fails
+------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
+
+   * - You see
+     - Do this
+   * - A test fails only in the parallel run
+     - Run it with ``-n 0``. Each test must pass alone and in any order.
+   * - An import error for ``torch``, ``ray`` or ``slime``
+     - Install the training packages (`Checks`_), or run only the test files of your change.
+   * - A Git LFS test fails only on your machine
+     - Set ``GIT_CONFIG_GLOBAL`` and ``GIT_CONFIG_SYSTEM`` to ``/dev/null``, as in `Checks`_.
+   * - A test says that a generated page or the diagram is out of date
+     - Run its script with ``--write`` (`Generated pages`_).
+
+Next, `find where your change belongs <codebase-structure.rst>`__, and open a pull request as `CONTRIBUTING.md
+<https://github.com/Human-Agent-Society/reef/blob/main/CONTRIBUTING.md#make-a-pull-request>`__ says.

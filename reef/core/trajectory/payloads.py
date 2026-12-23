@@ -23,19 +23,16 @@ original value exactly, so ``provider_payload(atif_call(P))`` equals ``P``.
 from __future__ import annotations
 
 import json
-import mimetypes
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.protocol.base import canonical_json
+from reef.protocol.training.images import image_path
 
 #: The providers whose payload shapes this module knows.
 OPENAI_CHAT = "openai-chat"
 ANTHROPIC = "anthropic"
 OPENAI_RESPONSES = "openai-responses"
-
-#: The media types that an ATIF image part can name.
-ATIF_IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 
 
 def patch_of(original: Any, rendered: Any) -> dict[str, Any] | None:
@@ -119,24 +116,6 @@ def without_patch(element: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # --- Content ---------------------------------------------------------------------------------------------------
-
-
-def image_path(part: Mapping[str, Any]) -> tuple[str, str] | None:
-    """The ``(media_type, path)`` of a provider image part that ATIF can name, or ``None``."""
-    source = part.get("source")
-    image_url = part.get("image_url")
-    path = image_url.get("url") if isinstance(image_url, Mapping) else image_url
-    if isinstance(source, Mapping):
-        if source.get("type") == "base64":
-            path = f"data:{source.get('media_type')};base64,{source.get('data')}"
-        else:
-            path = path or source.get("url") or source.get("path")
-    if not isinstance(path, str):
-        return None
-    media_type = (source.get("media_type") if isinstance(source, Mapping) else None) or (
-        path[5:].split(";", 1)[0] if path.startswith("data:") else mimetypes.guess_type(path.split("?", 1)[0])[0]
-    )
-    return (media_type, path) if media_type in ATIF_IMAGE_TYPES else None
 
 
 def atif_message(content: Any) -> str | list[dict[str, Any]]:

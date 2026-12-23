@@ -75,7 +75,6 @@ class HarborSettings:
     concurrency: int = 2
     verifier_timeout_reward: float | None = None
     scaffold_tolerance: int = 8
-    step_deadline_seconds: float | None = None
     max_failed_fraction: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -96,14 +95,6 @@ class HarborSettings:
             isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward)
         ):
             raise ValueError("verifier_timeout_reward must be a finite number or None")
-        deadline = self.step_deadline_seconds
-        if deadline is not None and (
-            isinstance(deadline, bool)
-            or not isinstance(deadline, (int, float))
-            or not math.isfinite(deadline)
-            or deadline <= 0
-        ):
-            raise ValueError("step_deadline_seconds must be a positive finite number or None")
         fraction = self.max_failed_fraction
         if fraction is not None and (
             isinstance(fraction, bool)
@@ -160,15 +151,26 @@ class RolloutSettings(HarborSettings):
     """``HarborSettings`` of a component that runs a fixed number of rollouts of each task before it trains.
 
     Values: every value of ``HarborSettings`` with ``rollouts_per_task``, an int of at least 2, the group of one task.
+    ``step_deadline_seconds`` is a positive finite number, the seconds after which no further batch of tasks starts
+    (``run_task_batches``), or None for no limit.
     Purpose: Tinker makes it from its ``rollout`` job parameter; ``run_train_tasks`` runs it.
     """
 
     rollouts_per_task: int = field(kw_only=True)
+    step_deadline_seconds: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         count = self.rollouts_per_task
         if isinstance(count, bool) or not isinstance(count, int) or count < 2:
             raise ValueError(f"rollouts_per_task must be an int of at least 2, got {count!r}")
+        deadline = self.step_deadline_seconds
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or not math.isfinite(deadline)
+            or deadline <= 0
+        ):
+            raise ValueError("step_deadline_seconds must be a positive finite number or None")
         super().__post_init__()
 
 

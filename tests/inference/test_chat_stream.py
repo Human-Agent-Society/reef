@@ -4,7 +4,14 @@ import json
 
 import pytest
 
-from reef.inference.chat_streaming import ChatStreamRelay, StreamedToolCall, _AnthropicEventWriter, _OpenAIChunkWriter
+from reef.inference.chat_streaming import (
+    ChatStreamRelay,
+    StreamedToolCall,
+    _AnthropicEventWriter,
+    _OpenAIChunkWriter,
+    sse_failure,
+    stream_error_frame,
+)
 
 
 @pytest.mark.unit
@@ -61,3 +68,25 @@ def test_the_relay_accepts_only_the_whitespace_that_a_tool_parser_strips_before_
     deltas = [event["choices"][0]["delta"] for event in events]
     assert "".join(delta.get("content") or "" for delta in deltas) == sent_after
     assert [delta["tool_calls"][0]["function"]["name"] for delta in deltas if "tool_calls" in delta] == ["bash"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("path", "event_type", "error_type"),
+    [
+        ("/v1/messages", "error", "api_error"),
+        ("/v1/chat/completions", None, "server_error"),
+    ],
+)
+def test_stream_error_frame_is_detected_by_sse_failure(path: str, event_type: str | None, error_type: str) -> None:
+    frame = stream_error_frame(path, "engine failed")
+    lines = frame.decode().strip().splitlines()
+    if event_type is None:
+        assert len(lines) == 1
+        payload = json.loads(lines[0].removeprefix("data: "))
+        assert payload == {"error": {"type": error_type, "message": "engine failed"}}
+    else:
+        assert lines[0] == f"event: {event_type}"
+        payload = json.loads(lines[1].removeprefix("data: "))
+        assert payload == {"type": "error", "error": {"type": error_type, "message": "engine failed"}}
+    assert sse_failure(frame) == "the provider reported a stream error"

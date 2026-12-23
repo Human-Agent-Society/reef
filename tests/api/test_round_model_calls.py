@@ -73,9 +73,7 @@ def inference_service(reef: ServedReef, engine: StubOpenAI) -> web.Application:
     """The app of a separate inference service on the stores of ``reef``, which loads no scenario."""
     handler = HttpInferenceHandler(f"http://127.0.0.1:{engine.server_port}")
     dispatcher = reef.dispatcher
-    return build_inference_app(
-        dispatcher.coordination, dispatcher.record_storage, FixedEngineClients(handler), tokens=TOKEN
-    )
+    return build_inference_app(dispatcher.coordination, dispatcher.storage, FixedEngineClients(handler), tokens=TOKEN)
 
 
 @pytest.mark.integration

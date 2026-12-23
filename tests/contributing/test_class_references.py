@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ EXCEPTIONS = {
 }
 
 
+@cache
 def references() -> dict[str, str]:
     """Each Reef reference of the tracked files under ``PATHS``, with the first file that has it."""
     listed = subprocess.run(

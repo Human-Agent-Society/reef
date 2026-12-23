@@ -9,11 +9,13 @@ import json
 import tarfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient
 from tests.support.job_data import job_data_ref
+from tests.support.polling import async_wait_for_value
 from tests.support.task_service_stubs import task_for
 from tests.support.trajectory_uploads import (
     TOKEN,
@@ -54,9 +56,6 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
     return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
 
 
-from tests.support.polling import async_wait_for_value
-
-
 async def finished(client: TestClient, location: str) -> dict[str, Any]:
     async def read_status() -> dict[str, Any] | None:
         status = await (await client.get(location, headers=AUTH)).json()
@@ -64,7 +63,6 @@ async def finished(client: TestClient, location: str) -> dict[str, Any]:
 
     return await async_wait_for_value(
         read_status,
-        timeout_seconds=10.0,
         interval_seconds=0.05,
         message=f"{location} did not end",
     )
@@ -215,21 +213,30 @@ def test_a_retried_trajectory_import_stores_and_reports_nothing_twice(
         dispatcher.close()
 
 
-def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(tmp_path: Path) -> None:
+def test_an_item_archive_downloads_with_the_token_or_with_a_signed_url_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000
+    monkeypatch.setattr("reef.core.http.auth.time", SimpleNamespace(time=lambda: now))
+
     async def check(client: TestClient) -> None:
+        nonlocal now
         assert (await upload_trajectories(client, AUTH, "t1", scenario=None, base=DATA)).status == 201
         archive = f"{DATA}/t1/archive"
         assert json.loads(await (await client.get(archive, headers=AUTH)).read()) == atif("t1")
         assert (await client.get(archive)).status == 401
 
         signed = await (await client.get(f"{archive}?signed=1&expires_in=60", headers=AUTH)).json()
-        assert signed["expires_at"] > time.time()
+        assert signed["expires_at"] == now + 60
         response = await client.get(signed["url"])
         assert response.status == 200 and json.loads(await response.read()) == atif("t1")
         # The signature opens that download alone, and only until it expires.
         assert (await client.get(signed["url"].replace("/t1/", "/t2/"))).status == 401
-        assert (await client.get(signed["url"].replace("expires=", "expires=1"))).status == 401
+        extended = signed["url"].replace(f"expires={now + 60}", f"expires={now + 120}")
+        assert (await client.get(extended)).status == 401
         assert (await client.get(f"{archive}?signed=1&expires_in=0", headers=AUTH)).status == 400
+        now += 61
+        assert (await client.get(signed["url"])).status == 401
 
     served(dispatcher_for(tmp_path, UploadRecipe()), check)
 

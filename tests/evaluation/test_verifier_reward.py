@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from reef.core.tasks.harbor import primary_reward
-from reef.evaluation.harness.scoring import TaskScorer, VerifierRewardScorer, verifier_reward
+from reef.evaluation.harness.scoring import TaskScorer, VerifierFailedError, VerifierRewardScorer, verifier_reward
 from reef.harness.runs.run import TaskResult
 
 TASK = "/tasks/openenv-00012-003-deduction"
@@ -37,8 +37,7 @@ def verifier(
         (task_run(verifier({"reward": 0})), 0.0),
         (task_run(verifier({"tests_total": 10, "tests_passed": 7, "reward": 0.7})), 0.7),
         (task_run(verifier({"accuracy": 1})), 1.0),
-        (task_run(verifier({}, failed=True)), 0.0),
-        (task_run(verifier({}, failed=True), exit_code=1), 0.0),
+        # The run stopped before its verifier, so the tree gave no answer.
         (task_run(exit_code=1), 0.0),
     ],
 )
@@ -56,13 +55,31 @@ def test_the_verifier_reward_is_the_score(result: TaskResult, expected: float) -
             task_run(verifier({"tests_total": 10, "tests_passed": 7})),
             "wrote \\['tests_passed', 'tests_total'\\] and no",
         ),
-        (task_run(verifier({"reward": float("nan")})), "must be a finite number"),
-        (task_run(verifier({"reward": True})), "must be a finite number"),
-        (task_run(verifier({"reward": "1"})), "must be a finite number"),
     ],
 )
 def test_a_record_that_cannot_be_scored_is_an_error(result: TaskResult, message: str) -> None:
     with pytest.raises(ValueError, match=message):
+        verifier_reward(TASK, result)
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (task_run(verifier({}, failed=True)), "wrote no reward$"),
+        (task_run(verifier({}, failed=True), exit_code=1), "wrote no reward$"),
+        (task_run({"type": "verifier", "task": TASK, "failed": False}), "wrote no reward$"),
+        (task_run(verifier({"reward": None})), "wrote no reward$"),
+        (task_run(verifier({"accuracy": None})), "wrote no reward$"),
+        (task_run(verifier({"reward": float("nan")})), "must be a finite number, not nan"),
+        (task_run(verifier({"reward": float("inf")})), "must be a finite number, not inf"),
+        (task_run(verifier({"reward": True})), "must be a finite number"),
+        (task_run(verifier({"reward": "1"})), "must be a finite number"),
+    ],
+)
+def test_a_verifier_that_gave_no_finite_reward_fails_the_run_and_never_scores_0(
+    result: TaskResult, message: str
+) -> None:
+    with pytest.raises(VerifierFailedError, match=message):
         verifier_reward(TASK, result)
 
 

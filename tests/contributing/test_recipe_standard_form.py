@@ -7,12 +7,14 @@ overridden hook, a table of references or a file named after an internal concept
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 
 import pytest
 
 from reef.control.recipe.base import Recipe, WeightTrainingRecipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
+from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.protocol.evaluation.selection import Evaluation
 from reef.train.jobs.distill import DistillJobData
 from reef.train.jobs.traces import TraceJobData
@@ -24,6 +26,15 @@ RECIPE_MODULES = sorted(
 )
 #: The hooks that the declarations replace: no recipe overrides one.
 REPLACED_HOOKS = ("report_type", "pipeline_spec", "default_parameters")
+#: The recipe directories, and the config files of their examples (``reef recipe run --config @config.json``).
+RECIPE_DIRECTORIES = sorted(path.parent for path in (REPO_ROOT / "recipes").glob("**/recipe/recipe.yml"))
+RUN_CONFIGS = [
+    (directory, path)
+    for directory in RECIPE_DIRECTORIES
+    for path in sorted((directory.parent / "examples").rglob("config*.json"))
+]
+#: The keys of a recipe directory that calls one model.
+MODEL_KEYS = {"model", "model_url", "model_api", "model_api_key_env", "model_timeout_s"}
 
 
 def recipe_classes() -> list[type[Recipe]]:
@@ -49,7 +60,7 @@ def reference(recipe: type[Recipe]) -> str:
 @pytest.mark.unit
 def test_the_repository_has_the_recipes_that_the_test_checks() -> None:
     names = {recipe.__name__ for recipe in RECIPES}
-    assert {"OpenClawRLRecipe", "TTTDRecipe", "ReefineRecipe"} <= names
+    assert "ReefineRecipe" in names
 
 
 @pytest.mark.unit
@@ -84,3 +95,25 @@ def test_a_recipe_package_has_no_file_of_the_older_layout() -> None:
     assert (
         not older
     ), f"name each file by the service that runs it (samples.py, jobs.py, algorithm.py, worker.py): {older}"
+
+
+@pytest.mark.unit
+def test_an_example_config_sets_only_keys_that_its_recipe_declares() -> None:
+    assert RUN_CONFIGS
+    for directory, path in RUN_CONFIGS:
+        # Reef refuses a run with another key.
+        unknown = set(json.loads(path.read_text())) - set(read_recipe_manifest(directory).config)
+        assert not unknown, f"{path.relative_to(REPO_ROOT)}: {sorted(unknown)}"
+
+
+@pytest.mark.unit
+def test_a_recipe_that_calls_one_model_has_the_shared_model_keys() -> None:
+    callers = 0
+    for directory in RECIPE_DIRECTORIES:
+        config = read_recipe_manifest(directory).config
+        if "model" in config:
+            callers += 1
+            assert set(config) >= MODEL_KEYS, directory
+            assert "models" not in config, f"{directory}: models is for a recipe that calls several models"
+            assert config["model"] in ("active", ""), f"{directory}: active is the model that the scenario serves"
+    assert callers == 4

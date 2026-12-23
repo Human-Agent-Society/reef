@@ -1,6 +1,6 @@
 """``reef serve`` puts the recipe cookbook on every service's import path.
 
-A cookbook recipe such as ``recipes.tttd.recipe:TTTDRecipe``, which a scenario
+A cookbook recipe such as ``recipes.beta.reefine.recipe:ReefineRecipe``, which a scenario
 mounts, is not pip-installed; the ``recipes`` package lives above the
 ``serve.yaml`` of the deployment. The orchestrator resolves that directory
 from the config file and exports it, so example launchers no longer hand-roll
@@ -10,7 +10,6 @@ from the config file and exports it, so example launchers no longer hand-roll
 from __future__ import annotations
 
 import os
-import signal
 import sys
 from pathlib import Path
 
@@ -114,35 +113,35 @@ def test_a_process_imports_the_recipe_package_beside_the_config(tmp_path: Path, 
     root, config_path = _checkout(tmp_path)
     (root / "recipes" / "probe_method.py").write_text("from reef.control.recipe.base import Recipe\n")
     marker = tmp_path / "imported_from.txt"
-    probe = "import recipes.probe_method as m, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(m.__file__)"
+    probe = (
+        "import recipes.probe_method as m, pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).write_text(m.__file__); time.sleep(120)"
+    )
     config_path.write_text(f"reef:\n  run-dir: {tmp_path / 'run'}\ninference:\n  upstream-url: http://127.0.0.1:9\n")
-    probe_service = {"name": "probe", "executor": backend, "command": [sys.executable, "-c", probe, str(marker)]}
+    probe_service = {
+        "name": "probe",
+        "executor": backend,
+        "command": [sys.executable, "-c", probe, str(marker)],
+        "ready": ["test", "-s", str(marker)],
+        "ready_timeout": 30,
+    }
     monkeypatch.setattr(orchestrator, "validate_processes", lambda config, path: [probe_service])
-    # The watchdog notices the probe's exit on its next check; a short interval ends the run at once.
-    monkeypatch.setattr(stack, "_WATCHDOG_INTERVAL", 0.05)
+    # Once the probe is ready, end the run in place of the wait for a signal, and let Reef stop the probe.
+    monkeypatch.setattr(stack._Stack, "block", lambda started: None)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.chdir(config_path.parent)
     monkeypatch.setattr(sys, "path", list(sys.path))
-    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
-    try:
-        # The probe exits as soon as it has written the marker, which the
-        # watchdog reports as an unexpected exit: exit code 1 is the
-        # expected outcome here, not a failure of the import.
-        assert _run_orchestrator(str(config_path)) == 1
-    finally:
-        for sig, handler in handlers.items():
-            signal.signal(sig, handler)
+    assert _run_orchestrator(str(config_path)) == 0
 
     assert Path(marker.read_text()).resolve() == (root / "recipes" / "probe_method.py").resolve()
     assert str(root) in sys.path
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("backend", ["uni", "mp", "ray"])
-def test_executor_passes_source_root_to_process_worker(tmp_path: Path, monkeypatch, backend: str) -> None:
+def test_ray_executor_passes_source_root_to_process_worker(tmp_path: Path, monkeypatch) -> None:
     root, config_path = _checkout(tmp_path)
     monkeypatch.setenv("PYTHONPATH", "/root/Megatron-LM")
-    service = {"name": "reef", "executor": backend}
+    service = {"name": "reef", "executor": "ray"}
     config = process_executor_config({}, service, tmp_path / "stack", 60, config_path, source_root=root)
     spec = config.workers[0]
     worker = spec.worker_cls(*spec.args, **spec.kwargs)

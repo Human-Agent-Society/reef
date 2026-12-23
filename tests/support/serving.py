@@ -1,8 +1,11 @@
 """Serving backend doubles and waits for the inference worker's published routes."""
 
+from concurrent.futures import wait
+
 from tests.support.polling import wait_until
 
 from reef.control.dispatcher import Dispatcher
+from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.messages import EmptyMessage
 from reef.core.work.inference import (
@@ -121,3 +124,17 @@ def wait_for_serving(dispatcher: Dispatcher, scenario: str = "math") -> None:
         interval_seconds=0.01,
         message=f"inference did not publish the selection for {scenario}",
     )
+
+
+def published_round(publisher: ServedModelsPublisher, *, now: float | None = None) -> bool:
+    """Run one round of a ``publisher`` whose thread does not run, wait for its publishes, and return whether the
+    publisher holds the lease."""
+    held = publisher.run_once(now=now)
+    wait(tuple(publisher.publishing.values()))
+    return held
+
+
+def publish_loaded(publisher: ServedModelsPublisher) -> None:
+    """Publish each loaded scenario as a round of ``publisher`` does, whose own thread can run meanwhile."""
+    for current in publisher.registry.loaded_scenarios():
+        publisher.publish(current)

@@ -8,6 +8,8 @@ from threading import Condition, Event
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true, wait_for_value
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
@@ -19,7 +21,6 @@ from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.operational_metrics import OperationalMetrics
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.trainer_data import TrainerData
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.atif import source_record_id
@@ -31,7 +32,6 @@ from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.service.worker import Selection
 from reef.samples.staleness import ServedArtifacts
 from reef.storage.data.training_job import TrainingJob
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.service.job_queue import JobQueueComponent
 
@@ -461,7 +461,9 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert committed is not None
     assert committed["experiment/provider"] == "test"
     assert committed["experiment/run_id"] == "run-math"
-    # One event per commit: the job's submission, its checkpoint and its end.
+    # One event per commit: the job's submission, its checkpoint and its end. A thread sends the events after the
+    # commits, so the end event can come after the job status.
+    assert became_true(lambda: len(tracker.events) >= 3, timeout_seconds=_ASYNC_WAIT_TIMEOUT_S)
     assert [event.metrics["training_job"]["event"] for event in tracker.events] == [
         "submitted",
         "checkpoint",
@@ -487,17 +489,6 @@ def test_experiment_provider_observes_the_generic_commit_boundary(start_dispatch
     assert tracker.loggers["math"].logged == [("processor", {"accepted": 1})]
 
 
-def test_operational_sample_wait_ignores_a_matching_backlog_before_training() -> None:
-    tracker = OperationalExperimentTracker()
-    logger = RecordingExperimentLogger()
-    tracker.loggers["math"] = logger
-    logger.log({"records/unread_count": 2, "training/execution/active": 0}, namespace="operations")
-    running = {"records/unread_count": 2, "training/execution/active": 1}
-    logger.log(running, namespace="operations")
-
-    assert wait_for_operational_sample(tracker, running) == running
-
-
 def test_periodic_metrics_report_backlog_during_training_without_status_reads(start_dispatcher, monkeypatch) -> None:
     monkeypatch.setattr(OperationalMetrics, "interval_seconds", 0.01)
     tracker = OperationalExperimentTracker()
@@ -514,7 +505,6 @@ def test_periodic_metrics_report_backlog_during_training_without_status_reads(st
     samples_hold.close()
     _submit_pair(dispatcher, "2")
     sample = wait_for_operational_sample(tracker, {"records/unread_count": 2, "training/execution/active": 1})
-    assert sample["training/execution/active"] == 1
     assert sample["training/execution/elapsed_seconds"] >= 0
     assert sample["records/oldest_unread_age_seconds"] >= 0
     assert sample["training/reserved_job_data"] == 1

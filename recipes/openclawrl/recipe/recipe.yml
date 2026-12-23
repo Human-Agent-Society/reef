@@ -16,8 +16,8 @@ src:
   # prm.example.internal or 10.0.0.12.
   egress: []
 config:
-  # The PRM's SGLang server, such as http://prm.example.internal:23001. Empty: a round links turns and judges none, so
-  # nothing trains.
+  # Required. The PRM's SGLang server, such as http://prm.example.internal:23001. Without it, the run ends in its first
+  # round.
   prm_url: ""
   # The PRM's tokenizer: the image saves Qwen3-4B-Thinking-2507's here (environment/Dockerfile).
   prm_tokenizer_path: /opt/prm-tokenizer

@@ -83,6 +83,18 @@ def test_a_reference_to_no_valid_algorithm_is_refused(reference, message):
         resolve_objective(f"{__name__}:{reference}")
 
 
+@pytest.mark.parametrize("attributes", [{"name": "mine"}, {"loss_family": "mine"}, {"name": "mine", "loss_fn": ""}])
+def test_a_named_algorithm_without_a_loss_fn_is_refused_at_its_definition(attributes):
+    with pytest.raises(TypeError, match="Mine sets no loss_fn: a named Tinker algorithm names the Tinker loss"):
+        type("Mine", (NamelessLoss,), attributes)
+
+
+def test_a_named_algorithm_sets_its_loss_fn_or_inherits_it():
+    own = type("Own", (NamelessLoss,), {"name": "own", "loss_fn": "cispo"})
+    inherited = type("Inherited", (own,), {"name": "inherited"})
+    assert (own.loss_fn, inherited.loss_fn, ExampleObjective.loss_fn) == ("cispo", "cispo", "importance_sampling")
+
+
 def test_a_slime_algorithm_is_no_tinker_algorithm():
     with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
         resolve_objective("reef.train.slime_backend.objectives.tttd.algorithm:TttdAlgorithm")
@@ -228,7 +240,7 @@ def test_a_recipe_objective_resolves_in_a_process_that_imports_only_the_recipe_c
             (
                 "import sys\n"
                 "from reef.control.recipe.registry import recipe_class_for\n"
-                "recipe = recipe_class_for('recipes.tttd.recipe:TTTDRecipe')\n"
+                "recipe = recipe_class_for('tests.support.step_recipe:StepRecipe')\n"
                 "from reef.train.tinker_backend.objectives import resolve_objective\n"
                 "from reef.train.step_scheduling import StepScheduling\n"
                 "algorithm = resolve_objective(recipe.default_parameters('tinker')['trajectory']['objective'])\n"

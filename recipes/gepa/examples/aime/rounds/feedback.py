@@ -1,8 +1,7 @@
 """The feedback of GEPA's AIME quickstart, from the files of the tasks that ``tasks.py`` writes.
 
 Copy it over ``src/feedback.py`` in a copy of the recipe directory. The wording is that of upstream's
-``ContainsAnswerEvaluator`` (GEPA 0.1.2, MIT license, copyright Lakshya A Agrawal and the GEPA contributors), as in
-``harness/aime.py``.
+``ContainsAnswerEvaluator`` (GEPA 0.1.2, MIT license, copyright Lakshya A Agrawal and the GEPA contributors).
 """
 
 from example import Example

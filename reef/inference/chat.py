@@ -29,9 +29,9 @@ from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
-from reef.inference.contracts import InferenceArtifact, InferenceStream, parse_full_weight_name
+from reef.inference.contracts import EngineAnswerError, InferenceArtifact, InferenceStream, parse_full_weight_name
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.protocol.base import JsonValue, ReefError
+from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
 
@@ -65,16 +65,6 @@ class CapturedGeneration:
             raise ValueError("captured response has no sampled tokens")
         if self.finish_reason not in {"stop", "length", "abort"}:
             raise ValueError(f"captured finish reason must be stop, length or abort, got {self.finish_reason!r}")
-
-
-class EngineAnswerError(ReefError, ValueError):
-    """The engine's answer is not usable: it lacks the sample or another field that the handler reads from it.
-
-    Values: the message names the field that the answer lacks or that has the wrong form.
-    Purpose: a ``NativeGenerateClient.parse`` raises it for data that the engine supplied; the handler turns
-    it into an ``UpstreamStatusError`` of 502. A ``ValueError`` from other code is a defect in that code, not
-    an answer of the engine, and keeps its own meaning.
-    """
 
 
 def engine_request_id(meta: Mapping[str, Any]) -> str | None:
@@ -305,16 +295,16 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         )
         try:
             captured = self._client.parse(native)
+            response = self._response_from_capture(call, captured, call.tool_parser)
+            if not call.anthropic:
+                return response, response
+            return response, anthropic_response(call.payload, response)
         except EngineAnswerError as exc:
             # The engine answered without a usable sample or another field that the handler reads: its
             # failure, which a 400 would lay on the caller's request.
             raise UpstreamStatusError(
                 f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
             ) from exc
-        response = self._response_from_capture(call, captured, call.tool_parser)
-        if not call.anthropic:
-            return response, response
-        return response, anthropic_response(call.payload, response)
 
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
@@ -431,7 +421,12 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             raise
         output_tokens = response["usage"]["completion_tokens"]
         if call.anthropic:
-            provider_response = anthropic_response(call.payload, response)
+            try:
+                provider_response = anthropic_response(call.payload, response)
+            except EngineAnswerError as exc:
+                raise UpstreamStatusError(
+                    f"the engine's answer is not usable: {exc}", status=502, is_unusable_answer=True
+                ) from exc
             provider_response["id"] = message_id
         else:
             provider_response = response
@@ -695,7 +690,6 @@ __all__ = [
     "CHAT_COMPLETIONS_PATH",
     "CapturedGeneration",
     "ChatCall",
-    "EngineAnswerError",
     "NativeGenerateClient",
     "TokenNativeChatHandler",
     "finite_log_prob",

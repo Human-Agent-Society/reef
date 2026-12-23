@@ -8,7 +8,13 @@ import pytest
 from tests.support.chat_templates import CharTemplate
 
 from reef.core.trajectory.atif import make_trajectory
-from reef.core.trajectory.rendering import RenderedTrajectory, TeacherRequest, render_trajectory, rendered_job_data
+from reef.core.trajectory.rendering import (
+    RenderedTrajectory,
+    TeacherRequest,
+    render_job_data,
+    render_trajectory,
+    rendered_job_data,
+)
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
@@ -192,8 +198,9 @@ def test_failed_replies_do_not_train_even_with_sampled_ids(reason: str) -> None:
     metrics = {"prompt_token_ids": [1], "completion_token_ids": [2], "extra": {"finish_reason": reason}}
     sample = teacher_sample(TeacherRequest(), step("user", "q"), step("agent", "a", metrics=metrics))
     sample = sample.with_metadata(records=[{"payload": {"return_token_ids": True}}])
-    data, left_out = rendered_job_data(JobData("d", (sample,)), CharTemplate())
-    assert left_out == (0,) and data.samples == ()
+    result = render_job_data(JobData("d", (sample,)), CharTemplate())
+    assert result.data.samples == ()
+    assert result.left_out == {0: f"the sampled reply ended abnormally (finish reason: {reason})"}
 
 
 @pytest.mark.parametrize("field", ["prompt_token_ids", "completion_token_ids"])
@@ -245,6 +252,28 @@ def test_a_single_record_needs_one_final_agent_reply_to_train_on_sampled_ids() -
     missing = teacher_sample(TeacherRequest(), step("user", "q")).with_metadata(records=requested)
     data, left_out = rendered_job_data(JobData("d", (several, missing)), CharTemplate())
     assert left_out == (0, 1) and data.samples == ()
+
+
+def test_a_sample_without_a_usable_teacher_candidate_says_why_each_one_drops() -> None:
+    class HintRefusingTemplate(CharTemplate):
+        def render(self, messages, tools, *, prompt):
+            if messages[0]["content"] == "refused":
+                raise ValueError("the template refuses it")
+            return super().render(messages, tools, prompt=prompt)
+
+    refused = {"hint": "a", **TeacherRequest([{"role": "user", "content": "refused"}]).as_json()}
+    too_long = {"hint": "b", **TeacherRequest([{"role": "user", "content": "qh"}], max_tokens=1).as_json()}
+    sample = TrajectorySample(trajectory(step("user", "q"), step("agent", "b")))
+    samples = tuple(sample.with_metadata(teacher_candidates=some) for some in ([refused], [refused, too_long]))
+
+    result = render_job_data(JobData("d", samples), HintRefusingTemplate())
+
+    # A limit is named only when a candidate is over it.
+    assert result.left_out == {
+        0: "no teacher candidate can be used: the template refuses it (1)",
+        1: "no teacher candidate can be used: the template refuses it (1); "
+        "its sequence is longer than its max_tokens, 1 (1)",
+    }
 
 
 def test_a_teacher_sequence_over_its_limit_and_an_unrenderable_trajectory_are_left_out() -> None:
@@ -305,6 +334,10 @@ def test_a_recorded_trajectory_whose_only_reply_was_truncated_is_left_out() -> N
     assert samples[1].trajectory["steps"][-1]["metrics"] == {"extra": {"finish_reason": "length"}}
     rendered, left_out = rendered_job_data(JobData("d", samples), CharTemplate())
     assert left_out == (1,) and len(rendered.samples) == 1
+    # The reason names how the reply ended, so a person can raise the token limit of the calls.
+    result = render_job_data(JobData("d", (samples[1], samples[1], *samples)), CharTemplate())
+    assert tuple(result.left_out) == (0, 1, 3) and len(result.data.samples) == 1
+    assert "finish reasons of the abnormal ends: length" in result.reasons() and result.reasons().endswith("(3)")
 
 
 def test_the_times_that_one_trajectory_trains_render_once() -> None:

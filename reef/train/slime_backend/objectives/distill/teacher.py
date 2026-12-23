@@ -135,8 +135,8 @@ class SeparateCheckpoint(TeacherWeights):
 
     The checkpoint (Megatron, or a Hugging Face directory the training component loads)
     must fit the actor's model and parallel layout: the pass runs it through
-    the actor's own modules. Slime's tagged loader puts it into the model and
-    backs it up under ``TEACHER_TAG``; the actor's backup taken just before
+    the actor's own modules. ``load_frozen_checkpoint`` puts its newest
+    iteration into the model and backs it up under ``TEACHER_TAG``; the actor's backup taken just before
     restores the trained weights.
     """
 
@@ -149,7 +149,7 @@ class SeparateCheckpoint(TeacherWeights):
         backuper = actor.weights_backuper
         backuper.backup(ACTOR_TAG)
         if TEACHER_TAG not in backuper.backup_tags:
-            actor.load_other_checkpoint(TEACHER_TAG, self._checkpoint)
+            actor.load_frozen_checkpoint(TEACHER_TAG, self._checkpoint)
         else:
             actor._switch_model(TEACHER_TAG)
 

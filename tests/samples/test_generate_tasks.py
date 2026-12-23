@@ -12,7 +12,8 @@ from typing import Any, Self
 
 import pytest
 from tests.control.recipe.support import CommittingPipeline, handed_out_names, job_data_stage, train_job
-from tests.support.samples import data_storage, sample_store
+from tests.support.coordination import memory_coordination
+from tests.support.samples import sample_store
 from tests.support.task_service_stubs import task_for
 
 from reef.control.trainers.pipeline_job_data import PipelineStores
@@ -54,7 +55,7 @@ from reef.samples.generated_tasks.samples import GeneratedTaskSamples, Generated
 from reef.samples.service.generating import QueuedGenerations, TaskGeneration
 from reef.samples.service.making import SampleSources, ScenarioStores, StoredSampleSources
 from reef.samples.service.worker import SamplesWorker
-from reef.storage.sql.coordination.store import memory_coordination
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.jobs.base import JobsSettings
 
 pytestmark = pytest.mark.unit
@@ -117,7 +118,7 @@ def queued_rounds(
 ) -> tuple:
     """A generated-task pipeline of scenario ``tasks`` whose stage queues its jobs, the queue, and a samples worker
     that runs them on the same storage. ``generator`` replaces the generator of the settings that the items carry."""
-    storage = data_storage(tmp_path / "records")
+    storage = SQLiteScenarioStorage(tmp_path / "records")
     session = storage.open("tasks")
     samples = sample_store(storage, "tasks", session)
     trainer_samples = samples.for_trainer("")

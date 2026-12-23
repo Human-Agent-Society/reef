@@ -1,24 +1,51 @@
 HTTP API: inference
 ===================
 
-Reef sends a provider body to the engine of one artifact that the scenario serves, stores a record of the exchange,
-and returns the answer with the record's ID: the receipt that a `report <http-api-records.rst#post-reef-report>`__
-names.
+Reef sends the body of a model call to the engine of one artifact that the scenario serves. It stores a record of the
+exchange, and returns the answer with the record's ID. This ID is the **receipt** that a `report
+<http-api-records.rst#post-reef-report>`__ names.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 46 54
+
+   * - To
+     - Call
+   * - Call the model as an agent
+     - ``/v1/chat/completions``, ``/v1/responses`` or ``/v1/messages``, with the scenario in ``x-reef-scenario``
+   * - The same, from a client that cannot send a header
+     - ``/reef/scenarios/{scenario}/v1/{route}``
+   * - Call the model in an evaluation, without a record
+     - ``/reef/scenarios/{scenario}/evaluation/v1/{route}``
+   * - Call one artifact
+     - ``/reef/scenarios/{scenario}/artifacts/{artifact_id}/v1/{route}``
+   * - Call exactly the artifact and settings that you read before
+     - ``GET /reef/scenarios/{scenario}/inference/target``, then a `bound call
+       <#post-reef-scenarios-scenario-artifacts-artifact-id-v1-chat-completions-attempt>`__
+   * - Wait until an artifact answers
+     - ``GET /reef/scenarios/{scenario}/inference/status``
 
 How a request selects its artifact
 ----------------------------------
 
-- **Model.** ``model`` that names a served artifact selects it; any other value means the active artifact.
-- **Traffic split.** With a `split <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, a request for
-  the active artifact goes to its conversation's bucket. ``x-reef-session-key`` sets the bucket; without it, the
-  system text, the first message and the first user message set it. A request without a message, or with
-  ``previous_response_id`` and no session key, uses the active artifact. Rollout calls and requests that name an
-  artifact skip the split. The record keeps ``artifact_id`` and ``metadata.traffic`` (bucket and weights).
-- **Retry.** An aborted non-streaming answer, or an engine's refusal of the model name before any output, runs once
-  more. A request that selected its artifact keeps it, or gets 503 with ``Retry-After: 1``; others can reach a new
-  active artifact.
-- **Streams.** A stream does not run again after its first frame. When it fails later, Reef closes the connection:
-  the client reads a transport error and gets no receipt, and the record does not train.
+- **Model.** ``model`` that names a served artifact selects it. Any other value means the active artifact; use
+  ``active``.
+- **Traffic split.** With a `split <http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__, each conversation
+  that names no artifact goes to one of 100 buckets, and the weights share out the buckets. The bucket comes from
+  ``x-reef-session-key``. Without it, it comes from the system text, the first message and the first user message.
+
+  - A conversation stays in its bucket. A changed weight can give the bucket to another artifact.
+  - The active artifact answers when Reef cannot identify the conversation: a request without a message, or with
+    ``previous_response_id`` and no session key. It also answers when the selected artifact has no route yet.
+  - Rollout calls and requests that name an artifact skip the split.
+  - The record keeps ``artifact_id`` and ``metadata.traffic`` (the bucket and the weights).
+
+- **Retry.** Reef runs a call once more when the engine aborts a non-streaming answer, or refuses the model name before
+  any output. A request that selected its artifact keeps it, or gets 503 with ``Retry-After: 1``. Another request can
+  reach a new active artifact.
+- **Streams.** A stream does not run again after its first frame. When it fails later, Reef closes the connection: the
+  client reads a transport error and gets no receipt. When the engine aborts it, the stream ends normally, but without
+  a receipt. Neither record trains.
 
 Create a chat completion
 ------------------------
@@ -31,49 +58,51 @@ Create a chat completion
 
 Answers an OpenAI Chat Completions request and stores its record.
 
-**Request:** headers ``x-reef-scenario``, and optionally ``x-reef-session-key``, ``x-reef-tag-*``,
-``x-reef-parent``, ``x-reef-rollout`` and ``x-reef-client-records-cut`` (`Headers <http-api.rst#headers>`__). Reef reads these keys of the provider body:
+**Request:** the JSON body of the OpenAI API. Reef reads these headers and keys:
 
 .. container:: config
 
-   ``model`` : string
-       A served artifact, or anything else for the active artifact.
+   ``x-reef-scenario`` : header : required
+       The scenario.
+
+   ``x-reef-session-key`` : header : none
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
+
+   ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
+       See `Headers <http-api.rst#headers>`__.
+
+   ``model`` : string : the active artifact
+       The ID of a served artifact, or ``active``.
+
+   ``messages`` : list : required
+       The conversation, as in the OpenAI API.
 
    ``stream`` : boolean : false
        ``true`` for server-sent events.
 
-   ``logprobs``, ``return_token_ids`` : boolean
-       SGLang and vLLM: add ``choices[0].logprobs.content``, ``prompt_token_ids`` and ``choices[0].token_ids``; a
-       stream sends token IDs in its last chunk. ``top_logprobs`` holds only the sampled token; SGLang puts the
-       alternatives in ``choices[0].meta_info.output_top_logprobs``.
+   ``logprobs`` : boolean : false
+       SGLang and vLLM: add ``choices[0].logprobs.content``. Its ``top_logprobs`` holds only the sampled token; SGLang
+       puts the alternatives in ``choices[0].meta_info.output_top_logprobs``.
 
-Sampling parameters pass through, with the scenario's ``serving_config``. A weight engine replaces ``lora_path``
-with the served adapter.
+   ``return_token_ids`` : boolean : false
+       SGLang and vLLM: add ``prompt_token_ids`` and ``choices[0].token_ids``. A stream sends them in its last chunk.
+
+Sampling parameters pass through, with the scenario's ``serving_config``. A weight engine replaces ``lora_path`` with
+the served adapter.
 
 **Response:** 200 with the engine's body and:
 
 .. container:: config
 
    ``x-reef-agent-record-id`` : header
-       The receipt; none for a rollout call. A stream sends ``reef.agent_record_id`` in a chunk with empty
-       ``choices`` before ``[DONE]``.
+       The receipt. Missing for a rollout call and for a stream.
 
    ``x-reef-artifact-id`` : header
        The artifact that answered.
 
-**Errors:**
-
-.. container:: errors
-
-   400
-       A body that is not a JSON object, that the handler refuses or that Reef cannot convert, or a streaming rollout
-       call.
-   404
-       A scenario that does not exist or serves nothing.
-   503
-       While the artifact starts, the JSON ``{"error": {"type": "inference_starting", ...}}`` with ``Retry-After: 30``;
-       after a failed start, type ``inference_start_failed``. Also when Reef cannot write the record: it never answers
-       without one.
+   ``reef.agent_record_id`` : stream field
+       The receipt of a stream, in a chunk with empty ``choices`` before ``data: [DONE]``.
 
 **Example:**
 
@@ -89,10 +118,45 @@ with the served adapter.
    .. code:: text
 
       HTTP/1.1 200 OK
-      x-reef-artifact-id: 3f9c...
-      x-reef-agent-record-id: 7d21...
+      x-reef-artifact-id: artifact:a1
+      x-reef-agent-record-id: 7d21
 
-      {"id": "chatcmpl-...", "choices": [{"message": {"role": "assistant", "content": "Hello."}}]}
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+The end of the same call with ``"stream": true``:
+
+.. container:: example
+
+   .. code:: text
+
+      data: {"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "my-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+      data: {"object":"chat.completion.chunk","id":"chatcmpl-1","model":"my-model","choices":[],"reef":{"agent_record_id":"7d21"}}
+
+      data: [DONE]
+
+**Errors:** an engine's own 4xx also passes through (`Errors <http-api.rst#errors>`__).
+
+.. container:: errors
+
+   400
+       No scenario, a body that is not a JSON object, that the handler refuses or that Reef cannot convert, or a
+       streaming rollout call.
+   404
+       A scenario that does not exist or serves nothing.
+   409
+       The engine aborted the call twice. Send it again.
+   502
+       The engine failed, or its answer cannot be used.
+   503
+       The artifact starts: the JSON ``{"error": {"type": "inference_starting", ...}}`` with ``Retry-After: 30``. Or its
+       start failed: type ``inference_start_failed``; read the `startup status
+       <#get-reef-scenarios-scenario-inference-status>`__. Or Reef cannot write the record: it never answers without
+       one.
+   504
+       The engine did not answer within ``inference.timeout-s``.
 
 Create a response
 -----------------
@@ -103,13 +167,69 @@ Create a response
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an OpenAI Responses body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
-the call for a model that answers Chat Completions.
+Answers an OpenAI Responses request and stores its record. Reef `converts
+<../user-guide/connect-an-agent.rst#the-model-call>`__ the call for a model that answers Chat Completions.
 
-**Request:** as for chat completions.
+**Request:** the JSON body of the OpenAI API. Reef reads these headers and keys:
 
-**Response:** as for chat completions. A stream sends ``reef.agent_record_id`` on ``response.completed`` or
-``response.incomplete``.
+.. container:: config
+
+   ``x-reef-scenario`` : header : required
+       The scenario.
+
+   ``x-reef-session-key`` : header : none
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
+
+   ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
+       See `Headers <http-api.rst#headers>`__.
+
+   ``model`` : string : the active artifact
+       The ID of a served artifact, or ``active``.
+
+   ``input`` : string or list : required
+       The input, as in the OpenAI API.
+
+   ``stream`` : boolean : false
+       ``true`` for server-sent events.
+
+**Response:** 200 with a Responses body and:
+
+.. container:: config
+
+   ``x-reef-agent-record-id`` : header
+       The receipt. Missing for a rollout call and for a stream.
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered.
+
+   ``reef.agent_record_id`` : stream field
+       The receipt of a stream, on ``response.completed`` or ``response.incomplete``.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i http://127.0.0.1:8900/v1/responses \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+        -H "Content-Type: application/json" -d '{"model": "active", "input": "Say hello."}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+      x-reef-agent-record-id: 7d21
+
+      {"id": "resp_1", "object": "response", "status": "completed", "model": "my-model",
+       "output": [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "Hello.", "annotations": []}]}],
+       "usage": {"input_tokens": 9, "output_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. When
+Reef converts the request to another API, it answers 400 and names a field that the other API cannot express, such as
+``previous_response_id``. A handler that speaks the Responses API itself may accept it.
 
 Create a message
 ----------------
@@ -120,13 +240,76 @@ Create a message
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an Anthropic Messages body. Reef `converts <../user-guide/connect-an-agent.rst#the-model-call>`__
-the call for a model that answers Chat Completions.
+Answers an Anthropic Messages request and stores its record. Reef `converts
+<../user-guide/connect-an-agent.rst#the-model-call>`__ the call for a model that answers Chat Completions.
 
-**Request:** as for chat completions. ``logprobs`` and ``return_token_ids`` add ``logprobs.content``,
-``prompt_token_ids`` and ``token_ids`` as Reef extensions, in ``message_delta`` on a stream.
+**Request:** the JSON body of the Anthropic API. Reef reads these headers and keys:
 
-**Response:** as for chat completions. A stream sends ``reef.agent_record_id`` on ``message_stop``.
+.. container:: config
+
+   ``x-reef-scenario`` : header : required
+       The scenario.
+
+   ``x-reef-session-key`` : header : none
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
+
+   ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
+       See `Headers <http-api.rst#headers>`__.
+
+   ``model`` : string : the active artifact
+       The ID of a served artifact, or ``active``.
+
+   ``messages`` : list : required
+       The conversation, as in the Anthropic API.
+
+   ``max_tokens`` : integer
+       The most tokens of the answer, as in the Anthropic API.
+
+   ``stream`` : boolean : false
+       ``true`` for server-sent events.
+
+   ``logprobs``, ``return_token_ids`` : boolean : false
+       Reef extensions for SGLang and vLLM: add ``logprobs.content``, and ``prompt_token_ids`` and ``token_ids``. A
+       stream sends them in ``message_delta``.
+
+**Response:** 200 with a Messages body and:
+
+.. container:: config
+
+   ``x-reef-agent-record-id`` : header
+       The receipt. Missing for a rollout call and for a stream.
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered.
+
+   ``reef.agent_record_id`` : stream field
+       The receipt of a stream, on ``message_stop``.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i http://127.0.0.1:8900/v1/messages \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "max_tokens": 64, "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+      x-reef-agent-record-id: 7d21
+
+      {"id": "msg_1", "type": "message", "role": "assistant", "model": "my-model",
+       "content": [{"type": "text", "text": "Hello."}], "stop_reason": "end_turn", "stop_sequence": null,
+       "usage": {"input_tokens": 9, "output_tokens": 2}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__. When
+Reef converts the request to another API, it answers 400 and names a part that the other API cannot express, such as a
+document block. A handler that speaks the Messages API itself may accept it.
 
 Count message tokens
 --------------------
@@ -137,11 +320,45 @@ Count message tokens
 
    **Served by:** `inference <services.rst#inference>`__
 
-As ``POST /v1/chat/completions``, with an Anthropic token count body. Reef stores a record.
+Counts the tokens of an Anthropic Messages request. Reef does not convert this call: the model's API must answer it.
 
-**Request:** as for chat completions.
+**Request:** the JSON body of the Anthropic API, without a stream:
 
-**Response:** as for chat completions.
+.. container:: config
+
+   ``x-reef-scenario`` : header : required
+       The scenario.
+
+   ``model`` : string : the active artifact
+       The ID of a served artifact, or ``active``.
+
+   ``messages`` : list : required
+       The conversation, as in the Anthropic API.
+
+**Response:** 200 with the body of the Anthropic API and the headers of ``POST /v1/messages``. Reef stores a record of
+this call too.
+
+.. container:: config
+
+   ``input_tokens`` : integer
+       The number of tokens.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/v1/messages/count_tokens \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-scenario: hello-reef" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: json
+
+      {"input_tokens": 9}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__.
 
 Call a model with the scenario in the path
 ------------------------------------------
@@ -152,14 +369,52 @@ Call a model with the scenario in the path
 
    **Served by:** `inference <services.rst#inference>`__
 
-``/v1/{route}`` with the scenario in the path, for a client without ``x-reef-scenario``, such as an installed
-harness. ``route`` is ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+The same call as ``/v1/{route}``, for a client that cannot send ``x-reef-scenario``, such as an installed harness.
 
-**Request:** as for ``/v1/{route}``.
+**Request:**
 
-**Response:** as for ``/v1/{route}``.
+.. container:: config
 
-**Errors:**
+   ``scenario`` : path : required
+       The scenario.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   ``x-reef-session-key`` : header : none
+       Your ID of the conversation. It keeps the conversation in one bucket of a `traffic split
+       <#how-a-request-selects-its-artifact>`__.
+
+   ``x-reef-tag-<name>``, ``x-reef-parent``, ``x-reef-rollout``, ``x-reef-client-records-cut`` : headers : none
+       See `Headers <http-api.rst#headers>`__.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``.
+
+**Response:** that of ``/v1/{route}``, with the receipt.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i http://127.0.0.1:8900/reef/scenarios/hello-reef/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+      x-reef-agent-record-id: 7d21
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__, and:
 
 .. container:: errors
 
@@ -175,15 +430,50 @@ Make an evaluation call
 
    **Served by:** `inference <services.rst#inference>`__
 
-A model call of an evaluation rollout, or of the ``src`` script of a recipe's round, without a record.
+Calls the scenario's model without a record. Evaluation rollouts use it, and the ``src`` script of a recipe's round.
 
-**Request:** as for ``/v1/{route}``, without a stream. The `evaluation token <http-api.rst#authentication>`__
-opens it, and the round token of ``src`` while its round runs
-(`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
+**Request:** the `evaluation token <http-api.rst#authentication>`__ opens this route, and so does the round token of
+``src`` while its round runs (`Call the served model <http-api-recipe-runs.rst#call-the-served-model>`__).
 
-**Response:** 200 with the engine's body and ``x-reef-artifact-id``.
+.. container:: config
 
-**Errors:**
+   ``scenario`` : path : required
+       The scenario.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``, without a stream.
+
+**Response:** 200 with the engine's body and:
+
+.. container:: config
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered. There is no receipt.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i http://127.0.0.1:8900/reef/scenarios/hello-reef/evaluation/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__, and:
 
 .. container:: errors
 
@@ -201,11 +491,53 @@ Make a component's evaluation call
 
    **Served by:** `inference <services.rst#inference>`__
 
-The evaluation call of a scenario with several components. Reef does not read ``component``.
+The evaluation call of a scenario with several components.
 
-**Request:** as for the evaluation call. A round token does not open this route (401).
+**Request:** the evaluation token opens this route; a round token does not (401).
 
-**Response:** as for the evaluation call.
+.. container:: config
+
+   ``scenario`` : path : required
+       The scenario.
+
+   ``component`` : path : required
+       A component's name. Reef does not read it.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``, without a stream.
+
+**Response:** that of the `evaluation call <#post-reef-scenarios-scenario-evaluation-v1-route>`__.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i \
+        http://127.0.0.1:8900/reef/scenarios/hello-reef/components/weights/evaluation/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__, and:
+
+.. container:: errors
+
+   400
+       ``"stream": true``.
 
 Call one artifact
 -----------------
@@ -216,19 +548,55 @@ Call one artifact
 
    **Served by:** `inference <services.rst#inference>`__
 
-Calls one served artifact, also one with weight 0, and stores the record. The split and ``x-reef-rollout`` do not
-apply.
+Calls one served artifact and stores the record. The traffic split and ``x-reef-rollout`` do not apply.
 
-**Request:** as for ``/v1/{route}``.
+**Request:**
 
-**Response:** as for ``/v1/{route}``.
+.. container:: config
 
-**Errors:**
+   ``scenario`` : path : required
+       The scenario.
+
+   ``artifact_id`` : path : required
+       A served artifact, also one with weight 0.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``.
+
+**Response:** that of ``/v1/{route}``, with the receipt.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i \
+        http://127.0.0.1:8900/reef/scenarios/hello-reef/artifacts/artifact:b2/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:b2
+      x-reef-agent-record-id: 7d21
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of `POST /v1/chat/completions <#post-v1-chat-completions>`__, and:
 
 .. container:: errors
 
    404
-       An artifact that the scenario does not serve.
+       An artifact that the scenario does not serve. Serve it first, also with weight 0
+       (`Served artifacts <http-api-scenarios.rst#served-artifacts>`__).
    503
        An artifact that starts, or whose start failed.
 
@@ -241,11 +609,58 @@ Make an evaluation call to one artifact
 
    **Served by:** `inference <services.rst#inference>`__
 
-The same call without a record.
+Calls one served artifact without a record. The evaluation of an artifact uses it.
 
-**Request:** as for the recorded call, without a stream.
+**Request:** the evaluation token opens this route; a round token does not (401).
 
-**Response:** 200 with the engine's body and ``x-reef-artifact-id``.
+.. container:: config
+
+   ``scenario`` : path : required
+       The scenario.
+
+   ``artifact_id`` : path : required
+       A served artifact, also one with weight 0.
+
+   ``route`` : path : required
+       ``chat/completions``, ``responses``, ``messages`` or ``messages/count_tokens``.
+
+   body : JSON object : required
+       The body of ``/v1/{route}``, without a stream.
+
+**Response:** 200 with the engine's body and:
+
+.. container:: config
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered. There is no receipt.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i \
+        http://127.0.0.1:8900/reef/scenarios/hello-reef/artifacts/artifact:b2/evaluation/v1/chat/completions \
+        -H "Authorization: Bearer $REEF_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:b2
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:** those of the `recorded call <#post-reef-scenarios-scenario-artifacts-artifact-id-v1-route>`__, and:
+
+.. container:: errors
+
+   400
+       ``"stream": true``.
 
 Read a serving binding
 ----------------------
@@ -256,22 +671,52 @@ Read a serving binding
 
    **Served by:** `inference <services.rst#inference>`__
 
-Reads the binding of one serving row, for one exact chat call. It reserves nothing.
+Reads the **binding** of a served model: the ID of its artifact and settings at this moment. A bound call then runs only
+if nothing changed. The read reserves nothing.
 
-**Request:** query ``model``: a row name of 1 to 256 characters; default ``active``.
-
-**Response:** 200 with ``Cache-Control: no-store``:
+**Request:** query parameters:
 
 .. container:: config
 
-   ``model``, ``artifact_id`` : string
-       The row name, which is the ``{artifact_id}`` of the attempt route, and its artifact.
+   ``model`` : string : ``active``
+       ``active`` or the ID of a served artifact, 1 to 256 characters.
+
+**Response:** 200 with ``Cache-Control: no-store`` and:
+
+.. container:: config
+
+   ``model`` : string
+       The model that you asked for. It is the ``{artifact_id}`` in the path of the bound call.
+
+   ``artifact_id`` : string
+       The artifact that it names now.
 
    ``binding_id`` : string
-       The SHA-256 of the row and its settings, as 64 lowercase hex characters.
+       The SHA-256 of the artifact's route and its settings, as 64 lowercase hex digits.
 
-   ``contract_version``, ``protocol``, ``streaming`` : constant
-       ``1``, ``openai_chat_completions`` and ``false``.
+   ``contract_version`` : integer
+       ``1``.
+
+   ``protocol`` : string
+       ``openai_chat_completions``.
+
+   ``streaming`` : boolean
+       ``false``: a bound call does not stream.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/hello-reef/inference/target \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"contract_version": 1, "model": "active", "artifact_id": "artifact:a1",
+       "binding_id": "5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b",
+       "protocol": "openai_chat_completions", "streaming": false}
 
 **Errors:**
 
@@ -280,9 +725,9 @@ Reads the binding of one serving row, for one exact chat call. It reserves nothi
    400
        An empty ``model``, or one of more than 256 characters.
    404
-       No row of that name.
+       The scenario serves no such model.
    503
-       Reef cannot read the serving state, or it changed during the read.
+       Reef cannot read the serving state, or it changed during the read. Try again.
 
 Run a bound chat call
 ---------------------
@@ -293,34 +738,83 @@ Run a bound chat call
 
    **Served by:** `inference <services.rst#inference>`__
 
-Runs one non-streaming chat call on the row of a binding, at most once, and stores its record.
+Runs one non-streaming chat call on a binding, at most once, and stores its record. Use it when the call must reach
+exactly the artifact and settings that you read.
 
-**Request:** a Chat Completions body without a stream, and:
+**Request:**
 
 .. container:: config
 
-   ``x-reef-binding-id`` : header
-       The ``binding_id`` of ``GET .../inference/target``.
+   ``scenario`` : path : required
+       The scenario.
 
-   ``x-reef-attempt-id`` : header
-       The caller's ID of the attempt: 1 to 128 letters, digits or ``._:-``. Reef does not deduplicate on it.
+   ``artifact_id`` : path : required
+       The ``model`` of the binding, such as ``active``.
 
-**Response:** 200 with the engine's body, both headers, ``x-reef-artifact-id`` and ``x-reef-agent-record-id``.
+   ``x-reef-binding-id`` : header : required
+       The ``binding_id`` of `GET .../inference/target <#get-reef-scenarios-scenario-inference-target>`__.
+
+   ``x-reef-attempt-id`` : header : required
+       Your ID of the attempt: 1 to 128 letters, digits or ``._:-``. Reef returns it, and does not deduplicate on it.
+
+   body : JSON object : required
+       A Chat Completions body without a stream.
+
+**Response:** 200 with the engine's body and:
+
+.. container:: config
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered.
+
+   ``x-reef-binding-id``, ``x-reef-attempt-id`` : headers
+       The values of the request.
+
+   ``x-reef-agent-record-id`` : header
+       The receipt.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i \
+        http://127.0.0.1:8900/reef/scenarios/hello-reef/artifacts/active/v1/chat/completions/attempt \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-binding-id: 5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b" -H "x-reef-attempt-id: try-1" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+      x-reef-binding-id: 5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b
+      x-reef-attempt-id: try-1
+      x-reef-agent-record-id: 7d21
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
 
 **Errors:**
 
 .. container:: errors
 
    400
-       A missing or malformed header, or a stream. Binding headers on other model routes also return 400.
+       A missing or malformed header, or a stream. The binding headers on another model route also return 400.
    404
-       No row of that name.
+       The scenario serves no such model.
    409
-       The binding changed (read the target again), or the engine aborted the call.
+       The binding changed: read the target again. Or the engine aborted the call.
+   502
+       The engine failed, or its answer cannot be used. The call may have run.
    503
-       Unreadable serving state, or the engine refused the binding (``Retry-After: 1``).
+       Reef cannot read the serving state, or the engine refused the binding (``Retry-After: 1``).
+   504
+       The engine did not answer in time. The call may have run.
 
-After a timeout or a lost answer, the call may have run: do not send it again.
+After a timeout or a lost answer, do not send the call again: it may have run.
 
 Run a bound evaluation call
 ---------------------------
@@ -331,11 +825,78 @@ Run a bound evaluation call
 
    **Served by:** `inference <services.rst#inference>`__
 
-The same bound call without a record.
+Runs one non-streaming chat call on a binding, at most once, without a record.
 
-**Request:** as for the recorded attempt.
+**Request:** the evaluation token opens this route.
 
-**Response:** 200 with the engine's body, both binding headers and ``x-reef-artifact-id``.
+.. container:: config
+
+   ``scenario`` : path : required
+       The scenario.
+
+   ``artifact_id`` : path : required
+       The ``model`` of the binding, such as ``active``.
+
+   ``x-reef-binding-id`` : header : required
+       The ``binding_id`` of `GET .../inference/target <#get-reef-scenarios-scenario-inference-target>`__.
+
+   ``x-reef-attempt-id`` : header : required
+       Your ID of the attempt: 1 to 128 letters, digits or ``._:-``. Reef returns it, and does not deduplicate on it.
+
+   body : JSON object : required
+       A Chat Completions body without a stream.
+
+**Response:** 200 with the engine's body and:
+
+.. container:: config
+
+   ``x-reef-artifact-id`` : header
+       The artifact that answered.
+
+   ``x-reef-binding-id``, ``x-reef-attempt-id`` : headers
+       The values of the request.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -i \
+        http://127.0.0.1:8900/reef/scenarios/hello-reef/artifacts/active/evaluation/v1/chat/completions/attempt \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "x-reef-binding-id: 5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b" -H "x-reef-attempt-id: try-1" \
+        -H "Content-Type: application/json" \
+        -d '{"model": "active", "messages": [{"role": "user", "content": "Say hello."}]}'
+
+   .. code:: text
+
+      HTTP/1.1 200 OK
+      x-reef-artifact-id: artifact:a1
+      x-reef-binding-id: 5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b5f6b
+      x-reef-attempt-id: try-1
+
+      {"id": "chatcmpl-1", "object": "chat.completion", "model": "my-model",
+       "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+       "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A missing or malformed header, or a stream. The binding headers on another model route also return 400.
+   404
+       The scenario serves no such model.
+   409
+       The binding changed: read the target again. Or the engine aborted the call.
+   502
+       The engine failed, or its answer cannot be used. The call may have run.
+   503
+       Reef cannot read the serving state, or the engine refused the binding (``Retry-After: 1``).
+   504
+       The engine did not answer in time. The call may have run.
+
+After a timeout or a lost answer, do not send the call again: it may have run.
 
 Read inference startup status
 -----------------------------
@@ -346,54 +907,92 @@ Read inference startup status
 
    **Served by:** `inference <services.rst#inference>`__
 
-Reads the startup state of a served artifact. The read starts nothing.
+Reads whether a served artifact answers requests yet. Poll it after a change of what the scenario serves. The read
+starts nothing.
 
-**Request:** query ``model``: ``active`` (default), or a served artifact ID or alias.
-
-**Response:** 200 with ``Cache-Control: no-store``:
+**Request:** query parameters:
 
 .. container:: config
 
-   ``artifact_id`` : string
-       The artifact.
+   ``model`` : string : ``active``
+       ``active``, or a served artifact ID or alias.
+
+**Response:** 200 with ``Cache-Control: no-store`` and:
+
+.. container:: config
+
+   ``artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``; the same as ``requested_artifact_id``.
+
+   ``requested_artifact_id`` : string or null
+       The artifact that the scenario asks inference to serve for ``model``. Null for ``not_serving``.
+
+   ``served_artifact_id`` : string or null
+       The artifact that the published route of ``model`` serves now. While a new artifact starts, this is still the
+       old one. Null when no route serves ``model``.
+
+   ``generation`` : integer or null
+       Grows each time the scenario asks for another serving: a new artifact, mapping, withdrawal or retry. Use it to
+       tell a new request from the one that you saw. Null when the scenario has never asked.
 
    ``state`` : string
-       ``pending``, ``starting``, ``ready`` or ``failed``. A published route stays ``ready`` while others start. A
-       failed start runs again after 60 seconds, doubling to one hour; the same ``served`` mapping, an activation, a
-       restore or a redeploy retries at once.
+       ``pending``, ``starting``, ``ready``, ``failed`` or ``not_serving``. An artifact with a published route stays
+       ``ready`` while others start. ``not_serving``: the scenario asked for no serving yet, or it serves nothing
+       (``serves: false``, or an empty ``served`` mapping).
 
    ``error`` : string or null
        Why the start failed.
 
    ``engine`` : string or null
-       For a ready artifact: ``warm``, ``starting`` or ``idle``. An idle engine starts on the next request.
+       For a ready artifact: ``warm``, ``starting`` or ``idle``. An idle engine starts on the next request. null when
+       the runtime does not report it.
 
    ``engine_detail`` : string or null
        What a starting engine does now.
 
    ``engine_replicas`` : object or null
-       ``{serving, starting, replicas}``; each replica has ``id``, ``state``, ``started_at``, ``startup`` and
-       ``load`` (``{running_requests, waiting_requests, output_tokens_per_second, measured_at}`` while serving).
+       ``serving``, ``starting`` and ``replicas``, a list. Each replica has ``id``, ``state``, ``started_at``,
+       ``startup`` and, while it serves, ``load``: ``running_requests``, ``waiting_requests``,
+       ``output_tokens_per_second`` and ``measured_at``.
 
    ``startup`` : object or null
-       ``{steps, estimate_seconds}`` while starting. A step has ``phase`` (``prepare``, ``start``, ``load``),
-       ``started_at``, ``ended_at`` (null while current) and ``detail``. Times are Unix seconds.
+       While the artifact or its engine starts: ``estimate_seconds``, the time that it may still take, or null, and
+       ``steps``. Each step has ``phase`` (``prepare``, ``start`` or ``load``), ``started_at``, ``ended_at`` (null for
+       the current step) and ``detail``. Times are Unix seconds.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/hello-reef/inference/status \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"artifact_id": "artifact:a1", "requested_artifact_id": "artifact:a1", "served_artifact_id": "artifact:a1",
+       "generation": 1, "state": "ready", "error": null, "engine": null, "engine_detail": null,
+       "engine_replicas": null, "startup": null}
 
 **Errors:**
 
 .. container:: errors
 
    404
-       An unknown scenario, or a model that it does not serve.
+       ``scenario_not_found``: an unknown scenario. ``not_found``: a model that the scenario does not serve.
    503
-       Unreadable startup state.
+       Reef cannot read the startup state. Try again.
+
+A failed start runs again after 60 seconds, and the wait doubles up to one hour. To retry at once, send the same
+``served`` mapping again, restore a commit or redeploy.
 
 Routed deployments
 ------------------
 
-With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), a deployment that trains nothing
-and has a service token sends ``POST /v1/chat/completions`` to external targets. Its scenarios mount no recipe: they
-keep their records.
+With ``reef.routing-manifest`` (`Scenario routing <configuration-routing.rst>`__), Reef sends
+``POST /v1/chat/completions`` to external targets. Such a deployment trains nothing and has a service token. Its
+scenarios mount no recipe: they keep their records.
 
 - When ``reef serve`` runs the router, Reef serves only that route, ``POST /reef/report`` and ``GET /healthz``; other
   routes return 404. A `managed deployment <configuration-routing.rst#managed-routing-lifecycle>`__ returns 503 to
@@ -401,31 +1000,85 @@ keep their records.
 - With the `external router lifecycle <configuration-routing.rst#external-router-lifecycle>`__, only that route with
   a manifest scenario is routed; the inference service adds ``GET /readyz``.
 
-The routed request:
+A routed request
+~~~~~~~~~~~~~~~~
 
-- **Request.** ``x-reef-scenario`` is a manifest scenario. ``model`` is the automatic model name, for which the router
-  selects a target from the messages, or a target ID of the scenario, which pins it. Reef changes only ``model``, and
-  every attempt keeps the target.
-- **Response.** 200 with the target's body and ``x-reef-agent-record-id``; no ``x-reef-artifact-id``.
-- **Record.** Each attempt stores an inference record with ``payload.metadata.routing``: ``target_id``, ``role``,
-  ``provider_model``, ``model_revision``, ``identity_source``, ``snapshot_version``, ``router_config_hash``,
-  ``original_selector``, ``reason`` (``default``, ``rule`` or ``explicit_pin``), ``rule_name``, ``policy_id``,
-  ``policy_version``, ``purpose``, ``request_id``, ``attempt_index``, ``prior_attempt_ids``, ``execution_outcome``
-  (``completed``, ``aborted``, ``error``, ``timeout``, ``cancelled``, ``unknown``), ``delivery_outcome``
-  (``not_started``, ``incomplete``, ``unconfirmed``), ``client_visible`` and ``elapsed_seconds``. A pin has null
-  ``router_config_hash`` and ``rule_name``. ``model_revision`` is the configured identity, not a check of the
-  weights. Reef writes the record before it delivers the answer, so the delivery fields do not confirm receipt.
-  Report on the receipt of the attempt that succeeded.
-- **Errors**, before a target runs. Reef does not retry them or try another target; the text starts with the code.
+.. container:: config
 
-  - 400: no scenario or model, an unknown target, the private entrypoint as ``model``, a repeated ``x-reef-*``,
-    ``authorization``, ``x-api-key`` or ``content-type`` header, a client ``x-reef-routing-*``,
-    ``x-reef-sr-decision``, ``x-selected-model`` or nonempty ``x-reef-artifact-id``, a body with repeated keys or
-    non-finite numbers, ``x-reef-rollout`` (``unsupported_rollout``), or messages that the router cannot classify.
-  - 403: a scenario that the manifest does not list (``unknown_scenario``), or another scenario's target
-    (``target_not_allowed``).
-  - 408: a managed deployment's body that did not arrive within 30 seconds.
-  - 413: a router request over 10 MiB. 429: a full router. 504: a router timeout.
-  - 502: a malformed router reply, a selection that does not fit the manifest, or refused router credentials.
-  - 503: a disabled target, an unreachable router (``routing_unavailable``), or a router runtime that is not verified
-    or changed (``routing_unpublished``, ``routing_runtime_changed``).
+   ``x-reef-scenario`` : header : required
+       A scenario of the manifest.
+
+   ``model`` : string : required
+       The automatic model name, for which the router selects a target from the messages. Or a target ID of the
+       scenario, which pins that target.
+
+Reef changes only ``model`` in the body, and every attempt keeps the target. The answer is 200 with the target's body
+and the header ``x-reef-agent-record-id``. A stream has the receipt as ``reef.agent_record_id`` in a chunk before
+``data: [DONE]``, and not in the header, as for `an unrouted call <#create-a-chat-completion>`__. Neither has
+``x-reef-artifact-id``.
+
+Each attempt stores an inference record. Report on the receipt of the attempt that succeeded. The record's
+``payload.metadata.routing`` holds:
+
+.. container:: config
+
+   ``target_id``, ``role``, ``provider_model`` : string
+       The target that answered.
+
+   ``model_revision``, ``identity_source`` : string
+       The configured identity of the model, not a check of its weights.
+
+   ``original_selector`` : string
+       The ``model`` that the client sent.
+
+   ``reason`` : string
+       ``default``, ``rule`` or ``explicit_pin``.
+
+   ``rule_name``, ``router_config_hash`` : string or null
+       The rule and the router configuration; null for a pin.
+
+   ``snapshot_version``, ``policy_id``, ``policy_version``, ``purpose`` : string
+       The routing configuration that applied.
+
+   ``request_id``, ``attempt_index``, ``prior_attempt_ids`` : string, integer, list
+       The request, and the place of this attempt in it.
+
+   ``execution_outcome`` : string
+       ``completed``, ``aborted``, ``error``, ``timeout``, ``cancelled`` or ``unknown``.
+
+   ``delivery_outcome``, ``client_visible`` : string, boolean
+       ``not_started``, ``incomplete`` or ``unconfirmed``. Reef writes the record before it delivers the answer, so
+       these fields do not confirm receipt.
+
+   ``elapsed_seconds`` : number
+       The time of the attempt.
+
+Routing errors
+~~~~~~~~~~~~~~
+
+Reef answers these errors before a target runs. It does not retry them or try another target. The text starts with the
+code.
+
+.. container:: errors
+
+   400
+       No scenario or model, an unknown target, or the private entrypoint as ``model``. A repeated ``x-reef-*``,
+       ``authorization``, ``x-api-key`` or ``content-type`` header. A client's ``x-reef-routing-*``,
+       ``x-reef-sr-decision``, ``x-selected-model`` or nonempty ``x-reef-artifact-id``. A body with repeated keys or
+       non-finite numbers, ``x-reef-rollout`` (``unsupported_rollout``), or messages that the router cannot classify.
+   403
+       A scenario that the manifest does not list (``unknown_scenario``), or another scenario's target
+       (``target_not_allowed``).
+   408
+       A managed deployment's body that did not arrive within 30 seconds.
+   413
+       A router request over 10 MiB.
+   429
+       A full router. Try again later.
+   502
+       A malformed router reply, a selection that does not fit the manifest, or refused router credentials.
+   503
+       A disabled target, an unreachable router (``routing_unavailable``), or a router runtime that is not verified or
+       changed (``routing_unpublished``, ``routing_runtime_changed``).
+   504
+       A router timeout.

@@ -19,6 +19,7 @@ from reef.core.tasks.harbor import primary_reward
 from reef.execution.executor.requirements import ExecutionRequirements
 from reef.harness.runs.model_binding import ModelBindings
 from reef.harness.runs.run import TaskResult
+from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
 
 
@@ -51,15 +52,24 @@ class TaskScorer(ConfiguredPlugin, ABC):
         return self.score(task, result)
 
 
+class VerifierFailedError(ReefError):
+    """The verifier of a task directory run gave no reward that can score the run.
+
+    Values: the text says why: the verifier wrote no reward, or a reward that is not a finite number.
+    Purpose: :func:`verifier_reward` raises it. The evaluation's runner catches it and keeps the run as failed,
+    with no score, so that a fault of the verifier does not count as a score of 0 for the tree.
+    """
+
+
 def verifier_reward(task: str, result: TaskResult) -> float:
     """The Harbor verifier's reward for a task directory run; :class:`VerifierRewardScorer` scores with it.
 
     A task directory run's trajectory holds one ``verifier`` row with the task it ran and the rewards
     its verifier wrote (``reef.harness.harbor.agent`` writes it, and so may an adapter's own runner);
-    Harbor's primary reward is the ``reward`` entry, else the sole entry. A failed
-    run or a verifier that wrote nothing scores 0 (the evaluation has already marked a run whose
-    trial never ran as failed); a run that exited without a row scores 0; a row for another task, several
-    rewards without a ``reward`` entry, or a reward that is not a finite number is an error.
+    Harbor's primary reward is the ``reward`` entry, else the sole entry. A run that exited nonzero without a row
+    scores 0: the run stopped before its verifier. A failed row, a row with no reward, and a reward that is not a
+    finite number raise :class:`VerifierFailedError`: the verifier ran and gave no score. A row for another task,
+    several rewards without a ``reward`` entry, or no row after a run that exited with 0 is a ``ValueError``.
     """
     rows = [event for event in result.trajectory if event.get("type") == "verifier"]
     if not rows and result.exit_code:
@@ -69,16 +79,15 @@ def verifier_reward(task: str, result: TaskResult) -> float:
     row = rows[0]
     if row.get("task") != task:
         raise ValueError(f"the verifier record names {row.get('task')!r}, not {task!r}")
-    if row.get("failed"):
-        return 0.0
     rewards = row.get("rewards")
     reward = primary_reward(rewards) if isinstance(rewards, Mapping) else row.get("reward")
-    if reward is None:
-        if isinstance(rewards, Mapping) and rewards:
-            raise ValueError(f"the verifier for {task!r} wrote {sorted(rewards)} and no 'reward' entry")
-        return 0.0
+    if isinstance(rewards, Mapping) and len(rewards) > 1 and "reward" not in rewards:
+        raise ValueError(f"the verifier for {task!r} wrote {sorted(rewards)} and no 'reward' entry")
+    if row.get("failed") or reward is None:
+        detail = f": {row['error']}" if row.get("error") else ""
+        raise VerifierFailedError(f"the verifier for {task!r} wrote no reward{detail}")
     if isinstance(reward, bool) or not isinstance(reward, (int, float)) or not math.isfinite(reward):
-        raise ValueError(f"the verifier reward for {task!r} must be a finite number, not {reward!r}")
+        raise VerifierFailedError(f"the verifier reward for {task!r} must be a finite number, not {reward!r}")
     return float(reward)
 
 
@@ -94,8 +103,8 @@ class FailureObservation:
     """Why one run failed, as the evaluation saw it.
 
     Values: ``task`` is the task the run completed; ``stage`` names where it
-    failed (``launch``, ``trajectory``, ``residue``, ``trial``, ``graph``,
-    ``loop`` or ``exit``); ``cause`` is the error text.
+    failed (``launch``, ``trajectory``, ``residue``, ``trial``, ``verifier``,
+    ``graph``, ``loop`` or ``exit``); ``cause`` is the error text.
     Purpose: the evaluation makes one per failed run; the history keeps
     it with the run's record.
     """
@@ -117,8 +126,9 @@ class ScoredRun:
     """One run as the evaluation keeps it: its run score, why it failed, and what the trajectory showed.
 
     Values: ``score`` is a ``RolloutScore``. It is failed when the run
-    could not launch, its trial never ran or its trajectory could not be read:
-    the environment, not the tree, decided it. It is 0 when the tree gave no
+    could not launch, its trial never ran, its trajectory could not be read
+    or its verifier gave no reward (``VerifierFailedError``): the environment,
+    not the tree, decided it. It is 0 when the tree gave no
     answer: an error ended its turn, or ``forbid_residue`` refused the files it
     left. ``failure`` says why in each of these cases, and is also set for a
     scored run that exited nonzero (stage ``exit``). ``residue`` ≥ 0 counts files the
@@ -148,4 +158,11 @@ class ScoredRun:
     record_archive: bytes | None = field(default=None, repr=False)
 
 
-__all__ = ["FailureObservation", "ScoredRun", "TaskScorer", "VerifierRewardScorer", "verifier_reward"]
+__all__ = [
+    "FailureObservation",
+    "ScoredRun",
+    "TaskScorer",
+    "VerifierFailedError",
+    "VerifierRewardScorer",
+    "verifier_reward",
+]

@@ -26,6 +26,7 @@ import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.inference.anthropic import strip_billing_header_blocks
 from reef.inference.chat_streaming import sse_failure
 from reef.inference.contracts import InferenceArtifact, InferenceHandler, InferenceStream
 from reef.protocol.base import JsonValue
@@ -58,9 +59,6 @@ MESSAGES_BLOCKS = {
     "assistant": frozenset({"text", "thinking", "tool_use"}),
     "system": frozenset({"text"}),
 }
-#: Claude Code starts its system prompt with a block of this prefix. Its value changes with each request, so it would
-#: end the shared prefix of a conversation's turns, and with it the engine's prefix cache.
-BILLING_HEADER = "x-anthropic-billing-header:"
 
 #: The request fields of the Responses API that LiteLLM converts.
 RESPONSES_CONVERTED = frozenset(
@@ -651,7 +649,7 @@ class MessagesCall(ConvertedCall):
             blocks = objects(system, "system")
             if any(block.get("type") != "text" for block in blocks):
                 raise refused("system takes only text blocks")
-            fields["system"] = [block for block in blocks if not str(block.get("text")).startswith(BILLING_HEADER)]
+            fields["system"] = strip_billing_header_blocks(blocks)
         return await litellm.anthropic.messages.acreate(
             **fields, stream=stream, litellm_router=NO_ROUTER, **litellm_settings(self.payload, exchange)
         )

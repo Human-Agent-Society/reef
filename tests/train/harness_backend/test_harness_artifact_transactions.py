@@ -3,6 +3,8 @@
 import copy
 
 import pytest
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.git_lfs import fake_git_lfs
 from tests.support.harness_jobs import changed_rules, harness_recipe, rebuilt_recipe
 from tests.support.harness_service import checkpoint_result, report_once
@@ -11,16 +13,19 @@ from reef.artifact.artifact import Artifact, ArtifactConflictError, ArtifactPubl
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.harness.tree.tree import TreePatch
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 __all__ = ["fake_git_lfs"]
 
 
-@pytest.fixture(params=["memory", "git"])
+#: The backends of a test whose fault leaves the remote head behind the journal or in conflict with it: Git moves that
+#: head with its own conditional push. A Git case starts hundreds of processes, so the other tests use memory alone.
+MEMORY_AND_GIT = pytest.mark.parametrize("publication_case", ["memory", "git"], indirect=True)
+
+
+@pytest.fixture(params=["memory"])
 def publication_case(tmp_path, request):
     # The method proposes one tree, whose rules score higher. ``steps`` holds the step of each of its runs.
     steps = []
@@ -49,7 +54,11 @@ def publication_case(tmp_path, request):
     return recipe, live, factory, steps, tmp_path / "records"
 
 
-@pytest.mark.parametrize("recovery", ["retry", "restart"])
+@pytest.mark.parametrize(
+    ("publication_case", "recovery"),
+    [("memory", "retry"), ("memory", "restart"), ("git", "retry")],
+    indirect=["publication_case"],
+)
 def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publication_case, monkeypatch, recovery):
     recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
@@ -119,6 +128,7 @@ def test_failed_selected_commit_never_serves_or_recovers_staged_artifact(publica
         restarted.close()
 
 
+@MEMORY_AND_GIT
 def test_restart_repairs_artifact_head_from_successful_journal_commit(publication_case, monkeypatch):
     recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(
@@ -245,6 +255,7 @@ def test_lost_journal_ack_retries_the_committed_snapshot_without_evaluating_agai
         dispatcher.close()
 
 
+@MEMORY_AND_GIT
 def test_postcommit_conflict_keeps_durable_step_and_rejects_unrelated_head(publication_case, monkeypatch):
     recipe, live, factory, steps, records = publication_case
     dispatcher = assemble_dispatcher(

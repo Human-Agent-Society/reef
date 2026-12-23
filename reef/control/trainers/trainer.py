@@ -151,7 +151,11 @@ class Trainer(TrainerJobsBase, TrainerDataHost):
                     # keeping every body of a long replay.
                     records=stored_records if record_reader is None or stored_records is None else record_reader,
                 ),
-                PipelineStores(task_storage, samples),
+                PipelineStores(
+                    task_storage,
+                    samples,
+                    None if job_loop is None else job_loop.data_store.job_directories,
+                ),
             )
             try:
                 if pipeline.context.training_mode != training_mode:

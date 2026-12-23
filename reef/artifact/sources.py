@@ -494,7 +494,9 @@ class S3Reader(ArtifactSourceReader):
             import boto3
             from botocore.exceptions import BotoCoreError, ClientError
         except ImportError as exc:
-            raise ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'") from exc
+            error = ArtifactSourceError("reading s3:// sources needs boto3: uv pip install 'reef-infra[s3]'")
+            error.retryable = False
+            raise error from exc
         return S3PrefixFiles(uri, boto3.client("s3", endpoint_url=self.endpoint_url), (BotoCoreError, ClientError))
 
 

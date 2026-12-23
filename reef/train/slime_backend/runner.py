@@ -17,7 +17,7 @@ from statistics import fmean
 from typing import Any
 
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
+from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, render_job_data
 from reef.execution.executor.base import resolve
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
@@ -216,6 +216,10 @@ class SlimeJobRunner(SlimeJobs):
 
     def close_resources(self) -> None:
         errors = []
+        try:
+            self.algorithm.close()
+        except Exception as exc:
+            errors.append(exc)
         for group in (self.critic_group, self.group):
             if group is not None:
                 try:
@@ -239,7 +243,7 @@ class SlimeJobRunner(SlimeJobs):
     # -- One job
 
     def run(self, job: TrainingJob, directory: Path) -> Mapping[str, Any]:
-        parameters = self.job_parameters(job.parameters)
+        parameters = self.job_parameters(job.parameters, is_submitted=True)
         if parameters.dataset is not None:
             return self.run_dataset(job, directory, parameters.dataset, parameters.save_interval)
         if parameters.harbor is not None:
@@ -257,13 +261,13 @@ class SlimeJobRunner(SlimeJobs):
         # Prepare the recorded trajectories for the actor, which computes log-probabilities with the weights
         # from the start of this job.
         if needs_rendering(data):
-            data, left_out = rendered_job_data(data, self.chat_template())
-            if left_out:
-                rollout_metrics["unrenderable_samples"] = len(left_out)
+            rendered = render_job_data(data, self.chat_template())
+            data = rendered.data
+            if rendered.left_out:
+                rollout_metrics["unrenderable_samples"] = len(rendered.left_out)
                 if not data.samples:
                     raise RuntimeError(
-                        f"none of the {len(left_out)} trajectories could render for training. "
-                        "Check the chat template, requested token IDs and length limits."
+                        f"none of the {len(rendered.left_out)} trajectories can train: {rendered.reasons()}"
                     )
         start_state = start.state_for(parameters.objective)
         prepared = prepare_slime_job(
@@ -668,7 +672,7 @@ def start_slime_runner(
     The engines start before the workers, as in Slime's own training loop: colocated engines take their GPU
     memory and release it before the workers load the model on the same GPUs.
     """
-    parameters = SlimeJobParameters.from_parameters(job.parameters)
+    parameters = SlimeJobParameters.from_parameters(job.parameters, is_submitted=True)
     family = objective_loss_family(parameters.objective)
     args, loss_family_config, retention = job_slime_arguments(settings, family, parameters)
     storage = prepare_checkpoint_storage(args, retention)

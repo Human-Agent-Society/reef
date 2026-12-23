@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -23,22 +25,30 @@ PROBLEMS = [
 ]
 
 
-@pytest.fixture
-def tasks(tmp_path: Path) -> Path:
-    """The directory with the task directories of ``PROBLEMS``, from the archive that the converter writes."""
-    code = (
-        "import json, sys, pathlib, tasks; tasks.write_split('train', json.load(sys.stdin), pathlib.Path(sys.argv[1]))"
-    )
-    subprocess.run(
-        [sys.executable, "-B", "-c", code, str(tmp_path / "out")],
-        cwd=AIME / "rounds",
-        input=json.dumps(PROBLEMS),
-        text=True,
-        check=True,
-    )
-    with tarfile.open(tmp_path / "out" / "train.tar.gz") as tar:
-        tar.extractall(tmp_path / "unpacked", filter="data")
-    return tmp_path / "unpacked"
+def load(name: str, path: Path) -> ModuleType:
+    """The program at ``path`` as the module ``name``, which no import path holds."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def tasks(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The directory with the task directories of ``PROBLEMS``, from the archive that the converter writes. The tests
+    only read it."""
+    directory = tmp_path_factory.mktemp("aime")
+    load("aime_tasks", AIME / "rounds" / "tasks.py").write_split("train", PROBLEMS, directory / "out")
+    with tarfile.open(directory / "out" / "train.tar.gz") as tar:
+        tar.extractall(directory / "unpacked", filter="data")
+    return directory / "unpacked"
+
+
+@pytest.fixture(scope="module")
+def verifier(tasks: Path) -> ModuleType:
+    """The verifier that the converter copied into a task."""
+    return load("aime_verify", tasks / "aime-train-000" / "tests" / "verify.py")
 
 
 def test_each_problem_becomes_one_task_that_harbor_loads(tasks: Path) -> None:
@@ -71,7 +81,7 @@ def test_each_problem_becomes_one_task_that_harbor_loads(tasks: Path) -> None:
     ],
 )
 def test_the_verifier_reads_the_answer_from_the_last_reply(
-    tasks: Path, tmp_path: Path, documents: list[dict], reply: bool
+    verifier: ModuleType, tmp_path: Path, documents: list[dict], reply: bool
 ) -> None:
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -79,67 +89,75 @@ def test_the_verifier_reads_the_answer_from_the_last_reply(
     for index, document in enumerate(documents):
         more = {"continued_trajectory_ref": names[index + 1]} if index + 1 < len(documents) else {}
         (logs / names[index]).write_text(json.dumps({**document, **more}))
-    code = "import pathlib, sys, verify; print(verify.last_reply(pathlib.Path(sys.argv[1])))"
-    read = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(logs)],
-        cwd=tasks / "aime-train-000" / "tests",
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert ("### 42" in read.stdout) == reply
+    assert ("### 42" in verifier.last_reply(logs)) == reply
 
 
 @pytest.mark.parametrize(("exit_code", "reward"), [(None, 1), (0, 1), (1, 0)])
-def test_a_run_whose_command_failed_scores_0(tasks: Path, tmp_path: Path, exit_code: int | None, reward: int) -> None:
+def test_a_run_whose_command_failed_scores_0(
+    verifier: ModuleType, tmp_path: Path, exit_code: int | None, reward: int
+) -> None:
     logs = tmp_path / "logs"
     logs.mkdir()
     (logs / "trajectory.json").write_text(json.dumps({"steps": [{"source": "agent", "message": "### 42"}]}))
     if exit_code is not None:
         (logs / COMMAND_FILE).write_text(json.dumps({"exit_code": exit_code, "stdout": "", "stderr": ""}))
-    code = "import pathlib, sys, verify; print(verify.reward_of(pathlib.Path(sys.argv[1]), '### 42'))"
-    read = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(logs)],
-        cwd=tasks / "aime-train-000" / "tests",
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert int(read.stdout) == reward
+    assert verifier.reward_of(logs, "### 42") == reward
 
 
-@pytest.mark.parametrize("score", [0.0, 1.0])
-def test_the_feedback_has_the_words_of_the_example_of_the_built_in_method(tasks: Path, score: float) -> None:
+def test_the_feedback_has_the_words_of_upstreams_evaluator(tasks: Path) -> None:
     code = """
 import json, pathlib, sys
-sys.path[:0] = sys.argv[1:4]
+sys.path[:0] = sys.argv[1:3]
 from example import Example
 from feedback import feedback
-from harness import aime
 
-problems, score = json.loads(sys.argv[5]), float(sys.argv[6])
-aime.register(problems)
-for directory in sorted(pathlib.Path(sys.argv[4]).iterdir()):
-    problem = (directory / "instruction.md").read_text()
-    example = Example(directory.name, directory.name, problem, directory, "a reply", score)
-    assert feedback(example) == aime.feedback(problem, "a reply", score)
-    print(feedback(example))
+print(json.dumps([
+    feedback(Example(task.name, task.name, (task / "instruction.md").read_text(), task, "a reply", score))
+    for score in (0.0, 1.0)
+    for task in sorted(pathlib.Path(sys.argv[3]).iterdir())
+]))
 """
     read = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            code,
-            str(AIME / "rounds"),
-            str(AIME),
-            str(RECIPE_SOURCE),
-            str(tasks),
-            json.dumps(PROBLEMS),
-            str(score),
-        ],
+        [sys.executable, "-B", "-c", code, str(AIME / "rounds"), str(RECIPE_SOURCE), str(tasks)],
         capture_output=True,
         text=True,
     )
     assert read.returncode == 0, read.stderr
-    assert ("solution: Multiply." in read.stdout) == (score == 0.0)
+    correct = "The generated response is correct. The response include the correct answer '{}'"
+    incorrect = (
+        "The generated response is incorrect. The correct answer is '{}'. "
+        "Ensure that the correct answer is included in the response exactly as it is."
+    )
+    solution = " Here is some additional context that might be helpful:\nsolution: Multiply."
+    assert json.loads(read.stdout) == [
+        incorrect.format("### 42") + solution,
+        incorrect.format("### 2"),
+        correct.format("### 42"),
+        correct.format("### 2"),
+    ]
+
+
+def test_the_loader_refuses_splits_whose_content_or_size_changed(monkeypatch: pytest.MonkeyPatch) -> None:
+    loader = load("aime_tasks", AIME / "rounds" / "tasks.py")
+    rows = {
+        "AI-MO/aimo-validation-aime": [{"problem": f"p{n}", "solution": "s", "answer": n} for n in range(90)],
+        "MathArena/aime_2025": [{"problem": f"t{n}", "answer": n} for n in range(30)],
+    }
+    revisions = {}
+
+    def load_dataset(name: str, config: str, split: str, revision: str) -> list[dict]:
+        revisions[name] = revision
+        return rows[name]
+
+    datasets = ModuleType("datasets")
+    datasets.load_dataset = load_dataset  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
+    with pytest.raises(RuntimeError, match="the content of the AIME splits changed"):
+        loader.load_aime_splits()
+    assert revisions == {
+        "AI-MO/aimo-validation-aime": loader.TRAIN_REVISION,
+        "MathArena/aime_2025": loader.TEST_REVISION,
+    }
+    rows["MathArena/aime_2025"].pop()
+    with pytest.raises(RuntimeError, match="the sizes of the AIME splits changed"):
+        loader.load_aime_splits()

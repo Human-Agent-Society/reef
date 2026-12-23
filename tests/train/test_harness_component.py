@@ -12,13 +12,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, changed_rules, harness_recipe
+from tests.support.harness_jobs import COMPONENT, PI_SEED, UNCHANGED, IdleMethod, changed_rules, harness_recipe
 from tests.support.job_data import job_data_ref
 from tests.support.polling import wait_for_value
 from tests.support.trajectories import recorded_trajectory
 
 from reef.artifact.files import DirectoryFiles
+from reef.core.plugins import PluginConfigError
 from reef.core.training_jobs import JobStatus
+from reef.evaluation.harness.settings import EvaluationSettings
+from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -27,6 +30,17 @@ from reef.train.harness_backend.backend import JobProgress
 from reef.train.harness_backend.component import HarnessTrainingComponent
 
 MARKER = TreePatch(changed_rules("marker rules\n"))
+
+
+class ComparingMethod(IdleMethod):
+    """A method that refuses a recipe whose evaluation does not compare the candidate with the served tree."""
+
+    @classmethod
+    def check_recipe(
+        cls, config: Mapping[str, Any], descriptor: AdapterDescriptor, evaluation: EvaluationSettings
+    ) -> None:
+        if evaluation.policy != "compare":
+            raise PluginConfigError(f"evolution.evaluation.policy must be compare, not {evaluation.policy}")
 
 
 def component_of(tmp_path: Path, method) -> HarnessTrainingComponent:
@@ -97,6 +111,9 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert "head_release_id" not in checkpoint.metrics
         assert checkpoint.path == checkpoint.artifact_path
         assert HarnessTree.read(Path(checkpoint.path)) == PI_SEED.apply(MARKER)
+        # The training worker records these parts with the checkpoint, and the activation rule reads them.
+        assert component.changed_parts(first.start, checkpoint) == {"rules"}
+        assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
         # The next job starts from the checkpoint and continues the state after this job.
         component.submit(job(component, "two", start=checkpoint.path, previous="one"))
         second = ended(component, "two")
@@ -106,23 +123,6 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert component.state_after("two")[0] == 2 and component.state_after(None)[0] == 0
     finally:
         component.close()
-
-
-@pytest.mark.unit
-def test_a_checkpoint_commit_names_the_parts_that_its_tree_changed_from_the_jobs_start(tmp_path: Path) -> None:
-    component = component_of(tmp_path, lambda workspace, services: MARKER)
-    component.start_jobs()
-    try:
-        component.submit(job(component, "one", start=seed_start(component, tmp_path)))
-        (checkpoint,) = ended(component, "one").checkpoints
-    finally:
-        component.close()
-    # The training worker asks the component for the parts and records them with the checkpoint; the activation
-    # rule reads them. The parts are those that changed from the job's own start: the job rewrote the rules of the
-    # seed tree.
-    assert component.changed_parts(seed_start(component, tmp_path), checkpoint) == {"rules"}
-    # From a start that holds the same tree, nothing changed.
-    assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
 
 
 @pytest.mark.unit
@@ -207,16 +207,17 @@ def test_starts_and_jobs_are_checked_before_a_job_runs(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError, match=message):
             component.check_job(broken_job)
-    # A job of a scenario with no harness recipe names its method by its built-in name, and runs no evaluation. Each
-    # method runs its own check of the job: GEPA evaluates its candidates, so it needs a recipe's mean comparison.
-    for method in sorted((component.facts.builtin_algorithms or frozenset()) - {"gepa"}):
+    # A job of a scenario with no harness recipe names its method, and runs no evaluation. Each method runs its own
+    # check of the job: one that evaluates its candidates needs a recipe's comparison.
+    for method in sorted(component.facts.builtin_algorithms or frozenset()):
         component.check_job(replace(valid, parameters={"objective": method}))
+    comparing = f"{__name__}:ComparingMethod"
     with pytest.raises(ValueError, match=r"policy must be compare.*every job without a harness recipe"):
-        component.check_job(replace(valid, parameters={"objective": "gepa"}))
+        component.check_job(replace(valid, parameters={"objective": comparing}))
     scorer = {"module": "tests.support.harness_jobs:FixedScorer", "config": {"score": 0.5}}
     evaluation = {"policy": "compare", "statistic": "mean", "scorer": scorer, "tasks": ["task"]}
     compared = {**valid.parameters["harness"], "evaluation": evaluation}
-    component.check_job(replace(valid, parameters={"objective": "gepa", "harness": compared}))
+    component.check_job(replace(valid, parameters={"objective": comparing, "harness": compared}))
     component.close()
 
 

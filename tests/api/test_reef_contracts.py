@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.inference import wait_for_inference
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
 
@@ -24,7 +26,6 @@ from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.recipe.base import Recipe
 from reef.control.recipe.stages import PipelineSettings, PipelineSpec
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.samples import SAMPLES_QUEUE
@@ -35,7 +36,6 @@ from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import ReefError
 from reef.protocol.records import RequestType
 from reef.samples.base import NoSamples
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.types.results import TrainingCommit
 
@@ -296,7 +296,7 @@ def test_failed_registration_returns_service_unavailable_and_does_not_leave_runt
         async with serving_client(dispatcher) as client:
             response = await client.post("/reef/report", headers={"x-reef-scenario": "math"}, json={"score": 1.0})
             assert response.status == 503
-            assert await response.text() == "cannot register math"
+            assert (await response.json())["error"]["message"] == "cannot register math"
 
     asyncio.run(run())
     with pytest.raises(ArtifactError, match="cannot register math"):

@@ -75,15 +75,15 @@ class RunConfig:
             raise ValueError(f"unknown GUIDANCE_TASK {task!r}; choose {', '.join(TASKS)}")
         config_path = Path(os.environ.get("GUIDANCE_CONFIG", EXAMPLE_DIR / "serve.yaml")).resolve()
         stack = yaml.safe_load(config_path.read_text())
-        recipe_path = Path(os.environ.get("GUIDANCE_RECIPE", EXAMPLE_DIR / "recipe.yaml")).resolve()
-        recipe = yaml.safe_load(recipe_path.read_text())["recipe"]
-        grid = recipe["samples"]
+        # The config of the recipe's run: the step grid and the job parameters.
+        recipe_config_path = Path(os.environ.get("GUIDANCE_RECIPE_CONFIG", EXAMPLE_DIR / "config.json")).resolve()
+        recipe = json.loads(recipe_config_path.read_text())
         # Slime's training hyperparameters of each job: the step count and the completion limit.
-        options = recipe["config"]["job-parameters"]["options"]
+        options = recipe["job_parameters"]["options"]
         training = stack["training"]["config"]
-        groups, rollouts = int(grid["groups-per-step"]), int(grid["rollouts-per-group"])
-        if groups < 1 or rollouts < 2:
-            raise ValueError("Guidance-TTT needs at least one group and two rollouts per group")
+        groups, rollouts = int(recipe["groups_per_step"]), int(recipe["rollouts_per_group"])
+        if groups < 1 or rollouts < 3:
+            raise ValueError("Guidance-TTT needs at least one group and three rollouts per group")
         if int(options["global-batch-size"]) != groups * rollouts:
             raise ValueError("global-batch-size must equal groups_per_step * rollouts_per_group")
         workers = int(os.environ.get("GUIDANCE_MAX_WORKERS", "8"))

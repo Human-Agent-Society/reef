@@ -16,7 +16,6 @@ from reef.core.snapshot import SnapshotRef
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.evaluations import EvaluationRecipeCall, EvaluationStore, StoredEvaluation
-from reef.storage.scenario.observer import ObservedScenarioStorage
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -123,7 +122,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
 @pytest.mark.unit
 def test_a_commit_that_publishes_a_checkpoint_reports_a_new_artifact(tmp_path: Path) -> None:
     new_artifacts = NewArtifacts()
-    storage = ObservedScenarioStorage(SQLiteScenarioStorage(tmp_path / "records"), new_artifacts)
+    storage = SQLiteScenarioStorage(tmp_path / "records", observers=(new_artifacts,))
     try:
         session = storage.open("s")
         step = {"algorithm_state": {}, "high_water_sequence": 0, "high_water_offset": 0, "scenario": "s"}

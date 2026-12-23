@@ -199,6 +199,7 @@ class LocalJobComponent(TrainingComponent):
                 raise RuntimeError(f"the {self.facts.name} training component is closed")
             if (directory / JOB_FILE).exists():
                 return
+            self.check_modalities(job)
             self.check_job(job)
             write_json(
                 directory / JOB_FILE,

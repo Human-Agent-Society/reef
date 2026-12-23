@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Rebuild the figures of the core guides and of the algorithm examples: python3 docs/assets/render_recipe_guides.py
+"""Rebuild the figures of the core guides: python3 docs/assets/render_recipe_guides.py
 
 Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
 - recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
-- example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  examples of the harness methods gepa and reasoning_bank (the two "Evolve a harness" pages);
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -83,38 +81,6 @@ RECIPE_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10)
 # The arrows between the cards, as (from card index, to card index).
 LOOP_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2)]
 
-# GEPA's ideas at the steps of the loop: the cards of "Example: GEPA". One iteration runs in two jobs.
-GEPA_CARDS = [
-    (0, 0, None, "Runs a task", ["with the", "served tree"]),
-    (0, 1, None, "Reports the run", ["with its score"]),
-    (0, 7, None, "Pulls the tree", ["then steps 1 to 4:", "the next minibatch"]),
-    (1, 0, 1, "Stores the call", ["nothing to write"]),
-    (2, 1, 2, "A scored run", ["the default", "report type"]),
-    (3, 2, 3, "One trace", ["`ReportSamples", "the run, its score"]),
-    (2, 3, 4, "One minibatch", ["`minibatch_size", "runs, one job"]),
-    (4, 4, 5, "Reflects, accepts", ["`GEPA.run", "on the minibatch"]),
-    (5, 5, 6, "Validation pass", ["`compare", "on the mean"]),
-    (2, 6, 7, "Commits the tree", ["when it is kept"]),
-    (4, 8, 8, "Archive update", ["`archive_for_job", "the Pareto fronts"]),
-]
-GEPA_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2), (2, 10)]
-# The two jobs of one iteration, as (first lane, last lane, first row, last row, lines).
-GEPA_BANDS = [(4, 5, 4, 5, ("job N",)), (4, 5, 8, 8, ("job N+1", "starts with the", "update of job N"))]
-
-# ReasoningBank's ideas at the steps of the loop: the cards of "Example: ReasoningBank". No client reports.
-REASONING_BANK_CARDS = [
-    (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
-    (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
-    (1, 0, 1, "Stores each call", ["nothing to write"]),
-    (3, 1, 2, "A finished run", ["`traces.py", "is one sample"]),
-    (2, 2, 3, "One run, one job", ["the default", "job data"]),
-    (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
-    (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
-    (5, 5, 6, "Keeps the tree", ["the none policy,", "no task runs"]),
-    (2, 6, 7, "Commits the tree", ["nothing to write"]),
-]
-REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
-
 
 @dataclass(frozen=True)
 class LoopLayout:
@@ -122,9 +88,7 @@ class LoopLayout:
 
     Values: ``lanes`` are the columns from left to right, each as (palette key, name). ``arrows`` are the arrows
     between the cards, each as (from card index, to card index). ``rows`` > 0 is the count of card rows.
-    ``lane_pitch`` > ``card_width`` > 0 are in px. ``bands`` are the groups of cells that the figure tints, each as
-    (first lane, last lane, first row, last row, lines): ``lines`` name the group, in the first row of its last
-    lane, which holds no card.
+    ``lane_pitch`` > ``card_width`` > 0 are in px.
     Purpose: ``loop_figure`` draws a figure by it. ``LOOP_LAYOUT`` is the layout of a weight recipe.
     """
 
@@ -133,7 +97,6 @@ class LoopLayout:
     rows: int = LOOP_ROWS
     lane_pitch: int = LANE_PITCH
     card_width: int = CARD_WIDTH
-    bands: tuple[tuple[int, int, int, int, tuple[str, ...]], ...] = ()
 
     @property
     def width(self) -> int:
@@ -161,21 +124,6 @@ RECIPE_LAYOUT = LoopLayout(
     tuple(HARNESS_LANES),
     tuple(RECIPE_ARROWS),
     rows=9,
-    lane_pitch=HARNESS_LANE_PITCH,
-    card_width=HARNESS_CARD_WIDTH,
-)
-GEPA_LAYOUT = LoopLayout(
-    tuple(HARNESS_LANES),
-    tuple(GEPA_ARROWS),
-    rows=9,
-    lane_pitch=HARNESS_LANE_PITCH,
-    card_width=HARNESS_CARD_WIDTH,
-    bands=tuple(GEPA_BANDS),
-)
-REASONING_BANK_LAYOUT = LoopLayout(
-    tuple(HARNESS_LANES),
-    tuple(REASONING_BANK_ARROWS),
-    rows=8,
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
 )
@@ -216,20 +164,6 @@ def loop_figure(
         )
         color = palette["ink"] if kind == "store" else palette[kind]
         out.append(write(x + (lane_pitch - 6) / 2, LANES_TOP + 26, name, 16, color, 600, anchor="middle"))
-
-    # A band tints the cells of one group, in the color of its first lane. Its lines are above the arrow that
-    # crosses the cell.
-    for first_lane, last_lane, first_row, last_row, lines in layout.bands:
-        band_left, band_top = card_box(first_lane, first_row)
-        band_right, band_bottom = card_box(last_lane, last_row)
-        color = palette[lanes[first_lane][0]]
-        out.append(
-            f'<rect x="{band_left - 3}" y="{band_top - 6}" width="{band_right + card_width - band_left + 6}" '
-            f'height="{band_bottom + CARD_HEIGHT - band_top + 12}" rx="10" fill="{color}" fill-opacity="0.13"/>'
-        )
-        for index, line in enumerate(lines):
-            ink = color if index == 0 else palette["ink"]
-            out.append(write(band_right + 14, band_top + 22 + 17 * index, line, 13, ink, 600 if index == 0 else 400))
 
     # The arrows go under the cards. An arrow in one row is straight; another leaves its card on the side that
     # faces the next column, and enters the next card from above.
@@ -323,42 +257,6 @@ def recipe_by_service(theme: str, fonts) -> str:
         "The four parts of a recipe",
         "Steps 2, 3 and 8 are classes that the recipe names. Step 5 is a built-in algorithm, named by its name.",
         RECIPE_LAYOUT,
-    )
-
-
-def example_gepa(theme: str, fonts) -> str:
-    return loop_figure(
-        theme,
-        fonts,
-        GEPA_CARDS,
-        "The ideas of GEPA at the steps of the loop, from top to bottom. The agent runs a task with the served "
-        "tree, and inference stores the call. The agent reports the run with its score. Control: the report is the "
-        "default report type, a scored run. Samples: ReportSamples makes one trace of the run and its score. "
-        "Control: minibatch_size runs make one job, one minibatch. Training, in job N: GEPA.run reflects on the "
-        "minibatch and accepts a child that beats its parent on the minibatch. Evaluation, in the same job N: the "
-        "compare policy on the mean runs the validation pass and keeps the child by the mean score. Control commits the tree when it is "
-        "kept. The agent pulls the tree, and the steps 1 to 4 make the next minibatch. Training, in job N+1: "
-        "archive_for_job updates the archive and its Pareto fronts with the validation scores of job N.",
-        "GEPA on Reef",
-        "One GEPA iteration runs in two jobs: the steps 5 and 6 in job N, and step 8 as job N+1 starts.",
-        GEPA_LAYOUT,
-    )
-
-
-def example_reasoning_bank(theme: str, fonts) -> str:
-    return loop_figure(
-        theme,
-        fonts,
-        REASONING_BANK_CARDS,
-        "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
-        "the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of the call that "
-        "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
-        "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
-        "skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits "
-        "the tree. The agent pulls the tree, and opens the skills that fit its task.",
-        "ReasoningBank on Reef",
-        "No client reports, and no step retrieves: the agent opens the skills that fit its task.",
-        REASONING_BANK_LAYOUT,
     )
 
 
@@ -675,8 +573,6 @@ def production_interfaces(theme: str, fonts) -> str:
 FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
-    "example-gepa": example_gepa,
-    "example-reasoning-bank": example_reasoning_bank,
     "production-choices": production_choices,
     "production-interfaces": production_interfaces,
 }

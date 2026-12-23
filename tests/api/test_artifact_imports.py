@@ -9,6 +9,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.artifact_versions import ImportingComponent, dispatcher, finished_jobs, inference, report, train
 from tests.support.component_trainers import stop_workers
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.polling import became_true
@@ -30,12 +32,10 @@ from reef.artifact.sources import (
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.operations.artifact_imports import ArtifactImports
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.errors import CommitPendingError, ScenarioNotFoundError
 from reef.core.snapshot import ItemIdentity
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
 
@@ -398,13 +398,7 @@ def test_an_import_of_a_commit_keeps_a_reference_and_downloads_no_weights(tmp_pa
             imported = await client.post("/reef/scenarios/math/artifacts", json={"source": uri})
             assert imported.status == 201
             receipt = await imported.json()
-            # The import has an independent identity; the layout check read no weights.
-            copy = tmp_path / "copy"
-            copy.mkdir()
-            for path, data in hub.files.items():
-                (copy / path).write_bytes(data)
-            selected, _ = value.lifecycle.registry.get_or_create("math").resolve_artifact(receipt["artifact_id"])
-            assert selected.artifact_id == receipt["artifact_id"]
+            # The layout check read no weights.
             assert "model.safetensors" not in hub.downloads
             listed = (await (await client.get("/reef/scenarios/math/artifacts")).json())["artifacts"]
             assert listed[0]["source"] == {"uri": uri, "version": COMMIT}

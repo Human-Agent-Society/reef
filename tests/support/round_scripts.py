@@ -13,6 +13,8 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from tests.support.records import inference, report
@@ -29,6 +31,7 @@ from reef.control.recipe.round_store import scenario_recipe_rounds, scenario_rec
 from reef.control.recipe.round_worker import RoundTrialWorker, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
+from reef.core.recipe_rounds.report_schema import read_report_schema
 from reef.core.work.recipe_rounds import RoundWork
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.training_job import TrainingJob
@@ -87,12 +90,13 @@ def run_round(
     config: dict,
     *,
     serving_artifact: str | None = None,
+    served_before: Sequence[str] = (),
     run_id: str | None = None,
 ) -> str:
     """Start a run of ``recipe`` with ``config`` on the scenario ``s``, and run its round 0 as Reef runs it, with
-    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``recipe`` is the
-    name of a recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run
-    again."""
+    ``serving_artifact`` as the artifact that serves when the round starts; return the run's ID. ``served_before``
+    are the versions that the rounds before kept in the script's state, oldest first. ``recipe`` is the name of a
+    recipe of ``recipes/``, or a recipe directory. With ``run_id``, run the script of round 0 of that run again."""
     dispatcher, served = reef.dispatcher, reef.served
     directory = recipe if isinstance(recipe, Path) else REPO_ROOT / "recipes" / recipe / "recipe"
     manifest = read_recipe_manifest(directory)
@@ -106,9 +110,13 @@ def run_round(
                 {**manifest.config, **config},
                 actions=manifest.permissions.actions,
                 objectives=manifest.permissions.objectives,
+                report_schema=read_report_schema(directory, manifest),
             )
             run_id = run.run_id
-            scenario_recipe_rounds(current, run_id).open(0, 1, None, None)
+            rounds = scenario_recipe_rounds(current, run_id)
+            rounds.open(0, 1, None, None)
+            if served_before:
+                rounds.write_state("state", "versions", list(served_before))
     work = RoundWork(
         run_id=run_id,
         round=0,
@@ -151,11 +159,13 @@ def recipe_with_small_sets(tmp_path: Path, recipe: str, set_records: int) -> Pat
     return directory
 
 
-def accept_reports(dispatcher, count: int, **payload: object) -> None:
-    """``count`` calls of the served model, each with a report of ``payload``, such as its ``metadata``."""
+def accept_reports(dispatcher, count: int, *, artifact_id: str | None = None, **payload: object) -> None:
+    """``count`` calls that the version ``artifact_id`` of the served model answered, each with a report of
+    ``payload``, such as its ``metadata``."""
     for number in range(count):
         messages = [{"role": "user", "content": f"What is {number} + 4?"}]
-        dispatcher.records.accept_record(inference(f"i{number}", scenario="s", messages=messages, response=REPLY))
+        called = inference(f"i{number}", scenario="s", messages=messages, response=REPLY)
+        dispatcher.records.accept_record(replace(called, artifact_id=artifact_id))
         dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", **payload))
 
 
@@ -176,6 +186,12 @@ def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dic
         raise LookupError(f"the run registered no set {key!r}")
     items = reef.dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name))
     return [dict(item.content) for item in items]
+
+
+def finish_reason(reef: ServedReef, run_id: str) -> str | None:
+    """The reason with which the round of the run ``run_id`` that is open now finished the run, or None."""
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).current().finish_reason
 
 
 def current_resume(reef: ServedReef, run_id: str):

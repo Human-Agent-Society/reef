@@ -41,8 +41,8 @@ class NewArtifacts(CommitObserver):
     """Reports each artifact that a committed training step published, for the automatic evaluations.
 
     Values: ``queue`` holds a ``NewArtifact`` for each training step that published a non-isolated checkpoint, in
-    commit order, and None once the observer closes. Purpose: the service wraps its scenario storage with
-    ``ObservedScenarioStorage(storage, new_artifacts)``, so a commit reports here without the committer knowing,
+    commit order, and None once the observer closes. Purpose: the service gives it to its scenario storage as an observer
+    (``open_scenario_storage``), so a commit reports here without the committer knowing,
     and ``ArtifactEvaluations`` reads ``queue`` on its own thread.
     """
 

@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
-from reef.storage.scenario.observer import ObservedRecordStore
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.samples import ENDED_RECORD_PREFIX, MemoryTrainingState, SampleStore
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -82,9 +81,7 @@ def test_item_record_store_has_records_uses_limit_one_metadata_query(tmp_path: P
     data = SQLiteDataStore(tmp_path / "data", LocalTaskFileStore(tmp_path / "tasks"))
     try:
         store = ItemRecordStore(data, owner="owner", scenario="scen", generation=None)
-        observed = ObservedRecordStore(store, MagicMock())
         assert not store.has_records("scen")
-        assert not observed.has_records("scen")
         assert not store.has_records("other")
 
         record = AgentRecord(
@@ -96,7 +93,7 @@ def test_item_record_store_has_records_uses_limit_one_metadata_query(tmp_path: P
         )
         store.append(record)
         assert store.has_records("scen")
-        assert observed.has_records("scen", request_type=RequestType.INFERENCE)
+        assert store.has_records("scen", request_type=RequestType.INFERENCE)
         assert not store.has_records("scen", request_type=RequestType.REPORT)
         seq = store.last_sequence("scen")
         assert not store.has_records("scen", after_sequence=seq)

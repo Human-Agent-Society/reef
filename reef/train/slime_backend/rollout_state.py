@@ -18,6 +18,7 @@ from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
+from reef.train.slime_backend.parameters import without_step_deadline
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
@@ -91,11 +92,13 @@ class TaskJobSource:
     def from_record(cls, record: Mapping[str, Any]) -> TaskJobSource:
         raw_cursor = record.get("cursor_state")
         cursor_state = None if raw_cursor is None else RolloutCursorState.from_record(raw_cursor)
+        # Records of an earlier Reef hold the step deadline of Tinker's rollouts, null unless the job set it.
+        harbor = without_step_deadline(rename_legacy_sandbox_key(record["harbor"]))
         return cls(
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**rename_legacy_sandbox_key(record["harbor"])),
+            HarborSettings(**harbor),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],

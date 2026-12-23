@@ -32,12 +32,12 @@ from pathlib import Path
 
 import pytest
 from tests.support.config_helpers import connect_training_objects
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.stub_engine import adapter_weights_id
 
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.trainers.job_loop import JobLoopState
 from reef.core.errors import UpstreamStatusError
@@ -258,7 +258,8 @@ def control_plane(tmp_path, monkeypatch, url, repository):
 
     ``repository`` is the artifact backend factory; a restart passes the same one, which holds the snapshots.
     """
-    from recipes.tttd.recipe import TTTDRecipe
+    from tests.support.step_recipe import StepRecipe
+
     from reef.control.recipe.stages import PipelineSettings
     from reef.storage.sql.coordination.store import open_coordination
     from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
@@ -270,7 +271,7 @@ def control_plane(tmp_path, monkeypatch, url, repository):
     api_key = os.environ["TINKER_API_KEY"] if REAL else "fake-key"
     for name, value in {**TOKENS, "TINKER_API_KEY": api_key}.items():
         monkeypatch.setenv(name, value)
-    # The recipe's pipeline: the Dispatcher runs TTTD with it.
+    # The recipe's pipeline: the Dispatcher runs the test recipe with it.
     pipeline = {
         "samples": {"config": {"groups_per_step": 1, "rollouts_per_group": 4}},
         "jobs": {"config": {"job_samples": 4}},
@@ -309,9 +310,9 @@ def control_plane(tmp_path, monkeypatch, url, repository):
                 "sqlite", agent_record_dir=str(tmp_path / "records"), record_database_url=None
             ),
             recipes=FixedRecipe(
-                TTTDRecipe(
+                StepRecipe(
                     pipeline_stages=PipelineSettings.from_setting(
-                        pipeline, spec=TTTDRecipe.pipeline_spec(), environ={}
+                        pipeline, spec=StepRecipe.pipeline_spec(), environ={}
                     ),
                 )
             ),
@@ -330,7 +331,7 @@ def loop_state(scenario) -> JobLoopState:
 
 
 def train_one_step(dispatcher, inference) -> None:
-    """Feed one TTTD group through the Dispatcher and wait until the scenario commits the job's end."""
+    """Feed one step of one group through the Dispatcher and wait until the scenario commits the job's end."""
     from reef.protocol.records import AgentRecord, RequestType
 
     scenario = dispatcher.lifecycle.registry.get_or_create(SCENARIO)
@@ -345,15 +346,7 @@ def train_one_step(dispatcher, inference) -> None:
                 payload={
                     "score": float(index),
                     "references": [f"i{index}"],
-                    "metadata": {
-                        "algorithm": "tttd",
-                        "step": 0,
-                        "group": 0,
-                        "rollout": index,
-                        "groups_per_step": 1,
-                        "rollouts_per_group": 4,
-                        "comparison_set": "tttd-step-0-group-0",
-                    },
+                    "metadata": {"step": 0, "group": 0, "rollout": index},
                 },
                 references=(f"i{index}",),
                 agent_record_id=f"r{index}",

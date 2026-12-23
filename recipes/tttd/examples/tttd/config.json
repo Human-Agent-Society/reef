@@ -1,0 +1,28 @@
+{
+  "groups_per_step": 8,
+  "rollouts_per_group": 64,
+  "job_parameters": {
+    "options": {
+      "num-rollout": 1,
+      "rollout-batch-size": 8,
+      "n-samples-per-prompt": 64,
+      "global-batch-size": 512,
+      "optimizer": "adam",
+      "lr": 4e-05,
+      "lr-decay-style": "constant",
+      "override-opt-param-scheduler": true,
+      "weight-decay": 0,
+      "adam-beta1": 0.9,
+      "adam-beta2": 0.95,
+      "adam-eps": 1e-08,
+      "clip-grad": 0,
+      "kl-coef": 0.1,
+      "entropy-coef": 0,
+      "rollout-temperature": 1,
+      "rollout-max-response-len": 30000,
+      "rollout-max-context-len": 30000,
+      "attention-dropout": 0,
+      "hidden-dropout": 0
+    }
+  }
+}

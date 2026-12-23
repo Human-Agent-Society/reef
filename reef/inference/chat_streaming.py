@@ -87,6 +87,17 @@ def _sse_event(event: Mapping[str, Any]) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
 
+def stream_error_frame(path: str, message: str) -> bytes:
+    """Encode one SSE error frame for ``path``.
+
+    For ``/v1/messages``, return an Anthropic ``event: error`` frame with ``error.type`` set to ``"api_error"``.
+    For any other path, return an OpenAI-style ``data:`` frame with ``error.type`` set to ``"server_error"``.
+    """
+    if path == "/v1/messages":
+        return _sse_event({"type": "error", "error": {"type": "api_error", "message": message}})
+    return _sse_data({"error": {"type": "server_error", "message": message}})
+
+
 def _new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
@@ -532,5 +543,6 @@ __all__ = [
     "argument_text",
     "remaining_tool_arguments",
     "sse_json_events",
+    "stream_error_frame",
     "without_json_whitespace",
 ]

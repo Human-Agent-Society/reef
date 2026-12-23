@@ -110,7 +110,7 @@ def test_minimal_trains_the_runs_that_passed_and_serves_the_new_version(tmp_path
         worker_id="worker",
         environ={},
     )
-    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher)
+    loop = RoundLoop(dispatcher.lifecycle.registry, dispatcher.coordination.work_queue, sources, dispatcher.serving)
     try:
         current = dispatcher.lifecycle.registry.get_or_create("s")
         assert current is not None

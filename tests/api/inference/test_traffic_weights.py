@@ -4,6 +4,7 @@ artifact answers it."""
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections import Counter
 from pathlib import Path
 
@@ -11,11 +12,11 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.api.inference.served_artifacts import ArtifactEcho, two_artifacts
+from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
 from tests.support.serving import wait_for_serving
 
 from reef.control.api.app import create_app
-from reef.control.dispatcher import Dispatcher
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
@@ -24,7 +25,6 @@ from reef.inference.api.served_models import conversation_bucket
 from reef.inference.contracts import FixedEngineClients, full_weight_name
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.protocol.records import AgentRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 HEADERS = {"x-reef-scenario": "math"}
@@ -59,12 +59,6 @@ def chat(user: str = "hi", *later: str) -> dict[str, object]:
     for text in later:
         turns += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": text}]
     return {"model": "active", "messages": turns}
-
-
-def serving_both(value: Dispatcher, active: str, beside: str) -> None:
-    """Serve ``beside`` with weight 0 beside the ``active`` artifact, and wait until its route is published."""
-    value.serving.set_served("math", {active: 100, beside: 0})
-    wait_for_serving(value)
 
 
 @pytest.mark.unit
@@ -124,6 +118,70 @@ def test_a_session_key_keeps_a_conversation_on_one_bucket() -> None:
     # Without a key, a later turn holds only its new input, so Reef cannot identify the conversation.
     assert conversation_bucket("math", {"input": "next", "previous_response_id": "r-1"}) is None
     assert conversation_bucket("math", chat("first"), "") == conversation_bucket("math", chat("first"))
+
+
+@pytest.mark.unit
+def test_billing_header_system_blocks_keep_one_bucket_without_mutating_payload() -> None:
+    first = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=aaaa1111;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    second = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=bbbb2222;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    original = copy.deepcopy(first)
+    expected = conversation_bucket("math", {"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
+    assert conversation_bucket("math", first) == conversation_bucket("math", second) == expected
+    assert first == original
+
+    only_header = {
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", only_header) == conversation_bucket("math", chat("hi"))
+
+    with_fallback = {
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"}],
+        "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", with_fallback) == conversation_bucket(
+        "math", {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}
+    )
+
+    mixed = {
+        "system": [
+            "ignored",
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=only;"},
+            {"type": "text", "text": "be brief"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert conversation_bucket("math", mixed) == expected
+
+    # Match dialects.py: exact case, no whitespace trimming, string system untouched.
+    for kept in (
+        [{"type": "text", "text": " x-anthropic-billing-header: cch=1;"}],
+        [{"type": "text", "text": "X-ANTHROPIC-BILLING-HEADER: cch=1;"}],
+        "x-anthropic-billing-header: cch=1;",
+    ):
+        assert conversation_bucket(
+            "math", {"system": kept, "messages": chat("hi")["messages"]}
+        ) != conversation_bucket("math", chat("hi"))
+
+    instructions_list = [
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0; cch=1;"},
+        {"type": "text", "text": "be brief"},
+    ]
+    assert conversation_bucket("math", {"instructions": instructions_list, "input": "hi"}) != conversation_bucket(
+        "math", {"instructions": "be brief", "input": "hi"}
+    )
 
 
 @pytest.mark.unit
@@ -483,6 +541,10 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         weights = {newest["artifact_id"]: 10, older["artifact_id"]: 90}
         value.serving.set_served("math", weights)
         wait_for_serving(value)
+        # The samples service learns from the commit history which artifact is active and which one serves beside it.
+        served = value.lifecycle.registry.get_or_create("math").served_artifacts()
+        assert served.artifact_ids[-1] == older["artifact_id"]
+        assert served.beside_artifact_ids == {newest["artifact_id"]}
         # The newest artifact is served beside the active one, so it keeps its route and its weight.
         value.serving.activate("math", newest["artifact_id"])
         wait_for_serving(value)
@@ -491,19 +553,5 @@ def test_an_activation_keeps_the_split_and_a_deletion_removes_it(tmp_path) -> No
         assert value.settings.scenario_settings("math")["served"] == {"weights": {newest["artifact_id"]: 100}}
         value.lifecycle.delete_scenario("math")
         assert table.read_traffic_weights("math") == {}
-    finally:
-        value.close()
-
-
-@pytest.mark.unit
-def test_the_samples_service_learns_which_artifacts_serve_beside_from_the_commit_history(tmp_path) -> None:
-    value, _, _, newest, older = two_artifacts(tmp_path)
-    try:
-        serving_both(value, newest["artifact_id"], older["artifact_id"])
-        scenario = value.lifecycle.registry.get_or_create("math")
-        assert older["artifact_id"] in scenario.artifact_catalog.served_beside()
-        served = scenario.served_artifacts()
-        assert served.artifact_ids[-1] == scenario.serving_artifact_id()
-        assert older["artifact_id"] in served.beside_artifact_ids
     finally:
         value.close()

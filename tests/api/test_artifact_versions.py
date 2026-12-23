@@ -22,6 +22,8 @@ from tests.support.artifact_versions import (
     report,
     train,
 )
+from tests.support.coordination import memory_coordination
+from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
 from tests.support.runtime_stubs import live_objects
 from tests.support.serving import wait_for_serving
@@ -29,7 +31,6 @@ from tests.support.serving import wait_for_serving
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.scenario.factory import FixedRecipe
 from reef.control.trainers.job_loop import JobLoopState
 from reef.control.trainers.trainer import Trainer
 from reef.core.training_jobs import SavedCheckpoint
@@ -37,7 +38,6 @@ from reef.inference.contracts import InferenceArtifact, InferenceHandler
 from reef.observability.base import TrainFromExperimentEvent, TrainingExperimentContext, TrainingExperimentEvent
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.sql.coordination.store import memory_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import SnapshotStart
 
@@ -328,6 +328,7 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
         value.serving.activate("math", target_version)
         value.artifacts.train_from("math", created)
         train(value, 3)
+        checkpoint = value.artifacts.list_artifacts("math")[0]["artifact_id"]
         value.lifecycle.registry.experiment_reports.flush()
 
         # Each job reports three commits; the activation at step 7 reports nothing, the new start at step 8 opens the
@@ -339,34 +340,31 @@ def test_train_from_starts_a_new_experiment_run_segment_and_activate_does_not(tm
         (start,) = tracker.starts
         assert (start.commit_number, start.run_segment) == (8, 0)
         assert start.start_artifacts.components == {"weights": creation["artifact_id"]}
-        # The steps after the new start name the training start as their source, not the active selection.
-        assert {event.context.source_artifacts.components["weights"] for event in tracker.events[6:7]} == {
-            creation["artifact_id"]
-        }
+        # The submission and the checkpoint name the training start as their source, not the active selection. The
+        # end of the job names the checkpoint that it just published.
+        assert [event.context.source_artifacts.components["weights"] for event in tracker.events[6:]] == [
+            created,
+            created,
+            checkpoint,
+        ]
 
 
 @pytest.mark.unit
-def test_older_versions_and_version_catalog_survive_restart(dispatcher_stack, tmp_path) -> None:
+def test_older_versions_and_version_catalog_survive_restart(tmp_path) -> None:
     value, _, backend_factory = dispatcher(tmp_path)
     with value:
         for index in (1, 2, 3):
             train(value, index)
-        scenario = value.lifecycle.registry.get_or_create("math")
+        catalog = value.artifacts.list_artifacts("math")
 
-        version_one = scenario.artifact_catalog.artifacts()[-2]
-        version_one_ref = scenario.artifact_snapshot(version_one["artifact_id"])[1]
-        assert scenario.repository.materialize(version_one_ref).local_path.joinpath("model.txt").read_text() == "w1"
-
-        restarted, _ = restart(tmp_path, backend_factory)
-        dispatcher_stack.enter_context(restarted)
+    restarted, _ = restart(tmp_path, backend_factory)
+    with closing(restarted):
         recovered = restarted.lifecycle.registry.get_or_create("math")
-        assert [
-            version["operation"] for version in recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
-        ] == [
-            *(["training"] * 9),
-            "creation",
-        ]
-        assert recovered.artifact_catalog.artifacts() == scenario.artifact_catalog.artifacts()
+        assert recovered.artifact_catalog.artifacts() == catalog
+        operations = recovered.snapshot_queries.snapshot_rows(recovered.commit_number)
+        assert [row["operation"] for row in operations] == [*(["training"] * 9), "creation"]
+        reference = recovered.artifact_snapshot(catalog[-2]["artifact_id"])[1]
+        assert (recovered.repository.materialize(reference).local_path / "model.txt").read_text() == "w1"
 
 
 @pytest.mark.unit

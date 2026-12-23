@@ -38,7 +38,9 @@ def test_relative_config_uses_working_directory_not_installation(tmp_path: Path,
 
 
 @pytest.mark.unit
-def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Path, monkeypatch) -> None:
+def test_relative_cli_config_passes_a_temporary_resolved_config_to_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     captured = {}
 
     class StackStub:
@@ -61,18 +63,21 @@ def test_cli_config_paths_and_child_config_follow_working_directory(tmp_path: Pa
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REEF_CONFIG", raising=False)
     monkeypatch.setattr(orchestrator, "_Stack", StackStub)
-    monkeypatch.setattr(orchestrator, "resolve_model_paths", lambda config: False)
-    path = tmp_path / "stack.yaml"
-    path.write_text("reef:\n  run-dir: work/stack\ninference:\n  upstream-url: http://localhost:8000\n")
-    arguments = ["serve", "-c", path.name]
+    source = (
+        "reef:\n  run-dir: work/stack\n"
+        "inference:\n  upstream-url: http://localhost:8000\n  upstream-api-key: '001'\n"
+    )
+    path = _write(tmp_path, source)
 
     with pytest.raises(SystemExit) as caught:
-        cli_main(arguments)
+        cli_main(["serve", "-c", path.name])
 
     assert caught.value.code == 0
-    assert captured["path"] != path
+    assert captured["path"] != path and not captured["path"].exists()
     assert captured["config"]["reef"]["upstream_url"] == "http://localhost:8000"
+    assert captured["config"]["reef"]["upstream_api_key"] == "001"
     assert captured["run_dir"] == tmp_path / "work" / "stack"
+    assert path.read_text() == source
 
 
 @pytest.mark.unit

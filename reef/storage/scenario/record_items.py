@@ -58,6 +58,7 @@ from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchived
 from reef.storage.data.metadata import group_value, record_source
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
+from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
 #: The most record items that one ``used_records`` call reads, and that a read by ID reads at once.
@@ -457,16 +458,20 @@ class ItemRecordStore(RecordStore):
     records that it stored. An append sequence is the item's sequence. A
     read of another scenario gives nothing.
 
-    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again.
+    A retry of a record that ``RecordRetentionStore.prune`` deleted stores it again. ``observers`` is a tuple of
+    record observers: each append gives them the records that it inserted for the first time (``notify_accepted``).
 
     Purpose: ``SQLiteScenarioStorage`` and ``PostgresScenarioStorage`` give one to each session.
     """
 
-    def __init__(self, data: DataStore, owner: str, scenario: str, generation: str) -> None:
+    def __init__(
+        self, data: DataStore, owner: str, scenario: str, generation: str, observers: tuple[RecordObserver, ...] = ()
+    ) -> None:
         self.data = data
         self.owner = owner
         self.scenario = scenario
         self.generation = generation
+        self.observers = observers
 
     def record(self, item: StoredItem) -> AgentRecord:
         """The record of the record item ``item`` that this scenario made: the record that ``record_item`` stored,
@@ -529,7 +534,7 @@ class ItemRecordStore(RecordStore):
         first: dict[str, AgentRecord] = {}
         for item in items:
             earlier = first.setdefault(item.agent_record_id, item)
-            if record_digest(record_content(earlier)) != record_digest(record_content(item)):
+            if earlier is not item and record_digest(record_content(earlier)) != record_digest(record_content(item)):
                 raise RecordConflictError(f"record {item.agent_record_id!r} is given twice with other content")
         try:
             created = self.data.create(
@@ -538,10 +543,12 @@ class ItemRecordStore(RecordStore):
         except ItemConflictError as error:
             raise RecordConflictError(str(error)) from error
         stored = dict(zip(first, created, strict=True))
-        retried = {
-            item.item_id: self.record(item)
-            for item in self.data.read_many(self.owner, [result.item_id for result in created if not result.inserted])
-        }
+        retry_ids = [result.item_id for result in created if not result.inserted]
+        retried = (
+            {item.item_id: self.record(item) for item in self.data.read_many(self.owner, retry_ids)}
+            if retry_ids
+            else {}
+        )
         results: list[AppendResult] = []
         for item in items:
             result = stored.pop(item.agent_record_id, None)
@@ -550,6 +557,7 @@ class ItemRecordStore(RecordStore):
             else:
                 receipt = retried.get(f"{self.scenario}/{item.agent_record_id}", first[item.agent_record_id])
                 results.append(AppendResult(receipt, False))
+        notify_accepted(self.observers, results)
         return tuple(results)
 
     def existing_receipt(self, item: AgentRecord) -> AgentRecord | None:

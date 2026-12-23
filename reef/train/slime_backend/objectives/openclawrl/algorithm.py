@@ -71,8 +71,8 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
 
     Values: the attributes of ``SlimeAlgorithm``; ``name`` is ``openclawrl``, the loss is a custom loss,
     each sample has an advantage, and a job trains its data once. The settings are ``OpenclawrlSettings``.
-    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that ``OpenClawRLRecipe.algorithm`` gives,
-    and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
+    Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``openclawrl``, the name that a job of ``recipes/openclawrl``
+    gives, and a job's ``objective`` parameter selects it by that name. Each worker imports the four functions that the
     class names: the frozen teacher at the worker's start (``at_worker_start``), the student's top-K and the
     teacher's passes before the worker trains the job's samples (``before_train``), the advantages
     (``token_advantages``), and the loss of each optimizer step (``loss``).

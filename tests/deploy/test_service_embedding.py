@@ -153,7 +153,7 @@ def test_a_failed_artifact_backend_names_itself_and_releases_the_storage(tmp_pat
     with pytest.raises(ConnectionError, match="unreachable") as raised:
         assembly.build_app(_settings(tmp_path, artifact_backend=UNREACHABLE_BACKEND), inference_handler=EchoHandler())
 
-    assert raised.value.__notes__ == ["while building storage.artifact_backend UnreachableArtifactBackend"]
+    assert raised.value.__notes__ == ["while building storage.artifact-backend UnreachableArtifactBackend"]
     assert closed == [True]
 
 
@@ -244,6 +244,25 @@ def test_split_app_rejects_combined_options_before_opening_storage(tmp_path):
 
 
 @pytest.mark.unit
+def test_scenario_storage_closes_its_observers_when_it_cannot_open(tmp_path, monkeypatch):
+    closed = []
+
+    class Observer(RecordObserver):
+        def close(self):
+            closed.append(self)
+
+    def fail_data_store(settings, task_files):
+        raise RuntimeError("data store failed")
+
+    observer = Observer()
+    monkeypatch.setattr(assembly, "build_data_store", fail_data_store)
+
+    with pytest.raises(RuntimeError, match="data store failed"):
+        assembly.open_scenario_storage(_settings(tmp_path), (observer,))
+    assert closed == [observer]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("failure", ["routes", "startup"])
 def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch, failure):
     from reef.deploy.server import services
@@ -255,8 +274,8 @@ def test_inference_releases_stores_when_an_extension_fails(tmp_path, monkeypatch
         def close(self):
             events.append("observer")
 
-    def track_stores(settings):
-        storage, data = open_stores(settings)
+    def track_stores(settings, observers=()):
+        storage, data = open_stores(settings, observers)
         close_storage, close_data = storage.close, data.close
 
         def close_scenarios():

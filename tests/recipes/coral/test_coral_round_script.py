@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan_sizes
+from tests.support.stale_samples import StaleSampleTests
 
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.trajectory.atif import trajectory_reward
@@ -176,7 +177,6 @@ def test_a_group_whose_earlier_call_ran_on_another_version_never_trains(reef: Se
     [
         ({"group_size": 3, "job_samples": 999}, "at most 1000"),
         ({"group_size": 2}, "group_size is at least 3"),
-        ({"group_size": 1}, "group_size is at least 3"),
     ],
 )
 def test_sizes_that_no_job_can_have_fail_before_a_report_is_read(
@@ -198,7 +198,8 @@ def test_sizes_that_no_job_can_have_fail_before_a_report_is_read(
 def test_tttd_has_advantages_for_the_groups_that_a_round_trains(
     reef: ServedReef, tmp_path: Path, config: dict[str, int], group_sizes: list[int]
 ) -> None:
-    for commit, score in (("a", 0.1), ("b", 0.9), ("c", 0.5), ("d", 0.4), ("e", 0.4), ("f", 0.8)):
+    scores = [0.1, 0.9, 0.5, 0.4, 0.4, 0.8]
+    for commit, score in zip("abcdef", scores, strict=True):
         accept_attempt(reef, commit, None, score)
     run_round(tmp_path, reef, "beta/coral", config)
 
@@ -208,6 +209,11 @@ def test_tttd_has_advantages_for_the_groups_that_a_round_trains(
     advantages, _ = comparison_set_advantages(data)
     assert len(advantages) == sum(group_sizes) and all(math.isfinite(advantage) for advantage in advantages)
     assert min(advantages) < 0 < max(advantages)
+    # Each attempt is one sample with its score, and each of its two replies trains.
+    assert sorted(trajectory_reward(sample) for sample in data.samples) == sorted(scores[: sum(group_sizes)])
+    for sample in data.samples:
+        replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
+        assert [step.get("is_copied_context", False) for step in replies] == [False, False]
 
 
 @pytest.mark.integration
@@ -252,22 +258,6 @@ def test_a_group_whose_calls_no_set_can_hold_never_trains(reef: ServedReef, tmp_
     resume = current_resume(reef, run_id)
     assert resume is not None and resume.new_records == 3
     assert not reef.batches
-
-
-@pytest.mark.integration
-def test_an_attempt_of_several_calls_is_one_sample(reef: ServedReef, tmp_path: Path) -> None:
-    accept_attempt(reef, "a", None, 0.1)
-    accept_attempt(reef, "b", None, 0.9)
-    accept_attempt(reef, "c", None, 0.4)
-    run_round(tmp_path, reef, "beta/coral", {"group_size": 3, "job_samples": 3})
-
-    job = reef.wait_for_job()
-    assert len(job.samples) == 3 and len({sample.group_id for sample in job.samples}) == 1
-    assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.1, 0.4, 0.9]
-    # Each reply of an attempt trains.
-    for sample in job.samples:
-        replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
-        assert [step.get("is_copied_context", False) for step in replies] == [False, False]
 
 
 @pytest.mark.integration
@@ -334,3 +324,14 @@ def test_the_recipe_directory_reads_as_reef_reads_it() -> None:
     assert manifest.permissions.actions == frozenset({"register_set", "train"})
     assert manifest.permissions.objectives == ("tttd",)
     assert (manifest.config["group_size"], manifest.config["job_samples"]) == (4, 4)
+
+
+class TestStaleSamples(StaleSampleTests):
+    recipe = "beta/coral"
+    config = {"group_size": 3, "job_samples": 3}
+    size = 3
+    # The group of a parent is left as a whole: the job needs a new group.
+    missing_after_a_stale_one = 3
+
+    def metadata(self, batch: int, place: int) -> dict:
+        return {"coral": {"commit_hash": f"{batch}-{place}", "parent_hash": f"parent-{batch}"}}

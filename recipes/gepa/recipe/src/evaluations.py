@@ -66,15 +66,17 @@ def ended_evaluation(
                 )
                 entry["started"] = True
         except ReefClientError as exc:
-            if exc.status == 409 and exc.body.startswith("model_not_ready:"):
+            if exc.status == 409 and exc.code == "model_not_ready":
                 # The number of the round counts, so a round that runs again counts once.
                 if entry["first_wait"] is None:
                     entry["first_wait"] = reef.round.round
                 waits = reef.round.round - entry["first_wait"] + 1
                 if waits < MAX_WAITS:
-                    print(f"the evaluation {name} waits: {exc.body}")
+                    print(f"the evaluation {name} waits: {exc.code}: {exc.message}")
                     return {"at": time.time() + WAIT_SECONDS}
-                raise SettingsError(f"the scenario's model did not load in {waits} rounds: {exc.body}") from exc
+                raise SettingsError(
+                    f"the scenario's model did not load in {waits} rounds: {exc.code}: {exc.message}"
+                ) from exc
             if entry["started"] and exc.status == 404:
                 print(f"the evaluation {name} is gone")
             elif not entry["started"] and exc.status in (400, 404):
