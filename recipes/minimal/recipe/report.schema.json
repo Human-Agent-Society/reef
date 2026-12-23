@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The report of one run",
+  "type": "object",
+  "required": [
+    "score"
+  ],
+  "properties": {
+    "score": {
+      "description": "The result of the client's check of the run.",
+      "type": "number"
+    }
+  }
+}

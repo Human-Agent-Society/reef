@@ -193,7 +193,8 @@ A report tells Reef how a run went, so the recipe knows what to learn from. Send
 
 ``references`` names the run by the receipt of its last model call, and Reef finds the earlier calls of the run from
 it. ``score`` is your own check of the run: here 1 for a correct answer and 0 for a wrong one. The recipe decides what
-a report must hold. ``minimal`` reads ``score``: a run whose report has no score, or a score under 1, trains nothing.
+a report must hold. ``minimal`` reads ``score``: Reef refuses a report without one with 400, and a run with a score
+under 1 trains nothing.
 Each `recipe's page <recipes.rst>`__ gives the report that it needs.
 
 4. Run the loop until a new version serves
