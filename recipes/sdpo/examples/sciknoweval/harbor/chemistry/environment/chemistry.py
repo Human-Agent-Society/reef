@@ -43,9 +43,6 @@ SERVICE_URL = os.environ.get("REEF_SERVICE_URL", "http://host.docker.internal:28
 TOKEN = os.environ.get("REEF_TOKEN", "reef-local")
 SCENARIO = os.environ.get("REEF_SCENARIO", "sdpo-chemistry")
 
-#: The service is gone or rejecting requests; waiting cannot help.
-SERVICE_GONE = -1
-
 
 def load_split(split: str) -> list[dict[str, Any]]:
     """The reference's ``train`` or ``test`` split as plain dicts, in file order."""
@@ -160,34 +157,38 @@ def evaluate(client: ReefClient, rows: Sequence[dict[str, Any]], *, n: int, conc
     }
 
 
-def training_step_count() -> int | None:
-    """Training steps committed so far; ``None`` while the service is busy, 0 before the scenario exists."""
-    request = urllib.request.Request(f"{SERVICE_URL}/reef/status", headers={"Authorization": f"Bearer {TOKEN}"})
+def serving_status() -> dict[str, Any] | None:
+    """What the scenario serves: its ``artifact_id`` and ``state``; ``None`` while the service is busy.
+
+    ``RuntimeError`` when the service is gone or refuses the request: waiting cannot help.
+    """
+    request = urllib.request.Request(
+        f"{SERVICE_URL}/reef/scenarios/{SCENARIO}/inference/status", headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    gone = f"the Reef service at {SERVICE_URL} is gone or rejects scenario {SCENARIO}"
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read())
-    except urllib.error.HTTPError:
-        return SERVICE_GONE  # answered and rejected: not our deployment
+            return json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(gone) from error  # answered and rejected: not our deployment
     except urllib.error.URLError as error:
         if isinstance(error.reason, (ConnectionRefusedError, socket.gaierror)):
-            return SERVICE_GONE  # refused, or the container cannot name the host: waiting cannot help
+            raise RuntimeError(gone) from error  # refused, or the container cannot name the host
         return None  # stalled behind a train step; try again
     except TimeoutError:
         return None
-    # This run activates nothing and sets no training start, so each commit of the scenario is a training step.
-    scenario = payload["scenarios"].get(SCENARIO)
-    return 0 if scenario is None else int(scenario["commit_number"])
 
 
-def wait_for_training(expected: int, timeout_s: float) -> int:
-    """Block until the scenario has committed ``expected`` training steps; return the count seen."""
+def wait_for_artifact(previous: str | None, timeout_s: float) -> str:
+    """Block until the scenario serves another artifact than ``previous``; return its ID.
+
+    ``None`` as ``previous`` waits for the first artifact. The recipe serves the artifact of each training step.
+    """
     deadline = time.time() + timeout_s
     while True:
-        count = training_step_count()
-        if count == SERVICE_GONE:
-            raise RuntimeError(f"the Reef service at {SERVICE_URL} is gone or rejects scenario {SCENARIO}")
-        if count is not None and count >= expected:
-            return count
+        status = serving_status()
+        if status is not None and status["state"] == "ready" and status["artifact_id"] != previous:
+            return status["artifact_id"]
         if time.time() > deadline:
-            raise TimeoutError(f"training step {expected} did not commit within {timeout_s:.0f}s (seen: {count})")
+            raise TimeoutError(f"no artifact after {previous} serves within {timeout_s:.0f}s (seen: {status})")
         time.sleep(5.0)

@@ -1,4 +1,4 @@
-"""Mount the OPD recipe on a new native scenario, run one or two OPD feasibility batches through the routed Reef
+"""Start the OPD recipe on a new native scenario, run one or two OPD feasibility batches through the routed Reef
 frontend, and verify the published student."""
 
 import argparse
@@ -13,13 +13,20 @@ from urllib.parse import quote
 from bridge import MARKER, NATIVE_URL, SCENARIO, sampling_digest
 from reef_client import ReefClient, ReefClientError
 
-from recipes.opd.examples.math.run import Question, load_questions, report_id, write_json
-from reef.deploy.scenario_cli import RecipeFile, mount, read_recipe_file
+from recipes.opd.examples.math.run import (
+    Question,
+    load_questions,
+    report_id,
+    served_history,
+    training_commits,
+    write_json,
+)
+from reef.deploy.recipe_cli import ReefServer, read_config, run_recipe
 from reef.storage.scenario.records import RecordStore
-from reef.storage.scenario.samples import consumed_sample_id, stage_item_id
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 
 SCENARIO_PATH = f"/reef/scenarios/{quote(SCENARIO, safe='')}"
+RECIPE = Path(__file__).resolve().parents[3] / "recipes" / "opd" / "recipe"
 
 
 def sample(
@@ -110,86 +117,61 @@ def sample(
 
 
 def weights(native: ReefClient) -> list[dict]:
-    """Return the native weight history, newest first, with exactly the newest artifact active."""
+    """Return the native weight artifacts that served, oldest first; the last one serves."""
     rows = [row for row in native.get(f"{SCENARIO_PATH}/artifacts")["artifacts"] if row["component"] == "weights"]
-    if not rows or [row["active"] for row in rows] != [True] + [False] * (len(rows) - 1):
-        raise RuntimeError("Expected the newest native weight artifact to be active")
-    return rows
+    return served_history(rows)
 
 
-def report_student(native: ReefClient, receipt: str) -> set[str]:
-    """Report a student reply and return the IDs its training submission must consume."""
+def report_student(native: ReefClient, receipt: str) -> None:
+    """Report a student reply, so that the recipe trains on it."""
     report = report_id(SCENARIO, receipt)
     result = native.report(
         SCENARIO, {"agent_record_id": report, "metadata": {"teacher_context": ""}}, references=[receipt]
     )
     if result["agent_record_id"] != report:
         raise RuntimeError(f"Unexpected report acknowledgement for {receipt}")
-    sample = stage_item_id(SCENARIO, f"{report}:0")
-    return {receipt, report, consumed_sample_id(sample)}
 
 
-def await_update(
-    native: ReefClient, before: list[dict], consumed: set[str], timeout: float
-) -> tuple[list[dict], dict]:
-    """Wait for one publication and verify the submitted records and checkpoint belong to the same training job."""
+def check_training(native: ReefClient) -> None:
+    """``RuntimeError`` when a training job of the scenario's recipe run failed."""
+    (run,) = native.get(f"{SCENARIO_PATH}/recipe-runs")["runs"]
+    for played in native.get(f"{SCENARIO_PATH}/recipe-runs/{run['run_id']}")["rounds"]:
+        training = played["training"]
+        if training is not None and training["state"] == "failed":
+            raise RuntimeError(f"Native training failed: {training['error']}")
+
+
+def await_update(native: ReefClient, before: list[dict], samples: int, timeout: float) -> tuple[list[dict], dict]:
+    """Wait until one new artifact serves, and check that one job trained it on ``samples`` samples. Return the
+    history with it, and the commits of the job (``training_commits``)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         history = weights(native)
-        if len(history) > len(before):
+        ready = native.get(f"{SCENARIO_PATH}/inference/status")["state"] == "ready"
+        if len(history) > len(before) and ready:
             break
-        error = native.get("/reef/status").get("error")
-        if error:
-            raise RuntimeError(f"Native training failed: {error}")
+        check_training(native)
         time.sleep(2)
     else:
         raise TimeoutError("Timed out waiting for the native OPD weight publication")
-    previous = before[0]["artifact_id"]
-    published = history[0]
+    previous, published = before[-1]["artifact_id"], history[-1]
     if (
         len(history) != len(before) + 1
-        or history[1]["artifact_id"] != previous
+        or history[-2]["artifact_id"] != previous
         or published["parent_artifact_id"] != previous
-        or published["operation"] != "training"
     ):
         raise RuntimeError("Expected exactly one new weight artifact descended from the preceding one")
     commits = native.get(f"{SCENARIO_PATH}/commits?after_commit_number=0&limit=100")["commits"]
-    submissions = [
-        c
-        for c in commits
-        if set(c["consumed_ids"]) == consumed and c["metrics"].get("training_job", {}).get("event") == "submitted"
-    ]
-    if len(submissions) != 1:
-        raise RuntimeError("No unique training job consumed exactly these student receipts, reports and samples")
-    submission = submissions[0]
-    job_id = submission["metrics"]["training_job"]["job_id"]
-    checkpoints = [
-        c
-        for c in commits
-        if c["metrics"].get("training_job", {}).get("job_id") == job_id
-        and c["metrics"]["training_job"]["event"] == "checkpoint"
-        and c["activated"]
-        and c["components"]["weights"] == published["artifact_id"]
-    ]
-    if (
-        len(checkpoints) != 1
-        or not submission["operation_verified"]
-        or submission["activated"]
-        or not checkpoints[0]["operation_verified"]
-        or checkpoints[0]["consumed_ids"]
-        or submission["components"]["weights"] != previous
-        or submission["commit_number"] >= checkpoints[0]["commit_number"]
-    ):
-        raise RuntimeError(f"No matching published checkpoint for submitted training job {job_id}")
-    return history, {"submission": submission, "checkpoint": checkpoints[0]}
+    return history, training_commits(commits, before=previous, trained=published["artifact_id"], samples=samples)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train-data", type=Path, required=True, help="DeepMath JSONL with id and prompt fields")
     parser.add_argument(
-        "--recipe", type=Path, required=True, help="The recipe file that serve-native.sh wrote, with the student model"
+        "--recipe-config", type=Path, required=True, help="The config of the recipe's run that serve-native.sh wrote"
     )
+    parser.add_argument("--model", required=True, help="The student model that the native scenario serves and trains")
     parser.add_argument("--steps", type=int, choices=(1, 2), default=2)
     parser.add_argument("--train-tokens", type=int, default=256)
     parser.add_argument("--update-timeout", type=float, default=1800, help="Seconds to wait for each new artifact")
@@ -206,22 +188,17 @@ def main() -> None:
         or any(not q.prompt.strip() or MARKER.casefold() in q.prompt.casefold() for q in questions)
     ):
         parser.error("each update needs two distinct prompts and IDs without the teacher keyword")
-    recipe = read_recipe_file(args.recipe)
-    if recipe.model is None:
-        parser.error(f"{args.recipe} names no model: the native scenario serves and trains the recipe file's model")
     output = Path(os.environ["ROUTE_EXP_DIR"]) / "driver"
     output.mkdir(parents=True, exist_ok=False)
     with (
         closing(SQLiteScenarioStorage(Path(os.environ["ROUTER_RECORD_DIR"]))) as storage,
         closing(storage.open(SCENARIO)) as scenario,
     ):
-        run(args, recipe, questions, output, scenario.records)
+        run(args, questions, output, scenario.records)
 
 
-def run(
-    args: argparse.Namespace, recipe: RecipeFile, questions: list[Question], output: Path, records: RecordStore
-) -> None:
-    """Create the native scenario with ``recipe`` mounted, submit one four-record OPD batch per step, and check the
+def run(args: argparse.Namespace, questions: list[Question], output: Path, records: RecordStore) -> None:
+    """Create the native scenario with a run of the OPD recipe, submit one four-record OPD batch per step, and check the
     weights served after the last update."""
     outer = ReefClient(
         os.environ.get("OPD_ROUTER_URL", "http://127.0.0.1:18920"),
@@ -236,16 +213,15 @@ def run(
             raise
     else:
         raise RuntimeError(f"Use a fresh native Scenario; {SCENARIO} already exists")
-    # As reef scenario mount does: the new scenario serves the recipe file's model and trains it with the opd recipe.
-    created = mount(NATIVE_URL, os.environ["REEF_TOKEN"], SCENARIO, recipe.recipe, model=recipe.model)
-    if created.get("recipe") is None:
-        raise RuntimeError(f"The native scenario {SCENARIO} mounted no recipe")
+    # As reef recipe run does: the new scenario serves the student, and the rounds of the recipe train it.
+    server = ReefServer(NATIVE_URL, os.environ["REEF_TOKEN"])
+    run_recipe(server, SCENARIO, RECIPE, model=args.model, config=read_config(f"@{args.recipe_config}"))
     history = weights(native)
     if len(history) != 1 or history[0]["operation"] != "creation":
         raise RuntimeError("Expected a fresh weight history")
     infer = partial(sample, outer, native, records)
     for step in range(1, args.steps + 1):
-        current = history[0]["artifact_id"]
+        current = history[-1]["artifact_id"]
         started = time.monotonic()
         prompt = f"{MARKER} Briefly give the sum of {step} and 2."
         teacher = infer(prompt, 10000 + step, 32, "teacher", current)
@@ -261,11 +237,10 @@ def run(
         receipts = {row["native_receipt"] for row in students}
         if len(receipts) != 4:
             raise RuntimeError("Expected four unique student generations")
-        consumed = set()
         for row in students:
-            consumed.update(report_student(native, row["native_receipt"]))
+            report_student(native, row["native_receipt"])
         wait_start = time.monotonic()
-        history, job = await_update(native, history, consumed, args.update_timeout)
+        history, job = await_update(native, history, len(students), args.update_timeout)
         timing = {
             "teacher_control_seconds": rollout_start - started,
             "student_collection_seconds": report_start - rollout_start,
@@ -278,13 +253,13 @@ def run(
                 "step": step,
                 "teacher_control": teacher,
                 "students": students,
-                "published_artifact_id": history[0]["artifact_id"],
+                "published_artifact_id": history[-1]["artifact_id"],
                 **job,
                 "timing": timing,
             },
         )
-        print(f"Step {step}: published {history[0]['artifact_id']} after four student rollouts", flush=True)
-    latest = history[0]["artifact_id"]
+        print(f"Step {step}: published {history[-1]['artifact_id']} after four student rollouts", flush=True)
+    latest = history[-1]["artifact_id"]
     final = infer("Briefly give the sum of 6 and 7.", 20001, 32, "student", latest, selector="student")
     write_json(
         output / "completed.json",

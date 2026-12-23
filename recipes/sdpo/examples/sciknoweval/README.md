@@ -32,10 +32,20 @@ cd recipes/sdpo/examples/sciknoweval
 
 1. It starts the stack from `serve.yaml` and waits for it. The stack takes eight GPUs: four for the actor and four
    for the serving engines.
-2. It mounts `recipe.yaml` on the rollout's scenario (`REEF_SCENARIO`, `sdpo-chemistry`).
+2. It runs the recipe directory [`recipes/sdpo/recipe`](../../recipe) on the rollout's scenario (`REEF_SCENARIO`,
+   `sdpo-chemistry`), with the Slime job options of `config.json`.
 3. It runs the rollout. When the rollout ends, `run.py` prints `rollout ...:` and its rewards.
 
 The state of the run goes to `work/`.
+
+Each round of the recipe runs in a Docker container on the host, and reaches Reef at `SDPO_RECIPE_API_URL`
+(`http://host.docker.internal:28902` by default). On Linux, Docker does not give the host this name in a round's
+container. Set the variable to an address of the host that the container reaches, such as the address of Docker's
+bridge:
+
+```bash
+SDPO_RECIPE_API_URL=http://172.17.0.1:28902 ./run.sh
+```
 
 ## The protocol
 
@@ -66,7 +76,8 @@ took 100 steps.
 
 ![Test avg@8 against optimizer steps](results/2026-09-28-chemistry-qwen3-8b/learning_curve.png)
 
-One run of 100 steps with seed 42. The actor and the serving engines ran on
+One run of 100 steps with seed 42. This run used an earlier form of the recipe, a recipe file, with the same
+settings. The recipe directory did not run this example yet. The actor and the serving engines ran on
 separate GPUs.
 
 Test accuracy goes from 41.2% to 66.2% in 15 steps and to 74.4% at step 75.
@@ -93,6 +104,6 @@ harbor/chemistry/
     stage.py                    the runner: samples each grid, reports it, waits, evaluates
   tests/grade.py                the verifier: the last test score from the runner's curve
 serve.yaml                      the training stack: Qwen3-8B on four GPUs
-recipe.yaml                     the recipe file of the sdpo algorithm, which run.sh mounts on the rollout's scenario
+config.json                     the config of the recipe's run: Slime's options of each job
 results/                        the learning curve of the recorded run
 ```

@@ -174,7 +174,7 @@ and `The recipe file <recipes/recipe-file.rst#mount-a-recipe-on-a-scenario>`__ g
   ``recipes.tttd.recipe:TTTDRecipe``.
 - A weight algorithm without a recipe of its own names ``reef.plugins.samples:WeightTrainingRecipe``. Its recipe file
   names the report type, the samples and jobs classes and the ``objective``, as `SFT <recipes/sft.rst>`__, SDFT's
-  skill stream, and the OPD, SDPO and SAO examples do.
+  skill stream, and the SAO examples do.
 - A harness method of your own names ``reef.plugins.recipe_host:HarnessEvolutionRecipe`` and the method in
   ``recipe.config.evolution.method``: by its ``package.module:ClassName``, with the method's own settings
   in ``recipe.config.evolution.method.config``. A harness recipe whose control is its own names its class, such as
