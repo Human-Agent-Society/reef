@@ -309,23 +309,24 @@ def test_a_collection_names_benchmarks_and_a_scenario_holds_them(tmp_path: Path)
         joined = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1", "day-2"]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         assert await trajectories() == [("t1", "day-1"), ("t2", "day-1")]
-        # The owner's trajectory sets, newest first, and the trajectories of one set.
+        # The owner's trajectory sets, in name order, and the trajectories of one set.
         listed = await (await client.get(f"{base}/sets/trajectory_set", headers=AUTH)).json()
-        assert [(found["name"], found["item_count"]) for found in listed["sets"]] == [("day-2", 1), ("day-1", 2)]
-        assert listed["next"] is None
+        assert [(found["name"], found["item_count"]) for found in listed["sets"]] == [("day-1", 2), ("day-2", 1)]
         assert listed["next_name"] is None
-        # t2 is the first item of day-2 and of day-3. A page of one set splits the two, and the next page has day-3.
+        # A page of one set gives the name of its set as the cursor of the next page.
         tied = {"ids": ["t2"], "patch": {"trajectory_sets": ["day-1", "day-2", "day-3"]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=tied)).status == 200
         names, page_query = [], ""
         while True:
             page = await (await client.get(f"{base}/sets/trajectory_set?limit=1{page_query}", headers=AUTH)).json()
             names += [found["name"] for found in page["sets"]]
-            if page["next"] is None:
+            if page["next_name"] is None:
                 break
-            page_query = f"&before={page['next']}&before_name={page['next_name']}"
-        assert names == ["day-2", "day-3", "day-1"]
-        assert (await client.get(f"{base}/sets/trajectory_set?before_name=day-2", headers=AUTH)).status == 400
+            page_query = f"&after_name={page['next_name']}"
+        assert names == ["day-1", "day-2", "day-3"]
+        # The cursor of the earlier order is refused, so an earlier client misses no set.
+        for earlier in ("before=5", "before=5&before_name=day-2"):
+            assert (await client.get(f"{base}/sets/trajectory_set?{earlier}", headers=AUTH)).status == 400
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         members = await (await client.get(f"{base}?trajectory_set=day-1", headers=AUTH)).json()
         assert [item["id"] for item in members["items"]] == ["t1", "t2"]
@@ -447,30 +448,40 @@ def test_a_stored_set_is_made_found_by_its_source_and_updated(tmp_path: Path) ->
         # A second create of the source answers the set that exists, and writes nothing.
         again = await client.post(sets, headers=AUTH, json={"source_key": "evaluation:e1"})
         assert again.status == 200 and await again.json() == stored
+        # The listing shows the stored set without an item, and its filters find it by source key or by name.
+        listed_stored = {
+            **{key: stored[key] for key in stored if key != "owner"},
+            "item_count": 0,
+            "first_sequence": None,
+            "last_sequence": None,
+            "metadata": None,
+        }
         found = await (await client.get(f"{sets}?source_key=evaluation:e1", headers=AUTH)).json()
-        assert found == {"owner": "acme", "sets": [{key: stored[key] for key in stored if key != "owner"}]}
+        assert found == {"owner": "acme", "sets": [listed_stored], "next_name": None}
         assert (await (await client.get(f"{sets}?source_key=evaluation:e2", headers=AUTH)).json())["sets"] == []
         assert await (await client.get(f"{sets}/{stored['name']}", headers=AUTH)).json() == stored
-        # A read by names answers the stored sets among them.
         named = await (await client.get(f"{sets}?name=none&name={stored['name']}", headers=AUTH)).json()
         assert named == found
+        assert await (await client.get(sets, headers=AUTH)).json() == found
         many = "&".join(f"name=n{index}" for index in range(1001))
         assert (await client.get(f"{sets}?{many}", headers=AUTH)).status == 400
 
-        # The set has no item, so the listing of the sets that have items does not show it. An item joins it by name.
-        assert (await (await client.get(sets, headers=AUTH)).json())["sets"] == []
+        # An item joins the set by its name. A set that only its items name is in the listing too.
         await upload_trajectories(client, AUTH, "t1", "t2", scenario=None, base=base)
         joined = {"ids": ["t1"], "patch": {"trajectory_sets": [stored["name"]]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=joined)).status == 200
         plain = {"ids": ["t2"], "patch": {"trajectory_sets": ["day/1"]}}
         assert (await client.post(f"{base}/metadata", headers=AUTH, json=plain)).status == 200
         listed = (await (await client.get(sets, headers=AUTH)).json())["sets"]
-        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == [
-            ("day/1", 1, None),
-            (stored["name"], 1, "evaluation:e1"),
-        ]
-        assert listed[0]["attributes"] is None and listed[0]["created_at"] is None
-        assert listed[1]["attributes"] == body["attributes"] and listed[1]["created_at"] == stored["created_at"]
+        assert [(each["name"], each["item_count"], each["source_key"]) for each in listed] == sorted(
+            [("day/1", 1, None), (stored["name"], 1, "evaluation:e1")]
+        )
+        by_name = {each["name"]: each for each in listed}
+        assert by_name["day/1"]["attributes"] is None and by_name["day/1"]["created_at"] is None
+        assert by_name[stored["name"]]["attributes"] == body["attributes"]
+        assert by_name[stored["name"]]["created_at"] == stored["created_at"]
+        named = await (await client.get(f"{sets}?name=day/1", headers=AUTH)).json()
+        assert [(each["name"], each["item_count"]) for each in named["sets"]] == [("day/1", 1)]
 
         # A set that only its items name has no stored set until a create gives it one, under its own name.
         assert (await client.get(f"{sets}/day/1", headers=AUTH)).status == 404

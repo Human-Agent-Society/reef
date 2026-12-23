@@ -91,10 +91,10 @@ class ItemGroup:
     sequence of the group's items, so ``first_sequence <= last_sequence``. ``metadata`` is the metadata of the item at
     ``first_sequence``.
 
-    The items of one set (``DataStore.sets``) are a group too: ``value`` is then the set's name.
+    The items of one set are a group too: ``value`` is then the set's name.
 
-    Purpose: ``DataStore.groups`` and ``DataStore.sets`` return it. A client lists the groups or the sets of an
-    owner's items without reading each item.
+    Purpose: ``DataStore.groups`` returns it, and ``DataStore.sets`` makes each ``ListedSet`` with items from one.
+    A client lists the groups or the sets of an owner's items without reading each item.
     """
 
     value: str | None

@@ -184,7 +184,7 @@ def test_a_scenario_with_samples_in_the_set_of_the_earlier_name_keeps_that_set(s
     scenario.samples.for_trainer("a").write_record_samples(None, ("r1",), (("a:r1:0", trajectory("a1")),))
     (samples_set,) = scenario.data.stored_sets.read("acme", "trajectory_set", source_key="samples:math")
     assert samples_set.name == "samples:math"
-    assert [(found.value, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
+    assert [(found.name, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
         ("samples:math", 2)
     ]
     # A later write finds the set by its key and makes no other one.
@@ -218,7 +218,7 @@ def test_stage_samples_become_items_of_their_trainer_and_consume_their_records(s
         "trajectory_sets": [samples_set.name],
     }
     # The trajectory samples of the scenario are one trajectory set; a task sample is in no set.
-    assert [(found.value, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
+    assert [(found.name, found.item_count) for found in scenario.data.sets("acme", "trajectory_set")] == [
         (samples_set.name, 2)
     ]
     assert scenario.ids(trainer="a") == ["upload", item_id, "math.generated-tasks.x"]

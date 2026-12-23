@@ -32,10 +32,21 @@ class SQLStoredSets(StoredSets):
         self.database = database
 
     def rows(
-        self, connection: Connection, owner: str, kind: str, *, names: Sequence[str] | None, source_key: str | None
+        self,
+        connection: Connection,
+        owner: str,
+        kind: str,
+        *,
+        names: Sequence[str] | None,
+        source_key: str | None,
+        after_name: str | None = None,
+        limit: int | None = None,
     ) -> tuple[StoredSet, ...]:
-        """The stored sets of ``kind`` of ``owner`` in name order, as ``read`` filters them."""
+        """The stored sets of ``kind`` of ``owner`` in name order by code point, as ``read`` filters them: with
+        ``after_name``, only those whose name follows it, and with ``limit``, only the first ``limit``."""
         table = self.database.stored_sets_table
+        # Code point order, as the set listing sorts: SQLite compares bytes, PostgreSQL only under "C".
+        name = table.c.name if connection.dialect.name == "sqlite" else table.c.name.collate("C")
         statement = select(table.c.name, table.c.source_key, table.c.attributes_json, table.c.created_at).where(
             table.c.owner == owner, table.c.kind == kind
         )
@@ -43,9 +54,11 @@ class SQLStoredSets(StoredSets):
             statement = statement.where(table.c.name.in_(sorted(set(names))))
         if source_key is not None:
             statement = statement.where(table.c.source_key == source_key)
+        if after_name is not None:
+            statement = statement.where(name > after_name)
         return tuple(
             StoredSet(kind, row.name, row.source_key, json.loads(row.attributes_json), float(row.created_at))
-            for row in connection.execute(statement.order_by(table.c.name))
+            for row in connection.execute(statement.order_by(name).limit(limit))
         )
 
     def create(

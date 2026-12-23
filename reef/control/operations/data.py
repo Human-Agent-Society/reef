@@ -35,7 +35,7 @@ from reef.protocol.samples import TrajectorySample
 from reef.storage.data.item_kinds import TaskFilesReference
 from reef.storage.data.items import DeletedItem, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import check_item_id, check_scenarios, created_metadata, patched_metadata
-from reef.storage.data.sets import SetNotFoundError, StoredSet, held_sets
+from reef.storage.data.sets import SetNotFoundError, held_sets
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS, DataStore
 from reef.storage.data.sync import request_data_sync
 
@@ -461,47 +461,35 @@ def set_listing(
     *,
     kind: str,
     scenario: str | None,
-    before: int | None,
-    before_name: str | None,
+    names: Sequence[str],
+    source_key: str | None,
+    after_name: str | None,
     limit: int,
 ) -> dict[str, Any]:
-    """The sets of ``kind`` that have an item of ``owner`` (``DataStore.sets``), with only the items that
-    ``scenario`` uses when it is given, newest first: ``{owner, sets, next, next_name}``. Each set is ``{name, item_count,
-    first_sequence, last_sequence, metadata, source_key, attributes, created_at}``, where ``metadata`` is the
-    metadata of its first item. ``source_key``, ``attributes`` and ``created_at`` are those of the stored set
-    (``StoredSet``), or null for a set that has none.
+    """The sets of ``kind`` of ``owner`` in name order (``DataStore.sets``): each set that has an item and each
+    stored set, as ``{owner, sets, next_name}``. Each set is ``ListedSet.to_json``. A stored set without an item has
+    ``item_count`` 0 and null ``first_sequence``, ``last_sequence`` and ``metadata``. A set that no create made has
+    null ``source_key``, ``attributes`` and ``created_at``.
 
-    ``next`` and ``next_name`` are the ``before`` and the ``before_name`` of the next page, or null after the last
-    set. A caller that gives both gets each set once. A caller that gives only ``next`` misses each other set that
-    begins with the same item as the last set of the page.
+    ``names``, when not empty, keeps only the sets of these names, and ``source_key`` only the stored set with it.
+    ``scenario`` counts only the items that the scenario uses, and leaves out a set without one. ``next_name`` is
+    the ``after_name`` of the next page, or null after the last set. ``ValueError`` for an argument that
+    ``check_sets`` refuses.
     """
-    store = data.require_store()
-    found = store.sets(owner, kind, scenario=scenario, before=before, before_name=before_name, limit=limit)
-    names = [group.value for group in found if group.value is not None]
-    stored = {each.name: each for each in store.stored_sets.read(owner, kind, names=names)} if names else {}
-    no_object: dict[str, Any] = {"source_key": None, "attributes": None, "created_at": None}
+    found = data.require_store().sets(
+        owner,
+        kind,
+        scenario=scenario,
+        names=list(names) if names else None,
+        source_key=source_key,
+        after_name=after_name,
+        limit=limit,
+    )
     return {
         "owner": owner,
-        "sets": [
-            {
-                "name": group.value,
-                "item_count": group.item_count,
-                "first_sequence": group.first_sequence,
-                "last_sequence": group.last_sequence,
-                "metadata": dict(group.metadata),
-                **(stored_set_fields(stored[group.value]) if group.value in stored else no_object),
-            }
-            for group in found
-        ],
-        "next": found[-1].first_sequence if len(found) == limit else None,
-        "next_name": found[-1].value if len(found) == limit else None,
+        "sets": [listed.to_json() for listed in found],
+        "next_name": found[-1].name if len(found) == limit else None,
     }
-
-
-def stored_set_fields(stored: StoredSet) -> dict[str, Any]:
-    """The fields of ``stored`` that a set of a listing shows beside its name: ``{source_key, attributes,
-    created_at}``."""
-    return {"source_key": stored.source_key, "attributes": dict(stored.attributes), "created_at": stored.created_at}
 
 
 def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -516,23 +504,6 @@ def create_stored_set(data: DataAccess, owner: str, kind: str, body: Mapping[str
         owner, kind, name=body.get("name"), source_key=body.get("source_key"), attributes=body.get("attributes")
     )
     return {"owner": owner, **stored.to_json()}, created
-
-
-def read_stored_sets(
-    data: DataAccess, owner: str, kind: str, *, source_key: str | None = None, names: Sequence[str] = ()
-) -> dict[str, Any]:
-    """The stored sets of ``kind`` of ``owner`` (``create_stored_set``), as ``{owner, sets}``: the one set with
-    ``source_key``, or the sets among ``names``. A source key or a name without a stored set gives no entry.
-    ``ValueError`` for more than ``MAX_QUERY_LIMIT`` names."""
-    if len(names) > MAX_QUERY_LIMIT:
-        raise ValueError(f"a read of sets names at most {MAX_QUERY_LIMIT} sets")
-    store = data.require_store()
-    found = (
-        store.stored_sets.read(owner, kind, source_key=source_key)
-        if source_key
-        else store.stored_sets.read(owner, kind, names=list(names))
-    )
-    return {"owner": owner, "sets": [stored.to_json() for stored in found]}
 
 
 def read_stored_set(data: DataAccess, owner: str, kind: str, name: str) -> dict[str, Any]:
@@ -734,7 +705,6 @@ __all__ = [
     "query_items",
     "read_item",
     "read_stored_set",
-    "read_stored_sets",
     "replace_task_files",
     "replace_task_item",
     "replace_task_reference",

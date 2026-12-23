@@ -6,12 +6,11 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select
+from sqlalchemy import and_, delete, exists, func, insert, literal, select
 from sqlalchemy.engine import Connection
 
-from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
+from reef.core.work.data import check_owner
 from reef.storage.data.items import ItemGroup
-from reef.storage.data.queries import check_sets
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_hold, held_sets
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
@@ -33,7 +32,7 @@ class ItemSets(ScenarioHolds):
     split. A write of a hold, of a collection or of the sets of an item holds ``HOLDS_LOCK`` of the owner
     (``SQLDataDatabase.lock_scenarios``).
 
-    Purpose: ``SQLDataStore`` gives it as ``DataStore.holds``, and delegates the listing of sets to it. The item
+    Purpose: ``SQLDataStore`` gives it as ``DataStore.holds``, and reads the sets that have items with it. The item
     writes write the rows of the sets of their items with ``insert_sets``, and read the holds with ``holds_of``.
     ``SQLTaskCollections`` reads the collections with ``collections_of`` and changes the uses of a collection's
     holders with ``effective_holds`` and ``follow_holds``.
@@ -42,42 +41,47 @@ class ItemSets(ScenarioHolds):
     def __init__(self, database: SQLDataDatabase) -> None:
         self.database = database
 
-    def sets(
+    def set_groups(
         self,
+        connection: Connection,
         owner: str,
         kind: str,
         *,
-        scenario: str | None = None,
-        before: int | None = None,
-        before_name: str | None = None,
-        limit: int = MAX_QUERY_LIMIT,
-    ) -> tuple[ItemGroup, ...]:
-        check_sets(owner, kind, scenario, before, before_name, limit)
+        scenario: str | None,
+        names: Sequence[str] | None,
+        after_name: str | None,
+        limit: int,
+    ) -> dict[str, ItemGroup]:
+        """The first ``limit`` sets of ``kind`` of ``owner`` that have an item, in name order by code point, as
+        ``ItemGroup`` by name: only those in ``names`` when it is given, only those whose name follows
+        ``after_name`` when it is given, and with only the items that ``scenario`` uses when it is given
+        (``DataStore.sets``). One query reads the rows of ``data_item_set``, and one the metadata of the first
+        items."""
         item_sets, uses = self.database.item_sets_table, self.database.uses_table
         first = func.min(item_sets.c.sequence)
+        # Code point order, as the reference store sorts: SQLite compares bytes, PostgreSQL only under "C".
+        name = item_sets.c.name if connection.dialect.name == "sqlite" else item_sets.c.name.collate("C")
         statement = (
             select(item_sets.c.name, func.count(), first, func.max(item_sets.c.sequence))
             .where(item_sets.c.owner == owner, item_sets.c.kind == kind)
             .group_by(item_sets.c.name)
         )
+        if names is not None:
+            statement = statement.where(item_sets.c.name.in_(sorted(set(names))))
+        if after_name is not None:
+            statement = statement.where(name > after_name)
         if scenario is not None:
             # An item that the scenario uses through several sets or splits counts once.
             used = exists().where(
                 uses.c.owner == owner, uses.c.item_id == item_sets.c.item_id, uses.c.scenario == scenario
             )
             statement = statement.where(used)
-        with self.database.transaction(read_only=True) as connection:
-            # Code point order, as the reference store sorts: SQLite compares bytes, PostgreSQL only under "C".
-            name = item_sets.c.name if connection.dialect.name == "sqlite" else item_sets.c.name.collate("C")
-            if before is not None and before_name is not None:
-                statement = statement.having(or_(first < before, and_(first == before, name > before_name)))
-            elif before is not None:
-                statement = statement.having(first < before)
-            found = connection.execute(statement.order_by(first.desc(), name).limit(limit)).all()
-            metadata = self.database.metadata_of(connection, owner, [int(row[2]) for row in found])
-        return tuple(
-            ItemGroup(name, int(count), int(low), int(high), metadata[int(low)]) for name, count, low, high in found
-        )
+        found = connection.execute(statement.order_by(name).limit(limit)).all()
+        metadata = self.database.metadata_of(connection, owner, [int(row[2]) for row in found])
+        return {
+            str(set_name): ItemGroup(set_name, int(count), int(low), int(high), metadata[int(low)])
+            for set_name, count, low, high in found
+        }
 
     def insert_sets(
         self, connection: Connection, owner: str, items: Mapping[str, tuple[int, Mapping[str, Any]]]
