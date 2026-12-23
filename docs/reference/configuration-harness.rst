@@ -28,8 +28,8 @@ This deployment file (``serve.yaml``) declares a harness on the Pi adapter, in f
      adapter: pi
      state_dir: work/harness
 
-A recipe directory needs ``reef.tokens``, and also ``reef.recipe-sources`` and ``reef.recipe-api-url``. For a complete
-file, see the `deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
+A recipe directory needs ``reef.tokens``, ``reef.recipe-api-url``, and ``reef.recipe-sources`` or ``sources``
+of the recipe host. For a complete file, see the `deployment file of GEPA's example <../../recipes/gepa/examples/aime/rounds/serve.yaml>`__.
 
 The keys
 --------

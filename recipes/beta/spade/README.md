@@ -36,11 +36,12 @@ reef:
 
 Docker Desktop gives the host this name, and Docker on Linux does not. There, the two flags below replace `reef.host`
 and `reef.recipe-api-url` ([Run the example](../../minimal/README.md#run-the-example) of `minimal` explains them).
-Other machines may then reach Reef, so the first line makes a random token, in a file that only you can read. With
+Other machines may then reach Reef, so the first lines make a random token, in a file that only you can read. With
 Docker Desktop, leave out the flags. Start Reef:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 export TINKER_API_KEY=tml-your-key REEF_SPADE_STATE_DIR="$PWD/work/spade"
 reef serve -c my-serve.yaml --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900

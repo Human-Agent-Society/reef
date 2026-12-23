@@ -209,8 +209,9 @@ These statuses mean the same on every route. The code is the one of the table wh
 
 **Engine errors.** An engine's 4xx keeps its message. Reef keeps 400, 401, 402, 403, 404, 408, 409, 422 and 429, with
 the engine's ``Retry-After``, and returns 400 for other 4xx. The code is ``upstream_error``, or
-``rate_limit``, ``payment_required`` or ``access_denied`` when the engine names that limit. A model route then answers
-with the JSON body ``{"error": {"message": "...", "code": "..."}}``. An engine's 5xx becomes 502.
+``rate_limit``, ``payment_required`` or ``access_denied`` when the engine names that limit. For such a limit, a
+model route answers with the JSON body ``{"error": {"message": "...", "code": "..."}}``; for another engine 4xx, it
+answers the message as plain text. An engine's 5xx becomes 502.
 
 Pagination
 ----------

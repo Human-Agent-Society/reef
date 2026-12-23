@@ -409,7 +409,8 @@ them out. With them, other machines can reach Reef, so the token is random:
 .. code:: bash
 
    uv pip install -e '.[tinker]'
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token) TINKER_API_KEY="..." REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
    reef serve -c tutorials/tinker/serve.yaml \
      --reef.host 0.0.0.0 --reef.recipe-api-url http://172.17.0.1:8900
@@ -621,7 +622,8 @@ from the store, and runs its scripts with Harbor in a sandbox. The scripts call 
      - Default
      - Meaning
    * - ``reef.recipe-sources``
-     - Unset: Reef refuses an upload
+     - Unset: the ``sources`` of a recipe host (``reef.recipe-host.config.sources``). Without them too, Reef refuses an
+       upload
      - Where control keeps the uploaded directories. The evaluation service reads them there, so on several hosts the
        path is on the shared disk
    * - ``reef.recipe-api-url``

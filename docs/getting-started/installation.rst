@@ -111,7 +111,9 @@ mounts, from the checkout root:
      reef bash
 
 The Docker socket gives every process in this container full control of the host's Docker. Use this command only to run
-recipe directories, and run nothing in the container that you do not trust.
+recipe directories, and run nothing in the container that you do not trust. Only ``reef serve`` needs the socket. Run
+agents and other clients on the host or in a container of the first command: they need only the address of Reef and
+its token.
 
 The rounds need three things:
 

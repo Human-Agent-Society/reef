@@ -89,7 +89,8 @@ for one step.
 1. Set the variables, with a random token in a file that only you can read. The harness reads `TTTD_STACK`:
 
    ```bash
-   [ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+   touch ~/.reef-token && chmod 600 ~/.reef-token
+   [ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
    export REEF_TOKEN=$(cat ~/.reef-token) TTTD_STACK=serve-tinker.yaml
    export TINKER_API_KEY="..." TTTD_STATE_DIR="$PWD/work/tinker"    # an absolute path
    ```
@@ -137,7 +138,8 @@ archive committed only after Reef's durable training transaction advances the sc
 again from the base model, stop `run.sh` and move its directory aside:
 
 ```bash
-mv work/erdos_min_overlap work/erdos_min_overlap-old
+export TTTD_TASK=erdos_min_overlap   # the task that you start again
+mv "work/$TTTD_TASK" "work/$TTTD_TASK-$(date +%Y%m%d-%H%M%S)"
 ./run.sh
 ```
 

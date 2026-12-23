@@ -30,7 +30,8 @@ A wheel-only installation does not hold this checkout's `recipes/tttd`: copy the
 Set `TINKER_API_KEY` through your shell or secret manager, never in `serve.yaml`. Then:
 
 ```bash
-[ -s ~/.reef-token ] || (umask 077 && openssl rand -hex 32 > ~/.reef-token)
+touch ~/.reef-token && chmod 600 ~/.reef-token
+[ -s ~/.reef-token ] || openssl rand -hex 32 > ~/.reef-token
 export REEF_TOKEN=$(cat ~/.reef-token)
 export REEF_TINKER_STATE_DIR="$PWD/work/tinker-smoke"
 python -m reef serve -c tutorials/tinker/serve.yaml \
@@ -40,7 +41,7 @@ python -m reef serve -c tutorials/tinker/serve.yaml \
 The two flags are for Linux: with Docker Desktop, leave them out. The containers reach Reef at `reef.recipe-api-url`.
 In `serve.yaml` it is `http://host.docker.internal:8900`, a name that only Docker Desktop knows;
 `http://172.17.0.1:8900` is the usual address of Docker's bridge on Linux. With `--reef.host 0.0.0.0`, other machines
-may reach Reef, and the token opens every route. So the first line makes a random token, in a file that only you can
+may reach Reef, and the token opens every route. So the first lines make a random token, in a file that only you can
 read.
 
 Before `/healthz` answers, Reef creates the first Tinker checkpoint and downloads the tokenizer, so `serve.yaml` sets
