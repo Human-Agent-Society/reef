@@ -242,6 +242,7 @@ def test_a_refused_recipe_creates_no_scenario_and_changes_no_mount(tmp_path: Pat
                 response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
                 assert (response.status, message in await response.text()) == (400, True), recipe
                 assert dispatcher.storage.read_settings("math").recipe == stored
+                assert loaded.recipe_setting == stored
                 assert dispatcher.lifecycle.registry.require("math") is loaded
 
     asyncio.run(run())
