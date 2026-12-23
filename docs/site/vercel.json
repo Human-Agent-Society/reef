@@ -779,6 +779,46 @@
       "source": "/docs/user-guide/evolve-your-harness-memory/",
       "destination": "/docs/user-guide/recipes/reasoning-bank/",
       "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/proposal",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/proposal/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/walkthrough",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/walkthrough/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/messages",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/messages/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/resources",
+      "destination": "/docs/reference/data-service-rest/overview",
+      "permanent": true
+    },
+    {
+      "source": "/docs/reference/data-service-rest/resources/",
+      "destination": "/docs/reference/data-service-rest/overview/",
+      "permanent": true
     }
   ]
 }

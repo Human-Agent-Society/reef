@@ -353,7 +353,9 @@ Changes one or more settings of a scenario: its recipe, its activation rule or t
    ``artifact_evaluation`` : object or null
        Evaluate each published checkpoint. The object has the fields of `POST .../evaluations
        <http-api-evaluation.rst#post-reef-scenarios-scenario-evaluations>`__ but ``artifact_id`` and ``benchmark``.
-       Reef checks them against the active artifact; eval tasks may come later. null turns it off.
+       It also takes ``supersede_older`` (boolean, false): a new checkpoint then cancels the older automatic
+       evaluations of the same component that still wait or run. Reef checks the fields against the active artifact;
+       eval tasks may come later. null turns it off.
 
    ``activation`` : object or null
        Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the rule of the

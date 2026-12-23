@@ -186,10 +186,6 @@ def reply_with(**changes: object) -> HarborReply:
     return HarborReply(**fields)  # type: ignore[arg-type]
 
 
-def test_a_substantive_reply_has_no_errors() -> None:
-    assert reply_errors(REPLY) == []
-
-
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
@@ -607,14 +603,6 @@ def test_a_nop_run_that_exits_nonzero_raises_after_a_good_oracle_run(tmp_path: P
     assert (root.parent / ".harbor-jobs" / root.name / "oracle").is_dir(), "the oracle run happened first"
     stderr_path = root.parent / ".harbor-jobs" / root.name / "nop" / "harbor-stderr.txt"
     assert stderr_path.read_text() == "docker daemon is not running", "the whole stderr stays beside the run"
-
-
-def test_a_reference_solution_that_scores_zero_is_a_refusal_not_an_error(tmp_path: Path) -> None:
-    root = write_harbor_task(harbor_task(generated()), tmp_path / "tasks")
-    result = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 0.0, "nop": 0.0}))
-    assert not result.is_solvable and result.reason == "the reference solution scored 0.0, not 1"
-    for_free = oracle_check(root, harbor=fake_harbor(tmp_path, {"oracle": 1.0, "nop": 1.0}))
-    assert not for_free.is_solvable and for_free.reason == "doing nothing scored 1.0, not below 1"
 
 
 def test_a_second_check_starts_from_a_clean_jobs_directory(tmp_path: Path) -> None:

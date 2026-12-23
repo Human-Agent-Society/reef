@@ -473,6 +473,7 @@ components:
         - {$ref: ../messages.schema.json#/$defs/DataExportRequest/allOf/1}
       - type: object
         properties:
+          artifact_ids: {$ref: ../messages.schema.json#/$defs/ArtifactCopyRequest/properties/artifact_ids}
           scenario: {$ref: common.yaml#/components/schemas/Identifier}
           transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
           ordering_key: {$ref: common.yaml#/components/schemas/Identifier}
@@ -498,6 +499,10 @@ components:
         transfer_id: datatransfers-1
         max_attempts: 3
       - scenario: demo
+        operation: copy_artifacts
+        max_attempts: 3
+      - artifact_ids: [artifact-a1]
+        scenario: demo
         operation: copy_artifacts
         max_attempts: 3
     Resource:
@@ -534,7 +539,7 @@ components:
           properties:
             transfer_id: {$ref: common.yaml#/components/schemas/Identifier}
             operation: {const: copy_artifacts}
-            transfer: {$ref: ../messages.schema.json#/$defs/EmptyMessage}
+            transfer: {$ref: ../messages.schema.json#/$defs/ArtifactCopyRequest}
             result:
               anyOf:
               - {$ref: ../messages.schema.json#/$defs/ItemCount}
