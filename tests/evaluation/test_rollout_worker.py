@@ -246,8 +246,8 @@ def test_a_rollout_that_its_worker_lost_is_not_parked(tmp_path):
         # A refusal for want of capacity at a sandbox's start, in Reef's name. The rollout waits, and the attempt
         # does not count.
         ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
-        # A sandbox request that the service refused as invalid: the rollout fails at once, with the reason.
-        ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
+        # A sandbox request that the service refused: a failed start, which another attempt can pass.
+        ("SandboxRequestError", "queued", "ReefError: the sandbox service refused the sandbox: {reason}", 0),
         # Modal's own error, which comes from after the sandbox's creation, such as from a command of the agent: an
         # ordinary failed attempt, retried as any other.
         ("ResourceExhaustedError", "queued", "ReefError: the rollout reached no model: {reason}", 0),
@@ -273,9 +273,13 @@ def test_the_error_that_ended_a_trial_decides_whether_its_rollout_waits_fails_or
     # The trial observer learns whether the attempt was given back for want of capacity, so its logs can show it.
     [(trial, _)] = observer.trials
     assert trial.deferred == bool(given_back)
-    # A request that the service refused and a start that timed out have a cause. A wait for capacity is no failure,
-    # and an error that the list does not name leaves the cause to the reader.
-    causes = {"SandboxRequestError": "sandbox_start_failed", "EnvironmentStartTimeoutError": "sandbox_start_failed"}
+    # A request that the service refused and a start that timed out have a cause, and an error that the list does
+    # not name has the cause of any other failure. A wait for capacity is no failure.
+    causes = {
+        "SandboxRequestError": "sandbox_start_failed",
+        "EnvironmentStartTimeoutError": "sandbox_start_failed",
+        "ResourceExhaustedError": "harness_error",
+    }
     expected = {"attempt": 1, "cause": causes[exception_type]} if exception_type in causes else None
     assert item.metadata.get(FAILURE_CAUSE_METADATA) == expected
 
@@ -287,7 +291,8 @@ def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
     workers = [ServedWorker(queue, OpenEndpoints(tmp_path / "tasks"), worker_id=name) for name in ("a", "b", "c")]
     first = queue.take(EVALUATIONS_QUEUE, "a", [EVALUATION_ROLLOUT_KIND])
-    failure = failed_attempt(ReefError("the service failed"), 1, "provider_unavailable")
+    failure = failed_attempt("the service failed", 1, "provider_unavailable")
+    assert isinstance(failure.error, ReefError) and not isinstance(failure.error, ItemFailedError)
     workers[0].fail_attempt(first, failure.error, failure.metadata)
     record = {"attempt": 1, "cause": "provider_unavailable"}
     assert queue.read(EVALUATIONS_QUEUE, value.item_id()).metadata[FAILURE_CAUSE_METADATA] == record
@@ -298,31 +303,55 @@ def test_a_failure_cause_holds_only_when_its_attempt_ends_the_rollout(tmp_path):
     last = queue.take(EVALUATIONS_QUEUE, "c", [EVALUATION_ROLLOUT_KIND])
     assert last is not None and last.attempt_count == 3
     queue.maintenance.requeue_expired(now=time.time() + 3600)
-    failure = failed_attempt(ItemFailedError("no credit"), 3, "provider_credit")
+    failure = failed_attempt("no credit", 3, "provider_credit")
+    assert isinstance(failure.error, ItemFailedError)
     workers[2].fail_attempt(last, failure.error, failure.metadata)
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
     assert (item.state, item.error) == ("failed", "the worker's lease expired")
     assert item.metadata[FAILURE_CAUSE_METADATA] == record
-    # The record names an earlier attempt, so the rollout has the cause of any other failure.
-    assert rollout_failure_cause(item) == "harness_error"
+    # The record names an earlier attempt, and the lease of the last attempt expired: its worker was lost.
+    assert rollout_failure_cause(item) == "worker_lost"
 
 
 @pytest.mark.unit
-def test_a_rollout_that_called_the_model_and_failed_finishes_with_its_reason(tmp_path):
+def test_a_rollout_that_called_the_model_and_whose_verifier_failed_finishes_with_its_reason(tmp_path):
     queue = memory_coordination().work_queue
     value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
     queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
-    worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=CalledThenFailedLab())
+    error = "VerifierTimeoutError: the verifier ran past 600 s"
+    lab = CalledThenVerifierSandboxErrorLab(tmp_path / "trials", "VerifierTimeoutError", error)
+    worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=lab)
     assert worker.run_once() is True
     item = queue.read(EVALUATIONS_QUEUE, value.item_id())
-    assert (item.state, item.error) == ("finished", None)
+    # A failed verifier counts with no retry (CAUSE_ACTIONS): the rollout finishes with no score.
+    assert (item.state, item.error, item.attempt_count) == ("finished", None, 1)
     assert item.result == {
         "score": FAILED,
         "rewards": None,
-        "error": "VerifierTimeoutError: the verifier ran past 600 s",
-        "trial_exception": None,
+        "error": error,
+        "trial_exception": "VerifierTimeoutError",
         "truncated_calls": 0,
     }
+    assert rollout_failure_cause(item) == "verifier_failed"
+
+
+@pytest.mark.unit
+def test_a_rollout_that_called_the_model_and_failed_for_another_reason_runs_again_with_its_cause(tmp_path):
+    queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 2})
+    value = replace(rollout(), agent={"name": "x", "kwargs": {"api_base": "{base_url}/v1"}})
+    queue.append(NewWork(EVALUATIONS_QUEUE, value.item_id(), "s", EVALUATION_ROLLOUT_KIND, value.to_json()))
+    worker = ServedWorker(queue, AnsweringEndpoints(tmp_path / "tasks"), worker_id="w", lab=CalledThenFailedLab())
+    error = "ReefError: the trial gave no reward: VerifierTimeoutError: the verifier ran past 600 s"
+    # The trial names no class of error, so the failure has the cause of any other failure, which runs again.
+    assert worker.run_once() is True
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    assert (item.state, item.error, item.result) == ("queued", error, None)
+    assert worker.run_once() is True
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    # The queue gives no more attempts, so the rollout fails with the cause of its last attempt.
+    assert (item.state, item.error, item.attempt_count) == ("failed", error, 2)
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 2, "cause": "harness_error"}
+    assert rollout_failure_cause(item) == "harness_error"
 
 
 @pytest.mark.unit
@@ -373,8 +402,8 @@ def test_the_calls_of_a_rollout_count_the_replies_that_the_token_limit_cut_short
     [
         # It waits for capacity outside the queue, and runs again.
         ("SandboxCapacityError", "failed", CAPACITY_WAIT_ERROR, 1),
-        # The verifier's sandbox request fails the same way again, so the rollout fails at once.
-        ("SandboxRequestError", "failed", "the sandbox service refused the sandbox: {reason}", 0),
+        # A refused sandbox request is a failed start, which another attempt can pass.
+        ("SandboxRequestError", "queued", "ReefError: the sandbox service refused the sandbox: {reason}", 0),
     ],
     ids=["no-capacity", "invalid-request"],
 )

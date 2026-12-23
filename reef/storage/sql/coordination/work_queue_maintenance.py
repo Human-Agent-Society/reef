@@ -8,7 +8,7 @@ from sqlalchemy import and_, delete, exists, not_, select
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
-from reef.storage.coordination.work_queue import WorkMaintenance, clock
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, clock
 from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, item_from_row, queue_operation
 
@@ -56,7 +56,7 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                         item,
                         moment,
                         state="queued" if again else "failed",
-                        error="the worker's lease expired",
+                        error=LEASE_EXPIRED_ERROR,
                         worker_id=None,
                         lease_expires_at=None,
                         ended_at=None if again else moment,

@@ -460,33 +460,50 @@ Failure causes
 ~~~~~~~~~~~~~~
 
 A rollout that ended with no score has one cause from a closed list. A client can group and count by it, and does
-not need to read ``error``.
+not need to read ``error``. The cause also decides whether the failed attempt runs again:
+
+- ``retry``: the failure is not the candidate's. The rollout runs again while it has attempts left (the setting
+  ``storage.work_max_attempts``, 3 by default).
+- ``count``: another attempt would fail the same way. The rollout ends with no score.
+- ``stop_run``: the deployment's provider refused it, so each rollout would meet the same refusal. The rollout ends
+  with no score, and does not run again.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 72
+   :widths: 24 12 64
 
    * - Cause
+     - Action
      - The rollout has no score because
    * - ``provider_credit``
+     - stop_run
      - the provider refused a call for payment.
    * - ``provider_access``
+     - stop_run
      - the provider refused a call for access, such as a revoked key.
    * - ``provider_throttled``
+     - count
      - a rate-limit refusal reached the agent.
    * - ``provider_unavailable``
+     - retry
      - the inference service failed the last call, or failed calls took 5% of the time of the calls.
    * - ``sandbox_start_failed``
+     - retry
      - the sandbox service refused the sandbox request, or the sandbox did not start.
    * - ``verifier_failed``
+     - count
      - the verifier ran out of time, wrote no reward, or wrote a reward that is not a finite number. Such a
        rollout never scores 0.
+   * - ``worker_lost``
+     - retry
+     - the lease of its last attempt expired: the evaluation worker stopped or lost contact.
    * - ``harness_error``
+     - retry
      - of any other failure. A rollout that an older Reef ended also has this cause.
 
-The list also holds ``invalid_answer``, ``sandbox_capacity``, ``sandbox_lost``, ``storage_unavailable`` and
-``worker_lost``. Reef does not assign them yet; such a failure reads as ``harness_error``. A rollout that waits for
-sandbox capacity has not failed and has no cause.
+The list also holds ``invalid_answer`` (count), ``sandbox_capacity``, ``sandbox_lost`` and ``storage_unavailable``
+(retry). Reef does not assign them yet; such a failure reads as ``harness_error``. A rollout that waits for sandbox
+capacity has not failed and has no cause.
 
 List a rollout's calls
 ----------------------
