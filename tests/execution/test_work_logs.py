@@ -477,6 +477,7 @@ def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, mon
 def test_rebase_at_max_log_lines_writes_cut_marker(queue, monkeypatch, via_conflict):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 2)
     flusher = work_logs.Flusher()
+    monkeypatch.setattr(flusher, "hold", lambda log: None)
     monkeypatch.setattr(work_logs, "FLUSHER", flusher)
     item = queue.take("jobs", "w", ["job"])
     assert item is not None

@@ -180,6 +180,8 @@ class AttemptLog:
                             self.rebase_pending_locked(next_number)
                             lines = rebased
                             if not lines:
+                                self.retry_count = 0
+                                self.next_flush_at = None
                                 if not self.pending:
                                     FLUSHER.discard(self)
                                 return
@@ -220,8 +222,11 @@ class AttemptLog:
                             rebased, next_number = rebase_log_lines(lines, actual_next)
                             with self.lock:
                                 self.rebase_pending_locked(next_number)
-                                if not rebased and not self.pending:
-                                    FLUSHER.discard(self)
+                                if not rebased:
+                                    self.retry_count = 0
+                                    self.next_flush_at = None
+                                    if not self.pending:
+                                        FLUSHER.discard(self)
                             if not rebased:
                                 return
                             lines = rebased
