@@ -75,6 +75,7 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
             statements.clear()
             (full_use,) = store.uses.page("owner", "math", kinds=("trajectory",), content=True)
             assert full_use.item == full_many[0]
+            assert full_use.item.content == full_many[0].content
             assert any("content_json" in stmt for stmt in statements)
 
             # restore() existence check uses rows(..., content=False) without selecting content_json.
