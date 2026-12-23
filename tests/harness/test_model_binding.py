@@ -927,3 +927,77 @@ def test_a_run_that_calls_reef_can_use_a_dialect_that_reef_converts() -> None:
     with pytest.raises(ConfigError, match="declares no model_binding"):
         both = InferenceProxyRuntime(model_path="m", base_url="http://engine", apis=("openai", "responses"))
         HarnessModels(runtime=both, adapter="claude").served("s")
+
+
+@pytest.mark.unit
+def test_concurrent_budgeted_binding_chat_isolates_response_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two threads calling BudgetedBinding.chat() concurrently on one shared ModelBinding
+    must each record their own provider response and token usage without cross-talk."""
+    import io
+    import json
+    import threading
+    import time
+    import urllib.request
+
+    from reef.train.harness_backend.calls import BudgetedBinding, JobCalls
+
+    shared = ModelBinding("http://example.invalid", "shared-model")
+    entries: list[dict[str, object]] = []
+    calls = JobCalls(cap=10, record=entries)
+    budgeted = BudgetedBinding(shared, calls)
+    barrier = threading.Barrier(2)
+
+    class _FakeResponse(io.BytesIO):
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: urllib.request.Request, timeout: float = 0) -> _FakeResponse:
+        del timeout
+        payload = json.loads((request.data or b"{}").decode("utf-8"))
+        tag = payload["messages"][0]["content"]
+        barrier.wait(timeout=5.0)
+        if tag == "alpha":
+            time.sleep(0.05)
+            body = {
+                "id": "resp-alpha",
+                "choices": [{"message": {"content": "reply-alpha"}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 101},
+            }
+        else:
+            body = {
+                "id": "resp-beta",
+                "choices": [{"message": {"content": "reply-beta"}}],
+                "usage": {"prompt_tokens": 22, "completion_tokens": 202},
+            }
+        return _FakeResponse(json.dumps(body).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    replies: dict[str, str] = {}
+    errors: list[BaseException] = []
+
+    def worker(tag: str) -> None:
+        try:
+            replies[tag] = budgeted.chat([{"role": "user", "content": tag}])
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("alpha",))
+    t2 = threading.Thread(target=worker, args=("beta",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert not errors
+    assert replies == {"alpha": "reply-alpha", "beta": "reply-beta"}
+    assert len(entries) == 2
+
+    by_reply = {entry["reply"]: entry for entry in entries}
+    assert by_reply["reply-alpha"]["response"]["id"] == "resp-alpha"
+    assert by_reply["reply-alpha"]["usage"] == {"input_tokens": 11, "output_tokens": 101}
+    assert by_reply["reply-beta"]["response"]["id"] == "resp-beta"
+    assert by_reply["reply-beta"]["usage"] == {"input_tokens": 22, "output_tokens": 202}
