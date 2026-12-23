@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from contextlib import closing
 from dataclasses import dataclass, replace
 from functools import partial
@@ -1319,10 +1320,13 @@ def test_snapshot_catalog_caches_projections_and_reads_history_once_per_commit(t
         base_id = scenario.serving_artifact_id()
         calls = 0
         real_history = scenario.store.history
+        test_thread = threading.current_thread()
 
         def counting_history():
             nonlocal calls
-            calls += 1
+            # The dispatcher's workers read the history too, on their own threads: count the reads of this test.
+            if threading.current_thread() is test_thread:
+                calls += 1
             return real_history()
 
         scenario.store.history = counting_history

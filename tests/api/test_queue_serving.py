@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -367,6 +367,9 @@ def test_steady_state_publisher_round_writes_no_work_request_receipts(tmp_path: 
 
         def get_optional(self, name: str) -> SimpleNamespace | None:
             return scenario if name == "demo" else None
+
+        def lock_for(self, name: str) -> AbstractContextManager[None]:
+            return nullcontext()
 
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue):
