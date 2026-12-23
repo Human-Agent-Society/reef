@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 from tests.support.chat_templates import CharTemplate
+from tests.support.component_trainers import advance_job
 from tests.support.config_helpers import example_sections, load_deployment, recipe_file_of
 from tests.support.conversations import conversation
 from tests.support.polling import became_true
@@ -486,7 +487,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
     consumed: set[str] = set()
     # Submission, the checkpoint decision and the job's end are one commit each.
     for step in range(1, 4):
-        result = first.jobs.advance_job()
+        result = advance_job(first.jobs)
         assert result is not None
         prepared = first.jobs.prepare_commit(result)
         first_session.append_commit(
@@ -516,7 +517,7 @@ def test_sao_train_step_recovers_across_a_restart(tmp_path) -> None:
         second.data.restore_consumed_records(frozenset(consumed))
         make_samples(second)
         assert JobLoopState.from_dict(second.state).finished_jobs == 1
-        assert second.jobs.advance_job() is not None
+        assert advance_job(second.jobs) is not None
         assert [source_record_id(job.data.read().samples[0]) for job in component.submitted] == [
             "i1",
             "i2",

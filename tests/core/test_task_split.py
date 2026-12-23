@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.task_split import write_split_manifest
 from reef.core.tasks.split import (
     TaskSplit,
     TaskSplitConflictError,
@@ -13,7 +14,6 @@ from reef.core.tasks.split import (
     extend_split_by_source,
     manifest_task_paths,
     read_split_manifest,
-    write_split_manifest,
 )
 
 SPLIT = TaskSplit(train=("t1", "t2", "t6"), eval=("t3", "t4", "t5"), seed=11, eval_fraction=0.5)
@@ -185,35 +185,6 @@ def test_a_manifest_with_keys_reef_did_not_write_is_refused(tmp_path: Path) -> N
     )
     with pytest.raises(TaskSplitError, match="keys reef did not write: holdout"):
         read_split_manifest(tmp_path / "split.json")
-
-
-def test_a_manifest_write_that_fails_keeps_the_old_manifest_and_raises_a_split_error(tmp_path: Path) -> None:
-    first = SPLIT
-    write_split_manifest(tmp_path / "split.json", first)
-    write_split_manifest(tmp_path / "missing" / "split.json", first)
-    assert read_split_manifest(tmp_path / "missing" / "split.json") == first
-    (tmp_path / "blocked").mkdir()
-    with pytest.raises(TaskSplitError, match="cannot write split manifest"):
-        write_split_manifest(tmp_path / "blocked", first)
-    with pytest.raises(TaskSplitError, match="names no file"):
-        write_split_manifest(Path("/"), first)
-    assert read_split_manifest(tmp_path / "split.json") == first
-    assert sorted(p.name for p in tmp_path.iterdir()) == [".staging", "blocked", "missing", "split.json"]
-    assert list((tmp_path / ".staging").iterdir()) == []
-
-
-def test_a_manifest_keeps_its_mode_and_its_symlink_when_replaced(tmp_path: Path) -> None:
-    first = SPLIT
-    second = TaskSplit(train=SPLIT.eval, eval=SPLIT.train, seed=2, eval_fraction=0.5)
-    real = tmp_path / "runs" / "42" / "split.json"
-    real.parent.mkdir(parents=True)
-    write_split_manifest(real, first)
-    real.chmod(0o444)
-    link = tmp_path / "current.json"
-    link.symlink_to(real)
-    write_split_manifest(link, second)
-    assert link.is_symlink() and read_split_manifest(real) == second
-    assert real.stat().st_mode & 0o777 == 0o444
 
 
 # ----------------------------------------------------------------------------------------------- manifest to gate

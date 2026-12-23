@@ -155,13 +155,6 @@ class WrittenRequestJobData:
             raise ValueError("cached job data requires a written request")
 
 
-def grouped(stored: StoredSample, sample: Sample) -> Sample:
-    """``sample`` as job data trains it: a trajectory of a stored group without its own ``group_id`` gets the group."""
-    if isinstance(sample, TrajectorySample) and sample.group_id is None and stored.group is not None:
-        return replace(sample, group_id=stored.group)
-    return sample
-
-
 @dataclass(frozen=True)
 class PipelineStores:
     """The stores of one trainer that control opens and writes for its pipeline.

@@ -27,6 +27,7 @@ from reef.control.recipe.stages import PipelineSettings, PipelineSpec
 from reef.control.scenario.factory import FixedRecipe
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.scenario import Scenario
+from reef.control.trainers.trainer_jobs import TrainerJobs
 from reef.core.snapshot import SnapshotRef
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.work.training import CHECKS_QUEUE
@@ -42,12 +43,12 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.harness_backend.settings import EvolutionSettings
 from reef.train.jobs.base import Jobs
 from reef.train.service.job_queue import JobQueueComponent
+from reef.train.types.results import TrainingCommit
 
 WEIGHTS = "weights"
 HARNESS = "harness"
 
 from reef.execution.workers import SERVICE_NAMES
-from reef.train.types.results import TrainingCommit
 
 
 class ComponentJobs(StubTrainingComponent):
@@ -479,3 +480,14 @@ def component_id(scenario: Scenario, revision: str, component: str) -> str:
         return selection.components[component]
     ref = scenario.repository.backend.resolve_snapshot(revision)
     return scenario.repository.materialize(ref).component(component).artifact_id
+
+
+def advance_job(jobs: TrainerJobs, *, train_from_artifact_id: str | None = None) -> TrainingCommit | None:
+    """Move the trainer's jobs forward and return the next commit, if any, as ``Scenario.next_commit`` does for one
+    trainer: the result that waits for its commit, else news of a running job (``poll_jobs``), else the submission of
+    the next job (``reserve_job``, ``submit_job``)."""
+    result = jobs.pending_result() or jobs.poll_jobs()
+    if result is not None or not jobs.trainer.trains:
+        return result
+    data = jobs.reserve_job()
+    return None if data is None else jobs.submit_job(data, train_from_artifact_id=train_from_artifact_id)

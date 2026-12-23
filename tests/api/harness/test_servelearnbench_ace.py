@@ -19,12 +19,12 @@ from reef_client import ReefClient
 from tests.support.harness_jobs import with_harness_component
 from tests.support.harness_methods import QueueChat
 from tests.support.harness_service import harness_repository
+from tests.support.recipe_files import load_recipe_config
 from tests.support.samples_service import make_samples
 
 from reef.config.settings import ServiceSettings
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
-from reef.control.recipe.config import load_recipe_config
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import build_recipe
 from reef.deploy.server.startup_recipes import DeploymentRecipes

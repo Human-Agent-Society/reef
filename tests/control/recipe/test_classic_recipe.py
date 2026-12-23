@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from tests.support.interface_control import MemoryControl, StoredEntry
 from tests.support.recipe_files import SDPO_MOUNT, mounted_recipe, sft_recipe
+from tests.support.sample_entries import grouped, request_entries
 from tests.support.trajectories import recorded_trajectory
 
 from recipes.sdpo.report import GridRolloutReport
@@ -23,7 +24,6 @@ from reef.control.recipe.interface.events import (
     TimePassed,
     TrainingRequested,
 )
-from reef.control.trainers.pipeline_job_data import grouped
 from reef.core.activation import MadeArtifact
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
@@ -246,7 +246,7 @@ def test_a_training_request_trains_the_samples_that_it_names_as_the_pipeline_doe
     # SFT's jobs class writes a request's rows in batches, so the reference data holds none: its rows are the
     # request's samples with their stored groups.
     rows = tuple(
-        grouped(stored, sample) for stored, sample in reference.pipeline.sample_reads.request_entries(stored_request)
+        grouped(stored, sample) for stored, sample in request_entries(reference.pipeline.sample_reads, stored_request)
     )
     control.give(TrainingRequested(request))
 

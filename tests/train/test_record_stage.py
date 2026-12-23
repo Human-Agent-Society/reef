@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.component_trainers import advance_job
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import EachRecordSamples, EachRecordStage
 from tests.support.records import memory_records
 from tests.support.runtime_stubs import STUB_ROOT
+from tests.support.sample_entries import request_entries
 from tests.support.samples import made_task, open_sample_store, sample_store
 from tests.support.samples_service import make_samples
 from tests.support.task_service_stubs import task_for
@@ -302,7 +304,7 @@ def test_a_record_the_stage_ends_is_consumed_by_the_next_commit_and_then_release
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     prepared = trainer.jobs.prepare_commit(result)
     assert prepared.consumed_ids == {"i1", "r1", "drop-1", consumed_sample_id(stage_item_id("s", "r1:0"))}
@@ -461,7 +463,7 @@ def test_a_sample_that_the_samples_service_marks_stale_stays_stored_and_never_tr
     # A request can still name the stale sample: the client chose it.
     assert [
         stored.sample_id
-        for stored, _ in processor.sample_reads.request_entries(training_request(stage_item_id("s", "r1:0")))
+        for stored, _ in request_entries(processor.sample_reads, training_request(stage_item_id("s", "r1:0")))
     ] == [stage_item_id("s", "r1:0")]
 
 
@@ -503,13 +505,13 @@ def test_the_trainer_reserves_a_batch_when_a_waiting_set_finishes() -> None:
         root=STUB_ROOT,
     )
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is None
+    assert advance_job(trainer.jobs) is None
     assert trainer.holds_untrained_records(), "the trainer keeps polling while the set waits"
     processor = trainer.pipeline
     assert isinstance(processor, WaitingPipeline)
     processor.later_tasks.finish("i1", SampleResult.ready((named_task("t1"),)))
     make_samples(trainer)
-    assert trainer.jobs.advance_job() is not None
+    assert advance_job(trainer.jobs) is not None
     batch = trainer.pending_job_data
     assert batch is not None and task_names(batch) == ["t1"]
 
@@ -604,7 +606,7 @@ def test_each_trainer_skips_only_the_samples_that_its_own_component_trained() ->
             samples=samples.for_trainer(component),
             root=STUB_ROOT,
         )
-        consumed[component] = trainer.jobs.prepare_commit(trainer.jobs.advance_job()).consumed_ids
+        consumed[component] = trainer.jobs.prepare_commit(advance_job(trainer.jobs)).consumed_ids
     # Component a trained t1, so its next job takes t2; component b has not trained t1 yet.
     assert consumed == {"a": {consumed_sample_id("t2")}, "b": {consumed_sample_id("t1")}}
     session.close()
@@ -903,7 +905,7 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
     if replay_before_commit:
         trainer.data.restore_consumed_records(frozenset())
     make_samples(trainer)
-    result = trainer.jobs.advance_job()
+    result = advance_job(trainer.jobs)
     assert result is not None
     batch = trainer.pending_job_data
     assert batch is not None
@@ -931,7 +933,7 @@ def test_aborted_report_references_are_released_and_stay_excluded_after_replay(
     restored.data.restore_consumed_records(prepared.consumed_ids)
     records.append(report("later-report", "aborted"))
     make_samples(restored)
-    assert restored.jobs.advance_job() is None
+    assert advance_job(restored.jobs) is None
     assert "later-report" in restored.skipped_record_ids
     # Consumption changes training eligibility, not the stored diagnostic payload.
     assert records.read("s", "aborted") == aborted
@@ -955,7 +957,7 @@ def test_a_request_names_stored_samples_of_one_kind_that_the_trainer_can_train()
         processor.sample_reads.check_request(training_request())
     # A sample that left the scenario after the request was filed is left out of its job.
     assert [
-        stored.sample_id for stored, _ in processor.sample_reads.request_entries(training_request("upload", "gone"))
+        stored.sample_id for stored, _ in request_entries(processor.sample_reads, training_request("upload", "gone"))
     ] == ["upload"]
 
 

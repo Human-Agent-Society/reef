@@ -64,12 +64,6 @@ def candidates(root: Path, *tasks: HarborTask) -> tuple[Path, ...]:
     return tuple(write_harbor_task(task, staging / str(index)) for index, task in enumerate(tasks))
 
 
-@pytest.fixture
-def session(storage):
-    with closing(storage.open("math")) as session:
-        yield session
-
-
 def test_a_generation_records_candidates_and_outcomes(session, tmp_path):
     store = session.tasks.open("tasks")
     tasks = (generated("alpha"), generated("beta", sources=("record-2",)), generated("gamma"))
