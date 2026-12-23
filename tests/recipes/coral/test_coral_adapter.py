@@ -9,7 +9,6 @@ reef headers arrived and answers with a configurable receipt shape.
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 
 import pytest
@@ -39,28 +38,17 @@ def _coral_headers(agent="agent-1", commit="abc123def456"):
 class FakeDownstream:
     """The app behind the adapter: records what it saw, replies with a receipt."""
 
-    def __init__(self, record_id="rec-001", mode="header", status=200):
-        self.record_id = record_id
-        self.mode = mode  # "header" | "sse" | "json-body" | "none"
-        self.status = status
+    def __init__(self, record_id="rec-001"):
+        self.record_id = record_id  # None: no receipt
         self.seen_scopes = []
 
     async def __call__(self, scope, receive, send):
         self.seen_scopes.append(scope)
         headers = [(b"content-type", b"application/json")]
-        body = b'{"choices": []}'
-        if self.mode == "header":
+        if self.record_id is not None:
             headers.append((b"x-reef-agent-record-id", self.record_id.encode()))
-        elif self.mode == "sse":
-            headers = [(b"content-type", b"text/event-stream")]
-            receipt = json.dumps(
-                {"object": "chat.completion.chunk", "choices": [], "reef": {"agent_record_id": self.record_id}}
-            )
-            body = f"data: {json.dumps({'choices': [{'delta': {'content': 'hi'}}]})}\n\ndata: {receipt}\n\ndata: [DONE]\n\n".encode()
-        elif self.mode == "json-body":
-            body = json.dumps({"choices": [], "reef": {"agent_record_id": self.record_id}}).encode()
-        await send({"type": "http.response.start", "status": self.status, "headers": headers})
-        await send({"type": "http.response.body", "body": body})
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b'{"choices": []}'})
 
 
 async def _call(mw, scope):
@@ -138,15 +126,6 @@ def test_non_api_paths_pass_through_unjournaled(tmp_path):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["header", "sse", "json-body"])
-def test_receipt_capture(tmp_path, mode):
-    downstream = FakeDownstream(record_id=f"rec-{mode}", mode=mode)
-    mw, journal = _mw(tmp_path, downstream)
-    asyncio.run(_call(mw, _scope(headers=_coral_headers())))
-    (record,) = journal.records()
-    assert record.agent_record_id == f"rec-{mode}"
-
-
 class ScriptedDownstream:
     """Answers each call with ``headers`` and ``body``."""
 
@@ -170,17 +149,26 @@ class ScriptedDownstream:
             b'{"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}',
             ("rec-1", "rel-42", 7, 3),
         ),
-        # A stream carries the receipt and the usage in its last chunk.
+        # Without the header, the receipt is in the body.
+        (
+            [(b"content-type", b"application/json")],
+            b'{"choices": [], "reef": {"agent_record_id": "rec-b"}}',
+            ("rec-b", None, None, None),
+        ),
+        # A stream carries the receipt in its last chunk, and the last usage counts.
         (
             [(b"content-type", b"text/event-stream")],
-            b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
-            b'data: {"choices": [], "reef": {"agent_record_id": "rec-s"}, '
-            b'"usage": {"prompt_tokens": 11, "completion_tokens": 4}}\n\n'
-            b"data: [DONE]\n\n",
+            (
+                b'data: {"choices": [{"delta": {"content": "x"}}], '
+                b'"usage": {"prompt_tokens": 11, "completion_tokens": 1}}\n\n'
+                b'data: {"choices": [], "reef": {"agent_record_id": "rec-s"}, '
+                b'"usage": {"prompt_tokens": 11, "completion_tokens": 4}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
             ("rec-s", None, 11, 4),
         ),
     ],
-    ids=["json", "stream"],
+    ids=["json", "json-body", "stream"],
 )
 def test_the_journal_keeps_the_artifact_and_the_usage_of_a_call(tmp_path, headers, body, captured):
     mw, journal = _mw(tmp_path, ScriptedDownstream(headers, body))
@@ -196,7 +184,7 @@ def test_the_journal_keeps_the_artifact_and_the_usage_of_a_call(tmp_path, header
 
 def test_missing_receipt_still_journals_with_tags(tmp_path):
     """Missing inference reference: degraded mode, tags remain the key."""
-    downstream = FakeDownstream(mode="none")
+    downstream = FakeDownstream(record_id=None)
     mw, journal = _mw(tmp_path, downstream)
     asyncio.run(_call(mw, _scope(headers=_coral_headers())))
     (record,) = journal.records()

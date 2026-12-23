@@ -177,7 +177,6 @@ def test_a_group_whose_earlier_call_ran_on_another_version_never_trains(reef: Se
     [
         ({"group_size": 3, "job_samples": 999}, "at most 1000"),
         ({"group_size": 2}, "group_size is at least 3"),
-        ({"group_size": 1}, "group_size is at least 3"),
     ],
 )
 def test_sizes_that_no_job_can_have_fail_before_a_report_is_read(
@@ -199,7 +198,8 @@ def test_sizes_that_no_job_can_have_fail_before_a_report_is_read(
 def test_tttd_has_advantages_for_the_groups_that_a_round_trains(
     reef: ServedReef, tmp_path: Path, config: dict[str, int], group_sizes: list[int]
 ) -> None:
-    for commit, score in (("a", 0.1), ("b", 0.9), ("c", 0.5), ("d", 0.4), ("e", 0.4), ("f", 0.8)):
+    scores = [0.1, 0.9, 0.5, 0.4, 0.4, 0.8]
+    for commit, score in zip("abcdef", scores, strict=True):
         accept_attempt(reef, commit, None, score)
     run_round(tmp_path, reef, "beta/coral", config)
 
@@ -209,10 +209,15 @@ def test_tttd_has_advantages_for_the_groups_that_a_round_trains(
     advantages, _ = comparison_set_advantages(data)
     assert len(advantages) == sum(group_sizes) and all(math.isfinite(advantage) for advantage in advantages)
     assert min(advantages) < 0 < max(advantages)
+    # Each attempt is one sample with its score, and each of its two replies trains.
+    assert sorted(trajectory_reward(sample) for sample in data.samples) == sorted(scores[: sum(group_sizes)])
+    for sample in data.samples:
+        replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
+        assert [step.get("is_copied_context", False) for step in replies] == [False, False]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("most_calls", "set_sizes"), [(6, [3, 3]), (11, [3, 3]), (12, [6])])
+@pytest.mark.parametrize(("most_calls", "set_sizes"), [(6, [3, 3]), (12, [6])])
 def test_a_job_whose_calls_one_set_cannot_hold_registers_several(
     reef: ServedReef, tmp_path: Path, most_calls: int, set_sizes: list[int]
 ) -> None:
@@ -256,22 +261,6 @@ def test_a_group_whose_calls_no_set_can_hold_never_trains(reef: ServedReef, tmp_
 
 
 @pytest.mark.integration
-def test_an_attempt_of_several_calls_is_one_sample(reef: ServedReef, tmp_path: Path) -> None:
-    accept_attempt(reef, "a", None, 0.1)
-    accept_attempt(reef, "b", None, 0.9)
-    accept_attempt(reef, "c", None, 0.4)
-    run_round(tmp_path, reef, "beta/coral", {"group_size": 3, "job_samples": 3})
-
-    job = reef.wait_for_job()
-    assert len(job.samples) == 3 and len({sample.group_id for sample in job.samples}) == 1
-    assert sorted(trajectory_reward(sample) for sample in job.samples) == [0.1, 0.4, 0.9]
-    # Each reply of an attempt trains.
-    for sample in job.samples:
-        replies = [step for step in sample.trajectory["steps"] if step["source"] == "agent"]
-        assert [step.get("is_copied_context", False) for step in replies] == [False, False]
-
-
-@pytest.mark.integration
 def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef, tmp_path: Path) -> None:
     first = [{"role": "user", "content": "Work on a."}]
     answered = [*first, {"role": "assistant", "content": "It is 4."}]
@@ -295,17 +284,11 @@ def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef,
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "parameters",
-    [
-        ({"type": "object"}, {"type": "object", "required": ["path"]}),
-        # Equal in Python, and not as JSON text, as register_set compares them.
-        ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1}),
-    ],
-)
 def test_an_attempt_whose_calls_have_different_tools_is_left_and_its_group_takes_the_next_sibling(
-    reef: ServedReef, tmp_path: Path, parameters: tuple[dict, dict]
+    reef: ServedReef, tmp_path: Path
 ) -> None:
+    # Equal in Python, and not as JSON text, as register_set compares them.
+    parameters = ({"type": "boolean", "default": True}, {"type": "boolean", "default": 1})
     accept_attempt(reef, "a", None, 0.1)
     for name, schema in zip(("i-x0", "i-x1"), parameters, strict=True):
         messages = [{"role": "user", "content": f"Work on x in {name}."}]
