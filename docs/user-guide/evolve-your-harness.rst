@@ -336,5 +336,5 @@ when one more job runs. And GEPA takes only the policy ``compare`` with ``mean``
 job size: the recipe refuses another when it loads.
 
 Next, `Evolve a model <evolve-your-model.rst>`__ trains weights with SDFT, and
-`ReasoningBank <evolve-your-harness-memory.rst>`__ builds a memory as skills.
+`ReasoningBank <../../recipes/reasoning_bank/README.md>`__ builds a memory as skills.
 `GEPA's page <../../recipes/gepa/README.md>`__ has its configuration and its measured results.

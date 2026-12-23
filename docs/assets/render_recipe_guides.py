@@ -5,8 +5,7 @@ Writes, each in a light and a dark file:
 
 - reef-loop-*.svg: one model call and its report through the services, for "Use Reef";
 - recipe-by-service-*.svg: the four parts that a recipe names at those steps, for "Write a recipe";
-- example-gepa-*.svg, example-reasoning-bank-*.svg: a method's ideas at those steps, for the
-  examples of the harness methods gepa and reasoning_bank (the two "Evolve a harness" pages);
+- example-gepa-*.svg: the ideas of the harness method gepa at those steps, for "Evolve a harness";
 - production-choices-*.svg: where each part of a deployment can run, for "Run Reef in production";
 - production-interfaces-*.svg: the plug points of a deployment, each with its setting and its base class, for
   "Production interfaces".
@@ -101,20 +100,6 @@ GEPA_ARROWS = [(0, 3), (1, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 2), (
 # The two jobs of one iteration, as (first lane, last lane, first row, last row, lines).
 GEPA_BANDS = [(4, 5, 4, 5, ("job N",)), (4, 5, 8, 8, ("job N+1", "starts with the", "update of job N"))]
 
-# ReasoningBank's ideas at the steps of the loop: the cards of "Example: ReasoningBank". No client reports.
-REASONING_BANK_CARDS = [
-    (0, 0, None, "Runs a task", ["calls the model", "through Reef"]),
-    (0, 7, None, "Pulls the tree", ["opens the skills", "that fit its task"]),
-    (1, 0, 1, "Stores each call", ["nothing to write"]),
-    (3, 1, 2, "A finished run", ["`traces.py", "is one sample"]),
-    (2, 2, 3, "One run, one job", ["the default", "job data"]),
-    (4, 3, 4, "Labels, extracts", ["`algorithm.py", "judge, extractor"]),
-    (4, 4, 5, "Writes the skills", ["`memory.py", "one for each item"]),
-    (5, 5, 6, "Keeps the tree", ["the none policy,", "no task runs"]),
-    (2, 6, 7, "Commits the tree", ["nothing to write"]),
-]
-REASONING_BANK_ARROWS = [(0, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 1)]
-
 
 @dataclass(frozen=True)
 class LoopLayout:
@@ -171,13 +156,6 @@ GEPA_LAYOUT = LoopLayout(
     lane_pitch=HARNESS_LANE_PITCH,
     card_width=HARNESS_CARD_WIDTH,
     bands=tuple(GEPA_BANDS),
-)
-REASONING_BANK_LAYOUT = LoopLayout(
-    tuple(HARNESS_LANES),
-    tuple(REASONING_BANK_ARROWS),
-    rows=8,
-    lane_pitch=HARNESS_LANE_PITCH,
-    card_width=HARNESS_CARD_WIDTH,
 )
 
 
@@ -342,23 +320,6 @@ def example_gepa(theme: str, fonts) -> str:
         "GEPA on Reef",
         "One GEPA iteration runs in two jobs: the steps 5 and 6 in job N, and step 8 as job N+1 starts.",
         GEPA_LAYOUT,
-    )
-
-
-def example_reasoning_bank(theme: str, fonts) -> str:
-    return loop_figure(
-        theme,
-        fonts,
-        REASONING_BANK_CARDS,
-        "The ideas of ReasoningBank at the steps of the loop, from top to bottom. The agent runs a task and calls "
-        "the model through Reef. Inference stores each call. Samples: FinishedRunSamples makes one sample of the call that "
-        "ends a run: a finished run is one sample, and no client reports. Control: one run is one job, the default job data. Training: algorithm.py "
-        "labels the run with the judge and extracts memory items with the extractor, and memory.py writes one "
-        "skill for each item. Evaluation: the none policy keeps the tree, and no task runs. Control commits "
-        "the tree. The agent pulls the tree, and opens the skills that fit its task.",
-        "ReasoningBank on Reef",
-        "No client reports, and no step retrieves: the agent opens the skills that fit its task.",
-        REASONING_BANK_LAYOUT,
     )
 
 
@@ -676,7 +637,6 @@ FIGURES = {
     "reef-loop": reef_loop,
     "recipe-by-service": recipe_by_service,
     "example-gepa": example_gepa,
-    "example-reasoning-bank": example_reasoning_bank,
     "production-choices": production_choices,
     "production-interfaces": production_interfaces,
 }

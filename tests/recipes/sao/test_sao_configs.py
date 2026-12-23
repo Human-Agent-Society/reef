@@ -251,10 +251,8 @@ _CONFIG_ENV = {
     # Tinker deployments check their API key's variable when they resolve.
     "TINKER_API_KEY": "config-test-key",
     "REEF_UPSTREAM_URL": "http://127.0.0.1:8000/v1",
-    "ACE_MODEL": "config-test-model",
     "REEFINE_MODEL": "config-test-model",
     "REEF_MODEL": "config-test-model",
-    "REEF_WORK": "/tmp/reef-config-test/ace-servelearnbench",
     "SAO_BATCH": "128",
     "SAO_CKPT_DIR": "/tmp/reef-config-test/sao-checkpoints",
     "SAO_ROLLOUT_GPUS": "8",
@@ -529,7 +527,6 @@ def test_user_facing_example_deployments_are_discovered() -> None:
         "recipes/openclawrl/examples/openclawrl/serve.yaml",
         "recipes/tttd/examples/guidance_ttt/serve.yaml",
         "recipes/ace/examples/serve.yaml",
-        "recipes/ace/examples/servelearnbench/serve.yaml",
         "recipes/gepa/examples/aime/rounds/serve.yaml",
         "recipes/beta/reefine/examples/configs/serve-demo.yaml",
         "recipes/beta/reefine/examples/configs/serve.yaml",

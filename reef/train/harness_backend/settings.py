@@ -127,8 +127,8 @@ class EvolutionSettings(Settings):
     method: str | Mapping[str, Any] | None = config_option(
         None,
         help=(
-            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (ace, gepa, "
-            "reasoning_bank or reefine) or a package.module:ClassName. Required: a harness recipe without one "
+            "The HarnessAlgorithm that evolves the tree, with its config: a built-in method's name (gepa "
+            "or reefine) or a package.module:ClassName. Required: a harness recipe without one "
             "refuses to load."
         ),
     )

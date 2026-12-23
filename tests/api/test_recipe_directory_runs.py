@@ -183,6 +183,6 @@ def test_a_recipe_names_only_objectives_of_the_backend_that_trains_its_target(tm
     # The harness methods are the harness target's objectives; the weights backend's names are not.
     assert read_recipe_directory(source_digest(data), {}, sources, components).target == "harness"
     with pytest.raises(RecipeConfigError, match=r"names \['gepa'\], which the harness backend does not have"):
-        read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"ace"})})
+        read_recipe_directory(source_digest(data), {}, sources, {**components, "harness": frozenset({"reefine"})})
     # A backend that lists no names checks each job's objective itself.
     assert read_recipe_directory(source_digest(data), {}, sources, {"harness": None}).target == "harness"

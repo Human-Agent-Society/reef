@@ -513,5 +513,4 @@ Limits
 - A separate teacher (``teacher: separate``), the teacher's values at K tokens (``top-k`` above 0) and score centering
   are options of the shared distillation library. With one of them, the two functions call the library's own.
 
-`Evolve a harness <evolve-your-harness.rst>`__ and `a memory <evolve-your-harness-memory.rst>`__ evolve a harness
-instead of the weights. `SDFT's page <../../recipes/sdft/README.md>`__ lists its settings and measured results.
+`Evolve a harness <evolve-your-harness.rst>`__ evolves a harness instead of the weights. `SDFT's page <../../recipes/sdft/README.md>`__ lists its settings and measured results.
