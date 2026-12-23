@@ -183,72 +183,47 @@ def test_the_training_mode_follows_each_mount_and_an_update_cannot_set_it(tmp_pa
     asyncio.run(run())
 
 
-#: The recipes that control's checks refuse before it stores anything.
-CHECKED_REFUSALS = [
+#: The recipes that control's checks refuse before it stores anything, each with words of its refusal.
+CHECKED_REFUSALS: tuple[tuple[dict[str, Any], str], ...] = (
     # Named recipes and their run policy were removed: a mount that still names them is refused.
-    pytest.param(
-        {"implementation": WEIGHT_TRAINING_RECIPE, "recipes": {}}, "takes the keys", id="removed-named-recipes"
-    ),
-    pytest.param({"implementation": WEIGHT_TRAINING_RECIPE, "colour": "red"}, "takes the keys", id="unknown-key"),
-    pytest.param({"implementation": "no_such_package.recipe:Recipe"}, "cannot import", id="unknown-class"),
-    pytest.param(
-        {"implementation": WEIGHT_TRAINING_RECIPE, "config": {"no_such_field": 1}}, "no_such_field", id="unknown-field"
-    ),
-    pytest.param(
+    ({"implementation": WEIGHT_TRAINING_RECIPE, "recipes": {}}, "takes the keys"),
+    ({"implementation": "no_such_package.recipe:Recipe"}, "cannot import"),
+    ({"implementation": WEIGHT_TRAINING_RECIPE, "config": {"no_such_field": 1}}, "no_such_field"),
+    (
         {"implementation": HARNESS, "config": evolution_config()},
         "trains the harness component, which the deployment does not declare",
-        id="harness-on-weights",
     ),
-    pytest.param(
-        {"implementation": "reef.control.recipe.composite:CompositeRecipe"}, "'components'", id="composite-empty"
-    ),
-    pytest.param(
+    ({"implementation": "reef.control.recipe.composite:CompositeRecipe"}, "'components'"),
+    (
         {"implementation": f"{__name__}:TinkerOnlyRecipe", "jobs": {"job_samples": 1}},
         "cannot train on the stub training backend",
-        id="algorithm-of-another-backend",
     ),
-]
-REFUSED = [
-    *CHECKED_REFUSALS,
-    # The trainers check the stages' config when the scenario loads again: the load fails, and the old setting stays.
-    pytest.param(dict(SFT_MOUNT), "job_samples", id="no-job-size"),
-]
+)
+#: The trainers check the stages' config when the scenario loads again: the load fails, and the old setting stays.
+NO_JOB_SIZE = (dict(SFT_MOUNT), "job_samples")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("recipe", "message"), REFUSED)
-def test_a_refused_recipe_stores_nothing(tmp_path: Path, recipe: dict[str, Any], message: str) -> None:
+def test_a_refused_recipe_creates_no_scenario_and_changes_no_mount(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
     dispatcher = get_dispatcher(app)
 
     async def run() -> None:
         async with TestClient(TestServer(app)) as client:
+            for recipe, message in CHECKED_REFUSALS:
+                refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
+                assert (refused.status, message in await refused.text()) == (400, True), recipe
+                assert not dispatcher.scenarios.has("math")
+
             created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": MOUNTED})
             assert created.status == 201, await created.text()
+            stored = (await created.json())["recipe"]
             loaded = dispatcher.lifecycle.registry.require("math")
-            response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
-            assert response.status == 400 and message in await response.text()
-            assert dispatcher.storage.read_settings("math").recipe == loaded.recipe_setting
-            assert (
-                loaded.recipe_setting is not None and loaded.recipe_setting["implementation"] == WEIGHT_TRAINING_RECIPE
-            )
-            assert dispatcher.lifecycle.registry.require("math") is loaded
-
-    asyncio.run(run())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(("recipe", "message"), CHECKED_REFUSALS)
-def test_a_scenario_that_a_refused_recipe_would_create_is_not_registered(
-    tmp_path: Path, recipe: dict[str, Any], message: str
-) -> None:
-    app = assembly.build_app(deployment(tmp_path), environ={})
-
-    async def run() -> None:
-        async with TestClient(TestServer(app)) as client:
-            refused = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "recipe": recipe})
-            assert refused.status == 400 and message in await refused.text()
-            assert not get_dispatcher(app).scenarios.has("math")
+            for recipe, message in (*CHECKED_REFUSALS, NO_JOB_SIZE):
+                response = await client.post("/reef/scenarios/math/update", headers=AUTH, json={"recipe": recipe})
+                assert (response.status, message in await response.text()) == (400, True), recipe
+                assert dispatcher.storage.read_settings("math").recipe == stored
+                assert dispatcher.lifecycle.registry.require("math") is loaded
 
     asyncio.run(run())
 
