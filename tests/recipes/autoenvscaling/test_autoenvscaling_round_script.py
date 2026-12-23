@@ -148,9 +148,8 @@ class SeedScores(StandInGenerator):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("capacity", "count"), [(0, 6), (6, 11)], ids=("once", "pool"))
 def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
-    start: Callable[..., Rounds], tmp_path: Path, capacity: int, count: int
+    start: Callable[..., Rounds], tmp_path: Path
 ) -> None:
     # Upload order is not name order. "copy" repeats a reference task, and "solved" comes with a solution.
     names = [
@@ -196,10 +195,10 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
             counts[name] = counts.get(name, 0) + 1
         return found
 
-    job_count = 8 if capacity else 4
+    job_count, capacity, count = 8, 6, len(seeds)
     review = {"review_interval": 2, "review_window": 2, "review_min_reward_std": 0.1}
 
-    # The recipe classes: one or two generations, their checks, and jobs of two tasks.
+    # The recipe classes: a generation of all seeds, its checks, and jobs of two tasks.
     classes = tmp_path / "classes"
     for item in seeds:
         write_harbor_task(item, classes / "seeds")
@@ -217,13 +216,9 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
         is_adaptive=True,
         seeds=seed_tasks(classes / "seeds"),
     )
-    pool = (
-        {"pool_capacity": capacity, **review, "review_band_low": 0.25, "review_band_high": 0.75}
-        if capacity
-        else {"refill_tasks": 6}
-    )
+    pool = {"pool_capacity": capacity, **review, "review_band_low": 0.25, "review_band_high": 0.75}
     stages, _ = pipeline_of(
-        classes, generator, service, rounds=11 // count + 1, job_samples=2, buffer_size=2, jobs_per_round=0, **pool  # type: ignore[arg-type]
+        classes, generator, service, rounds=2, job_samples=2, buffer_size=2, jobs_per_round=0, **pool  # type: ignore[arg-type]
     )
     old_jobs: list[list[str]] = []
     counts: dict[str, int] = {}
@@ -244,9 +239,10 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
         count=count,
         contamination="refuse",
         contamination_tasks="references",
-        **({"pool_capacity": capacity, **review} if capacity else {"refill_tasks": 6}),
+        pool_capacity=capacity,
+        **review,
     )
-    # Each batch ends before the first job does, as each generation of the classes did.
+    # The batch ends before the first job does, as the generation of the classes did.
     drain(
         rounds,
         lambda: has_job(rounds) and rounds.progress()["cursor"][0] == "k-last" and not rounds.progress()["batch"],
@@ -262,10 +258,7 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
         rounds.step()
     assert new_jobs == old_jobs
     assert len({tuple(job) for job in new_jobs}) >= 3
-    if capacity:
-        assert (
-            rounds.progress()["pool"]["reviews"] == 4 and len(rounds.progress()["pool"]["tasks"]) < 8
-        ), "none retired"
+    assert rounds.progress()["pool"]["reviews"] == 4 and len(rounds.progress()["pool"]["tasks"]) < 8, "none retired"
 
     # The seeds that did not pass, and the parents, with their pass rates, are the same.
     old_parents = [
@@ -280,7 +273,7 @@ def test_the_seeds_that_pass_train_in_the_jobs_of_the_recipe_classes(
     assert {name for name, *_ in new_parents} == {"f-hard", "h-easy"}
     stages_of = {
         proposal["seed_task"]: proposal["stage"]
-        for number in range(11 // count + 1)
+        for number in range(2)
         for proposal in report(classes, number)["proposals"]
     }
     assert {name for name, stage in stages_of.items() if stage == "check"} == {"c-copy", "d-free", "e-broken"}
@@ -320,6 +313,8 @@ def test_the_seeds_train_once_in_the_order_of_their_names_and_the_run_ends(start
         if expected is not None:
             drain(rounds, lambda: has_job(rounds))
             assert rounds.job() == expected
+    # A task leaves the state once it trained.
+    assert rounds.progress()["pool"]["tasks"] == {}
     # Each job's artifact serves, also that of the last one, whose round ends the run.
     assert len(set(served)) == 4
     state, reason = rounds.run_state()
@@ -328,17 +323,18 @@ def test_the_seeds_train_once_in_the_order_of_their_names_and_the_run_ends(start
 
 @pytest.mark.integration
 def test_a_batch_that_is_refused_whole_gives_way_to_the_next_one(start: Callable[..., Rounds], tmp_path: Path) -> None:
-    names = [*"abcd", "x1", "x2"]
+    names = [*"abcd", "x1", "x2", "x3"]
     seeds = [seed(name, REFERENCE if name in "ab" else "") for name in names]
-    lab = ScoringLab({(agent, name): 1.0 for agent in ("oracle", "nop") for name in "cd"})
+    lab = ScoringLab({(agent, name): 1.0 for agent in ("oracle", "nop") for name in ("c", "d", "x1")})
     config = {"contamination": "refuse", "contamination_tasks": "references"}
     rounds = start(seeds, lab, recipe=with_references(tmp_path), **config)
     printed = rounds.step().stdout
     assert 'instruction.md shares a 13-gram with reference task bench/log-totals: "count the red green' in printed
     assert rounds.progress()["batch"]["checking"] == ["c", "d"], "the round went on past the contaminated batch"
     drain(rounds, lambda: has_job(rounds))
-    assert rounds.job() == ["x1", "x2"]
-    assert rounds.progress()["results"] == {"contaminated": 2, "refused": 2}
+    # x2 alone is no job, so it waits for x3.
+    assert rounds.job() == ["x2", "x3"]
+    assert rounds.progress()["results"] == {"contaminated": 2, "refused": 3}
 
 
 @pytest.mark.integration
@@ -352,7 +348,8 @@ def test_a_contamination_check_that_measures_lets_the_seed_train(start: Callable
 
 @pytest.mark.integration
 def test_a_job_that_failed_serves_nothing_and_three_in_a_row_end_the_run(start: Callable[..., Rounds]) -> None:
-    rounds = start([seed(name) for name in "ab"], pool_capacity=4, review_interval=0)
+    # The pool is full while its two tasks train, so the third seed never joins them.
+    rounds = start([seed(name) for name in "abc"], pool_capacity=2, review_interval=0)
     drain(rounds, lambda: has_job(rounds))
     first = rounds.serving()
     for _ in range(2):
@@ -373,7 +370,8 @@ def test_an_outage_of_the_sandboxes_refuses_no_seed(
     lab = ScoringLab({("oracle", name): None for name in "abc"})
     rounds = start([seed(name) for name in "abc"], lab, count=3)
     rounds.step()
-    for attempt in range(2, 6):
+    # More checks than a seed gets whose batch had a score.
+    for attempt in range(2, 5):
         rounds.step()
         # No sandbox started: the next check waits, and names every seed again.
         assert rounds.progress()["batch"]["attempt"] == attempt and set(rounds.resume() or {}) == {"at"}
@@ -533,21 +531,19 @@ def test_the_attempt_after_a_stop_takes_the_end_of_a_job_once(
 # ------------------------------------------------------------------------------------------------------- the config
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("config", "message"),
-    [
-        ({"min_job_tasks": 3}, "in order for a job"),
-        ({"pool_capacity": 1}, "a smaller pool never fills a job"),
-        ({"band_low": 0.8}, "band_low and band_high are in order"),
-        ({"contamination": "refuse"}, "contamination needs contamination_tasks"),
-        ({"contamination": "refuse", "contamination_tasks": "references"}, "holds no instruction.md"),
-        ({"pool_capacity": 1000, "review_window": 1000}, "the state cannot hold a pool of this size"),
-    ],
+REFUSED_CONFIGS: tuple[tuple[dict[str, Any], str], ...] = (
+    ({"min_job_tasks": 3}, "in order for a job"),
+    ({"pool_capacity": 1}, "a smaller pool never fills a job"),
+    ({"band_low": 0.8}, "band_low and band_high are in order"),
+    ({"contamination": "refuse"}, "contamination needs contamination_tasks"),
+    ({"contamination": "refuse", "contamination_tasks": "references"}, "holds no instruction.md"),
+    ({"pool_capacity": 1000, "review_window": 1000}, "the state cannot hold a pool of this size"),
 )
-def test_a_config_that_cannot_run_is_refused(start: Callable[..., Rounds], config: dict, message: str) -> None:
-    rounds = start([seed("a")], **config)
-    assert message in rounds.step(is_failing=True).stderr and rounds.progress() == {}
+
+
+@pytest.mark.integration
+def test_a_config_that_cannot_run_is_refused(start: Callable[..., Rounds]) -> None:
+    start([seed("a")]).check_refused(REFUSED_CONFIGS)
 
 
 @pytest.mark.integration
