@@ -20,7 +20,7 @@ from reef.core.training_request import TrainingRequest
 from reef.core.work.data import MAX_QUERY_LIMIT
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord
-from reef.protocol.samples import Sample, SampleKind, TrajectorySample
+from reef.protocol.samples import Sample, SampleKind
 from reef.samples.context import PipelineContext
 from reef.storage.scenario.samples import ListedSample, StoredSample, TrainerSamples
 
@@ -67,8 +67,8 @@ class PipelineReads:
         """The request whose job data ``build_job_data`` builds next, in both training modes: the oldest queued
         request, when this trainer runs it. None without a queued request, and for a request of another trainer.
 
-        This trainer runs a request whose samples it trains (``request_entries``), one or more. A stage that reads
-        requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
+        This trainer runs a request whose samples it trains (``count_request_entries``), one or more. A stage
+        that reads requests (``Jobs.reads_requests``) runs a request with no sample too. A failed request
         (``PipelineRequests.failure``) counts: its data is a skip row.
         """
         requests = self.pipeline.requests
@@ -112,31 +112,11 @@ class PipelineReads:
         sample that it can train without retaining sample content in memory. Uploaded trajectories are batch-read once
         per page so ``RecipeAlgorithm.trains_upload`` still filters them, then only the listing is kept.
 
-        Manual mode reads nothing: a request names its samples (``request_entries``), and a scenario can hold more
+        Manual mode reads nothing: a request names its samples (``TrainingRequest.samples``), and a scenario can hold more
         trajectories than this process can keep in memory."""
         if self.pipeline.context.training_mode == "manual":
             return
         self.pipeline.untrained.scan(self.pipeline.store, self.pipeline.facts, self.pipeline.recipe)
-
-    def trainable(self, stored: StoredSample) -> Sample | None:
-        """The sample of ``stored`` when this trainer trains it, or None.
-
-        A sample that this trainer's stages made trains, and another trainer's does not. A task of no component is an
-        imported task: a ``train`` task trains when the jobs class accepts imported tasks, and an ``eval`` task never
-        trains, since an evaluation runs it. A trajectory of no component is an upload, which trains only when the
-        jobs class accepts uploads and the recipe can render it now (``RecipeAlgorithm.trains_upload``). The recipe
-        renders it when it plans the job.
-        """
-        if stored.component is not None:
-            # Another trainer's sample is that trainer's to train.
-            return stored.sample if stored.component == self.pipeline.store.trainer else None
-        if not isinstance(stored.sample, TrajectorySample):
-            return stored.sample if stored.split == "train" and self.pipeline.facts.accepts_imported_tasks else None
-        if not self.pipeline.facts.accepts_trajectories or not self.pipeline.recipe.trains_upload(
-            stored.sample_id, stored.sample
-        ):
-            return None
-        return stored.sample
 
     def has_unread_samples(self) -> bool:
         """Whether the store holds samples after the store cursor that this trainer reads."""
@@ -161,33 +141,10 @@ class PipelineReads:
         by_id = {stored.sample_id: stored for stored in self.pipeline.store.read(selected)}
         return tuple((by_id[sample_id], by_id[sample_id].sample) for sample_id in selected if sample_id in by_id)
 
-    def request_entries(self, request: TrainingRequest) -> tuple[tuple[StoredSample, Sample], ...]:
-        """The samples that ``request`` names and the store holds, in store order, each with the sample that it
-        trains. A sample that trained before trains again; staleness does not apply, since the client chose.
-
-        Raise ``ValueError`` when this trainer cannot train one of them (another trainer's sample, an ``eval`` or an
-        imported task that it does not take, an upload that its stage cannot render), for samples of more than one
-        kind, and for more than the stage's ``max_job_samples``.
-        """
-        return self.sample_entries(self.pipeline.store.read(request.samples))
-
-    def sample_entries(self, samples: Sequence[StoredSample]) -> tuple[tuple[StoredSample, Sample], ...]:
-        """``samples`` of a request, each with the sample that it trains; raise ``ValueError`` as
-        ``request_entries`` does."""
-        entries: list[tuple[StoredSample, Sample]] = []
-        untrainable: list[str] = []
-        for stored in samples:
-            sample = self.trainable(stored)
-            if sample is None:
-                untrainable.append(stored.sample_id)
-            else:
-                entries.append((stored, sample))
-        self.check_entries(untrainable, {stored.kind for stored, _ in entries}, len(entries))
-        return tuple(entries)
-
     def check_entries(self, untrainable: Sequence[str], kinds: Set[SampleKind], row_count: int) -> None:
-        """Raise ``ValueError`` as ``request_entries`` does for a request whose stored samples have ``untrainable``
-        IDs that this trainer cannot train, and others of ``kinds`` that give a job ``row_count`` rows."""
+        """Raise ``ValueError`` for a request whose stored samples have ``untrainable`` IDs that this trainer cannot
+        train, for samples of more than one of ``kinds``, and for a job of more than ``max_job_samples`` rows
+        (``row_count``)."""
         if untrainable:
             raise ValueError(f"this trainer cannot train the samples {sorted(untrainable)}")
         if len(kinds) > 1:
@@ -198,7 +155,7 @@ class PipelineReads:
 
     def count_request_entries(self, request: TrainingRequest, *, all_stored: bool) -> int:
         """The number of the samples of ``request`` that this trainer trains (``listed_trains``); raise ``ValueError``
-        as ``request_entries`` does for a sample that it does not train. With ``all_stored``, raise ``ValueError``
+        as ``check_entries`` does for a sample that it does not train. With ``all_stored``, raise ``ValueError``
         first when the store lacks a sample that ``request`` names.
 
         It reads the listing of the samples (``SampleStore.listed``), not their content: a request can name tens of
@@ -226,7 +183,7 @@ class PipelineReads:
 
     def check_request(self, request: TrainingRequest) -> None:
         """Raise ``ValueError`` unless this trainer can run ``request``: the store holds each sample that it names,
-        and ``request_entries`` takes them; a request that names none needs a stage that
+        and this trainer trains them (``count_request_entries``); a request that names none needs a stage that
         ``reads_requests``."""
         if not request.samples:
             if not self.pipeline.facts.reads_requests:

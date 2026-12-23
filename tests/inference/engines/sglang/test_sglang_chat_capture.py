@@ -11,6 +11,7 @@ from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from reef_client.provider_protocol import fold_stream, stream_events
 from tests.support import tokenizers
+from tests.support.inference_app import build_inference_app
 
 from recipes.openclawrl.turns import main_turn_message, turn_request_messages
 from reef.artifact.artifact import Artifact
@@ -18,7 +19,6 @@ from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE, ScenarioModel
 from reef.harness.capture import call_answered
-from reef.inference.api.app import build_inference_app
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import (
     ChatStreamRelay,

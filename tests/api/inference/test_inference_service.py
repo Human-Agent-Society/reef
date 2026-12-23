@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
+from tests.support.inference_app import build_inference_app
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
 
@@ -17,7 +18,6 @@ from reef.core.http.wire import ARTIFACT_HEADER, ATTEMPT_HEADER, BINDING_HEADER,
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
-from reef.inference.api.app import build_inference_app
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler

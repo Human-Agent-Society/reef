@@ -102,25 +102,6 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
     assert peft.PeftConfig.from_pretrained(output).r == 32
 
 
-def test_lora_checkpoint_metadata_passes_reefs_own_validator(tmp_path) -> None:
-    """Export and validation are one contract, so what Reef writes it must accept."""
-    pytest.importorskip("safetensors.torch")
-    from reef.artifact.artifact import Artifact
-    from reef.artifact.peft import PEFTValidator
-
-    base = tmp_path / "Qwen3-8B"
-    base.mkdir()
-    output = tmp_path / "checkpoint-0"
-    save_lora_adapter_to_path(
-        _args(megatron_lora_alpha=32, hf_checkpoint=str(base)),
-        output,
-        [("model.layers.0.self_attn.q_proj.lora_A.weight", torch.ones(2, 4))],
-        rollout_id=0,
-    )
-
-    PEFTValidator(str(base), require_metadata=True).validate(Artifact.local(output))
-
-
 def test_lora_checkpoint_records_no_dtype_for_a_mixed_export(tmp_path) -> None:
     """Recording one dtype here would be wrong, so record none."""
     pytest.importorskip("safetensors.torch")

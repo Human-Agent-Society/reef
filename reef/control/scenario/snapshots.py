@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from threading import RLock
 from typing import Any
 
-from reef.artifact.artifact import Artifact, ArtifactError, ArtifactNotFoundError
+from reef.artifact.artifact import ArtifactError
 from reef.artifact.repository import Repository
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import RootSource, SnapshotRef
@@ -392,31 +392,6 @@ class ScenarioSnapshots:
             # A logless scenario still publishes durable snapshots; local selection views have no stored bytes.
             return current, current.durable
         return None
-
-    def artifact_for_version(self, revision: str) -> Artifact:
-        """Materialize a scenario snapshot for a read-only content serve.
-
-        The read-side counterpart of ``activate``: the same snapshot lookup,
-        but no head moves and no commit is written; the caller only wants the
-        version's file tree. Every failure is ``ArtifactNotFoundError`` naming the
-        version (not ``SnapshotNotRestorableError``, which answers a rejected
-        write): to a reader, a version whose bytes are gone and a version
-        that was recorded but not kept are the same absent content.
-        """
-        if not isinstance(revision, str) or not revision.strip():
-            raise ValueError("revision must be a non-empty string")
-        revision = revision.strip()
-        with self.publication_lock:
-            found = self.find_snapshot(revision)
-        if found is None:
-            raise ArtifactNotFoundError(f"scenario {self._name!r} has no snapshot {revision!r}")
-        ref, _ = found
-        try:
-            return self._repository.materialize(ref)
-        except ArtifactError as exc:
-            raise ArtifactNotFoundError(
-                f"scenario {self._name!r} cannot restore snapshot {revision!r}: {exc}"
-            ) from exc
 
     @staticmethod
     def snapshot_row(

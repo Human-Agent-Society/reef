@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from tests.support.component_trainers import advance_job
 from tests.support.harness_jobs import head_of, objects_of
 from tests.support.samples import data_storage
 from tests.support.samples_service import make_samples
@@ -219,7 +220,7 @@ def drive_trainer_job(trainer: Trainer, *, seconds: float = 30.0) -> TrainingCom
     step: TrainingCommit | None = None
     submitted = False
     while time.monotonic() < deadline:
-        result = trainer.jobs.advance_job()
+        result = advance_job(trainer.jobs)
         if result is None:
             if not submitted:
                 return None
