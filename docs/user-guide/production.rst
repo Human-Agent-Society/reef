@@ -332,7 +332,10 @@ does not train, and requests that control must load it for answer 400 with ``no 
 start, ``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair
 the scenario without a restart:
 
-#. `Upload the source again <../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__.
+#. Upload the original archive, whose SHA-256 is the digest of the error (`Keep a recipe source
+   <../reference/http-api-scenarios.rst#keep-a-recipe-source>`__). An archive that you build again can have another
+   digest. If the original is lost, upload the new archive and mount the recipe again with the new digest. That also
+   loads the scenario.
 #. Send ``GET /reef/scenarios/{scenario}/recipe-runs``, which makes control load the scenario. The upload alone does
    not.
 
