@@ -13,6 +13,7 @@ from time import monotonic
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from tests.support.records import report
 
@@ -21,6 +22,7 @@ from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql import setup as sql_setup
+from reef.storage.sql.scenario import sqlite as sqlite_module
 from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
@@ -331,3 +333,136 @@ def test_concurrent_openers_all_upgrade_a_rollback_mode_database(
             assert tuple(executor.map(open_store, range(2))) == (ScenarioSettings(),) * 2
     with closing(sqlite3.connect(database)) as reopened:
         assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.unit
+def test_repeated_read_settings_reuses_cached_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = ScenarioSettings(owner="acme", owner_change_step="reload")
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        storage.write_settings("math", expected)
+        assert storage.read_settings("math") == expected
+        ((_, cached_db),) = storage.settings_databases.values()
+
+        engine_calls = 0
+        upgrade_calls = 0
+        statements: list[str] = []
+        real_create_engine = sqlite_module.create_engine
+        real_upgrade_schema = sqlite_module.upgrade_schema
+
+        def count_create_engine(*args, **kwargs):
+            nonlocal engine_calls
+            engine_calls += 1
+            return real_create_engine(*args, **kwargs)
+
+        def count_upgrade_schema(*args, **kwargs):
+            nonlocal upgrade_calls
+            upgrade_calls += 1
+            return real_upgrade_schema(*args, **kwargs)
+
+        def record_statement(_conn, _cursor, statement: str, _params, _context, _executemany) -> None:
+            statements.append(statement)
+
+        monkeypatch.setattr(sqlite_module, "create_engine", count_create_engine)
+        monkeypatch.setattr(sqlite_module, "upgrade_schema", count_upgrade_schema)
+        event.listen(cached_db._engine, "before_cursor_execute", record_statement)
+        try:
+            for _ in range(5):
+                assert storage.read_settings("math") == expected
+            assert engine_calls == 0
+            assert upgrade_calls == 0
+            assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
+
+            advanced = ScenarioSettings(owner="acme", owner_change_step="copy")
+            assert storage.advance_owner_change("math", expected) == advanced
+            storage.write_settings("math", ScenarioSettings(owner="acme"))
+            assert engine_calls == 0
+        finally:
+            event.remove(cached_db._engine, "before_cursor_execute", record_statement)
+
+
+@pytest.mark.unit
+def test_cached_settings_database_sees_cross_instance_writes(tmp_path: Path) -> None:
+    with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
+        initial = ScenarioSettings(owner="acme")
+        updated = ScenarioSettings(owner="beta", serves=False)
+        first.write_settings("math", initial)
+        assert first.read_settings("math") == initial
+        second.write_settings("math", updated)
+        assert first.read_settings("math") == updated
+
+
+@pytest.mark.unit
+def test_cached_settings_database_evicts_on_archive_unlink_recreation_and_newer_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed_paths: list[str] = []
+    real_close = SQLiteScenarioDatabase.close
+
+    def record_close(self: SQLiteScenarioDatabase) -> None:
+        closed_paths.append(self.database)
+        real_close(self)
+
+    monkeypatch.setattr(SQLiteScenarioDatabase, "close", record_close)
+    with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
+        first.write_settings("math", ScenarioSettings(owner="acme"))
+        assert first.read_settings("math") == ScenarioSettings(owner="acme")
+        math_path = first.state_paths("math")[0]
+        first.archive("math")
+        assert str(math_path) in closed_paths
+        assert first.settings_databases == {}
+        assert first.read_settings("math") == ScenarioSettings()
+        assert not any(path.exists() for path in first.state_paths("math"))
+
+        first.write_settings("code", ScenarioSettings(owner="old"))
+        assert first.read_settings("code") == ScenarioSettings(owner="old")
+        code_path = first.state_paths("code")[0]
+        closed_paths.clear()
+        for path in first.state_paths("code"):
+            path.unlink(missing_ok=True)
+        assert first.read_settings("code") == ScenarioSettings()
+        assert str(code_path) in closed_paths
+        assert first.settings_databases == {}
+
+        second.write_settings("code", ScenarioSettings(owner="new"))
+        assert first.read_settings("code") == ScenarioSettings(owner="new")
+
+        closed_paths.clear()
+        with closing(sqlite3.connect(code_path)) as connection, connection:
+            connection.execute("UPDATE schema_version SET version = 999")
+        with pytest.raises(ReefError, match="a later Reef wrote them"):
+            first.read_settings("code")
+        assert str(code_path) in closed_paths
+        assert first.settings_databases == {}
+
+
+@pytest.mark.unit
+def test_cached_settings_database_lru_eviction_and_close_closes_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sqlite_module, "MAX_CACHED_SETTINGS_DATABASES", 2)
+    closed_paths: list[str] = []
+    real_close = SQLiteScenarioDatabase.close
+
+    def record_close(self: SQLiteScenarioDatabase) -> None:
+        closed_paths.append(self.database)
+        real_close(self)
+
+    monkeypatch.setattr(SQLiteScenarioDatabase, "close", record_close)
+    storage = SQLiteScenarioStorage(tmp_path)
+    try:
+        storage.write_settings("alpha", ScenarioSettings(owner="a"))
+        storage.write_settings("beta", ScenarioSettings(owner="b"))
+        alpha_path = str(storage.state_paths("alpha")[0])
+        beta_path = str(storage.state_paths("beta")[0])
+        gamma_path = str(storage.state_paths("gamma")[0])
+        assert closed_paths == []
+
+        # Refresh alpha so beta becomes least recently used.
+        assert storage.read_settings("alpha") == ScenarioSettings(owner="a")
+        storage.write_settings("gamma", ScenarioSettings(owner="c"))
+        assert closed_paths == [beta_path]
+        assert len(storage.settings_databases) == 2
+    finally:
+        storage.close()
+    assert storage.settings_databases == {}
+    assert set(closed_paths[1:]) == {alpha_path, gamma_path}
