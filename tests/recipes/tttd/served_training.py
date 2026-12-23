@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from tests.support.local_rounds import run_rounds
-from tests.support.polling import wait_for_value
+from tests.support.polling import wait_for_value, wait_until
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, TOKEN, SavingComponent
 from tests.support.runtime_stubs import StubInferenceRuntime, live_objects
@@ -83,10 +83,12 @@ class ServedTraining:
         run_rounds(self.dispatcher, self.url, tmp_path / "rounds", monkeypatch)
 
     def start_recipe(self) -> None:
-        """Run the recipe as ``run.sh`` of the examples does, with the grid ``GRID``."""
+        """Run the recipe as ``run.sh`` of the examples does, with the grid ``GRID``, and return once the scenario
+        serves its first artifact, which another worker than that of the rounds serves."""
         server = ReefServer(self.url, TOKEN)
         run_id = running_run(server, SCENARIO, MODEL, GRID)
         wait_for_first_round(server, SCENARIO, run_id, timeout_s=60, poll_s=0.05)
+        wait_until(lambda: server.call("GET", "/reef/status")["scenarios"][SCENARIO]["served_artifact_id"] is not None)
 
     def close(self) -> None:
         self.served.close()

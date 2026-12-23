@@ -101,7 +101,7 @@ problem needs its own directory, so the two cannot mix.
 archive committed only after Reef's durable training transaction advances the scenario and serves a new artifact.
 
 - A restart with the same scenario, task instruction, and sampling settings resumes that paired state. The run of the
-  recipe goes on too.
+  recipe goes on too, with the config that it started with. `start_recipe.py` stops when the config file changed.
 - `start_recipe.py` does not start a second run after one that ended, because a new run would train the steps of the
   scenario again. Use a new state directory then.
 - A missing or mismatched step fails: PUCT does not restart silently against a later model checkpoint.

@@ -4,7 +4,8 @@ The ``run.sh`` of each example calls this script once Reef serves. It starts a r
 run`` does, and waits until the first round has run. The first round needs no report, so a deployment whose rounds
 cannot start, or cannot reach Reef, stops here and not at the end of a search step.
 
-A run goes on when Reef restarts, so the script leaves a run that is still running alone. It does not start another
+A run goes on when Reef restarts, so the script leaves a run that is still running alone. Such a run
+keeps the config that it started with, so the script stops when the config file changed. It does not start another
 run after one that ended: a new run starts from the first report of the scenario, and would train its steps again.
 """
 
@@ -18,6 +19,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from reef.core.values import deep_merge
 from reef.deploy.recipe_cli import ReefServer, run_recipe
 
 RECIPE = Path(__file__).resolve().parents[1] / "recipe"
@@ -33,6 +35,14 @@ def running_run(server: ReefServer, scenario: str, model: str, config: dict[str,
     runs = server.call("GET", runs_path(scenario))["runs"]
     for run in runs:
         if run["state"] == "running":
+            kept = run["config"]
+            wanted = deep_merge(kept, config)
+            changed = sorted(key for key in wanted if wanted[key] != kept.get(key))
+            if changed:
+                raise SystemExit(
+                    f"the recipe of scenario {scenario!r} runs with another config, which it keeps: restore {changed} "
+                    "in the config file, or use a new state directory"
+                )
             return run["run_id"]
     if runs:
         raise SystemExit(

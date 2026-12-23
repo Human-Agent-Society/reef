@@ -21,6 +21,11 @@ def test_a_restart_keeps_the_running_run_and_an_ended_run_is_not_started_again(t
 
     assert running_run(server, SCENARIO, MODEL, GRID) == run["run_id"]
 
+    # The run keeps its config, so a changed file would have no effect.
+    options = {"job_parameters": {"options": {"lr": 1e-5}}}
+    with pytest.raises(SystemExit, match=r"another config, which it keeps: restore \['job_parameters'\]"):
+        running_run(server, SCENARIO, MODEL, {**GRID, **options})
+
     server.call("POST", f"{start_recipe.runs_path(SCENARIO)}/{run['run_id']}/stop")
     with pytest.raises(SystemExit, match=r"ended \(stopped: .*use a new state directory"):
         running_run(server, SCENARIO, MODEL, GRID)

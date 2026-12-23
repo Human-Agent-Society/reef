@@ -38,10 +38,12 @@ from recipes.tttd.examples.guidance_ttt.harness.prompts import (
 )
 from recipes.tttd.examples.guidance_ttt.harness.puct import rank_archive_nodes
 from recipes.tttd.examples.guidance_ttt.harness.run_controller import (
+    GuidanceRunController,
     GuidanceRunIdentity,
     GuidanceRunStateError,
     GuidanceRunStateStore,
     GuidanceTrainingTimeoutError,
+    SearchHarness,
     StatusTrainingProgress,
     TrainingJobOutcome,
     TrainingPosition,
@@ -445,9 +447,12 @@ def test_training_wait_returns_the_checkpoint_once_the_job_ended(training: Serve
     assert outcome.checkpoint_metrics.items() >= TRAIN_METRICS.items()
     assert (outcome.position.finished_jobs, outcome.position.running_job_id) == (1, None)
     assert outcome.position.commit_number > before.commit_number
-    # The next round served the checkpoint.
-    served = training.dispatcher.lifecycle.registry.require(SCENARIO).serving_artifact_id()
-    assert outcome.position.served_artifact_id == served != before.served_artifact_id
+    # The next round serves the checkpoint.
+    assert outcome.artifact_id != before.served_artifact_id
+    assert progress.position(outcome.artifact_id).served_artifact_id == outcome.artifact_id
+    # An artifact that is not the awaited one, such as one that an operator activated, does not end the wait.
+    with pytest.raises(GuidanceTrainingTimeoutError, match=f"serves {outcome.artifact_id} after"):
+        _progress(training, timeout_s=0.2).position(before.served_artifact_id)
 
 
 @pytest.mark.integration
@@ -647,6 +652,7 @@ def _outcome(**metrics) -> TrainingJobOutcome:
         job_id="job-1",
         rollout_id=0,
         checkpoint_metrics={**TRAIN_METRICS, **metrics},
+        artifact_id="artifact-1",
         position=TrainingPosition(3, 1, None, "artifact-1"),
     )
 
@@ -684,11 +690,17 @@ def _identity(**overrides) -> GuidanceRunIdentity:
 
 def test_guidance_resume_state_round_trips_and_fails_closed_on_a_changed_run(tmp_path: Path) -> None:
     store = GuidanceRunStateStore(tmp_path / "state", _identity())
-    store.save(next_step=3, step_summaries=[{"step": 2}], extra={"prompt_mode": "summary_only"})
+    store.save(
+        next_step=3,
+        trained_artifact_id="artifact-3",
+        step_summaries=[{"step": 2}],
+        extra={"prompt_mode": "summary_only"},
+    )
 
     saved = store.load()
     assert saved is not None
     assert saved["next_step"] == 3
+    assert saved["trained_artifact_id"] == "artifact-3"
     assert saved["step_summaries"] == [{"step": 2}]
     assert saved["prompt_mode"] == "summary_only"
     assert read_json(store.resume_path) == saved
@@ -709,6 +721,57 @@ def test_guidance_committed_archive_is_the_only_resume_source(tmp_path: Path) ->
     store.restore_working_library()
 
     assert read_json(store.working_library_path)["step"] == 1
+
+
+class _OneJobProgress(TrainingProgress):
+    """One job for each step, whose artifacts ``artifact-1``, ``artifact-2`` and so on serve while ``serves`` is true."""
+
+    def __init__(self) -> None:
+        self.jobs = 0
+        self.serves = False
+        self.awaited: list[str | None] = []
+
+    def position(self, artifact_id: str | None = None) -> TrainingPosition:
+        self.awaited.append(artifact_id)
+        if artifact_id is not None and not self.serves:
+            raise GuidanceTrainingTimeoutError(f"{artifact_id} does not serve")
+        return TrainingPosition(self.jobs, self.jobs, None, f"artifact-{self.jobs}")
+
+    def wait_for_step(self, *, after: TrainingPosition, expected_rollout_id: int) -> TrainingJobOutcome:
+        self.jobs += 1
+        ended = TrainingPosition(self.jobs, self.jobs, None, after.served_artifact_id)
+        return TrainingJobOutcome(
+            f"job-{self.jobs}", expected_rollout_id, TRAIN_METRICS, f"artifact-{self.jobs}", ended
+        )
+
+
+def test_a_run_that_stops_before_its_artifact_serves_resumes_after_the_step(tmp_path: Path) -> None:
+    store = GuidanceRunStateStore(tmp_path / "state", _identity())
+    write_json(store.working_library_path, {"nodes": {}})
+    sampled: list[int] = []
+
+    class Harness(SearchHarness):
+        def run_step(self, step: int) -> list[SimpleNamespace]:
+            sampled.append(step)
+            valid = SimpleNamespace(valid=True)
+            return [SimpleNamespace(reward=r, verification=valid, guidance_format_ok=True) for r in range(8)]
+
+    progress = _OneJobProgress()
+    controller = GuidanceRunController(
+        harness=Harness(),
+        library=SimpleNamespace(snapshot=lambda: {"nodes": {}}),
+        progress=progress,
+        state_store=store,
+        resume_extra={},
+        emit=lambda _event: None,
+    )
+    with pytest.raises(GuidanceTrainingTimeoutError, match="artifact-1 does not serve"):
+        controller.run(2)
+    # The next run waits for that artifact, and does not sample step 0 again.
+    progress.serves, progress.awaited = True, []
+    outcome = controller.run(2)
+    assert (outcome.start_step, outcome.next_step, outcome.served_artifact_id) == (1, 2, "artifact-2")
+    assert (sampled, progress.awaited) == ([0, 1], ["artifact-1", "artifact-2"])
 
 
 def _harbor_agent_module(monkeypatch):
@@ -768,8 +831,10 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
             assert args == ("http://127.0.0.1:8900", "guidance-smoke")
             assert kwargs["token"] == "reef-local"
 
-        def position(self) -> TrainingPosition:
-            return TrainingPosition(0, 0, None, "artifact-0")
+        def position(self, artifact_id: str | None = None) -> TrainingPosition:
+            if artifact_id is None:
+                return TrainingPosition(0, 0, None, "artifact-0")
+            return TrainingPosition(4, 1, None, artifact_id)
 
         def wait_for_step(self, *, after, expected_rollout_id):
             assert (after, expected_rollout_id) == (TrainingPosition(0, 0, None, "artifact-0"), 0)
@@ -777,7 +842,8 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
                 job_id="job-1",
                 rollout_id=0,
                 checkpoint_metrics={**TRAIN_METRICS, "train/grad_norm": 0.5, "train/global_batch_size": 2},
-                position=TrainingPosition(3, 1, None, "artifact-1"),
+                artifact_id="artifact-1",
+                position=TrainingPosition(3, 1, None, "artifact-0"),
             )
 
     monkeypatch.setattr(agent_module, "StatusTrainingProgress", _Progress)
@@ -825,7 +891,7 @@ def test_harbor_agent_runs_one_committed_step_and_submits_the_best_candidate(
     assert "/workspace/solution.cpp" in environment.commands[0]
     reef = context.metadata["reef"]
     assert reef["agent_record_ids"] == ["receipt-1"]
-    assert (reef["start_step"], reef["next_step"]) == (0, 1)
+    assert (reef["start_step"], reef["next_step"], reef["served_artifact_id"]) == (0, 1, "artifact-1")
     assert reef["step_summaries"][0]["sampled_rollouts"] == 2
     assert reef["step_summaries"][0]["well_formed_guidance"] == 1
     resumed = GuidanceRunStateStore(

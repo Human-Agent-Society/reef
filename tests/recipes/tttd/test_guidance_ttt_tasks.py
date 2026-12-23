@@ -326,6 +326,7 @@ def test_constant_reward_step_can_commit_without_a_parameter_change():
                 "train/lora_b_l1": 0,
                 **metrics,
             },
+            artifact_id="artifact-1",
             position=TrainingPosition(3, 1, None, "artifact-1"),
         )
 
