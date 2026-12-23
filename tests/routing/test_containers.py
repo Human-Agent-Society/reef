@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -396,8 +397,11 @@ def fake_docker(directory: Path, **state: object) -> DockerComposeRuntime:
         "metadata": BUILD_METADATA,
     }
     (directory / "docker-state.json").write_text(json.dumps({**defaults, **state}))
+    program = directory / "fake_docker.py"
+    program.write_text(FAKE_DOCKER_PROGRAM)
     executable = directory / "docker"
-    executable.write_text(f"#!{sys.executable} -IS\n{FAKE_DOCKER_PROGRAM}")
+    # Linux cuts a long interpreter path off in a ``#!`` line.
+    executable.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-IS', str(program)])} \"$@\"\n")
     executable.chmod(0o700)
     return DockerComposeRuntime(str(executable))
 
