@@ -21,7 +21,7 @@ class SpindleFullSettings(TinkerServiceSettings):
     profile's default environment), and ``hf_secret`` the Modal Secret there whose ``HF_TOKEN`` may write
     ``release_repo`` and read the base. ``score_centering`` turns score centering on; the four
     ``score_centering_*`` values make a ``ScoreCentering`` whether it is on or not. Purpose:
-    ``spindle_full_settings`` parses it; the component, its SDK client, its sampler and its exporter read it, and
+    ``SpindleFullDeployment.service_settings`` parses it; the component, its SDK client, its sampler and its exporter read it, and
     ``SpindleFullDeployment`` derives serving from it.
     """
 

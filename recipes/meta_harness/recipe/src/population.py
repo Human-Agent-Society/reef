@@ -35,6 +35,8 @@ class Member:
     whether its mean score was above that of the harness that served, or None before the comparison and for a tree that
     was never compared. ``runs`` holds the scores of the rollouts of each task, in the order of the tasks, with None for
     a failed one; it is None before the evaluation ended. ``evaluation`` is the key of that evaluation, or None.
+    ``model`` is the model that it ran on (``evaluations.evaluated_model``), or None: the state keeps both in one value,
+    so that no attempt finds the scores without it.
     """
 
     tree: str
@@ -46,6 +48,7 @@ class Member:
     selected: bool | None = None
     runs: list[list[float | None]] | None = None
     evaluation: str | None = None
+    model: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         """The state value of the member; ``Member(**value)`` reads it back."""

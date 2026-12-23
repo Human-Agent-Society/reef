@@ -33,6 +33,7 @@ from reef.storage.sql.scenario.database import SQLScenarioDatabase, move_older_r
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     evaluation_digest_table,
+    evaluation_model_table,
     evaluation_pending_activation_table,
     evaluation_progress_table,
     evaluation_recipe_call_table,
@@ -63,6 +64,7 @@ EVALUATION_TABLE = ScopedTable(evaluation_table(_METADATA))
 EVALUATION_START_TABLE = ScopedTable(evaluation_start_table(_METADATA))
 EVALUATION_DIGEST_TABLE = evaluation_digest_table(_METADATA)
 EVALUATION_PROGRESS_TABLE = evaluation_progress_table(_METADATA)
+EVALUATION_MODEL_TABLE = evaluation_model_table(_METADATA)
 EVALUATION_RECIPE_CALL_TABLE = evaluation_recipe_call_table(_METADATA)
 EVALUATION_STOP_REASON_TABLE = evaluation_stop_reason_table(_METADATA)
 EVALUATION_PENDING_ACTIVATION_TABLE = evaluation_pending_activation_table(_METADATA)
@@ -203,6 +205,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
             EVALUATION_RECIPE_CALL_TABLE,
             EVALUATION_STOP_REASON_TABLE,
             EVALUATION_PENDING_ACTIVATION_TABLE,
+            EVALUATION_MODEL_TABLE,
         )
 
     def commit_history(self) -> SQLCommitHistory:

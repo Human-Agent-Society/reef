@@ -3,13 +3,15 @@ lab that gives each check its score, and a trainer whose jobs a test ends."""
 
 from __future__ import annotations
 
+
+import asyncio
 import io
 import json
 import os
 import subprocess
-import sys
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -22,6 +24,8 @@ from tests.recipes.continual_envs.support import SCENARIO, MemoryGenerationServi
 from tests.support.artifact_evaluations import ArtifactRuntime
 from tests.support.held_jobs import HeldComponent, task_name
 from tests.support.runtime_stubs import live_objects
+from tests.support.script_process import run_script
+from tests.support.script_stops import ScriptStops, Stop
 from tests.support.served_app import Served
 from tests.support.trajectory_uploads import dispatcher_for
 
@@ -50,30 +54,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RECIPE = REPO_ROOT / "recipes" / "beta" / "continual_envs" / "recipe"
 TOKEN = "service-token"
 ACCESS_TOKEN = "rft_1"
-#: Runs the script ``argv[1]``. The file ``argv[4]`` counts down the calls ``argv[2]`` of a round route that starts
-#: with ``argv[3]``, over the attempts of a run: the script stops with an error right after the call that brings it
-#: to 0.
-STOPPED_SCRIPT = """\
-import runpy, sys
-from pathlib import Path
-from reef_client.recipe import Reef
-
-script, method, prefix, counter = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
-send = Reef.request
-
-def request(self, called, path, body=None):
-    answer = send(self, called, path, body)
-    if called == method and path.startswith(prefix):
-        left = int(counter.read_text()) - 1
-        counter.write_text(str(left))
-        if left == 0:
-            raise SystemExit("stopped after " + path)
-    return answer
-
-Reef.request = request
-sys.path.insert(0, str(Path(script).parent))
-runpy.run_path(script, run_name="__main__")
-"""
 
 
 class StoredState(ScriptState):
@@ -173,13 +153,19 @@ def run_json(run: GenerationRun) -> dict[str, Any]:
 
 class CheckLab(TaskLab):
     """Gives each check its score: ``scores`` maps ``(agent, task name)`` to a score, or None for a sandbox that never
-    starts. Without an entry, a task is sound: the oracle scores 1 and nop 0. ``checks`` holds each check that ran."""
+    starts. Without an entry, a task is sound: the oracle scores 1 and nop 0. ``checks`` holds each check that ran. A
+    check waits while ``is_open`` is clear, as while the script of a round runs: no evaluation ends in the round that
+    starts it."""
 
     def __init__(self, scores: Mapping[tuple[str, str], float | None] | None = None) -> None:
         self.scores = dict(scores or {})
         self.checks: list[tuple[str, str]] = []
+        self.is_open = threading.Event()
+        self.is_open.set()
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        while not self.is_open.is_set():
+            await asyncio.sleep(0.01)
         check = (str(agent["name"]), task_name(task_path.name))
         self.checks.append(check)
         score = self.scores.get(check, 1.0 if check[0] == "oracle" else 0.0)
@@ -202,9 +188,7 @@ class Rounds:
         self.platform = Platform(service)
         self.lab = lab
         self.work = tmp_path
-        #: The call after which an attempt stops, and the attempts that stopped (``stop_after``).
-        self.stop_call: list[str] = []
-        self.stops = 0
+        self.script_stops = ScriptStops(self.work)
         self.component = HeldComponent(tmp_path / "checkpoints", rewards_by_name=True)
         self.dispatcher = dispatcher_for(tmp_path, Recipe(), live=live_objects(self.component, ArtifactRuntime()))
         self.dispatcher.lifecycle.round_loop.stop()
@@ -252,12 +236,16 @@ class Rounds:
         self.served.close()
         self.dispatcher.close()
 
+    @property
+    def stops(self) -> int:
+        """The attempts that stopped."""
+        return self.script_stops.count
+
     def stop_after(self, method: str, prefix: str, count: int = 1) -> None:
-        """Stop an attempt with an error, as a container that is killed does, right after the call number ``count``
-        from now on of ``method`` on a round route that starts with ``prefix``."""
-        counter = self.work / "calls-left"
-        counter.write_text(str(count))
-        self.stop_call = [method, prefix, str(counter)]
+        """Stop an attempt with an error right after the call number ``count`` from now on of ``method`` on a round route
+        that starts with ``prefix``, in place of a stop that waits."""
+        self.script_stops.waiting.clear()
+        self.script_stops.add(Stop(method, prefix, count))
 
     def step(self) -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it."""
@@ -278,17 +266,17 @@ class Rounds:
             "REEF_RECIPE_TOKEN": str(round_token_for(TOKEN, credential)),
             "REEF_ROUND_FILE": str(round_file),
         }
-        script = str(RECIPE / "src" / "run.py")
-        command = [sys.executable, *(["-c", STOPPED_SCRIPT] if self.stop_call else []), script, *self.stop_call]
-        finished = subprocess.run(command, env=environ, capture_output=True, text=True, timeout=120)
+        script = RECIPE / "src" / "run.py"
+        self.lab.is_open.clear()
+        try:
+            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+        finally:
+            self.lab.is_open.set()
         error = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
         self.dispatcher.coordination.work_queue.finish(
             RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(error).to_json(), claim=item
         )
-        if "stopped after" in finished.stderr:
-            self.stops += 1
-        else:
-            assert finished.returncode == 0, finished.stderr
+        assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
         deadline = time.monotonic() + 30
         while True:
             try:

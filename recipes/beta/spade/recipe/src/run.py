@@ -133,15 +133,14 @@ def new_generation(generation: int) -> dict[str, Any]:
         "failures": 0,
         # Each proposal: {index, skill, name, item, hash, refusal, split, could_not_run, without_hint, with_hint,
         # rollouts, artifacts}. item is the ID of its registered task. rollouts has the number of plain and of hint
-        # rollouts, and artifacts the version that each of the two ran on.
+        # rollouts, and artifacts the version that each of the two ran on, None for one that Reef does not name.
         "proposals": [],
         # The check that runs: {agent, attempt, tasks}.
         "check": None,
         # The job that runs or is about to: {number, tasks, start}. start is the artifact that it trains from.
         "job": None,
-        # The plays with the hint that run: {attempt, tasks, artifact, first_wait}. tasks has the item IDs of the tasks
-        # with their hint, and artifact is the one that was active when the round that started them opened. first_wait
-        # is the first of the rounds in a row that waited for the active version to load, or None.
+        # The plays with the hint that run: {attempt, tasks, first_wait}. tasks has the item IDs of the tasks with their
+        # hint. first_wait is the first of the rounds in a row that waited for the active version to load, or None.
         "play": None,
     }
 
@@ -445,14 +444,11 @@ def play_with_hints() -> dict[str, Any] | None:
             else:
                 by_item[item] = proposal
     if progress["play"] is None:
-        progress["play"] = {"attempt": 1, "tasks": list(by_item), "artifact": None, "first_wait": None}
+        progress["play"] = {"attempt": 1, "tasks": list(by_item), "first_wait": None}
     play = progress["play"]
     while play["tasks"]:
         key = f"{key_of('hint')}-{play['attempt']}"
         is_last = play["attempt"] == PLAY_ATTEMPTS
-        if play["artifact"] is None:
-            play["artifact"] = reef.round.serving_artifact
-            save()
         try:
             evaluation = reef.evaluate(
                 key=key,
@@ -469,7 +465,6 @@ def play_with_hints() -> dict[str, Any] | None:
                 # The wait is no attempt. The number of the round counts, so a round that runs again counts once.
                 if play["first_wait"] is None:
                     play["first_wait"] = number
-                play["artifact"] = None
                 waits = number - play["first_wait"] + 1
                 if waits < VERSION_WAITS:
                     save()
@@ -485,7 +480,7 @@ def play_with_hints() -> dict[str, Any] | None:
             if is_last:
                 progress["error"] = progress["error"] or cut(f"no plays with the hint: {exc}")
                 return None
-            play.update(attempt=play["attempt"] + 1, artifact=None, first_wait=None)
+            play.update(attempt=play["attempt"] + 1, first_wait=None)
             save()
             return {"at": time.time() + MODEL_RETRY_SECONDS}
         if not evaluation.ended:
@@ -498,7 +493,7 @@ def play_with_hints() -> dict[str, Any] | None:
             scores = [rollout["score"] for rollout in own if rollout["score"] is not None]
             if scores:
                 proposal["with_hint"], proposal["rollouts"][1] = statistics.fmean(scores), len(scores)
-                proposal["artifacts"][1] = play["artifact"]
+                proposal["artifacts"][1] = evaluation.model_artifact_id
                 continue
             error = f"the plays of {proposal['name']} with its hint gave no reward: {own[0]['error']}"
             print(error)
@@ -506,7 +501,7 @@ def play_with_hints() -> dict[str, Any] | None:
                 progress["error"] = progress["error"] or cut(error)
             else:
                 unscored.append(item)
-        play.update(attempt=play["attempt"] + 1, tasks=unscored, artifact=None, first_wait=None)
+        play.update(attempt=play["attempt"] + 1, tasks=unscored, first_wait=None)
         save()
     return None
 

@@ -91,10 +91,10 @@ class _RecordingRolloutExecutor(DelegatingExecutor):
 
 
 def test_rollout_manager_routes_entire_serving_lifecycle_through_custom_executor(monkeypatch):
-    from reef.inference.engines.sglang.control import SGLangControl
+    from reef.inference.engines.control import EngineControl
 
     args = SGLangSettings("model", 1, 1, 1, executor=_RecordingRolloutExecutor)
-    manager = SGLangControl(args, "placement")
+    manager = EngineControl(args, "placement")
     executor = manager._serving
     assert executor.config.options == {"config": args, "pg": "placement"}
     methods = [

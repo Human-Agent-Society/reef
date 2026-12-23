@@ -12,13 +12,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
 from tests.support.records import inference, report
 from tests.support.runtime_stubs import RecordedJob, StubInferenceRuntime, StubTrainingComponent, live_objects
+from tests.support.script_process import run_script
 from tests.support.served_app import Served
 from tests.support.trajectory_uploads import UploadComponent, dispatcher_for
 
@@ -132,7 +131,7 @@ def run_round(
         "REEF_ROUND_FILE": str(round_file),
     }
     script = directory / manifest.src.entry
-    finished = subprocess.run([sys.executable, str(script)], env=environ, capture_output=True, text=True, timeout=300)
+    finished = run_script([str(script)], env=environ, timeout=300)
     if finished.returncode != 0:
         raise RuntimeError(f"src/run.py of {recipe} failed: {finished.stderr}")
     return run_id
