@@ -1,13 +1,15 @@
 """The ``harbor run`` command line of one trial, in the Harbor environment that Reef selects for it.
 
 The task generator's checks and the round runner of a recipe both start Harbor as a child process, so that the
-trial runs in its own process group. ``harbor_command`` builds that command line; each caller runs it, with its own
-time limit and its own errors. ``failure_output`` is the text of a failed run that each caller puts in its error.
+trial runs in its own process group. ``harbor_command`` builds that command line, and ``harbor_environment`` the
+environment variables of the process; each caller runs it, with its own time limit and its own errors.
+``failure_output`` is the text of a failed run that each caller puts in its error.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -65,6 +67,13 @@ def harbor_command(
         *environment_kwargs,
         *options,
     ]
+
+
+def harbor_environment() -> dict[str, str]:
+    """The environment variables of a ``harbor run`` child: those of this process, so that the credentials of the
+    sandbox provider reach Harbor, and the switch of Harbor's command line to plain tracebacks. Without the switch,
+    an error is drawn in a box around each source line, and ``failure_output`` keeps mostly the box."""
+    return dict(os.environ) | {"TYPER_STANDARD_TRACEBACK": "1"}
 
 
 #: The characters of each stream that ``failure_output`` keeps.
