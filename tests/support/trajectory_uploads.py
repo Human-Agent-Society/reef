@@ -184,11 +184,12 @@ def dispatcher_for(
     return dispatcher
 
 
-def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]]) -> None:
-    """Run ``check`` with a client of the service of ``dispatcher``, and then close ``dispatcher``."""
+def served(dispatcher: Dispatcher, check: Callable[[TestClient], Awaitable[None]], *, token: str = TOKEN) -> None:
+    """Run ``check`` with a client of the service of ``dispatcher``, which takes ``token``, and then close
+    ``dispatcher``."""
 
     async def run() -> None:
-        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=token))) as client:
             await check(client)
 
     try:
