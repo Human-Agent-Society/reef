@@ -1165,6 +1165,8 @@ def test_the_rollout_context_is_the_smaller_of_the_job_and_engine_contexts_that_
         (None, None, None, 9, 6),
         (3, None, None, 9, 3),
         (None, 2, None, 9, 2),
+        # The job cap bounds a call whose agent asks for more.
+        (2, 1, None, None, 1),
         (None, None, 4, 9, 4),
         (8, 7, 9, 9, 6),
         (5, 4, 3, 9, 3),
