@@ -37,7 +37,8 @@ from reef.core.errors import CommitPendingError
 from reef.core.http.auth import RoundCredential, round_token_for
 from reef.core.recipe_rounds.manifest import read_recipe_manifest
 from reef.core.work.evaluation import RECIPE_ROUND_KIND_CONTRACT
-from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult
+from reef.core.work.queue import WorkItem
+from reef.core.work.recipe_rounds import RECIPE_ROUND_KIND, RECIPE_ROUNDS_QUEUE, RoundTrialResult, RoundWork
 from reef.deploy.recipe_cli import pack_recipe_directory
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.worker import EvaluationRolloutWorker
@@ -192,15 +193,35 @@ class Rounds:
     def step(self, *, error: str = "") -> subprocess.CompletedProcess[str]:
         """Let what the last round waits for in time pass, then run one attempt of the round and decide it. The script
         fails with ``error`` when it is given."""
+        item = self.take()
+        finished = self.run_attempt(RECIPE_ROUND_KIND_CONTRACT.payload_of(item))
+        failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
+        self.dispatcher.coordination.work_queue.finish(
+            RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(failure).to_json(), claim=item
+        )
+        if error:
+            assert finished.returncode != 0 and error in finished.stderr, finished.stderr
+        else:
+            assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
+        self.step_loop()
+        return finished
+
+    def take(self) -> WorkItem:
+        """The attempt of the round that is due, once what the last round waits for in time passed."""
         self.settle()
         self.pass_time()
         self.step_loop()
         item = self.dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert item is not None, f"no round is due: {self.resume()}"
-        work = RECIPE_ROUND_KIND_CONTRACT.payload_of(item)
+        return item
+
+    def run_attempt(
+        self, work: RoundWork, config: Mapping[str, Any] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the script for the attempt ``work``, with the values of ``config`` in place of those of the run."""
         round_file = self.work / "round.json"
-        context = RoundTrialWorker.context(read_recipe_manifest(RECIPE), work)
-        round_file.write_text(json.dumps(context.document(for_tests=False)))
+        document = RoundTrialWorker.context(read_recipe_manifest(RECIPE), work).document(for_tests=False)
+        round_file.write_text(json.dumps({**document, "config": {**document["config"], **(config or {})}}))
         credential = RoundCredential(SCENARIO, work.run_id, work.round, work.attempt, "src", work.expires_at)
         reef_url = f"http://127.0.0.1:{self.served.port}"
         environ = {
@@ -214,19 +235,9 @@ class Rounds:
         script = RECIPE / "src" / "run.py"
         self.lab.is_open.clear()
         try:
-            finished = run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
+            return run_script(self.script_stops.arguments(script, work.attempt), env=environ, timeout=120)
         finally:
             self.lab.is_open.set()
-        failure = None if finished.returncode == 0 else f"src exited {finished.returncode}: {finished.stderr[-2000:]}"
-        self.dispatcher.coordination.work_queue.finish(
-            RECIPE_ROUNDS_QUEUE, item.id, "worker", RoundTrialResult(failure).to_json(), claim=item
-        )
-        if error:
-            assert finished.returncode != 0 and error in finished.stderr, finished.stderr
-        else:
-            assert self.script_stops.took(finished) or finished.returncode == 0, finished.stderr
-        self.step_loop()
-        return finished
 
     def step_loop(self) -> None:
         """One step of the round loop. A decision waits while the trainer commits a job that the round started: the loop
