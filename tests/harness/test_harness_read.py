@@ -19,6 +19,7 @@ from reef.control.recipe.base import Recipe
 from reef.control.recipe.harness import HarnessEvolutionRecipe
 from reef.control.recipe.loading import load_recipe
 from reef.control.scenario.live_objects import LiveObjects, harness_adapter
+from reef.core.errors import ScenarioNotFoundError
 from reef.harness.adapters import get_adapter
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
@@ -61,7 +62,7 @@ def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_pat
         assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
         with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
             harness_manifest(dispatcher, "delivery", form="tree")
-        with pytest.raises(ArtifactNotFoundError, match="unknown scenario 'unknown'"):
+        with pytest.raises(ScenarioNotFoundError, match="unknown scenario 'unknown'"):
             harness_manifest(dispatcher, "unknown")
         assert not dispatcher.lifecycle.registry.directory.has("unknown")
 
