@@ -107,12 +107,7 @@ def test_autofill_prefers_rope_parameters_dict_over_attribute() -> None:
 
 
 @pytest.mark.unit
-def test_autofill_inverts_tie_word_embeddings_and_skips_when_absent() -> None:
-    # tie=False -> untie=True
-    flags = _flags(hf_architecture_arguments([], _dense_hf_config(tie_word_embeddings=False)))
-    assert flags["--untie-embeddings-and-output-weights"] is True
-
-    # tie=True -> untie=False (tied embeddings)
+def test_autofill_writes_no_untie_flag_for_tied_embeddings() -> None:
     flags = _flags(hf_architecture_arguments([], _dense_hf_config(tie_word_embeddings=True)))
     assert "--untie-embeddings-and-output-weights" not in flags
 

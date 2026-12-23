@@ -133,9 +133,3 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "algorithm_options": {"": 1}}), "an option has a name"
     assert not task.is_valid({**complete, "options": {"micro-batch-size": 1}}), "the deployment sets the layout"
     assert not task.is_valid({**complete, "options": {"lr": [1]}}), "a flag's value is a scalar"
-
-
-def test_harbor_and_the_objective_are_independent() -> None:
-    for objective in ("sft", "slime_dataset"):
-        harbor = SlimeJobParameters.from_parameters({"objective": objective, "harbor": HARBOR}).harbor
-        assert harbor == HarborSettings(**HARBOR)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 import types
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +14,7 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_until
 from tests.support.slime_component import finished
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
@@ -52,7 +52,8 @@ SETTINGS = SlimeSettings(
     namespace="test",
 )
 #: A driver that records one checkpoint of rollout 0 and the job's metrics, as ``SlimeJobRunner`` does, in the save
-#: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them.
+#: root of the last ``--save-hf`` and ``--save`` of its arguments, as Slime's parser takes them. A relative path is
+#: relative to the driver's own working directory, the job's directory.
 SAVING_DRIVER = """
 import json, sys
 from pathlib import Path
@@ -65,7 +66,7 @@ start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
 start.mkdir(parents=True)
 (start / "start.json").write_text(json.dumps(
     {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
-megatron = Path(paths["save"])
+megatron = Path(paths["save"]).resolve()
 (megatron / "iter_0000000").mkdir(parents=True)
 (megatron / "latest_checkpointed_iteration.txt").write_text("0")
 # The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
@@ -73,6 +74,8 @@ write_json(directory / "checkpoints.json", {"checkpoints": [
     {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {"train/loss": 0.5}, "changed_kinds": []}]})
 (directory / "driver-result.json").write_text(json.dumps({"metrics": {"arguments": settings["arguments"]}}))
 """
+#: A driver that writes ``started`` in the job's directory and then waits until it is stopped.
+WAITING_DRIVER = "import sys, time; from pathlib import Path; (Path(sys.argv[1]) / 'started').touch(); time.sleep(600)"
 
 
 class Component(SlimeTrainingComponent):
@@ -168,30 +171,6 @@ def test_a_jobs_driver_reports_its_checkpoints_and_the_next_job_continues_them(t
         component.close()
 
 
-#: A driver that saves rollout 0 in the save root and Megatron root that it parses from the deployment's arguments
-#: in its own working directory, the job's directory, as ``start_slime_runner`` does.
-PARSING_DRIVER = """
-import json, sys
-from pathlib import Path
-from reef.storage.durable_files import write_json
-from reef.train.slime_backend.dataset import save_root
-directory = Path(sys.argv[1])
-arguments = json.loads((directory / "driver.json").read_text())["arguments"]
-paths = dict(a[2:].split("=", 1) for a in arguments if "=" in a)
-start = save_root(paths["save-hf"]) / "reef-starts" / "rollout_0"
-start.mkdir(parents=True)
-(start / "start.json").write_text(json.dumps(
-    {"rollout_id": 0, "objective": None, "algorithm_state": {}, "schedule_state": None}))
-megatron = Path(paths["save"]).resolve()
-(megatron / "iter_0000000").mkdir(parents=True)
-(megatron / "latest_checkpointed_iteration.txt").write_text("0")
-# The component reads the file while the driver runs, so the driver replaces it whole, as LocalJobComponent.save_checkpoint does.
-write_json(directory / "checkpoints.json", {"checkpoints": [
-    {"step": 2, "path": str(start), "artifact_path": str(start), "metrics": {}, "changed_kinds": []}]})
-(directory / "driver-result.json").write_text(json.dumps({"metrics": {}}))
-"""
-
-
 @pytest.mark.unit
 def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in_each_driver(
     tmp_path, parsed, monkeypatch
@@ -208,7 +187,6 @@ def test_relative_checkpoint_paths_name_the_same_save_root_in_the_service_and_in
     }
     arguments = slime_arguments({"training_backend_options": options})
     component = Component(replace(SETTINGS, arguments=tuple(arguments)))
-    component.script = PARSING_DRIVER
     component.start_jobs()
     try:
         assert component.root == served / "work" / "checkpoints"
@@ -232,7 +210,6 @@ def test_each_scenario_trains_in_a_save_root_of_its_own(tmp_path, parsed):
         "save-hf": str(tmp_path / "hf/{rollout_id}"),
     }
     component = Component(replace(SETTINGS, arguments=tuple(slime_arguments({"training_backend_options": options}))))
-    component.script = PARSING_DRIVER
     component.start_jobs()
 
     def trained(scenario: str, job_id: str) -> str:
@@ -287,7 +264,6 @@ def test_a_scenario_of_another_model_trains_that_model_in_its_save_root(tmp_path
     (model / "config.json").write_text('{"model_type": "qwen3"}')
     arguments = tuple(slime_arguments({"training_backend_options": save_root_options(tmp_path)}))
     component = Component(replace(SETTINGS, arguments=arguments))
-    component.script = PARSING_DRIVER
     component.start_jobs()
     try:
         # The scenario starts from the startup weights of its model, which name the model.
@@ -354,7 +330,6 @@ def test_a_deployment_without_a_model_keeps_its_architecture_flags_for_each_scen
         "--normalization=RMSNorm",
     )
     component = Component(replace(SETTINGS, arguments=arguments))
-    component.script = PARSING_DRIVER
     component.start_jobs()
     try:
         job = replace(sft_job(component, "job-0", str(component.model_base_start(str(unknown)))), scenario="chat")
@@ -420,16 +395,11 @@ def test_a_failed_driver_fails_its_job_with_the_end_of_its_output(tmp_path, pars
 def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path, parsed):
     component = Component(SETTINGS)
     component.start_jobs()
-    component.script = (
-        "import sys, time; from pathlib import Path; (Path(sys.argv[1]) / 'started').touch(); time.sleep(600)"
-    )
+    component.script = WAITING_DRIVER
     try:
         component.submit(sft_job(component))
         directory = component.job_directory("job-0")
-        deadline = time.monotonic() + 20
-        while not (directory / "started").exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
+        wait_until((directory / "started").exists)
         component.cancel("job-0")
         status = finished(component, "job-0")
         assert (status.state, status.error) == ("failed", "cancelled")
@@ -438,16 +408,11 @@ def test_a_cancel_stops_the_driver_and_a_close_leaves_the_job_to_resume(tmp_path
     # A job whose driver a close stopped has not ended: a restarted component runs its driver again.
     component = Component(SETTINGS)
     component.start_jobs()
-    component.script = (
-        "import sys, time; from pathlib import Path; (Path(sys.argv[1]) / 'started').touch(); time.sleep(600)"
-    )
+    component.script = WAITING_DRIVER
     try:
         component.submit(sft_job(component, "job-1"))
         directory = component.job_directory("job-1")
-        deadline = time.monotonic() + 20
-        while not (directory / "started").exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
+        wait_until((directory / "started").exists)
     finally:
         component.close()
     assert component.status("job-1").state == "running"
