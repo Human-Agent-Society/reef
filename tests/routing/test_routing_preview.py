@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 
 import pytest
-from aiohttp import web
+from aiohttp import TCPConnector, web
 from aiohttp.test_utils import TestServer
 
 import reef.routing.preview as routing_preview
@@ -295,6 +295,64 @@ def test_connections_are_reused_across_selections() -> None:
     results, peers = asyncio.run(run())
     assert [result.rule_name for result in results] == ["default"] * 3
     assert len(peers) == 3 and len(set(peers)) == 1
+
+
+def test_the_client_opens_an_unlimited_tcp_connector() -> None:
+    async def run() -> None:
+        async with started("http://127.0.0.1:9") as client:
+            assert client.session is not None
+            connector = client.session.connector
+            assert isinstance(connector, TCPConnector)
+            assert connector.limit == 0
+        assert connector.closed
+
+    asyncio.run(run())
+
+
+def test_more_than_100_concurrent_selections_reach_the_router_together() -> None:
+    concurrency = 120
+    in_flight = 0
+    all_arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    class ReplyImplementation(Reply):
+        """Holds each request until ``concurrency`` requests arrive simultaneously."""
+
+        async def respond(self, request: web.Request, data: bytes) -> web.StreamResponse:
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight == concurrency:
+                all_arrived.set()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
+            return web.json_response(
+                selection_reply("chat-opd", "default", "chat-student"),
+                headers={RETURNED_HASH_HEADER: ACTIVE},
+            )
+
+    reply = ReplyImplementation()
+
+    async def run() -> list[RoutingDecision]:
+        async with fake_router(reply) as (router, url), started(url) as client:
+            tasks = [
+                asyncio.create_task(client.select(ROUTING, CHAT, request_payload(str(index))))
+                for index in range(concurrency)
+            ]
+            try:
+                await asyncio.wait_for(all_arrived.wait(), timeout=5.0)
+                release.set()
+                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+            except BaseException:
+                release.set()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            assert len(router.requests) == concurrency
+            return results
+
+    results = asyncio.run(run())
+    assert len(results) == concurrency
+    assert all(result.rule_name == "default" for result in results)
 
 
 def mutated(path: tuple[str, ...], value: object) -> dict[str, object]:
