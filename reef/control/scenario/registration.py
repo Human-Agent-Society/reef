@@ -13,11 +13,12 @@ from reef.artifact.composite import compose_snapshot
 from reef.artifact.sources import SourceFiles
 from reef.control.recipe.base import Recipe
 from reef.control.scenario.live_objects import LiveObjects, check_root_start, default_start
+from reef.control.trainers.training_slot import TrainingSlot
 from reef.core.components import COMPONENTS_METADATA_KEY, RECORDS_COMPONENT
 from reef.core.snapshot import SCENARIO_METADATA_KEY, ItemIdentity, RootSource
 from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import scenario_metadata_for
-from reef.train.component import ScenarioRoot
+from reef.train.component import ScenarioRoot, TrainingComponent
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
 
@@ -76,6 +77,9 @@ def register_scenario(
     backend: RepositoryBackend,
     components: ScenarioComponents,
     start: ItemStart | ModelStart | None,
+    *,
+    training_slot: TrainingSlot,
+    automatic_components: tuple[TrainingComponent, ...],
 ) -> None:
     """Write the root snapshot of the new scenario and register it with ``backend``.
 
@@ -87,7 +91,12 @@ def register_scenario(
     refuses raises ``ValueError``, and so does an item root that the training component cannot
     start from (``reef.control.scenario.live_objects.check_root_start``), or the default root of a scenario that
     evolves its harness on training requests (``request_component``) that the harness backend cannot start from.
-    Nothing is registered after a refusal.
+
+    ``automatic_components`` are the training components that the scenario submits jobs to without a request
+    (``reef.control.scenario.factory.automatic_training_components``). A root that holds a training start binds
+    ``training_slot`` to the scenario for each of them, as its first load does, so of several creations at once one
+    gets the training. Raise ``ReefError`` when another scenario holds it. The binding stays when a later step
+    fails: the caller ends it (``TrainingSlot.unbind``). Nothing is registered after a refusal.
     """
     if local_artifact_dir is not None:
         local_artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -117,6 +126,9 @@ def register_scenario(
             }
         else:
             registration_metadata[COMPONENTS_METADATA_KEY] = root.metadata[COMPONENTS_METADATA_KEY]
+        if not source.empty_weights:
+            for component in automatic_components:
+                training_slot.bind(scenario, component, training_slot.life(scenario))
         backend.register(root, metadata=registration_metadata)
 
 

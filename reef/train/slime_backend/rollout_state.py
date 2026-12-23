@@ -6,6 +6,7 @@ The Harbor rollout session runner that uses them is ``reef.train.slime_backend.r
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 from collections import Counter
@@ -22,6 +23,7 @@ from reef.train.task_rollouts import HarborSettings
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
 
+logger = logging.getLogger(__name__)
 
 Prompt = TypeVar("Prompt")
 
@@ -87,11 +89,19 @@ class TaskJobSource:
     def from_record(cls, record: Mapping[str, Any]) -> TaskJobSource:
         raw_cursor = record.get("cursor_state")
         cursor_state = None if raw_cursor is None else RolloutCursorState.from_record(raw_cursor)
+        harbor = rename_legacy_sandbox_key(record["harbor"])
+        # Records of an earlier Reef hold this key of Tinker's rollouts, null unless the job set it. Slime never
+        # applied it, so the job goes on as it started.
+        deadline = harbor.pop("step_deadline_seconds", None)
+        if deadline is not None:
+            logger.warning(
+                "job %s: Slime does not apply harbor.step_deadline_seconds (%s)", record["job_id"], deadline
+            )
         return cls(
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**rename_legacy_sandbox_key(record["harbor"])),
+            HarborSettings(**harbor),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],

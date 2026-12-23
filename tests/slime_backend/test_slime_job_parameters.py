@@ -135,6 +135,13 @@ def test_the_schema_of_a_kind_says_what_the_parser_takes() -> None:
     assert not task.is_valid({**complete, "options": {"lr": [1]}}), "a flag's value is a scalar"
 
 
+def test_a_slime_job_refuses_the_step_deadline_of_tinkers_rollouts() -> None:
+    parameters = {"objective": "slime_dataset", "harbor": {"step_deadline_seconds": 30}}
+    with pytest.raises(ValueError, match=r"the harbor parameter takes no \['step_deadline_seconds'\]"):
+        SlimeJobParameters.from_parameters(parameters)
+    assert not jsonschema.Draft202012Validator(slime_parameters_schema("task")).is_valid(parameters)
+
+
 def test_harbor_and_the_objective_are_independent() -> None:
     for objective in ("sft", "slime_dataset"):
         harbor = SlimeJobParameters.from_parameters({"objective": objective, "harbor": HARBOR}).harbor

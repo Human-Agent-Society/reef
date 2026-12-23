@@ -18,7 +18,7 @@ OPD_RECIPE_CONFIG="${OPD_RECIPE_CONFIG:-$PWD/config.json}"  # the config of the 
 OPD_STEPS="${OPD_STEPS:-55}"
 OPD_EVAL_EVERY="${OPD_EVAL_EVERY:-5}"            # evaluate every N updates
 OPD_EVAL_TOKENS="${OPD_EVAL_TOKENS:-30720}"      # the student's 32768-token window less 2048 for the prompt
-REEF_PORT="${REEF_PORT:-8900}"                   # serve.yaml's reef.port
+REEF_PORT="${REEF_PORT:-8900}"                   # replaces the deployment file's reef.port
 REEF_SCENARIO="${REEF_SCENARIO:-opd-math}"
 # The address of this host in a round's container. Docker on Linux does not give the default name to it.
 export OPD_RECIPE_API_URL="${OPD_RECIPE_API_URL:-http://host.docker.internal:$REEF_PORT}"
@@ -36,7 +36,7 @@ export REEF_TOKEN="$(cat "$OPD_RUN_DIR/token")"
 # The example scripts import recipes.opd.examples.math.*, so the repository root must be importable.
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
-python -m reef serve -c "$OPD_CONFIG" > "$OPD_RUN_DIR/reef.log" 2>&1 &
+python -m reef serve -c "$OPD_CONFIG" --reef.port "$REEF_PORT" > "$OPD_RUN_DIR/reef.log" 2>&1 &
 reef_pid=$!
 cleanup() {
   kill "$reef_pid" 2>/dev/null || true

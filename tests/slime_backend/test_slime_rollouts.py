@@ -835,6 +835,18 @@ def test_the_job_record_reads_back(tmp_path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("deadline", [None, 30.0])
+def test_a_job_record_with_the_step_deadline_of_an_earlier_reef_reads_back(tmp_path, caplog, deadline) -> None:
+    source = source_of(tmp_path, sandbox="modal")
+    record = source.to_record()
+    assert "step_deadline_seconds" not in record["harbor"]
+    record["harbor"]["step_deadline_seconds"] = deadline
+    # Slime never applied the deadline, so the running job goes on without it; a deadline that was set gives a warning.
+    assert TaskJobSource.from_record(json.loads(json.dumps(record))) == source
+    assert ("does not apply harbor.step_deadline_seconds" in caplog.text) == (deadline is not None)
+
+
+@pytest.mark.unit
 def test_task_prompts_shuffle_by_seed_and_epoch_only() -> None:
     prompts = TaskPrompts(list("abcdefgh"), seed=7)
     assert prompts.samples == list("abcdefgh") and len(prompts) == 8

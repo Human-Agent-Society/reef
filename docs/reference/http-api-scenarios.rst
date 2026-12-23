@@ -42,6 +42,11 @@ Creates a scenario, or returns an existing one.
        The recipe that the scenario mounts, as for an `update <#post-reef-scenarios-scenario-update>`__. Only the
        service token sets it.
 
+   ``recipe_run`` : object
+       A `recipe run <http-api-recipe-runs.rst#start-a-recipe-run>`__ to start on the scenario, ``{source, config}``:
+       the body of that route. Reef checks it first, so a refused run creates no scenario. Only the service token
+       starts one.
+
    ``model`` : string
        Optional initial model for a training backend. If neither the request nor the deployment supplies weights,
        the scenario starts with no weights, serves nothing and has no training start. Import an artifact to serve
@@ -55,10 +60,11 @@ Creates a scenario, or returns an existing one.
 
 **Response:** 201 for a new scenario, 200 for an existing one, with ``{scenario, owner, components}``, and
 ``artifact_id`` for one active artifact. A scenario with no artifacts returns an empty ``components`` object.
-With ``recipe``, the answer also holds the stored ``recipe``. ``components`` maps each component to its active artifact.
+With ``recipe``, the answer also holds the stored ``recipe``. With ``recipe_run``, it holds the started run.
+``components`` maps each component to its active artifact.
 Initial artifacts are also training starts, with ``operation: creation`` and a ``source`` in history. An existing
-scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner`` and ``recipe``. A ``model``
-must be the existing scenario's own model.
+scenario ignores ``artifact_id``, ``component`` and ``serves``, and applies ``owner``, ``recipe`` and
+``recipe_run``. A ``model`` must be the existing scenario's own model.
 
 **Errors:** Reef registers no scenario, except for a ``recipe`` that fails when the new scenario loads. The scenario
 then mounts no recipe.
@@ -67,15 +73,16 @@ then mounts no recipe.
 
    400
        An unknown key or wrong type, ``model`` with ``artifact_id``, an item that is not an artifact or has no
-       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe``, no ``model`` when a
-       provider proxy needs an inference model, a ``model`` that the deployment cannot train or serve, or a second scenario of a
+       ``source_uri``, an invalid layout, an owner that cannot change, a refused ``recipe`` or ``recipe_run``, no
+       ``model`` when a provider proxy needs an inference model, a ``model`` that the deployment cannot train or serve, or a second scenario of a
        weight-training deployment that cannot share training.
    403
-       ``recipe`` without the service token.
+       ``recipe`` or ``recipe_run`` without the service token.
    404
        An unknown item.
    409
-       ``reef.max-scenarios`` reached, a deleted scenario's name, or a ``model`` other than the existing scenario's.
+       ``reef.max-scenarios`` reached, a deleted scenario's name, a ``model`` other than the existing
+       scenario's, or a ``recipe_run`` on a scenario that runs a recipe.
    503
        ``reef.max-loaded-scenarios`` reached with no idle scenario to unload, with ``Retry-After``.
 

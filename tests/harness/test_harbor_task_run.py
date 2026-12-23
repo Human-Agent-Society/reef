@@ -29,7 +29,7 @@ from reef.execution.sandbox.process import ProgramLaunchError
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
-from reef.harness.harbor import uv_runtime
+from reef.harness.harbor import runner, uv_runtime
 from reef.harness.harbor.agent import (
     CONTAINER_INSTRUCTION,
     CONTAINER_ROOT,
@@ -130,6 +130,22 @@ def test_the_agent_plays_the_task_in_its_container_and_the_verifier_reward_score
     # The run's environment points the agent at the root in the container, where the tree lands.
     assert kwargs["env"]["PI_CODING_AGENT_DIR"] == f"{CONTAINER_ROOT}/pi-agent"
     assert not Path(kwargs["files_dir"]).exists()  # the staged tree goes with the run
+
+
+@pytest.mark.parametrize(("platform", "expected"), [("linux", "state/task-runs"), ("darwin", "home/.reef/runs")])
+def test_a_run_has_its_directory_under_the_work_directory_except_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, expected: str
+) -> None:
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    lab = StandInLab(tmp_path / "trials", {"reward": 1.0})
+    work_directory = tmp_path / "state" / "task-runs"
+    run_harbor_task(get_adapter("pi"), {}, str(harbor_task(tmp_path)), lab=lab, work_directory=work_directory)
+
+    # Docker reads the run's files at this path, and the directory goes when the run ends.
+    (agent,) = lab.agents
+    assert Path(agent["kwargs"]["files_dir"]).parent.parent == tmp_path / expected
+    assert list((tmp_path / expected).iterdir()) == []
 
 
 def test_a_trial_that_never_ran_the_agent_is_a_failed_trial_with_its_error(tmp_path: Path) -> None:

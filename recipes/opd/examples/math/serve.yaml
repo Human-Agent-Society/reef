@@ -6,7 +6,7 @@
 reef:
   ready-timeout: 3600
   host: 0.0.0.0                        # the container of each round reaches Reef at recipe-api-url
-  port: 8900
+  port: 8900                           # run.sh replaces it with REEF_PORT
   run-dir: ${OPD_RUN_DIR:?}/runtime
   # Reef keeps each uploaded recipe directory here (reef recipe run uploads it).
   recipe-sources:

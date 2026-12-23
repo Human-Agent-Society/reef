@@ -59,9 +59,10 @@ These variables change the run:
 
 - `OPD_DATA`: the output of `prepare.py` (default `/work/data`).
 - `OPD_STEPS`, `OPD_EVAL_EVERY`, `OPD_EVAL_TOKENS` and `OPD_EVAL_REPEATS`: the schedule and the budgets.
-- `REEF_PORT` and `REEF_SCENARIO`: they must belong to this experiment.
+- `REEF_PORT` (default 8900) and `REEF_SCENARIO`: the port on which Reef listens, and the campaign's scenario. They
+  must belong to this experiment. `REEF_PORT` replaces `reef.port` of `serve.yaml`.
 - `OPD_RECIPE_API_URL`: the address at which the Docker container of each round reaches Reef (default
-  `http://host.docker.internal:8900`). On Linux, Docker does not give the host this name. Set the variable to an
+  `http://host.docker.internal:$REEF_PORT`). On Linux, Docker does not give the host this name. Set the variable to an
   address of the host that the container reaches, such as the address of Docker's bridge, `http://172.17.0.1:8900`.
 
 ### How the driver trains

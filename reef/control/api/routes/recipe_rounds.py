@@ -26,6 +26,7 @@ from reef.control.operations import recipe_actions, recipe_artifacts, recipe_eva
 from reef.control.operations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations.recipe_rounds import (
     RoundPermissionError,
+    check_recipe_run,
     open_round,
     read_recipe_run,
     start_recipe_run,
@@ -289,9 +290,9 @@ def register_recipe_round_routes(
     async def post_start(request: web.Request) -> web.Response:
         require_service_token(request)
         body = await read_object(request, strict=True)
-        run = await asyncio.to_thread(
-            start_recipe_run, dispatcher.lifecycle.access, dispatcher.live, request.match_info["scenario"], body
-        )
+        scenario = request.match_info["scenario"]
+        start = await asyncio.to_thread(check_recipe_run, dispatcher.live, scenario, body)
+        run = await asyncio.to_thread(start_recipe_run, dispatcher.lifecycle.access, scenario, start)
         return web.json_response(run.document(), status=201)
 
     async def get_runs(request: web.Request) -> web.Response:

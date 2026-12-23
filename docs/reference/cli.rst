@@ -180,14 +180,14 @@ On failure, the command prints ``[reef] ERROR:`` with the reason, and exits with
    reef recipe stop SCENARIO RUN_ID [--url URL] [--token TOKEN]
 
 ``reef recipe run`` starts a run of the recipe directory ``DIRECTORY``, which holds ``recipe.yml``, on the scenario
-``SCENARIO`` of a running Reef (`HTTP API: recipe runs <http-api-recipe-runs.rst>`__). It does four steps:
+``SCENARIO`` of a running Reef (`HTTP API: recipe runs <http-api-recipe-runs.rst>`__). It does three steps:
 
 #. It reads ``recipe.yml`` and stops at a key or value that Reef refuses.
 #. It packs the directory as a ``tar.gz``, without caches such as ``__pycache__`` and ``.git``, and uploads it to
    ``PUT /reef/recipe-sources/{sha256}``. The same files give the same digest.
-#. It creates the scenario when it does not exist, with ``--model`` as its model.
-#. It starts the run with ``POST /reef/scenarios/{scenario}/recipe-runs``, with ``--config`` merged into the
-   ``config`` of ``recipe.yml``.
+#. It sends ``POST /reef/scenarios`` with ``recipe_run``. Reef checks the run, creates the scenario when it does not
+   exist, with ``--model`` as its model, and starts the run, with ``--config`` merged into the ``config`` of
+   ``recipe.yml``. A run that Reef refuses creates no scenario.
 
 ``reef recipe status`` prints the runs of the scenario, or the run ``RUN_ID`` with its newest rounds and the training
 that each waited for (`Read a recipe run <http-api-recipe-runs.rst#read-a-recipe-run>`__). ``reef recipe stop`` stops the run

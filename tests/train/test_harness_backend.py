@@ -35,8 +35,9 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.training_request import TrainingRequest
 from reef.evaluation.harness.history import RunRecord
 from reef.evaluation.harness.policy import FloorPolicy
+from reef.execution.executor.config import ExecutorSettings
 from reef.harness.adapters import get_adapter
-from reef.harness.runs.model_binding import ModelBinding
+from reef.harness.runs.model_binding import ModelBinding, ModelBindings
 from reef.harness.tree.checks import RECORD_TEXT_CAP
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore
@@ -432,6 +433,32 @@ def test_a_run_of_a_task_directory_gives_the_method_the_task_instruction(tmp_pat
     assert [(trace.source, trace.task, trace.record) for trace in workspace.traces()] == [
         ("run", "Fix the build, then run the tests.\n", "e1")
     ]
+
+
+@pytest.mark.parametrize("backend_name", ["uni", "mp", "ray"])
+def test_task_runs_use_the_components_state_directory_unless_the_worker_is_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend_name: str
+) -> None:
+    used: list[Path | None] = []
+
+    def fake_run(*args, work_directory: Path | None = None, **options):
+        used.append(work_directory)
+        raise harness_runner.TaskRunError("stand-in")
+
+    monkeypatch.setattr(harness_runner, "run_harbor_task", fake_run)
+    recipe, live = harness_recipe(tmp_path, lambda workspace, services: MARKER)
+    settings = ExecutorSettings(backend=backend_name)
+    backend = build_harness_backend(*rebuilt_recipe(recipe, live, worker_executor=settings))
+    try:
+        assert backend.evaluator is not None
+        # The pool starts no worker here, so the test makes the worker of a slot from its spec.
+        worker = harness_runner.TaskEvaluationWorker(*backend.evaluator.worker_pool.worker.args)
+        worker.task_containers = True
+        worker.run_and_score({}, "task", None, ModelBindings(served=MODEL))
+        state = backend.history.root.parent
+        assert used == [None if backend_name == "ray" else state / "task-runs"]
+    finally:
+        backend.close()
 
 
 def test_the_step_and_failure_streak_limits_skip_automatic_steps_only(tmp_path: Path) -> None:

@@ -123,6 +123,7 @@ def run_harbor_task(
     timeout: float = 600.0,
     keep_dir: Path | None = None,
     lab: TaskLab | None = None,
+    work_directory: Path | None = None,
 ) -> TaskResult:
     """Run one run of ``descriptor``'s agent on the Harbor task directory ``task``, in the task's container.
 
@@ -130,7 +131,10 @@ def run_harbor_task(
     ``lab`` runs the trial (reef-eval's Lab under a fresh directory by default, the seam a test replaces).
     The result's trajectory is one ``verifier`` event, then the adapter's reading of the agent's session files;
     ``exit_code``, ``stdout`` and ``stderr`` are the agent command's, and an agent that never ran reports exit
-    code 1 with the trial's error. ``keep_dir`` receives a copy of the session files. ``TaskRunError`` when
+    code 1 with the trial's error. ``keep_dir`` receives a copy of the session files. ``work_directory`` is the
+    directory under which the run has its own directory while it runs, made when it is missing, or None for the
+    system's temp directory; the Docker daemon must see it at the same path. On macOS it has no effect: the run is
+    under ``~/.reef/runs``. A worker on another host gets None, because the path is the driver's. ``TaskRunError`` when
     the adapter cannot run in a container or the trial cannot start.
     """
     if not can_run_in_task_container(descriptor):
@@ -149,7 +153,7 @@ def run_harbor_task(
         raise TaskRunError(f"{task!r} is not a Harbor task directory: {exc}") from exc
     # Harbor bind-mounts the trial's directories into the task's container. Docker on macOS runs in a VM that
     # shares the home directory with the host and, under colima, not the temp directory.
-    parent = Path.home() / ".reef" / "runs" if sys.platform == "darwin" else None
+    parent = Path.home() / ".reef" / "runs" if sys.platform == "darwin" else work_directory
     if parent is not None:
         try:
             parent.mkdir(parents=True, exist_ok=True)

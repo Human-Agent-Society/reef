@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -185,6 +186,31 @@ def test_the_trial_observer_reads_a_failed_trial_and_its_failure_changes_nothing
     assert exception == "SandboxError: the image did not build"
     failed = "the trial observer failed on rollout evaluation_rollout:e1:00002:00000"
     assert (failed in caplog.text) == failing
+
+
+def test_each_trial_runs_in_a_directory_of_its_own_under_the_work_directory(tmp_path) -> None:
+    work_directory = tmp_path / "state" / "evaluation-trials"
+    used: list[Path] = []
+
+    class RecordingWorker(ServedWorker):
+        def rollout_runner(self, rollout, endpoint, work_dir, *args):
+            assert work_dir.is_dir()
+            used.append(work_dir)
+            return super().rollout_runner(rollout, endpoint, work_dir, *args)
+
+    worker = RecordingWorker(
+        memory_coordination().work_queue,
+        OpenEndpoints(tmp_path / "tasks"),
+        worker_id="w",
+        lab=NoSandboxLab(tmp_path / "trials"),
+        work_directory=work_directory,
+    )
+    for repeat in (0, 1):
+        with pytest.raises(ReefError, match="the rollout reached no model"):
+            worker.score(rollout(repeat), threading.Event(), 1)
+    assert [directory.parent for directory in used] == [work_directory, work_directory]
+    assert used[0] != used[1]
+    assert list(work_directory.iterdir()) == [], "a trial's directory goes when the trial ended"
 
 
 def test_the_endpoints_hold_the_task_directory_until_the_trial_ends(tmp_path):

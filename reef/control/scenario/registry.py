@@ -685,6 +685,11 @@ class ScenarioRegistry:
                 # The setting is stored before control can see the instance, so control never asks for its engine.
                 self.storage.write_settings(scenario, replace(self.storage.read_settings(scenario), serves=False))
             self.apply_stored_settings(current)
+        except BaseException:
+            if created:
+                # The creation bound the training before it registered the scenario (register_scenario).
+                self.training_slot.unbind(scenario)
+            raise
         finally:
             with self._lock:
                 self.loading.discard(scenario)

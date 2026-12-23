@@ -54,7 +54,9 @@ Start a recipe run
 
 **Request:** ``{"source": "<sha256>", "config": {...}}``. ``source`` names a recipe source that holds the recipe
 directory, with ``recipe.yml`` at its top: upload it first with ``PUT /reef/recipe-sources/{sha256}``. ``config``,
-optional, replaces keys of the manifest's ``config``, key by key. Only the service token starts a run.
+optional, replaces keys of the manifest's ``config``, key by key. Only the service token starts a run. The scenario
+must exist (else 404). To create it and start the run in one request, send this body as ``recipe_run`` of
+`POST /reef/scenarios <http-api-scenarios.rst#create-a-scenario>`__: a run that Reef refuses then creates no scenario.
 
 ``reef recipe run SCENARIO DIRECTORY`` does all of it from a recipe directory on disk: it checks ``recipe.yml``,
 uploads the directory, creates the scenario when it does not exist (``--model`` names a new scenario's model), and

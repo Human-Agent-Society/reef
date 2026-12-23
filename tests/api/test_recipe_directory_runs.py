@@ -137,6 +137,47 @@ def test_a_recipe_run_that_fails_a_check_is_refused(tmp_path: Path, files, start
 
 
 @pytest.mark.unit
+def test_one_request_creates_a_scenario_and_starts_a_run_and_a_refused_run_creates_none(tmp_path: Path) -> None:
+    app = assembly.build_app(deployment(tmp_path), environ={})
+    source = directory_source()
+    digest = source_digest(source)
+    undeclared = directory_source(MANIFEST.replace(b"version:", b"target: harness\nversion:"))
+    start = {"source": digest, "config": {"lr": 2.0e-5}}
+
+    async def run() -> None:
+        async with TestClient(TestServer(app)) as client:
+            for data in (source, undeclared):
+                path = f"/reef/recipe-sources/{source_digest(data)}"
+                assert (await client.put(path, headers=AUTH, data=data)).status == 200
+            for refused, message in (
+                ({"source": "f" * 64}, "keeps no recipe source"),
+                ({"source": source_digest(undeclared)}, "does not declare"),
+                ({**start, "config": []}, "config of a recipe run is an object"),
+                ({**start, "implementation": "recipe"}, "takes source and config"),
+                (None, "is an object with source and config"),
+            ):
+                answer = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": refused})
+                assert answer.status == 400 and message in await answer.text()
+                assert (await (await client.get("/reef/scenarios", headers=AUTH)).json())["scenarios"] == []
+
+            created = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": start})
+            assert created.status == 201, await created.text()
+            body = await created.json()
+            assert body["scenario"] == "a" and body["recipe_run"]["config"]["lr"] == 2.0e-5
+            run_id = body["recipe_run"]["run_id"]
+            assert (await (await client.get(f"{RUNS}/{run_id}", headers=AUTH)).json())["state"] == "running"
+
+            # An existing scenario starts the run too, one at a time.
+            busy = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": start})
+            assert busy.status == 409 and "run_conflict" in await busy.text()
+            assert (await client.post(f"{RUNS}/{run_id}/stop", headers=AUTH)).status == 200
+            again = await client.post("/reef/scenarios", headers=AUTH, json={"name": "a", "recipe_run": start})
+            assert again.status == 200 and (await again.json())["recipe_run"]["run_id"] != run_id
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
 def test_a_recipe_that_trains_an_undeclared_component_does_not_run(tmp_path: Path) -> None:
     app = assembly.build_app(deployment(tmp_path), environ={})
     source = directory_source(MANIFEST.replace(b"version:", b"target: harness\nversion:"))

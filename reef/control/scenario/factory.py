@@ -64,7 +64,7 @@ from reef.samples.base import NoSamples
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
 from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
-from reef.train.component import ScenarioRoot
+from reef.train.component import ScenarioRoot, TrainingComponent
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 from reef.train.jobs.base import Jobs, NoJobData
 from reef.train.jobs.sft import SFTJobData
@@ -232,6 +232,26 @@ def read_trainer_specs(
     return ComponentTrainerSpecs(specs, scenario_report_type(recipe))
 
 
+def automatic_training_components(
+    recipe: Recipe, live: LiveObjects, requested: str | None
+) -> tuple[TrainingComponent, ...]:
+    """The components that a scenario of ``recipe`` on ``live`` submits jobs to without a training request: the job
+    component of each trainer in ``auto`` mode. ``requested`` is the scenario's ``request_component``.
+
+    Purpose: a new scenario binds the process's training to itself for them before it is registered
+    (``register_scenario``). Raise ``RecipeConfigError`` for trainer specs that do not build, as
+    ``ScenarioFactory.recovered_trainers`` does.
+    """
+    try:
+        specs = read_trainer_specs(recipe, live, request_component=requested)
+    except PluginConfigError as exc:
+        raise RecipeConfigError(str(exc)) from exc
+    trainer_specs = tuple(specs.specs.values()) if isinstance(specs, ComponentTrainerSpecs) else (specs,)
+    return tuple(
+        spec.job_component for spec in trainer_specs if spec.job_component is not None and spec.training_mode == "auto"
+    )
+
+
 class RecipeLoader(ABC):
     """Gives each scenario its recipe: the recipe that it mounts (``ScenarioSettings.recipe``), or the recipe of a
     scenario that mounts none.
@@ -350,7 +370,9 @@ class ScenarioFactory:
         A new scenario gets its own root snapshot (``register``): the artifact item ``start``, or the recipe's
         default start, of the model of a ``ModelStart``, when ``start`` is no item. An existing scenario ignores ``start``. A scenario ID whose
         scenario was deleted is never registered again: ``ScenarioDeletedError``
-        (``ArtifactBackend.has_archived_registration``).
+        (``ArtifactBackend.has_archived_registration``). A new scenario that trains without a request holds
+        ``training_slot`` before it is registered; one that the slot refuses is not registered. When this method raises
+        for a new scenario, the caller ends that binding (``TrainingSlot.unbind``).
         """
         backend = self.backend_factory(scenario)
         metadata = backend.metadata()
@@ -366,7 +388,16 @@ class ScenarioFactory:
             recipe = self.scenario_recipe(scenario, settings)
             requested = request_component(recipe, self.live, settings)
             register_scenario(
-                self.live, recipe, requested, self.local_artifact_dir, scenario, backend, components, start
+                self.live,
+                recipe,
+                requested,
+                self.local_artifact_dir,
+                scenario,
+                backend,
+                components,
+                start,
+                training_slot=self.training_slot,
+                automatic_components=automatic_training_components(recipe, self.live, requested),
             )
             # register() is the atomic registration point. Another caller may have won it, so always rebuild from
             # the durable registration instead of assuming this creation attempt won.

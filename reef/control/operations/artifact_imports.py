@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import tempfile
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -100,11 +101,20 @@ class ArtifactImports:
         )
 
     def create_from_item(
-        self, dispatcher: Dispatcher, scenario: str, owner: str, component: str | None, item_id: str, *, serves: bool
+        self,
+        dispatcher: Dispatcher,
+        scenario: str,
+        owner: str,
+        component: str | None,
+        item_id: str,
+        *,
+        serves: bool,
+        recipe: Mapping[str, Any] | None = None,
     ) -> tuple[Scenario, bool]:
         """The scenario ``scenario``, and True exactly when this call created it: a new scenario's root snapshot holds
         the artifact item ``item_id`` of ``owner`` in ``component``, with the item's identity (``item_identity``,
-        ``DispatcherLifecycle.create_scenario``), and the scenario serves it exactly when ``serves`` is true.
+        ``DispatcherLifecycle.create_scenario``), and the scenario serves it exactly when ``serves`` is true. A new
+        scenario mounts ``recipe``, which the caller checks first, when it is not None.
 
         The item is read and its files opened first, so an item that cannot be read registers nothing. Raise as
         ``artifact_item_of``, ``source_uri_of`` and ``ArtifactSources.open`` do, and as ``DispatcherLifecycle.create_scenario`` does for an item that
@@ -113,7 +123,7 @@ class ArtifactImports:
         item = artifact_item_of(dispatcher, owner, item_id)
         uri = source_uri_of(item)
         start = ItemStart(item_identity(dispatcher, item), uri, self.sources.open(uri), component)
-        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves)
+        return dispatcher.lifecycle.create_scenario(scenario, start, serves=serves, recipe=recipe)
 
 
 def artifact_item_of(dispatcher: Dispatcher, owner: str, item_id: str) -> StoredItem:

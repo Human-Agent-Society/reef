@@ -27,8 +27,10 @@ class TrainingSlot:
 
     Purpose: the scenario factory makes one for each process. Each trainer's job loop binds its scenario when it
     submits a job (``JobLoop.submit``), and the scenario registry binds a scenario that loads with a job in its
-    committed state or that trains on its own. A new training request is checked against it (``check``), so that a
-    request that the binding refuses fails before it queues. A scenario binds only when it trains: a process can hold
+    committed state or that trains on its own. A new scenario that trains on its own binds before it is registered
+    (``register_scenario``), so a refused one leaves no registration; a creation that fails gives the training back
+    (``unbind``). A new training request is checked against it (``check``), so that a request that the binding refuses
+    fails before it queues. A scenario binds only when it trains: a process can hold
     any number of scenarios that train nothing.
     """
 
@@ -72,6 +74,12 @@ class TrainingSlot:
         with self._lock:
             self._scenarios = [name for name in self._scenarios if name != scenario]
             self._lives[scenario] = self._lives.get(scenario, 0) + 1
+
+    def unbind(self, scenario: str) -> None:
+        """End the binding of ``scenario``, whose creation failed, and keep its life. The call is safe from any
+        thread."""
+        with self._lock:
+            self._scenarios = [name for name in self._scenarios if name != scenario]
 
     def refuse_other(self, scenario: str, component: TrainingComponent) -> None:
         """The check of ``bind``; the caller holds the lock."""

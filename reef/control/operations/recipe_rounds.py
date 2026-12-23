@@ -1,13 +1,15 @@
 """What the routes of a scenario's recipe runs and of their rounds do (RFC #2370).
 
-``start_recipe_run``, ``read_recipe_run`` and ``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round
-token opens the current round, in its phase. The runs and rounds themselves are kept by
+``check_recipe_run`` checks a run before anything changes; ``start_recipe_run``, ``read_recipe_run`` and
+``stop_recipe_run`` start, read and stop a scenario's run; ``open_round`` checks that a round token opens the current
+round, in its phase. The runs and rounds themselves are kept by
 ``reef.control.recipe.round_store``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 from reef.control.recipe.directory import read_recipe_directory
@@ -27,11 +29,26 @@ from reef.control.scenario.live_objects import LiveObjects, component_objectives
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
+from reef.core.recipe_rounds.manifest import RecipeManifest
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 
 #: The rounds that the answer of one run holds: the newest ones.
 ANSWERED_ROUNDS = 20
+
+
+@dataclass(frozen=True)
+class RecipeRunStart:
+    """A recipe run that passed every check and has not started.
+
+    Values: ``source`` is the digest of a recipe source that the deployment keeps, and ``manifest`` the checked
+    manifest of its directory, with the run's config merged in (``read_recipe_directory``).
+
+    Purpose: ``check_recipe_run`` makes it before anything changes, and ``start_recipe_run`` starts it.
+    """
+
+    source: str
+    manifest: RecipeManifest
 
 
 class RoundPermissionError(RequestStatusError):
@@ -63,15 +80,14 @@ def require_phase(credential: RoundCredential, phase: Literal["src", "tests"], a
         raise RoundPermissionError(f"only {phase} may {action}")
 
 
-def start_recipe_run(
-    access: ScenarioAccess, live: LiveObjects, scenario: str, body: Mapping[str, JsonValue]
-) -> RecipeRun:
-    """Start a run of the recipe directory that ``body`` names on ``scenario``.
+def check_recipe_run(live: LiveObjects, scenario: str, body: object) -> RecipeRunStart:
+    """Read and check the recipe run that ``body`` asks for on ``scenario``, which need not exist, and start nothing.
 
-    ``body`` holds ``source``, the digest of a recipe source, and optionally ``config``, an object merged into the
-    manifest's ``config``. The manifest is read and checked first (``read_recipe_directory``); a refused one raises
-    ``ValueError``, and a scenario that runs a recipe ``RunConflictError``.
+    ``body`` is an object with ``source``, the digest of a recipe source, and optionally ``config``, an object merged
+    into the manifest's ``config`` (``read_recipe_directory``). Raise ``ValueError`` for a refused one.
     """
+    if not isinstance(body, Mapping):
+        raise ValueError("a recipe run is an object with source and config")
     unknown = sorted(set(body) - {"source", "config"})
     if unknown:
         raise ValueError(f"a recipe run takes source and config, not {unknown}")
@@ -84,9 +100,16 @@ def start_recipe_run(
         )
     except RecipeConfigError as exc:
         raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
+    return RecipeRunStart(str(body["source"]), manifest)
+
+
+def start_recipe_run(access: ScenarioAccess, scenario: str, start: RecipeRunStart) -> RecipeRun:
+    """Start the checked run ``start`` on ``scenario``. Raise ``ScenarioNotFoundError`` for an unknown scenario, and
+    ``RunConflictError`` for one that runs a recipe."""
+    manifest = start.manifest
     with access.locked(scenario) as current:
         return scenario_recipe_runs(current).start(
-            str(body["source"]),
+            start.source,
             manifest.target,
             manifest.config,
             actions=manifest.permissions.actions,
