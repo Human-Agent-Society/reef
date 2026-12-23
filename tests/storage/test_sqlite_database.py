@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Barrier
 from time import monotonic
@@ -19,6 +21,7 @@ from reef.protocol.base import ReefError
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql import setup as sql_setup
+from reef.storage.sql.scenario.schema import SCENARIO_FIRST_VERSION, SCENARIO_SCHEMA_STEPS
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 
 
@@ -99,6 +102,115 @@ def test_a_storage_opens_a_scenario_again_without_the_write_lock(tmp_path):
                 assert monotonic() - started < 5
     finally:
         storage.close()
+
+
+def read_settings(storage: SQLiteScenarioStorage) -> None:
+    storage.read_settings("math")
+
+
+def open_session(storage: SQLiteScenarioStorage) -> None:
+    storage.open("math").close()
+
+
+@pytest.fixture
+def storages(tmp_path: Path) -> Iterator[tuple[SQLiteScenarioStorage, SQLiteScenarioStorage]]:
+    """Two storages of one directory, as of two services. Both opened the scenario "math", whose owner is "acme"."""
+    with closing(SQLiteScenarioStorage(tmp_path)) as first, closing(SQLiteScenarioStorage(tmp_path)) as second:
+        first.write_settings("math", ScenarioSettings(owner="acme"))
+        for storage in (first, second):
+            open_session(storage)
+        yield first, second
+
+
+@contextmanager
+def changed_by_another(storage: SQLiteScenarioStorage) -> Iterator[sqlite3.Connection]:
+    """A connection to the database of "math" whose changes are committed at the end."""
+    with closing(sqlite3.connect(storage.state_paths("math")[0])) as connection, connection:
+        yield connection
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [read_settings, open_session])
+def test_an_open_of_a_current_database_waits_for_no_writer(tmp_path: Path, call) -> None:
+    with closing(SQLiteScenarioStorage(tmp_path)) as writer, closing(SQLiteScenarioStorage(tmp_path)) as storage:
+        writer.write_settings("math", ScenarioSettings(owner="acme"))
+        # Another service makes the generation of the records.
+        open_session(writer)
+        with closing(sqlite3.connect(writer.state_paths("math")[0], timeout=0)) as held:
+            held.execute("BEGIN IMMEDIATE")
+            started = monotonic()
+            # Also the first open of a storage.
+            call(storage)
+            assert monotonic() - started < 5
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [read_settings, open_session])
+def test_a_database_that_a_later_reef_upgraded_meanwhile_is_refused(storages, call) -> None:
+    first, second = storages
+    with changed_by_another(first) as connection:
+        connection.execute("UPDATE schema_version SET version = 999")
+    for storage in (first, second):
+        with pytest.raises(ReefError, match="a later Reef wrote them"):
+            call(storage)
+    with changed_by_another(first) as connection:
+        assert connection.execute("SELECT version FROM schema_version").fetchall() == [(999,)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [read_settings, open_session])
+@pytest.mark.parametrize("version", [SCENARIO_FIRST_VERSION, SCENARIO_FIRST_VERSION + 1])
+def test_an_older_database_that_replaces_the_file_is_upgraded(storages, call, version: int) -> None:
+    storage, _ = storages
+    config = {"records": {"window": 2}}
+    with changed_by_another(storage) as connection:
+        # The first step moves the older name, and the last one moves the older sandbox key.
+        name = "record2sample_config" if version == SCENARIO_FIRST_VERSION else "samples_config"
+        connection.execute("INSERT INTO scenario_setting VALUES (?, ?)", (name, json.dumps(config)))
+        connection.execute(
+            "INSERT INTO scenario_setting VALUES (?, ?)", ("artifact_evaluation", '{"environment": "e2b"}')
+        )
+        if version == SCENARIO_FIRST_VERSION:
+            connection.execute("DROP TABLE schema_version")
+        else:
+            connection.execute("UPDATE schema_version SET version = ?", (version,))
+    call(storage)
+    with changed_by_another(storage) as connection:
+        assert connection.execute("SELECT version FROM schema_version").fetchall() == [
+            (SCENARIO_FIRST_VERSION + len(SCENARIO_SCHEMA_STEPS),)
+        ]
+    settings = storage.read_settings("math")
+    assert settings.samples_config == config and settings.artifact_evaluation == {"sandbox": "e2b"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("call", [read_settings, open_session])
+def test_an_open_makes_a_table_that_came_without_a_new_version(storages, call) -> None:
+    storage, _ = storages
+    with changed_by_another(storage) as connection:
+        connection.execute("DROP TABLE artifact_evaluation_model")
+    call(storage)
+    with changed_by_another(storage) as connection:
+        assert connection.execute("SELECT count(*) FROM artifact_evaluation_model").fetchone() == (0,)
+
+
+@pytest.mark.unit
+def test_the_settings_of_a_scenario_that_another_service_deleted_make_no_database(storages) -> None:
+    first, second = storages
+    first.archive("math")
+    assert second.read_settings("math") == ScenarioSettings()
+    assert not any(path.exists() for path in second.state_paths("math"))
+
+
+@pytest.mark.unit
+def test_a_read_of_the_settings_makes_the_tables_of_a_new_file(storages) -> None:
+    storage, _ = storages
+    for file in storage.state_paths("math"):
+        file.unlink(missing_ok=True)
+    storage.state_paths("math")[0].touch()
+    assert storage.read_settings("math") == ScenarioSettings()
+    with changed_by_another(storage) as connection:
+        assert connection.execute("SELECT count(*) FROM scenario_commit").fetchone() == (0,)
 
 
 def test_a_storage_makes_the_tables_again_when_the_database_file_is_new(tmp_path):
