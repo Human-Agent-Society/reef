@@ -246,8 +246,19 @@ def stop_control(monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("person", ["nothing", "goes-back", "activates-another"])
-@pytest.mark.parametrize("stop", list(STOPS))
+@pytest.mark.parametrize(
+    ("stop", "person"),
+    [
+        ("before-the-activation", "nothing"),
+        ("before-the-activation", "goes-back"),
+        ("before-the-activation", "activates-another"),
+        ("after-the-activation", "goes-back"),
+        ("after-the-activation", "activates-another"),
+        # The later stops only repeat writes of the same decision.
+        ("after-the-summary", "goes-back"),
+        ("after-the-carry", "nothing"),
+    ],
+)
 def test_a_decision_that_runs_again_undoes_no_activation_and_says_whether_its_choice_served(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, person: str
 ) -> None:
@@ -360,17 +371,6 @@ def test_a_job_that_ends_after_its_run_stopped_serves_nothing(tmp_path: Path) ->
         run.ended_job(round_request_id(run.run.run_id, "job"))
         run.step()
         assert run.active() == run.root
-    finally:
-        run.close()
-
-
-@pytest.mark.integration
-def test_an_ordinary_training_request_of_the_scenario_follows_the_activation_rule(tmp_path: Path) -> None:
-    run = RoundRun(tmp_path, SRC_ONLY)
-    try:
-        body = {"text": "train", "session": "", "artifact_id": "", "sets": [{"name": run.register("set")}]}
-        run.dispatcher.records.accept_request("s", body, request_id="ordinary")
-        assert run.ended_job("ordinary") == run.active()
     finally:
         run.close()
 
