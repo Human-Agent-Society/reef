@@ -291,6 +291,8 @@ class ServePayload(Message):
     - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the scenario sets none.
     - ``redeploy`` (integer): left out unless a person asked to deploy the engines again; then a number that makes
       the request new, so that the engines start again for the same selection.
+    - ``model`` (string): the non-empty model that the scenario named when it was created. Left out for a scenario
+      that uses the deployment's model.
 
     A withdrawal has none of these keys.
 
