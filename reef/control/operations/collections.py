@@ -16,6 +16,7 @@ from reef.control.data_access import DataAccess
 from reef.control.operations.data import Use, check_uses, sync_touched
 from reef.core.work.data import MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.items import StoredItem
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import check_hold
 from reef.storage.data.store import DataStore
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
@@ -25,9 +26,8 @@ from reef.storage.data.tasks import SPLIT_NAMES
 def benchmark_task_items(store: DataStore, owner: str, benchmark: str) -> Iterator[StoredItem]:
     """The task items of ``benchmark`` that ``owner`` stores, without their content, in the order stored."""
     after = 0
-    while page := store.query(
-        owner, kind="task", benchmark=benchmark, after=after, limit=MAX_QUERY_LIMIT, content=False
-    ):
+    tasks = ItemFilter(kind="task", benchmark=benchmark)
+    while page := store.query(owner, tasks, after=after, limit=MAX_QUERY_LIMIT, content=False):
         yield from page
         after = page[-1].sequence
 

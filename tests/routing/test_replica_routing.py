@@ -40,6 +40,7 @@ from reef.routing.managed.renderer import EXTERNAL_IMAGE_MESSAGE, MANAGEMENT_TOK
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
 from reef.storage.sql.data.store import SQLiteDataStore
 
 ENVIRONMENT = {MANAGEMENT_TOKEN_ENV: "management-test-token", SELECTION_TOKEN_ENV: SELECTION_TOKEN}
@@ -64,7 +65,9 @@ def stored_records(tmp_path: Path, scenario: str = "coding") -> list[dict[str, o
     store that assembly opens in the record directory."""
     task_files = LocalTaskFileStore(tmp_path / "unused-task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "records" / "data", task_files)) as data:
-        items = data.query(scenario, kind="record", scenario=scenario, origin=scenario, request_type="inference")
+        items = data.query(
+            scenario, ItemFilter(kind="record", scenario=scenario, origin=scenario, request_type="inference")
+        )
         return [dict(item.content["payload"]) for item in items]
 
 

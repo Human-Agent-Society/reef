@@ -13,7 +13,7 @@ from aiohttp import web
 from reef.control.recipe.round_access import require_open_round
 from reef.core.http.auth import round_credential
 from reef.core.http.public import ROUTES
-from reef.core.http.web import add_public_route, service_application
+from reef.core.http.web import add_public_route
 from reef.core.http.wire import ROLLOUT_HEADER
 from reef.core.work.inference import ACTIVE
 from reef.inference.api.served_models import ServedModelsCache
@@ -170,33 +170,7 @@ def deployment_replica(
     )
 
 
-def build_inference_app(
-    coordination: Coordination,
-    storage: ScenarioStorage,
-    engines: EngineClients,
-    *,
-    tokens: str | tuple[str, ...] | None,
-    evaluation_tokens: str | tuple[str, ...] | None = None,
-    max_cache_age_seconds: float = 300.0,
-    timeout_seconds: float = 300.0,
-    for_codex: bool = False,
-) -> web.Application:
-    """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens."""
-    replica = InferenceReplica(
-        ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds),
-        coordination.serving_requests,
-        storage,
-        engines,
-        timeout_seconds,
-        for_codex,
-    )
-    app = service_application(tokens, evaluation_tokens=evaluation_tokens)
-    add_inference_routes(app, replica)
-    return app
-
-
 __all__ = [
     "add_inference_routes",
-    "build_inference_app",
     "deployment_replica",
 ]

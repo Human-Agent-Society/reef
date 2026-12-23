@@ -98,6 +98,7 @@ from reef.inference.api.served_models import (
 from reef.inference.api.streaming import SSERelay, receipt_sse_events, stream_record
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import (
+    REQUEST_SESSION_KEY,
     EngineClients,
     EngineState,
     InferenceArtifact,
@@ -458,6 +459,8 @@ class InferenceReplica:
         except HeaderError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         payload = await read_object(request)
+        # A request without the header, or with an empty one, has no session key.
+        session_key = request.headers.get(SESSION_KEY_HEADER) or None
         binding_id = request.headers.get(BINDING_HEADER)
         attempt_id = request.headers.get(ATTEMPT_HEADER)
         strict = single_attempt
@@ -486,7 +489,7 @@ class InferenceReplica:
                 name=name,
                 refresh=False,
                 use_split=not rollout,
-                session_key=request.headers.get(SESSION_KEY_HEADER),
+                session_key=session_key,
             )
         streaming = payload.get("stream") is True
         if streaming and rollout:
@@ -499,50 +502,60 @@ class InferenceReplica:
         kept_artifact = served.artifact_id if body_names_artifact else None
         # Each attempt builds its body and handler from its row: a row read again can name another engine.
         attempts = 1 if strict else 2
-        for attempt in range(attempts):
-            serving_config = (
-                strict_config
-                if strict
-                # The read can query the served_models table, so it runs off the event loop, as the row reads do.
-                else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
-            )
-            call = self.model_call(served, path, payload, serving_config)
-            try:
-                if streaming:
-                    return await self.relay_stream(
-                        request,
-                        path,
-                        parsed,
-                        call,
-                        served,
-                        record=record,
-                        traffic=traffic,
-                        serving_config=serving_config,
-                        client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
-                        in ("1", "true"),
-                    )
-                engine_call = asyncio.ensure_future(self.forward(served, call, serving_config=serving_config))
+        # The handler reads the key in this task, or in a copy of its context: the engine call and a thread copy it
+        # when they start, so the key is set before them.
+        session = REQUEST_SESSION_KEY.set(session_key)
+        try:
+            for attempt in range(attempts):
+                serving_config = (
+                    strict_config
+                    if strict
+                    # The read can query the served_models table, so it runs off the event loop, as the row reads do.
+                    else await asyncio.to_thread(self.scenario_serving_config, parsed.scenario)
+                )
+                call = self.model_call(served, path, payload, serving_config)
                 try:
-                    # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
-                    while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
-                        if request.transport is None:
-                            return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
-                    response = engine_call.result()
-                finally:
-                    # Cancelling the call closes its connection to the engine: the engine sees a disconnect.
-                    engine_call.cancel()
-            except RuntimeLoadMismatchError as exc:
+                    if streaming:
+                        return await self.relay_stream(
+                            request,
+                            path,
+                            parsed,
+                            call,
+                            served,
+                            record=record,
+                            traffic=traffic,
+                            serving_config=serving_config,
+                            client_records_cut=request.headers.get(CLIENT_RECORDS_CUT_HEADER, "").strip().lower()
+                            in ("1", "true"),
+                        )
+                    engine_call = asyncio.ensure_future(self.forward(served, call, serving_config=serving_config))
+                    try:
+                        # A handler is not cancelled when its client disconnects, so the wait looks at the connection.
+                        while not (await asyncio.wait({engine_call}, timeout=CLIENT_CHECK_SECONDS))[0]:
+                            if request.transport is None:
+                                return web.Response(
+                                    status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request"
+                                )
+                        response = engine_call.result()
+                    finally:
+                        # Cancelling the call closes its connection to the engine: the engine sees a disconnect.
+                        engine_call.cancel()
+                except RuntimeLoadMismatchError as exc:
+                    if attempt == attempts - 1:
+                        raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
+                    served = await self.row_for_retry(
+                        parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
+                    )
+                    continue
+                if not inference_aborted(response):
+                    break
                 if attempt == attempts - 1:
-                    raise web.HTTPServiceUnavailable(text=str(exc), headers={"Retry-After": "1"}) from exc
+                    raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
                 served = await self.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )
-                continue
-            if not inference_aborted(response):
-                break
-            if attempt == attempts - 1:
-                raise web.HTTPConflict(text=INFERENCE_ABORT_ERROR)
-            served = await self.row_for_retry(parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact)
+        finally:
+            REQUEST_SESSION_KEY.reset(session)
         reply_headers = {ARTIFACT_HEADER: served.artifact_id}
         if binding_id is not None and attempt_id is not None:
             reply_headers.update({BINDING_HEADER: binding_id, ATTEMPT_HEADER: attempt_id})

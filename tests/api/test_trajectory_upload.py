@@ -24,6 +24,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
 from reef.protocol.samples import TrajectorySample
+from reef.storage.data.queries import ItemFilter
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
@@ -104,7 +105,7 @@ def test_a_scenario_uses_a_trajectory_only_through_a_recipe_that_accepts_uploade
             response = await upload_trajectories(client, AUTH, "trajectory-1")
             assert response.status == 400
             assert "does not accept uploaded trajectories" in await response.text()
-            assert dispatcher.data.store.query("s", kind="trajectory") == ()
+            assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
             assert sample_ids(dispatcher) == []
 
     try:
@@ -149,7 +150,7 @@ def test_an_invalid_upload_is_refused_and_stores_nothing(tmp_path):
             assert refused.status == 400 and "JSON Lines" in await refused.text()
             wrong = await client.post(f"{DATA}/trajectories", headers=AUTH, json=atif("t"))
             assert wrong.status == 415
-            assert dispatcher.data.store.query("s", kind="trajectory") == ()
+            assert dispatcher.data.store.query("s", ItemFilter(kind="trajectory")) == ()
 
     try:
         asyncio.run(run())

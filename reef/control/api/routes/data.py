@@ -29,6 +29,8 @@ from reef.control.operations.collections import (
     save_collection,
 )
 from reef.control.operations.data import (
+    FILTER_FIELDS,
+    count_items,
     create_items,
     create_stored_set,
     create_task_items,
@@ -42,12 +44,15 @@ from reef.control.operations.data import (
     purge_item,
     query_items,
     read_item,
+    read_items,
     read_stored_set,
     read_stored_sets,
     replace_task_item,
     replace_task_reference,
+    requested_filter,
     restore_items,
     set_listing,
+    update_item_lists,
     update_items,
     update_stored_set,
 )
@@ -184,7 +189,7 @@ def register_data_routes(
 
 def register_item_routes(app: web.Application, data: DataAccess, max_task_archive_bytes: int) -> None:
     """The routes that create, query and change many items of a data owner: ``POST`` and ``GET`` on the data prefix,
-    the trajectory and task uploads, the replace of a task's files and the metadata update."""
+    the trajectory and task uploads, the replace of a task's files and the metadata updates."""
 
     async def create(request: web.Request) -> web.Response:
         body = await read_object(request.clone(client_max_size=MAX_CREATE_BYTES))
@@ -195,25 +200,26 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         content = query_int(request, "content", 0)
         if content not in (0, 1):
             raise web.HTTPBadRequest(text="content must be 0 or 1")
-        group_key = request.query.get("group_key")
-        if group_key is None and "group_value" in request.query:
-            raise web.HTTPBadRequest(text="group_value needs group_key")
+        fields = {key: request.query[key] for key in FILTER_FIELDS if key in request.query}
         listing = await asyncio.to_thread(
             query_items,
             data,
             request.match_info["owner"],
-            kind=request.query.get("kind") or None,
-            scenario=request.query.get("scenario") or None,
+            requested_filter(fields),
             after=query_int(request, "after", 0),
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
             content=content == 1,
-            group=None if group_key is None else (group_key, request.query.get("group_value")),
-            benchmark=request.query.get("benchmark") or None,
-            trajectory_set=request.query.get("trajectory_set") or None,
-            id_prefix=request.query.get("id_prefix") or None,
             before=query_int(request, "before", 0) or None,
         )
         return web.json_response(listing)
+
+    async def read(request: web.Request) -> web.Response:
+        body = await read_object(request)
+        return web.json_response(await asyncio.to_thread(read_items, data, request.match_info["owner"], body))
+
+    async def count(request: web.Request) -> web.Response:
+        body = await read_object(request)
+        return web.json_response(await asyncio.to_thread(count_items, data, request.match_info["owner"], body))
 
     async def create_trajectories(request: web.Request) -> web.Response:
         if request.content_type not in TRAJECTORY_LINES_TYPES:
@@ -282,12 +288,20 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         receipt = await asyncio.to_thread(update_items, data, request.match_info["owner"], body)
         return web.json_response(receipt)
 
+    async def update_lists(request: web.Request) -> web.Response:
+        body = await read_object(request)
+        receipt = await asyncio.to_thread(update_item_lists, data, request.match_info["owner"], body)
+        return web.json_response(receipt)
+
     add_public_route(app, "data.post_create", create)
     add_public_route(app, "data.get_query", query)
+    add_public_route(app, "data.post_read", read)
+    add_public_route(app, "data.post_count", count)
     add_public_route(app, "data.post_create_trajectories", create_trajectories)
     add_public_route(app, "data.post_create_tasks", create_tasks)
     add_public_route(app, "data.put_replace_task", replace_task)
     add_public_route(app, "data.post_update", update)
+    add_public_route(app, "data.post_update_lists", update_lists)
 
 
 def register_transfer_routes(app: web.Application, data: DataAccess) -> None:

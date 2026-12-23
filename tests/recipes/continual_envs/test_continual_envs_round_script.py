@@ -39,6 +39,7 @@ from reef.core.tasks.harbor import read_harbor_task, write_harbor_task
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples.generator import TaskGenerationRequest
 from reef.storage.data.local_tasks import task_directory_digest
+from reef.storage.data.queries import ItemFilter
 
 EXAMPLE = RECIPE.parent / "examples" / "terminalworld"
 #: A pool without reviews, whose jobs train two tasks, and windows of two sessions.
@@ -568,7 +569,7 @@ def test_a_registration_without_an_answer_waits_for_its_archives_alone(start: Ca
     assert [*rounds.progress()["windows"]] == ["0"]
     del rounds.platform.answers["run-1-one"]
     drain(rounds, lambda: len(rounds.accepted()) == 4)
-    owned = rounds.dispatcher.data.store.query("traffic", kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query("traffic", ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == ["four", "one", "three", "two"]
 
 
@@ -592,7 +593,7 @@ def test_a_registered_task_names_the_records_of_its_sessions_as_the_recipe_class
     drain(rounds, lambda: len(rounds.accepted()) == 2)
     store = rounds.dispatcher.data.require_store()
     found = {}
-    for item in store.query("traffic", kind="task", content=False):
+    for item in store.query("traffic", ItemFilter(kind="task"), content=False):
         # The digest covers the name of the directory.
         copy = tmp_path / "read" / task_name(item.item_id)
         shutil.copytree(store.task_path(item), copy)
@@ -732,7 +733,7 @@ def test_an_attempt_after_a_stop_makes_each_run_task_and_job_once(
     rounds.settle()
     assert len(service.started) == 1 and rounds.job() == ["one", "two"]
     assert len(rounds.component.submitted) == 1 and rounds.accepted() == ["one", "two"]
-    owned = rounds.dispatcher.data.store.query("traffic", kind="task", content=False)
+    owned = rounds.dispatcher.data.store.query("traffic", ItemFilter(kind="task"), content=False)
     assert sorted(task_name(item.item_id) for item in owned) == ["one", "two"]
 
 

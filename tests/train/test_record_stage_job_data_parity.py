@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Self
 
 import pytest
+from tests.support.component_trainers import advance_job
 from tests.support.record_stage import counting_jobs, inference, report
 from tests.support.record_stages import Judge, JudgedTurns
 from tests.support.records import memory_records
@@ -170,7 +171,7 @@ class StreamRun:
         while True:
             give_requests(self.training_requests, trainer)
             make_samples(trainer, self.served)
-            result = trainer.jobs.advance_job()
+            result = advance_job(trainer.jobs)
             if result is None:
                 return
             batch = trainer.pending_job_data

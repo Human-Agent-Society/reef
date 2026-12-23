@@ -57,6 +57,7 @@ from tests.support.harness_service import (
 from tests.support.records import memory_records
 from tests.support.samples import data_storage, sample_store
 from tests.support.strategies import resolve_task_scorer
+from tests.support.task_split import write_split_manifest
 from tests.support.trainers import recipe_trainer
 from tests.support.trajectories import recorded_trajectory
 
@@ -81,7 +82,7 @@ from reef.core.plugins import PluginConfigError, PluginReference
 from reef.core.prompts import untrusted_text
 from reef.core.reports.scored_rollout import ScoredRolloutReport
 from reef.core.tasks.harbor import HarborTask, write_harbor_task
-from reef.core.tasks.split import TaskSplit, write_split_manifest
+from reef.core.tasks.split import TaskSplit
 from reef.evaluation.activation import AlwaysActivate, NeverActivate
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
 from reef.evaluation.harness.policy import ComparePolicy, FloorPolicy, NoEvaluationPolicy
@@ -1523,7 +1524,7 @@ def test_a_sync_serves_at_once_and_is_the_training_start_after_a_restart(tmp_pat
         newest = last_made(scenario)
         assert newest.made_artifact and newest.snapshot.parent_revision == trained
         files = scenario.components.read_files(
-            scenario.snapshot_queries.artifact_for_version(newest.snapshot.revision)
+            scenario.repository.materialize(scenario.snapshot_queries.find_snapshot(newest.snapshot.revision)[0])
         )
         evolved = "".join(files.values())
         assert "marker person" in evolved and "marker r2" in evolved and "marker r1" not in evolved

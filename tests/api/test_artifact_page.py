@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from tests.support.harness_jobs import UNCHANGED, harness_recipe
-from tests.support.harness_service import catalog, harness_dispatcher, report_records, wait_for_rows
+from tests.support.harness_service import catalog, harness_dispatcher, report_records, train_request, wait_for_rows
 
 from reef.control.api.app import create_app
 from reef.control.api.pages.artifact import build_artifact_page, served_step
@@ -83,10 +83,6 @@ def evaluate(task: str, result: TaskResult) -> float:
 def answer(workspace, services) -> TreePatch:
     request = workspace.request()
     return TreePatch(ANSWERS[request.text] if request is not None else NOTES)
-
-
-def train_request(text: str, *, session: str = "3f1c2a9d0b7e", artifact_id: str = "rel-0") -> dict:
-    return {"text": text, "session": session, "artifact_id": artifact_id}
 
 
 def _dispatcher(tmp_path: Path) -> Dispatcher:

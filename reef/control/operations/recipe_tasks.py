@@ -35,6 +35,7 @@ from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.local_tasks import files_digest
+from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SetNotFoundError, StoredSet, check_set_attributes
 from reef.storage.data.tasks import SPLIT_NAMES
 
@@ -354,7 +355,7 @@ def list_tasks(
         raise SetNotFoundError(
             f"scenario {credential.scenario!r} holds no benchmark {benchmark!r}, nor did the run register it"
         )
-    page = store.query(owner, kind="task", benchmark=benchmark, after=after, limit=limit, content=False)
+    page = store.query(owner, ItemFilter(kind="task", benchmark=benchmark), after=after, limit=limit, content=False)
     splits = store.uses.splits(owner, credential.scenario, [item.item_id for item in page])
     tasks: list[JsonValue] = [
         {"id": item.item_id, "name": task_name(item), "splits": [*sorted(splits.get(item.item_id, ()))]}
