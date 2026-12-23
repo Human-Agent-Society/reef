@@ -350,7 +350,8 @@ class GitWorkspace:
     def checkout(self, version: str) -> None:
         """Fetch the remote revision or ref ``version`` and leave a clean, detached work tree at that commit."""
         self.fetch_version(version)
-        self.client.git("checkout", "--detach", "FETCH_HEAD")
+        # Force skips the LFS clean filter on discarded work tree files, which would rewrite old objects into the clone.
+        self.client.git("checkout", "--force", "--detach", "FETCH_HEAD")
         self.client.git("reset", "--hard", "FETCH_HEAD")
         self.client.git("clean", "-fdx")
 
