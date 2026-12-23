@@ -121,6 +121,8 @@ def error_body(answer: web.Response) -> dict:
     assert isinstance(body["error"]["details"], dict)
     assert isinstance(body["request_id"], str) and len(body["request_id"]) == 32
     assert answer.headers["X-Request-ID"] == body["request_id"]
+    # A cache may keep a 404 that names no lifetime, and the thing can exist a moment later.
+    assert answer.headers["Cache-Control"] == "no-store"
     return body
 
 
@@ -522,7 +524,7 @@ def test_every_error_of_a_control_or_data_route_is_the_json_error_body(tmp_path)
                         status=response.status,
                         text=text,
                         content_type="application/json",
-                        headers={"X-Request-ID": response.headers["X-Request-ID"]},
+                        headers={name: response.headers[name] for name in ("X-Request-ID", "Cache-Control")},
                     )
                     error_body(answer)
                     checked.append(operation)

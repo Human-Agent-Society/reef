@@ -1016,6 +1016,15 @@ def test_an_evaluation_stops_when_too_many_of_its_ended_rollouts_fail_and_report
             listed = (await (await client.get("/reef/scenarios/s/evaluations", headers=AUTH)).json())["evaluations"]
             assert listed[0]["progress"] == progress | {"eta_seconds": listed[0]["progress"]["eta_seconds"]}
 
+            # Settling the ninth queues the eleventh rollout, which the failed evaluation then stops.
+            for _ in range(200):
+                rows = (await (await client.get(f"{route}/rollouts", headers=AUTH)).json())["rollouts"]
+                if [row["state"] for row in rows].count("waiting") == 1:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("the eleventh rollout was not queued")
+
             # The tenth: 7 of 10 failed, over 50%. The evaluation fails, and the queued rollout is stopped.
             await end(None)
             answer = await finished(client, accepted["evaluation_id"])
