@@ -98,6 +98,49 @@ def test_a_fraction_selects_that_share_and_the_same_one_for_the_same_request():
     assert len(resolve_selection(request, request_sets([{"name": "long", "repeat": 0.01}]), samples).samples) == 1
 
 
+def test_a_fraction_above_one_trains_a_share_one_time_more():
+    samples = trajectory_samples(long="abcdefghij", other="z")
+    request = TrainingRequest("fit", "", "", id="fit")
+    for repeat, base, more in ((1.3, 1, 3), (2.5, 2, 5)):
+        sets = request_sets([{"name": "other"}, {"name": "long", "repeat": repeat}])
+        saved = resolve_selection(request, sets, samples)
+        assert saved.samples == ("z", *"abcdefghij")
+        counts = [saved.repeated_samples.get(name, 1) for name in saved.samples]
+        assert counts[0] == 1
+        assert sorted(counts[1:]) == [base] * (10 - more) + [base + 1] * more
+        stored = TrainingRequest.from_json(saved.to_json(), request_id="fit")
+        assert stored == saved
+        assert "extra" not in request_parameter(saved)
+        # A retry keeps the share that the first send chose.
+        assert replay_selection(request, sets, stored) == saved
+
+
+def test_the_extra_share_keeps_a_comparison_group_whole():
+    samples = memory_samples("s", memory_data_store())
+    for index in range(12):
+        metadata = {"kind": "trajectory", "trajectory_sets": ["one"], "group_id": f"g{index // 3}"}
+        samples.data.create("s", [NewItem(f"t{index:02}", TRAJECTORY, metadata)])
+    request = TrainingRequest("fit", "", "", id="fit")
+    saved = resolve_selection(request, request_sets([{"name": "one", "repeat": 1.5}]), samples)
+    assert len(saved.extra) == 6
+    assert len({position // 3 for position in saved.extra}) == 2
+
+
+@pytest.mark.parametrize("extra", [[0, 0], [2], [-1], [True], ["0"], [1]])
+def test_extra_positions_belong_to_a_source_with_a_fractional_repeat(extra):
+    request = TrainingRequest("fit", "", "", samples=("x", "y")).to_json()
+    sources = [
+        {"kind": "set", "name": "a", "repeat": 1.5, "positions": [0]},
+        {"kind": "set", "name": "b", "repeat": 2, "positions": [1]},
+    ]
+    assert TrainingRequest.from_json({**request, "sources": sources, "extra": [0]}).repeated_samples == {
+        "x": 2,
+        "y": 2,
+    }
+    with pytest.raises(MessageError, match="extra"):
+        TrainingRequest.from_json({**request, "sources": sources, "extra": extra})
+
+
 def test_a_share_keeps_a_comparison_group_whole():
     groups = {f"{group}{index}": group for group in "abcdef" for index in range(4)}
     chosen = member_share(groups, 0.5, "seed")
@@ -125,7 +168,7 @@ def test_sets_cannot_split_the_copies_of_a_comparison_group():
         sets = request_sets([{"name": "one", "repeat": first}, {"name": "two", "repeat": second}])
         return resolve_selection(request, sets, samples)
 
-    for first, second in ((2, 1), (0.5, 0.5)):
+    for first, second in ((2, 1), (0.5, 0.5), (1.5, 1.5)):
         with pytest.raises(ValueError, match="group"):
             resolved(first, second)
     assert resolved(2, 2).repeated_samples == {"a": 2, "b": 2}
@@ -168,7 +211,7 @@ def test_a_copied_group_never_takes_the_name_of_another_group():
     assert [len(group) for group in trajectory_groups(data)] == [1, 2, 1] * 3
 
 
-@pytest.mark.parametrize("repeat", [0, -1, 101, 1.5, 2.0, 0.0, float("nan"), True, "2", None])
+@pytest.mark.parametrize("repeat", [0, -1, 101, 100.5, 2.0, 0.0, float("nan"), float("inf"), True, "2", None])
 def test_a_repeat_outside_its_range_is_refused(repeat):
     with pytest.raises(MessageError, match="repeat must be"):
         request_sets([{"name": "a", "repeat": repeat}])

@@ -28,9 +28,11 @@ class TrainingSource:
 
     Values: a trajectory set has a name and an optional scenario filter. A benchmark has a name.
     Both refer to the scenario owner's store. A benchmark selects its training uses in the active scenario.
-    ``repeat`` sets how much of a trajectory set trains. An integer from 1 to ``MAX_REPEAT`` is the number of times that
-    the job trains each trajectory. A fraction between 0 and 1 is the share of the trajectories that the job trains
-    once. A benchmark has ``repeat`` 1. It is an option of the selection and no part of its identity, so two sources
+    ``repeat`` sets how much of a trajectory set trains: an integer from 1 to ``MAX_REPEAT``, or a float in that range
+    or between 0 and 1 that is no whole number. The job trains each trajectory as often as the integer part of
+    ``repeat``, and a share of the trajectories one time more, the share that is the fractional part. So 0.5 trains one
+    half of the set once, and 2.5 trains the set twice and one half of it a third time. A benchmark has ``repeat`` 1.
+    It is an option of the selection and no part of its identity, so two sources
     that differ only in ``repeat`` are equal.
 
     Pass the result of ``selector()`` in the ``sets`` list of a train call.
@@ -51,9 +53,11 @@ class TrainingSource:
         ):
             raise MessageError("only a trajectory set can name a non-empty scenario")
         is_count = type(self.repeat) is int and 1 <= self.repeat <= MAX_REPEAT
-        is_share = type(self.repeat) is float and 0 < self.repeat < 1
-        if not (is_count or is_share):
-            raise MessageError(f"repeat must be an integer from 1 to {MAX_REPEAT} or a fraction between 0 and 1")
+        is_fraction = type(self.repeat) is float and 0 < self.repeat < MAX_REPEAT and not self.repeat.is_integer()
+        if not (is_count or is_fraction):
+            raise MessageError(
+                f"repeat must be a number above 0 and at most {MAX_REPEAT}, with a whole number as an integer"
+            )
         if self.repeat != 1 and self.kind != "set":
             raise MessageError("only a trajectory set can repeat")
 
