@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from reef.control.workers.training_manager import ManagedTraining, TrainingManagerWorker
+from reef.plugins.training_manager import Cancel, ManagedJob, ManagerView, Train, TrainFrom, TrainingManager
 from reef.protocol.training import TrainingSource
-from reef.train.manager import Cancel, ManagedJob, ManagerView, Train, TrainFrom, TrainingManager
 
 
 def view(scenario: str = "s", **fields) -> ManagerView:

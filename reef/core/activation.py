@@ -61,7 +61,8 @@ class ActivationRule(ConfiguredPlugin, Evaluation, ABC):
     alone. Purpose: the scenario's committer and the artifact evaluation service ask the rule of the scenario's
     recipe, and activate the artifact when it says so. Reef builds the rule from the config of the ``activation``
     section with the class method ``from_config(config)``; the inherited one takes no config.
-    ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation.
+    ``reads_scores()`` is true for a rule that activates an artifact only after its evaluation. Such a rule overrides
+    ``activates_evaluated``: with the default it could never activate an artifact, and Reef refuses to mount it.
     ``accepts(scores)``, the method of ``Evaluation``, answers as ``activates`` does for a version without scores,
     and false for a version with scores; a rule that reads scores overrides it.
     """

@@ -11,6 +11,13 @@ The rule that decides when a new version serves: at once, after an evaluation, o
 apply to a version that a recipe directory trained or imported: its `round <#round>`__ decides. See
 `The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__.
 
+Active artifact
+---------------
+
+The artifact of a component that answers a request that names no artifact, unless a traffic split sends the request to
+another one. It has the largest weight of the `served artifacts <#served-artifact>`__. A round of a recipe run has it
+as ``serving_artifact``. See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
+
 Agent
 -----
 
@@ -145,6 +152,13 @@ Recipe run
 One run of a recipe directory on a scenario, from ``reef recipe run`` until it finishes, fails or is stopped. It is a
 sequence of rounds, and a scenario has at most one running run. See `HTTP API: recipe runs <http-api-recipe-runs.rst>`__.
 
+Recipe source
+-------------
+
+An uploaded ``tar.gz`` that Reef keeps by the SHA-256 of its bytes. It holds one of two things: a `recipe directory
+<#recipe-directory>`__, which a recipe run names in ``source``, or a Python package with the classes of a recipe file,
+which ``pipeline.source`` names. See `Keep a recipe source <http-api-scenarios.rst#keep-a-recipe-source>`__.
+
 Record
 ------
 
@@ -193,6 +207,20 @@ Scenario
 One workload, such as one agent or one product feature, with its own records, recipe, training and versions. A
 request names it in the header ``x-reef-scenario``. See `How Reef works <../getting-started/concepts.rst>`__.
 
+Served artifact
+---------------
+
+An artifact that Reef serves for a component: the `active artifact <#active-artifact>`__, or one beside it with a weight
+of its own. ``served`` has three meanings in the API:
+
+- In the settings of a scenario, it maps each served artifact to its weight, the active one included.
+- In a row of the artifact list, it is true for an artifact that serves *beside* the active one, and false for the
+  active one.
+- As the ``outcome`` of a `round <#round>`__, it says that a candidate of the round went live. ``served_artifact`` is
+  that candidate.
+
+See `Served artifacts <http-api-scenarios.rst#served-artifacts>`__.
+
 Service
 -------
 
@@ -209,6 +237,24 @@ Snapshot chain
 
 The repository history that Reef uses to publish and recover snapshots. Selecting an existing artifact adds no
 snapshot. See `State model <../concepts/state-model.rst>`__.
+
+Teacher context
+---------------
+
+The text ``metadata.teacher_context`` of a report. Its meaning depends on the recipe:
+
+- ``sdft``: a demonstration of the answer, which only the teacher reads.
+- ``sdpo``: the feedback of the environment, which the teacher reads with ``include_environment_feedback``.
+- ``opd``: empty. A report with a text there trains nothing.
+- The samples class ``SFTSamples``: the reply to train, with ``target: demonstration``.
+
+Training start
+--------------
+
+The artifact that the next job of a component starts from, when the job names no ``train_from``. Each such job moves it to
+the artifact that it made, also when that artifact does not serve. A person can `set it
+<http-api-training.rst#set-the-training-start>`__. So it can differ from the `active artifact <#active-artifact>`__. A
+round of a recipe run has it as ``start_artifact``.
 
 Trajectory set
 --------------

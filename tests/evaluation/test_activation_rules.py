@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
-from tests.support.activation_rule_plugin import ComponentRule
+from tests.support.activation_rule_plugin import AcceptsOnlyRule, ComponentRule, ScoredRule
 
 from reef.config.training import training_recipe_config
 from reef.control.recipe.base import WeightTrainingRecipe
@@ -11,6 +13,7 @@ from reef.control.recipe.errors import RecipeConfigError
 from reef.control.recipe.loading import load_recipe
 from reef.core.activation import MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.plugins import PluginConfigError
 from reef.evaluation.activation import (
     AlwaysActivate,
     EvaluatedActivation,
@@ -18,8 +21,11 @@ from reef.evaluation.activation import (
     activation_reference,
     activation_setting,
     build_activation_rule,
+    check_rule_can_activate,
     scenario_activation_reference,
 )
+from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator
+from reef.evaluation.harness.policy import EvaluationPolicy
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.evaluation.selection import VersionScores
 
@@ -108,6 +114,19 @@ def test_an_evaluated_rule_without_a_scored_share_keeps_its_one_argument_form() 
     shared = {"min_mean_score": 0.8, "min_scored_share": 0.5}
     stored = activation_setting(scenario_activation_reference({"module": "evaluated", "config": shared}))
     assert stored == {"module": "evaluated", "config": shared}
+
+
+@pytest.mark.unit
+def test_a_rule_that_reads_scores_decides_in_activates_evaluated() -> None:
+    # Control never asks the accepts of an activation rule, so such a rule evaluates each version and serves none.
+    with pytest.raises(PluginConfigError, match=r"AcceptsOnlyRule can never activate a version"):
+        check_rule_can_activate(AcceptsOnlyRule())
+    for rule in (AlwaysActivate(), NeverActivate(), EvaluatedActivation(0.5), ScoredRule()):
+        check_rule_can_activate(rule)
+    assert ScoredRule().activates_evaluated("a1", evaluation(1.0, 0.0))
+    # A harness job asks the accepts of its recipe's evaluation, so the same class is valid there.
+    policy = EvaluationPolicy(cast(HarnessCandidateEvaluator, None), AcceptsOnlyRule())
+    assert policy.accepts(VersionScores(candidate=evaluation(1.0).scores))
 
 
 @pytest.mark.unit

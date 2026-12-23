@@ -33,7 +33,7 @@ from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
 from reef.core.plugins import PluginConfigError
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import activation_setting, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.base import ReefError
 from reef.storage.scenario.store import ScenarioSettings, checked_recipe, recipe_sha256
 
@@ -553,12 +553,14 @@ class ScenarioRegistry:
     def check_recipe(self, scenario: str, recipe: Mapping[str, Any]) -> None:
         """Check that ``scenario`` can mount ``recipe`` as its ``ScenarioSettings.recipe``
         (``ScenarioFactory.mounted_recipe``), and a recipe of a recipe source starts once in a recipe process
-        (``check_source_recipes``); the scenario need not exist. Raise ``ValueError`` for a recipe of another shape,
-        or one that the checks refuse."""
+        (``check_source_recipes``), and that its activation rule can activate an artifact
+        (``check_rule_can_activate``); the scenario need not exist. Raise ``ValueError`` for a recipe of another
+        shape, or one that the checks refuse."""
         try:
             mounted = self.factory.mounted_recipe(scenario, checked_recipe(recipe))
             check_source_recipes(mounted, self.factory.live, scenario)
-        except RecipeConfigError as exc:
+            check_rule_can_activate(mounted.activation_rule())
+        except (PluginConfigError, RecipeConfigError) as exc:
             raise ValueError(f"scenario {scenario!r} refused the recipe: {exc}") from exc
 
     def set_recipe(self, scenario: str, recipe: Mapping[str, Any] | None) -> Scenario:
@@ -626,8 +628,9 @@ class ScenarioRegistry:
         Reef stores no mode of its own (RFC #2117): the stored ``ScenarioSettings.training_mode`` is ignored.
 
         A scenario whose rule is ``evaluated`` without ``artifact_evaluation`` loads with a
-        warning: it activates no new artifact. A serving config that the runtime
-        now refuses loads with a warning: the scenario serves with the
+        warning: it activates no new artifact. So does a scenario whose rule can never activate one
+        (``check_rule_can_activate``), which a new mount refuses: the scenario keeps serving. A serving config
+        that the runtime now refuses loads with a warning: the scenario serves with the
         deployment's values, and the stored config stays for a person to change.
         Any other failure closes the instance.
         """
@@ -647,6 +650,11 @@ class ScenarioRegistry:
         except BaseException:
             instance.close()
             raise
+        try:
+            check_rule_can_activate(rule)
+        except PluginConfigError as exc:
+            logger.warning("Scenario %r keeps serving, but activates no new artifact: %s", instance.name, exc)
+            return
         if settings.artifact_evaluation is None and rule.reads_scores():
             logger.warning(
                 "Scenario %r activates no new artifact: its activation reads scores, and it has no artifact_evaluation",

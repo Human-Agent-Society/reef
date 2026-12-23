@@ -339,6 +339,22 @@ def build_activation_rule(reference: PluginReference | None) -> ActivationRule:
     return ActivationRule.referenced_class(reference).from_config(reference.config)
 
 
+def check_rule_can_activate(rule: ActivationRule) -> None:
+    """Raise ``PluginConfigError`` when ``rule`` waits for an evaluation (``reads_scores``) but keeps the default
+    ``activates_evaluated``, which is always false: Reef would evaluate each artifact, and activate none.
+
+    A mount and a new ``activation`` setting check it. A scenario that stored such a rule still loads and serves
+    (``ScenarioRegistry.apply_stored_settings``), so building the rule does not check it.
+    """
+    if rule.reads_scores() and type(rule).activates_evaluated is ActivationRule.activates_evaluated:
+        name = type(rule).__name__
+        raise PluginConfigError(
+            f"{name} can never activate a version: it reads scores (sides is {rule.sides!r}), but it does not "
+            "override activates_evaluated. Reef does not ask a rule's accepts: decide in activates_evaluated, or make "
+            f"{name} an Evaluation, which decides in accepts"
+        )
+
+
 __all__ = [
     "BUILT_IN_RULES",
     "AlwaysActivate",
@@ -348,5 +364,6 @@ __all__ = [
     "activation_reference",
     "activation_setting",
     "build_activation_rule",
+    "check_rule_can_activate",
     "scenario_activation_reference",
 ]

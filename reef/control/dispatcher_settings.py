@@ -14,7 +14,7 @@ from reef.control.workers.store_changes import ScenarioWork
 from reef.core.serving_config import ServingConfig
 from reef.core.values import deep_merge
 from reef.core.work.data import check_owner
-from reef.evaluation.activation import activation_setting, scenario_activation_reference
+from reef.evaluation.activation import activation_setting, check_rule_can_activate, scenario_activation_reference
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.data.sync import ScenarioUses
 
@@ -141,7 +141,8 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         ``artifact_evaluation`` is the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
         ``activation`` is the scenario's own rule, a built-in rule in the mapping form, or None to follow the
         deployment's rule. Return the rule as stored. Raise ``PluginConfigError`` for an ``activation`` that names
-        no built-in rule. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
+        no built-in rule, and for a changed ``activation`` whose rule can never activate an artifact, such as None
+        over such a rule of the recipe. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
         ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
         The loaded instance applies the rule to the artifacts that training makes from now on.
         """
@@ -151,12 +152,15 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         registry = self.work.access.registry
         with registry.lock_for(scenario):
             current = registry.require(scenario)
+            stored = registry.storage.read_settings(scenario)
             settings = replace(
-                registry.storage.read_settings(scenario),
+                stored,
                 artifact_evaluation=artifact_evaluation,
                 activation=stored_activation,
             )
             rule = registry.activation_rule(scenario, settings)
+            if stored_activation != stored.activation:
+                check_rule_can_activate(rule)
             if artifact_evaluation is None and rule.reads_scores():
                 raise ValueError(
                     "the evaluated activation activates an artifact only after its evaluation: "

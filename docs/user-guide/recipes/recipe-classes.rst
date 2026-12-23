@@ -914,7 +914,8 @@ Control calls the method of the second column after each evaluation of the versi
 ``artifact_evaluation`` starts, and one that a client asks for. For a weight recipe, control never calls ``accepts``
 of an ``ActivationRule``. The inherited ``accepts`` answers as ``activates`` for empty scores, and False for any
 scores. So a rule that reads scores decides in ``activates_evaluated``, and overrides ``accepts`` only where
-something else calls it, such as a test with ``VersionScores``. The contract of a rule is in `Activation rule
+something else calls it, such as a test with ``VersionScores``. Reef refuses to mount a rule that names a side in
+``sides`` and does not override ``activates_evaluated``: no version could serve. The contract of a rule is in `Activation rule
 <../../developer-guide/production-interfaces.rst#activation-rule>`__.
 
 A harness recipe's training job calls ``accepts(scores)`` of the recipe's ``evaluation`` once, right after the

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.selection import CandidateEvaluator, EvaluationResult, UpdateCandidate
+from reef.plugins.activation import ActivationRule, MadeArtifact, PolicyEvaluation
+from reef.protocol.evaluation.selection import VersionScores
 
 
 class ComponentRule(ActivationRule):
@@ -18,6 +19,25 @@ class ComponentRule(ActivationRule):
 
     def activates(self, made: MadeArtifact) -> bool:
         return made.component == self.component
+
+
+class AcceptsOnlyRule(ActivationRule):
+    """Reads scores and decides in ``accepts``, which control does not ask: it can never activate a version."""
+
+    sides = ("candidate",)
+
+    def activates(self, made: MadeArtifact) -> bool:
+        return False
+
+    def accepts(self, scores: VersionScores) -> bool:
+        return scores.mean_score is not None and scores.mean_score >= 0.5
+
+
+class ScoredRule(AcceptsOnlyRule):
+    """``AcceptsOnlyRule`` that gives its answer where control asks."""
+
+    def activates_evaluated(self, artifact_id: str, evaluation: PolicyEvaluation) -> bool:
+        return self.accepts(VersionScores(candidate=evaluation.scores))
 
 
 class EvaluatorOnly(CandidateEvaluator):

@@ -81,10 +81,12 @@ file when a kind lists the name: Reef can move or rename the module.
 
 These classes are in no kind yet. Import them from the module that defines them, and expect it to change:
 
-- ``ActivationRule`` and ``MadeArtifact``: ``reef.core.activation``;
-- ``RemoteExecutor`` and ``RemoteSession``: ``reef.execution.sandbox.remote``;
-- ``TrainingManager``: ``reef.train.manager``;
-- ``Executor``: ``reef.execution.executor.base``.
+- ``HarnessAlgorithm`` and ``HarnessJob``: ``reef.train.harness_backend.contract``;
+- ``TaskScorer``: ``reef.evaluation.harness.scoring``;
+- ``TaskCollector``: ``reef.evaluation.harness.tasks``.
+
+``Executor`` (``reef.execution.executor.base``) and ``ArtifactWeights`` (``reef.core.weight_layout``) are internal to
+Reef, although a setting can name a class of your own. Reef can change them in any release.
 
 Name a class in a setting
 -------------------------
@@ -109,6 +111,51 @@ with a message that names the setting:
 - a class of another kind.
 
 Reef imports an activation rule when a scenario mounts the recipe, and refuses the mount (400) for the same faults.
+
+Reef builds the class with its class method ``from_config``. The arguments depend on the base class. Reef passes those
+after ``*`` by name:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Signature
+     - Base classes
+     - What Reef passes
+   * - ``from_config(config)``
+     - ``ActivationRule``, ``ArtifactSourceReader``, ``HarnessAlgorithm``, ``ProcessHost``, ``RecipeHost``,
+       ``RecipeSources``, ``ScenarioAdmission``, ``TaskCollector``, ``TaskScorer``, ``TaskTemplateBuilder``,
+       ``TrainingManager``, ``TrialObserver``
+     - ``config``, the mapping of the setting. The inherited method takes no config: override it for a class with
+       settings, except in ``RecipeSources``, where it is abstract.
+   * - ``from_config(config, *, context)``
+     - ``ArtifactBackend``
+     - Also ``context``, with ``work_dir`` and ``cache_dir``
+   * - ``from_config(config, *, directory)``
+     - ``SegmentStore``, ``TaskFileStore``
+     - Also ``directory``, a local directory for the files or for a cache
+   * - ``from_config(config, *, environ)``
+     - ``DataServiceCredentials``
+     - Also ``environ``, the environment variables of the deployment
+   * - ``from_config(config, *, context, environ)``
+     - ``Samples``
+     - Also ``context``, the ``PipelineContext`` of the trainer, and ``environ``
+   * - ``from_config(config, *, context, samples, environ)``
+     - ``Jobs``
+     - Also ``samples``, the ``Samples`` object of the same scenario
+   * - ``from_config(config, *, scenario, environ, state)``
+     - ``TaskGenerator``
+     - Also ``scenario``, its name, and ``state``, the ``GeneratorState`` that keeps what the generator learned
+   * - ``from_config(section, environ)``
+     - ``RemoteExecutor``
+     - ``section``, the options beside ``provider``, and ``environ``
+   * - ``from_config(upstream_url, *, model_path, timeout_s, **config)``
+     - ``InferenceHandler``
+     - ``upstream_url``, the address of the engine; ``model_path``; ``timeout_s``, the limit of one request; and the
+       options of ``inference.handler-config``
+
+``RuntimeFactory`` and ``TrainingDeployment`` have no ``from_config``. Reef makes them without arguments. The factory
+gets its config when Reef calls it (`Serving runtime <#serving-runtime>`__), and the deployment class reads the settings
+(`Training backend <#training-backend>`__).
 
 The column "Tested by" of each built-in table says what the tests of this repository run:
 
@@ -997,7 +1044,8 @@ A plain ``Evaluation`` answers in ``accepts`` instead. `When control asks
 <../user-guide/recipes/recipe-classes.rst#when-control-asks>`__ compares the two kinds of class.
 
 **Base class.** ``ActivationRule`` (`reef/core/activation.py <../../reef/core/activation.py>`__; the built-in rules
-are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
+are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__). Import it from
+``reef.plugins.activation``.
 
 .. list-table::
    :header-rows: 1
@@ -1013,7 +1061,7 @@ are in `reef/evaluation/activation.py <../../reef/evaluation/activation.py>`__).
        of harness files that the version changes, and is empty for weights.
      - ``True``: the version serves at once
    * - ``activates_evaluated(artifact_id, evaluation)``
-     - No. The default returns ``False``.
+     - Yes, for a rule that names a side in ``sides``. Else no: the default returns ``False``.
      - An evaluation of the version finishes. ``evaluation.mean_score`` is the mean of the rollout scores, or
        ``None`` when every rollout failed.
      - ``True``: the version serves now
@@ -1044,8 +1092,13 @@ The arguments:
      - ``Mapping[str, Any]``
      - The ``config`` of the section
 
-**Errors.** Raise ``PluginConfigError`` (``reef.core.plugins``) in ``from_config`` for a config that the rule cannot
-use: Reef refuses the mount (400).
+``sides`` is a class attribute. The default, ``()``, is a rule that decides without scores. With ``("candidate",)``, the
+rule waits for an evaluation of each version.
+
+**Errors.** Raise ``PluginConfigError`` (``reef.plugins.activation``) in ``from_config`` for a config that the rule
+cannot use: Reef refuses the mount (400). Reef also refuses to mount a rule that names a side in ``sides`` and does not override
+``activates_evaluated``: it could never activate a version. A scenario that
+stored such a rule before still loads and serves, and Reef logs a warning.
 
 **Setting.** The ``activation`` section of the recipe file, ``recipe.yaml``, for every scenario that mounts it
 (`The activation section <../user-guide/recipes/recipe-file.rst#the-activation-section>`__). For a weight recipe,
@@ -1166,8 +1219,8 @@ Sandbox
   a harness method (``sandbox.harness-agent``) on a program executor.
 
 **Base class.** A cloud sandbox provider is a subclass of ``RemoteExecutor`` and one of ``RemoteSession``
-(`reef/execution/sandbox/remote.py <../../reef/execution/sandbox/remote.py>`__). The base classes copy the files,
-open the tunnel to the Reef host and close the sandbox. The subclasses write the provider's calls.
+(`reef/execution/sandbox/remote.py <../../reef/execution/sandbox/remote.py>`__). Import them from
+``reef.plugins.sandbox``. The base classes copy the files, open the tunnel to the Reef host and close the sandbox. The subclasses write the provider's calls.
 
 .. list-table::
    :header-rows: 1

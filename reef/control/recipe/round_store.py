@@ -308,8 +308,9 @@ class RoundRecord:
     """One attempt of one round of a scenario's recipe, as the round store keeps it.
 
     Values: ``round`` is an integer from 0 and ``attempt`` an integer from 1. ``stage`` is ``src`` while ``src``
-    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` and
-    ``serving_artifact`` are the artifacts of the round's context, each None while the runtime has none.
+    runs, ``tests`` while the tests run, and ``decided`` after control applied the decision. ``start_artifact`` is
+    the training start when the attempt opened, also when it did not serve, and ``serving_artifact`` the active
+    artifact then (``RoundContext``); each is None while the runtime had none.
     ``candidates`` holds the distinct non-empty artifact IDs that ``src`` proposed, in order, at most
     ``MAX_CANDIDATES``. ``resume`` is the condition of the next round that a script set, or None: the next round
     opens once this round is decided. ``finish_reason`` is the non-empty reason, at most ``MAX_REASON_CHARACTERS``

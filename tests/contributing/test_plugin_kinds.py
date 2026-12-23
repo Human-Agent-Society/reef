@@ -230,6 +230,39 @@ def test_a_plugin_imports_from_its_kind_each_class_that_a_listed_base_class_name
 
 
 @pytest.mark.unit
+def test_the_guide_gives_the_from_config_of_each_base_class() -> None:
+    guide = (REPO_ROOT / "docs" / "developer-guide" / "production-interfaces.rst").read_text(encoding="utf-8")
+    table = guide.split("* - Signature\n", 1)[1].split("\n\n", 1)[0]
+    documented: dict[str, str] = {}
+    for row in table.split("   * - ")[1:]:
+        signature, bases = row.split("\n     - ")[:2]
+        for base in re.findall(r"``(\w+)``", bases):
+            documented[base] = signature.strip("`")
+
+    abstract = [
+        value
+        for module in reference.kinds()
+        for name in reference.base_names(module)
+        if hasattr(value := getattr(module, name), "from_config")
+    ]
+    # The guide names these three as classes in no kind yet.
+    outside = [
+        ("reef.train.harness_backend.contract", "HarnessAlgorithm"),
+        ("reef.evaluation.harness.scoring", "TaskScorer"),
+        ("reef.evaluation.harness.tasks", "TaskCollector"),
+    ]
+    abstract += [getattr(importlib.import_module(module), name) for module, name in outside]
+    declared = {}
+    for base in abstract:
+        parameters = [
+            parameter.replace(annotation=inspect.Parameter.empty)
+            for parameter in inspect.signature(base.from_config).parameters.values()
+        ]
+        declared[base.__name__] = f"from_config{inspect.Signature(parameters)}"
+    assert documented == declared
+
+
+@pytest.mark.unit
 def test_plugin_kinds_export_wire_headers_and_task_images_variable() -> None:
     from reef.core.http import wire
     from reef.execution.sandbox import task_environment
