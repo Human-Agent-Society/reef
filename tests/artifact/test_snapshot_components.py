@@ -782,51 +782,33 @@ def test_an_activation_and_a_restore_run_no_check(tmp_path: Path, monkeypatch: A
         dispatcher.close()
 
 
-def seedless_snapshot(tmp_path: Path) -> Artifact:
-    snapshot_dir = tmp_path / "snapshot"
-    (snapshot_dir / "harness").mkdir(parents=True)
-    (snapshot_dir / "harness" / "AGENTS.md").write_text("seed", encoding="utf-8")
-    manifest = {
-        "harness": {"artifact_id": "artifact:harness", "metadata": {}},
-        "weights": {"artifact_id": "artifact:weights", "metadata": {}},
-    }
-    return Artifact(
-        SnapshotRef("rel-1", None),
-        None,
-        local_path=snapshot_dir,
-        metadata={COMPONENTS_METADATA_KEY: manifest},
-    )
-
-
 @pytest.mark.unit
 def test_two_readers_of_a_seedless_component_both_get_its_directory(tmp_path: Path, monkeypatch: Any) -> None:
     """Two inference threads read one snapshot after a harness commit: both find the weights leaf missing and
     the second must not fail on the directory the first made."""
-    artifact = seedless_snapshot(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    tree(snapshot / HARNESS, {"AGENTS.md": "seed"})
+    manifest = SnapshotComponents({HARNESS: ComponentEntry("h1"), WEIGHTS: ComponentEntry("w1")})
+    artifact = Artifact(
+        SnapshotRef("rel-1", None),
+        None,
+        local_path=snapshot,
+        metadata={COMPONENTS_METADATA_KEY: manifest.to_dict()},
+    )
     barrier = threading.Barrier(2)
-    original = Path.mkdir
+    mkdir = Path.mkdir
 
-    def paced(self: Path, *args: Any, **kwargs: Any) -> None:
-        # Both threads are past the existence check when they get here.
-        barrier.wait(timeout=5)
-        original(self, *args, **kwargs)
+    def paced(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == snapshot / WEIGHTS:
+            # Both threads are past the existence check when they get here.
+            barrier.wait(timeout=5)
+        mkdir(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "mkdir", paced)
-    errors: list[BaseException] = []
-
-    def read() -> None:
-        try:
-            artifact.component("weights")
-        except Exception as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=read) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
-    assert [repr(error) for error in errors] == []
-    assert artifact.component("weights").local_path == tmp_path / "snapshot" / "weights"
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        reads = [readers.submit(artifact.component, WEIGHTS) for _ in range(2)]
+        assert [read.result(timeout=10).local_path for read in reads] == [snapshot / WEIGHTS] * 2
+    assert (snapshot / WEIGHTS).is_dir()
 
 
 def test_stored_snapshot_contract() -> None:
