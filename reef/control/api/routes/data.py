@@ -199,9 +199,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
         content = query_int(request, "content", 0)
         if content not in (0, 1):
             raise web.HTTPBadRequest(text="content must be 0 or 1")
-        # An empty parameter is left out, but a group key or value is kept as given: "" is a group value.
-        fields = {key: value for key in FILTER_FIELDS if (value := request.query.get(key))}
-        fields.update((key, request.query[key]) for key in ("group_key", "group_value") if key in request.query)
+        fields = {key: request.query[key] for key in FILTER_FIELDS if key in request.query}
         listing = await asyncio.to_thread(
             query_items,
             data,

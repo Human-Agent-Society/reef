@@ -401,9 +401,10 @@ def requested_filter(fields: Mapping[str, object]) -> ItemFilter:
     ``ValueError``.
 
     ``kind``, ``scenario``, ``split``, ``request_type``, ``benchmark``, ``trajectory_set`` and ``id_prefix`` are
-    strings, the fields of the same name. ``group_key`` and ``group_value`` give ``group``: ``(group_key,
-    group_value)``, with None when ``group_value`` is left out or null. Raise ``ValueError`` for a value that is not a
-    string, ``group_value`` without ``group_key``, and a filter that ``ItemFilter`` refuses.
+    strings, the fields of the same name; empty strings for those fields are omitted. ``group_key`` and ``group_value``
+    are kept as given and give ``group``: ``(group_key, group_value)``, with None when ``group_value`` is left out or
+    null. Raise ``ValueError`` for a value that is not a string, ``group_value`` without ``group_key``, and a filter
+    that ``ItemFilter`` refuses.
     """
     unknown = sorted(set(fields) - set(FILTER_FIELDS))
     if unknown:
@@ -411,7 +412,11 @@ def requested_filter(fields: Mapping[str, object]) -> ItemFilter:
     for key, value in fields.items():
         if not isinstance(value, str) and not (key == "group_value" and value is None):
             raise ValueError(f"{key} must be a string")
-    values = {key: value for key, value in fields.items() if isinstance(value, str)}
+    values = {
+        key: value
+        for key, value in fields.items()
+        if isinstance(value, str) and (value or key in ("group_key", "group_value"))
+    }
     kind, split = values.get("kind"), values.get("split")
     if kind is not None and kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(ITEM_KINDS)}, got {kind!r}")

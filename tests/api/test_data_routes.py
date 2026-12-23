@@ -184,12 +184,18 @@ def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
         # The scenario's artifact is an item of the owner too.
         assert await count("acme", {}) == 4
         assert await count("globex", {}) == 1
+        # Empty strings are omitted on count just as on GET data, except for group_key and group_value.
+        for key in ("kind", "scenario", "split", "request_type", "benchmark", "trajectory_set", "id_prefix"):
+            assert await count("acme", {key: ""}) == 4, key
+            assert len((await (await client.get(f"{base}?{key}=", headers=AUTH)).json())["items"]) == 4, key
+        assert await count("acme", {"group_key": "set_id", "group_value": ""}) == 0
         for body in (
             {"kind": "dataset"},
             {"kind": 1},
             {"split": "train"},
             {"scenario": "math", "split": "test"},
             {"request_type": "report"},
+            {"group_key": ""},
             {"group_value": "a"},
             {"limit": 1},
         ):
