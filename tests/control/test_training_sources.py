@@ -5,12 +5,13 @@ import pytest
 from reef.control.ingest import member_share, replay_selection, resolve_selection
 from reef.control.recipe.interface.plan import JobPlan, JobPlanEntry
 from reef.control.trainers.memory_store import memory_data_store
-from reef.control.trainers.pipeline_job_data import PlanBatches, repeated
+from reef.control.trainers.pipeline_job_data import PlanBatches
 from reef.core.training_request import TrainingRequest, request_parameter
 from reef.protocol.base import MessageError
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training import JobData, request_sets, trajectory_groups
 from reef.storage.data.items import NewItem
+from reef.storage.data.job_data import repeated_sample
 from reef.storage.scenario.records import RecordConflictError
 from reef.storage.scenario.samples import memory_samples
 
@@ -214,7 +215,7 @@ def test_a_group_that_the_recipe_makes_of_two_sets_needs_one_repeat():
             with pytest.raises(ValueError, match="same repeat"):
                 PlanBatches.of(samples, plan, resolved, "d")
         else:
-            assert PlanBatches.of(samples, plan, resolved, "d").copies == (0, 1)
+            assert PlanBatches.of(samples, plan, resolved, "d").read_repeats(0) == (2, 2)
 
 
 def test_a_retry_of_a_request_without_sources_cannot_add_a_repeat():
@@ -235,8 +236,8 @@ def test_the_group_of_an_upload_does_not_keep_its_share_together():
 
 
 def test_a_copied_group_never_takes_the_name_of_another_group():
-    rows = tuple(TrajectorySample(TRAJECTORY, group_id=group) for group in ("g", "g#2", "g#2", "h"))
-    data = JobData("d", repeated(rows, 0) + repeated(rows, 1) + repeated(rows, 2))
+    rows = [TrajectorySample(TRAJECTORY, group_id=group) for group in ("g", "g#2", "g#2", "h")]
+    data = JobData("d", tuple(repeated_sample(row, copy) for copy in range(3) for row in rows))
     assert [len(group) for group in trajectory_groups(data)] == [1, 2, 1] * 3
 
 

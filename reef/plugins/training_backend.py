@@ -4,7 +4,8 @@ The training service gives each job to the ``TrainingComponent`` of the deployme
 that it saves. ``TrainingBackendFacts`` says what the backend needs and accepts, from its configuration alone, so that
 control can check a job before a GPU starts. A deployment names a ``TrainingDeployment`` in ``training.backend``: it
 reads the options of the backend and says which component and which serving the deployment gets. A component reads
-the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``. A component that runs the job
+the samples of each job from its job data directory, of format ``JOB_DATA_FORMAT``,
+or ``REPEATED_JOB_DATA_FORMAT`` when a trajectory trains more than once. A component that runs the job
 elsewhere copies the directory, checks the copy with ``verify_job_data``, and finds each task in its own copy of the
 task file store by ``job_tasks``. These reads need no data store.
 
@@ -55,13 +56,16 @@ from reef.integration.tinker.weights import TinkerSamplerWeights
 from reef.storage.data.job_data import (
     JOB_DATA_FORMAT,
     JOB_DATA_PREFIX,
+    REPEATED_JOB_DATA_FORMAT,
     SAMPLES_FILE,
     JobDataReader,
     JobDataRef,
+    JobRow,
     JobTask,
     WrittenJobData,
     job_data_key,
     job_data_kind,
+    job_data_rows,
     job_data_samples,
     job_header,
     job_task_files,
@@ -96,6 +100,7 @@ __all__ = [
     "JOB_DATA_FORMAT",
     "JOB_DATA_PREFIX",
     "MANIFEST",
+    "REPEATED_JOB_DATA_FORMAT",
     "SAMPLES_FILE",
     "AgentMethod",
     "Artifact",
@@ -124,6 +129,7 @@ __all__ = [
     "JobFailedWithMetricsError",
     "JobPayload",
     "JobRequestSummary",
+    "JobRow",
     "JobSource",
     "JobStatus",
     "JobTask",
@@ -153,6 +159,7 @@ __all__ = [
     "flatten_content",
     "job_data_key",
     "job_data_kind",
+    "job_data_rows",
     "job_data_samples",
     "job_header",
     "job_runtime_env",
