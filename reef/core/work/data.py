@@ -258,6 +258,8 @@ class DataExportRequest(Message):
             raise MessageError(str(error), key="owner") from error
         if not isinstance(self.uri, str) or "://" not in self.uri:
             raise MessageError(URI_ERROR)
+        if self.set is not None and not isinstance(self.set, ExportSet):
+            raise MessageError(EXPORT_SET_ERROR)
         if self.null_keys != tuple(sorted(set(self.null_keys))) or not set(self.null_keys) <= set(
             EXPORT_OPTIONAL_KEYS
         ):
@@ -277,16 +279,13 @@ class DataExportRequest(Message):
             raise MessageError(EXPORT_KIND_ERROR)
         if self.scenario is not None and not isinstance(self.scenario, str):
             raise MessageError(EXPORT_SCENARIO_ERROR)
-        if self.set is not None:
-            if not isinstance(self.set, ExportSet):
-                raise MessageError(EXPORT_SET_ERROR)
-            if (
-                self.ids is not None
-                or self.kind is not None
-                or self.scenario is not None
-                or {"ids", "kind", "scenario"} & set(self.null_keys)
-            ):
-                raise MessageError(EXPORT_SET_CONFLICT_ERROR)
+        if self.set is not None and (
+            self.ids is not None
+            or self.kind is not None
+            or self.scenario is not None
+            or {"ids", "kind", "scenario"} & set(self.null_keys)
+        ):
+            raise MessageError(EXPORT_SET_CONFLICT_ERROR)
 
     def optional_values(self) -> dict[str, JsonValue]:
         """Each key of ``EXPORT_OPTIONAL_KEYS`` with its JSON value; None for a key that is missing or null."""

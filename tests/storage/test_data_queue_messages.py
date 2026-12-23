@@ -296,3 +296,5 @@ def test_direct_export_request_refuses_set_combined_with_other_selectors() -> No
             DataExportRequest("acme", URI, null_keys=(key,), set=export_set)
     with pytest.raises(MessageError, match="the fields of null_keys are None"):
         DataExportRequest("acme", URI, null_keys=("set",), set=export_set)
+    with pytest.raises(MessageError, match="an export's set is an object"):
+        DataExportRequest("acme", URI, set={"kind": "benchmark", "name": "b"}, null_keys=("scenario",))  # type: ignore[arg-type]

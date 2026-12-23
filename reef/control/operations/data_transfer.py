@@ -213,14 +213,15 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
     """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote."""
     store = data.require_store()
     owner = request.owner
-    items: list[StoredItem] = []
-    if request.ids is not None:
-        for item_id in request.ids:
-            item = store.read(owner, item_id)
-            if item is None:
-                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            items.append(item)
-    else:
+
+    def selected_items() -> Iterator[StoredItem]:
+        if request.ids is not None:
+            for item_id in request.ids:
+                item = store.read(owner, item_id)
+                if item is None:
+                    raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+                yield item
+            return
         if request.set is None:
             exported = ItemFilter(kind=request.kind, scenario=request.scenario)
         elif request.set.kind == "benchmark":
@@ -229,13 +230,14 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
             exported = ItemFilter(trajectory_set=request.set.name)
         after = 0
         while page := store.query(owner, exported, after=after, limit=MAX_QUERY_LIMIT):
-            items.extend(page)
+            yield from page
             after = page[-1].sequence
+
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
+        lines: list[str] = []
         with tarfile.open(archive, "w:gz") as tar:
-            lines = []
-            for index, item in enumerate(items):
+            for index, item in enumerate(selected_items()):
                 if item.kind == "task":
                     path = f"items/{index}"
                     tar.add(store.task_path(item), arcname=path)
@@ -251,7 +253,7 @@ def run_export(data: DataAccess, writers: ArchiveWriters, request: DataExportReq
             add_bytes(tar, "manifest.jsonl", ("\n".join(lines) + "\n" if lines else "").encode())
         size = archive.stat().st_size
         writers.write(request.uri, archive)
-    return ExportResult(len(items), size)
+    return ExportResult(len(lines), size)
 
 
 def item_archive(
