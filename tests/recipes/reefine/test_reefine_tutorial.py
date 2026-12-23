@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -128,26 +129,19 @@ def test_deployment_yaml_builds_the_recipe_answering_in_text_with_the_floor(monk
     assert built.seed == HarnessTree.read(SEED_DIRECTORY)
 
 
-def test_run_py_help_names_the_modes() -> None:
-    # run.sh puts the repository on PYTHONPATH so run.py can import the recipe; do the same here.
-    environment = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-    done = subprocess.run(
-        [sys.executable, str(TUTORIAL / "run.py"), "--help"],
-        capture_output=True,
-        text=True,
-        cwd=TUTORIAL,
-        env=environment,
-    )
-    assert done.returncode == 0, done.stderr
+def test_run_py_help_names_the_modes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def help_of(*arguments: str) -> str:
+        """What ``python run.py <arguments> --help`` prints."""
+        monkeypatch.setattr(sys, "argv", ["run.py", *arguments, "--help"])
+        with pytest.raises(SystemExit) as ended:
+            runpy.run_path(str(TUTORIAL / "run.py"), run_name="__main__")
+        assert ended.value.code == 0
+        return capsys.readouterr().out
+
+    modes = help_of()
     for mode in ("install", "bugfix", "research", "measure"):
-        assert mode in done.stdout
-    measure = subprocess.run(
-        [sys.executable, str(TUTORIAL / "run.py"), "measure", "--help"],
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-    assert "--n" in measure.stdout, measure.stderr
+        assert mode in modes
+    assert "--n" in help_of("measure")
 
 
 def test_run_sh_refuses_an_unknown_mode_before_touching_anything() -> None:
@@ -292,7 +286,7 @@ def test_the_workspace_fixture_fails_exactly_one_test() -> None:
     done = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts=", str(workspace)],
         cwd=workspace,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         capture_output=True,
         text=True,
     )

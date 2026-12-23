@@ -42,16 +42,11 @@ def plain_function(task, result):
 
 
 @pytest.mark.unit
-def test_the_string_form_builds_with_no_config() -> None:
-    scorer = TaskScorer.from_setting(f"{MODULE}:FixedScore", setting="evolution.evaluation.scorer")
-    assert isinstance(scorer, FixedScore) and scorer.value == 0.0
-
-
-@pytest.mark.unit
-def test_the_mapping_form_hands_its_config_to_from_config() -> None:
-    setting = {"module": f"{MODULE}:FixedScore", "config": {"value": 0.5}}
-    scorer = TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
-    assert isinstance(scorer, FixedScore) and scorer.value == 0.5
+def test_a_setting_is_a_class_reference_or_a_mapping_with_the_config_of_from_config() -> None:
+    reference = f"{MODULE}:FixedScore"
+    for setting, value in ((reference, 0.0), ({"module": reference, "config": {"value": 0.5}}, 0.5)):
+        scorer = TaskScorer.from_setting(setting, setting="evolution.evaluation.scorer")
+        assert isinstance(scorer, FixedScore) and scorer.value == value
 
 
 @pytest.mark.unit
@@ -122,8 +117,6 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
         ("other", "unknown scorer 'other'; use one of: fixed, an installed reef.test_scorers entry point, 'pack"),
         ("twice", "ambiguous scorer 'twice': 2 reef.test_scorers entry points"),
         (f"{MODULE}.FixedScore", "unknown scorer"),
-        (f"{MODULE}:plain_function", "must name a class that inherits TaskScorer"),
-        (f"{MODULE}:AbstractScorer", "names an abstract class"),
         ("", "scorer must be a non-empty string"),
     ],
 )

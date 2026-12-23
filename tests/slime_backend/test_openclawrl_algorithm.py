@@ -44,7 +44,7 @@ def test_openclawrl_is_a_built_in_algorithm_with_its_worker_functions() -> None:
 
 
 @pytest.fixture
-def topk_objective(monkeypatch):
+def topk_objective(monkeypatch, without_torch_compile):
     """Load the Megatron worker objective with only its device glue stubbed.
 
     The tensor kernel and runtime PPO helpers remain real.  Megatron is

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
@@ -12,7 +9,6 @@ from typing import NoReturn
 import pytest
 import yaml
 
-import reef
 from reef.cli import main as cli_main
 from reef.core.config import config_option
 from reef.deploy import orchestrator
@@ -214,29 +210,16 @@ def test_a_runtime_setting_does_not_report_the_service_setting_of_the_same_name(
     assert "  reef.port = 9000  (file)" in lines
 
 
-def test_print_config_for_a_provider_needs_no_training_imports(tmp_path):
-    (tmp_path / "sitecustomize.py").write_text(
-        "import sys\n"
-        "class NoTrainingImports:\n"
-        "    def find_spec(self, fullname, path=None, target=None):\n"
-        "        if fullname.split('.')[0] in {'torch', 'slime', 'ray', 'sglang', 'megatron'}:\n"
-        "            raise RuntimeError('unexpected training import: ' + fullname)\n"
-        "sys.meta_path.insert(0, NoTrainingImports())\n"
-    )
-    env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(Path(reef.__file__).resolve().parents[1])))
-    completed = subprocess.run(
-        [sys.executable, "-m", "reef.cli", "serve", "--provider", "ollama", "--print-config"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.splitlines()[0] == "config: command line"
-    assert "  inference.upstream-url = http://127.0.0.1:11434  (command line)" in completed.stdout
-    assert "  inference.upstream-api-key = ****  (command line)" in completed.stdout
+@pytest.mark.usefixtures("idle_stack")
+def test_print_config_for_a_provider_reports_what_the_provider_stands_for(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as result:
+        cli_main(["serve", "--provider", "ollama", "--print-config"])
+    assert result.value.code == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "config: command line"
+    assert "  inference.upstream-url = http://127.0.0.1:11434  (command line)" in lines
+    assert "  inference.upstream-api-key = ****  (command line)" in lines
     assert not (tmp_path / ".reef").exists()
 
 

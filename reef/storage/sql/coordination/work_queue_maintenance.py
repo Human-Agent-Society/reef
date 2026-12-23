@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from functools import cached_property
 
-from sqlalchemy import and_, delete, exists, not_, select
+from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select
 
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
@@ -27,21 +28,32 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
         self.database = work_queue.database
         self.table = work_queue.table
 
+    @cached_property
+    def any_expired(self) -> Select[tuple[str]]:
+        """The query of an item whose lease ended before ``look_moment``. Each look of an idle worker runs it."""
+        return (
+            select(self.table.c.item_id)
+            .where(
+                self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < bindparam("look_moment")
+            )
+            .limit(1)
+        )
+
     @queue_operation
     def requeue_expired(self, *, now: float | None = None, limit: int | None = None) -> tuple[WorkItem, ...]:
         """Recover expired leases, optionally bounding the transaction for a REST response."""
+        if limit is not None and limit < 1:
+            raise ValueError("the recovery limit must be positive")
         moment = clock(now)
+        # As in ``take``: no write lock when no lease expired.
+        with self.database.read() as connection:
+            if connection.execute(self.any_expired, {"look_moment": moment}).first() is None:
+                return ()
         query = select(self.table).where(
             self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
         )
         if limit is not None:
-            if limit < 1:
-                raise ValueError("the recovery limit must be positive")
             query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
-        # As in ``take``: no write lock when no lease expired.
-        with self.database.read() as connection:
-            if connection.execute(query.limit(1)).first() is None:
-                return ()
         if self.database.locks_rows:
             query = query.with_for_update(skip_locked=True)
         with self.database.write(WORK_SEQUENCE) as (connection, counter):

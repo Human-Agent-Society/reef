@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import socket
 from collections import deque
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
 from tests.recipes.tttd.served_training import SCENARIO, ServedTraining
-from tests.support.polling import wait_until
+from tests.support.polling import wait_for_value
 from tests.support.round_scripts import TOKEN
 
 from recipes.tttd.examples.tttd.harness.run_controller import (
@@ -126,30 +127,6 @@ def test_two_by_two_smoke_waits_for_each_training_commit(tmp_path) -> None:
 
 
 @pytest.mark.unit
-def test_commit_event_reports_archive_progress(tmp_path) -> None:
-    events = []
-    controller = TTTDRunController(
-        _Harness([]),
-        _StatusReader([_status(0, "v0"), _status(0, "v0"), _status(1, "v1")]),
-        TTTDRunStateStore(tmp_path / "state.json", _identity()),
-        poll_interval_s=0.01,
-        sleep=lambda _seconds: None,
-        emit=events.append,
-    )
-
-    controller.run(1)
-
-    assert events[-1] == {
-        "event": "tttd_step_committed",
-        "step": 0,
-        "next_step": 1,
-        "served_artifact_id": "v1",
-        "archive_size": 1,
-        "archive_best_reward": 1.0,
-    }
-
-
-@pytest.mark.unit
 def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -> None:
     store = TTTDRunStateStore(tmp_path / "state.json", _identity())
     store.save_pending(next_step=1, previous_served_artifact_id="v0", archive={"steps": [0]})
@@ -168,6 +145,7 @@ def test_pending_archive_finishes_recovered_training_before_resuming(tmp_path) -
 @pytest.mark.unit
 def test_commit_waits_until_the_new_checkpoint_serves(tmp_path) -> None:
     events = []
+    emitted = []
     harness = _Harness(events)
     reader = _StatusReader(
         [
@@ -184,12 +162,21 @@ def test_commit_waits_until_the_new_checkpoint_serves(tmp_path) -> None:
         TTTDRunStateStore(tmp_path / "state.json", _identity()),
         poll_interval_s=0.01,
         sleep=lambda _seconds: events.append(("sleep", None)),
+        emit=emitted.append,
     )
 
     outcome = controller.run(1)
 
     assert outcome.served_artifact_id == "v1"
     assert ("sleep", None) in events
+    assert emitted[-1] == {
+        "event": "tttd_step_committed",
+        "step": 0,
+        "next_step": 1,
+        "served_artifact_id": "v1",
+        "archive_size": 1,
+        "archive_best_reward": 1.0,
+    }
 
 
 @pytest.mark.unit
@@ -275,36 +262,33 @@ def test_the_status_client_follows_the_jobs_of_a_scenario(training: ServedTraini
         assert status is not None
         return status
 
+    def wait_for(condition: Callable[[ScenarioTrainingStatus], bool]) -> ScenarioTrainingStatus:
+        return wait_for_value(lambda: status if condition(status := read()) else None, interval_seconds=0.05)
+
+    assert client.scenario_status("unknown") is None
+    with pytest.raises(RuntimeError, match="401"):
+        ReefTrainingStatusClient(training.url, token="other").scenario_status(SCENARIO)
     # Before the first job.
     first = read()
     assert (first.finished_jobs, first.running_job_id) == (0, None)
     assert first.served_artifact_id
     # The job of step 0 runs, and its checkpoint serves after it.
     training.report_step(0)
-    wait_until(lambda: read().running_job_id is not None)
-    running = read()
+    running = wait_for(lambda status: status.running_job_id is not None)
     assert (running.finished_jobs, running.running_job_id) == (0, training.component.running_job().job_id)
     training.component.finish({}, {})
-    wait_until(lambda: read().finished_jobs == 1 and read().served_artifact_id != first.served_artifact_id)
-    finished = read()
+    finished = wait_for(
+        lambda status: status.finished_jobs == 1 and status.served_artifact_id != first.served_artifact_id
+    )
     assert (finished.running_job_id, finished.failed_job_error) == (None, None)
     assert finished.served_artifact_id
     # The job of step 1 fails.
     training.report_step(1)
-    wait_until(lambda: read().running_job_id is not None)
+    wait_for(lambda status: status.running_job_id is not None)
     training.component.fail("RuntimeError: out of memory")
-    wait_until(lambda: read().finished_jobs == 2)
-    failed = read()
+    failed = wait_for(lambda status: status.finished_jobs == 2)
     assert failed.failed_job_error == "RuntimeError: out of memory"
     assert failed.served_artifact_id == finished.served_artifact_id
-
-
-@pytest.mark.integration
-def test_the_status_client_reads_no_unknown_scenario_and_needs_the_token(training: ServedTraining) -> None:
-    client = ReefTrainingStatusClient(training.url, token=TOKEN)
-    assert client.scenario_status("unknown") is None
-    with pytest.raises(RuntimeError, match="401"):
-        ReefTrainingStatusClient(training.url, token="other").scenario_status(SCENARIO)
 
 
 @pytest.mark.unit

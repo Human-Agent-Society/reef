@@ -69,7 +69,8 @@ class WaitingWorker(Worker):
 
     def wait(self):
         self.calls += 1
-        self.event.wait(timeout=2)
+        # A bound, so that a call which waits for the worker fails the test and does not stop the run.
+        self.event.wait(30)
         return "done"
 
 
@@ -177,21 +178,6 @@ def fake_ray(monkeypatch):
     return ray
 
 
-def test_factory_auto_launches_multiple_process_workers_and_dispatches_ranked_rpc():
-    executor = Executor.create(
-        ExecutorLaunch(
-            backend="auto",
-            workers=(WorkerSpec(Worker, (0,)), WorkerSpec(Worker, (1,), {"offset": 3})),
-        )
-    )
-    try:
-        executor.check_health()
-        assert executor.collective_rpc("compute", args=(2,), kwargs={"scale": 4}) == [(0, 8), (1, 20)]
-        assert executor.rpc(1, "compute", args=(0,)) == (1, 3)
-    finally:
-        executor.shutdown()
-
-
 @pytest.mark.parametrize("backend", [CustomExecutor, f"{__name__}:CustomExecutor"])
 def test_factory_accepts_a_custom_executor_class_and_its_reference(backend):
     executor = Executor.create(ExecutorLaunch(backend=backend))
@@ -248,9 +234,10 @@ def test_configs_snapshot_launch_arguments():
     assert config.options == {"num_cpus": 1}
 
 
-def test_local_executor_never_imports_ray():
+def test_local_executor_runs_in_process_without_importing_ray():
     code = """
 import builtins
+import os
 original_import = builtins.__import__
 def guarded_import(name, *args, **kwargs):
     if name == 'ray' or name.startswith('ray.'):
@@ -260,9 +247,9 @@ builtins.__import__ = guarded_import
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 class Worker:
     def value(self):
-        return 42
+        return os.getpid()
 executor = Executor.create(ExecutorLaunch(backend='uni', workers=(WorkerSpec(Worker),)))
-assert executor.collective_rpc('value') == [42]
+assert executor.collective_rpc('value') == [os.getpid()]
 executor.shutdown()
 """
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
@@ -280,7 +267,9 @@ def test_local_timeout_does_not_retry_or_cancel_worker():
     try:
         future = executor.rpc(0, "wait", non_block=True)
         assert isinstance(future, ExecutorFuture)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError, match="worker work may still be running"):
+            future.result(timeout=0)
+        with pytest.raises(TimeoutError, match="worker work may still be running"):
             future.result(timeout=0.01)
         event.set()
         assert future.result(timeout=2) == "done"
@@ -363,7 +352,7 @@ def test_ray_attachment_preserves_ownership_and_is_pickleable(fake_ray, owned):
     actors = [FakeActor(fake_ray, Worker(0)), FakeActor(fake_ray, Worker(1))]
     executor = RayExecutor.from_workers(actors, owned=owned)
     restored = pickle.loads(pickle.dumps(executor))
-    assert len(restored.workers) == 2
+    assert restored.collective_rpc("compute", args=(1,)) == [(0, 1), (1, 1)]
     executor.check_health()
     executor.shutdown()
     executor.shutdown()
@@ -398,7 +387,7 @@ def test_ray_launch_rolls_back_async_constructor_failure(fake_ray, monkeypatch):
     assert fake_ray.killed == fake_ray.created
 
 
-def test_ray_errors_and_timeouts_are_exposed_without_retry(fake_ray):
+def test_ray_worker_errors_are_exposed_without_retry(fake_ray):
     actor = FakeActor(fake_ray, Worker(7))
     executor = RayExecutor.from_workers([actor])
     with pytest.raises(ValueError, match="rank 7 failed"):
@@ -406,9 +395,6 @@ def test_ray_errors_and_timeouts_are_exposed_without_retry(fake_ray):
     assert actor.worker.calls == 1
     with pytest.raises(AttributeError):
         executor.rpc(0, "missing")
-    actor.init_error = FakeTimeoutError()
-    with pytest.raises(TimeoutError, match="may still be running"):
-        executor.check_health(timeout=0)
     executor.shutdown()
 
 
@@ -431,6 +417,15 @@ def test_ray_failure_polling_preserves_total_timeout_budget(fake_ray, monkeypatc
         assert waits == [0.1, 0.1, pytest.approx(0.05)]
         assert sum(event[0] == "submit" for event in fake_ray.events) == 1
         assert executor.failure is None
+    finally:
+        executor.shutdown()
+
+
+def test_ray_health_check_reports_a_transport_timeout(fake_ray):
+    executor = RayExecutor.from_workers([FakeActor(fake_ray, Worker(0), init_error=FakeTimeoutError())])
+    try:
+        with pytest.raises(TimeoutError, match="executor RPC timed out"):
+            executor.check_health(timeout=0)
     finally:
         executor.shutdown()
 

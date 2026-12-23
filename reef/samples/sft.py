@@ -17,10 +17,10 @@ from dataclasses import dataclass
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.reports.teacher_context import TeacherContextReport
-from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import trained_turns
 from reef.protocol.samples import TrajectorySample
-from reef.samples.reports import ReportContext, ReportSamples
+from reef.samples.recorded import last_call_sample
+from reef.samples.reports import ReportContext, ReportSamples, SkippedReport
 
 #: ``demonstration`` trains the report's ``teacher_context``. ``response`` trains the recorded response.
 SFT_TARGETS = ("demonstration", "response")
@@ -59,7 +59,9 @@ class SFTSamples(ReportSamples):
     calls, for example an imported dataset example. The training component renders the sample with the model's chat
     template; a sample longer than ``max_tokens`` does not train (``extra.reef.max_tokens``).
 
-    Each valid report trains by itself and owns its inference records. A sample never goes stale
+    Each valid report trains by itself and owns its inference records. A report that references several requests, or a
+    request without a recorded reply, does not train, and neither does one without a ``teacher_context`` under
+    ``target: demonstration`` (``SkippedReport``). A sample never goes stale
     (``TrajectorySample.policy_sampled`` is false): staleness concerns tokens that an older model version sampled,
     and an SFT target is fixed text, not sampled tokens.
 
@@ -98,23 +100,18 @@ class SFTSamples(ReportSamples):
         trained_turns(trajectory.trajectory, keep_images=True)
         return self.limited(trajectory)
 
-    def make_sample(self, context: ReportContext) -> TrajectorySample:
+    def make_sample(self, context: ReportContext) -> TrajectorySample | SkippedReport:
         parsed = context.parsed_report
         if not isinstance(parsed, TeacherContextReport):
             raise ValueError(f"{type(self).__name__} requires the TeacherContextReport schema")
-        if len(context.ends) != 1:
-            raise ValueError(
-                f"an SFT report must reference one recorded request; report "
-                f"{context.report.agent_record_id} references {len(context.ends)}"
-            )
+        if self.target == "demonstration" and not parsed.teacher_context.strip():
+            return SkippedReport("it has no demonstration in metadata.teacher_context")
         # A reported score is only metadata. All samples train with the same weight.
-        sample = make_trajectory(context.ends, 0.0 if context.score is None else context.score)
-        steps = list(sample.trajectory["steps"])
-        if steps[-1]["source"] != "agent" or steps[-1].get("is_copied_context"):
-            raise ValueError("target response requires the recorded response message of the inference")
+        sample = last_call_sample(context, 0.0 if context.score is None else context.score)
+        if isinstance(sample, SkippedReport):
+            return sample
         if self.target == "demonstration":
-            if not parsed.teacher_context:
-                raise ValueError("target demonstration requires the report's teacher_context")
+            steps = list(sample.trajectory["steps"])
             # The demonstration replaces the recorded reply as the turn that trains.
             steps[-1] = {"step_id": steps[-1]["step_id"], "source": "agent", "message": parsed.teacher_context}
             sample = TrajectorySample(

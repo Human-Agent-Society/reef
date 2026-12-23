@@ -273,6 +273,10 @@ def test_selected_runtime_help_works_without_optional_gpu_modules(tmp_path):
     result = subprocess.run([sys.executable, "-c", script, str(path)], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "--inference.runtime.label" in result.stdout and "Lightweight label" in result.stdout
+    assert "--inference.upstream-url" in result.stdout and "--provider" in result.stdout
+    # Each scenario names its model, so no flag names the deployment's model.
+    assert "--inference.upstream-model" not in result.stdout and "--inference.model-path" not in result.stdout
+    assert "--no-reef.allow-implicit-scenario-creation" in result.stdout
 
 
 def test_a_training_recipe_resolves_its_fields_once_and_connects_nothing(extension, monkeypatch):

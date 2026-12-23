@@ -408,6 +408,46 @@ def test_metadata_and_snapshot_reads_share_one_git_workspace_safely(
 
 
 @pytest.mark.integration
+def test_a_tree_with_symlinks_is_committed_on_its_parent_after_an_older_snapshot_was_read(
+    tmp_path: Path, fake_git_lfs: None
+) -> None:
+    remote = tmp_path / "artifacts.git"
+    writer = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
+    root = writer.register(root_tree(tmp_path / "root"), metadata={})
+    head = writer.publish(root_tree(tmp_path / "head", {"rules.md": "newer"}), expected_parent=root)
+    other = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work-2", cache_dir=tmp_path / "cache-2")
+    for snapshot in (head, root):
+        other.snapshot_metadata(snapshot)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (tmp_path / "rules.md").write_text("newest")
+    (linked / "rules.md").symlink_to(tmp_path / "rules.md")
+    published = other.publish(Artifact.local(linked), expected_parent=head)
+    assert run_git("--git-dir", str(remote), "rev-parse", f"{published.revision}^") == head.revision
+
+
+@pytest.mark.integration
+def test_a_snapshot_is_fetched_once_for_each_clone(tmp_path: Path, fake_git_lfs: None) -> None:
+    remote, work, cache = tmp_path / "artifacts.git", tmp_path / "work", tmp_path / "cache"
+    writer = GitLFSRepositoryBackend("scenario", remote, work_dir=tmp_path / "writer", cache_dir=cache)
+    root = writer.register(root_tree(tmp_path / "root"), metadata={"generation": "root"})
+    # A clone of a path copies every object, and a clone of a URL only those of its branches.
+    reader = GitLFSRepositoryBackend("scenario", remote.as_uri(), work_dir=work, cache_dir=cache)
+    first = reader.snapshot_metadata(root)
+    assert first["generation"] == "root"
+
+    # A commit never changes: the clone answers without the remote.
+    remote.rename(tmp_path / "away.git")
+    assert reader.snapshot_metadata(root) == first
+    (tmp_path / "away.git").rename(remote)
+
+    # A new clone in place of the old one holds no snapshot yet.
+    shutil.rmtree(work / "repository")
+    GitLFSRepositoryBackend("scenario", remote.as_uri(), work_dir=work, cache_dir=cache)
+    assert reader.snapshot_metadata(root) == first
+
+
+@pytest.mark.integration
 def test_git_lfs_repository_registers_publishes_and_materializes(
     tmp_path: Path,
     fake_git_lfs: None,
@@ -584,11 +624,12 @@ exec git {service} "$@"
 def test_a_delete_ends_while_git_runs_in_the_clone(
     tmp_path: Path, fake_git_lfs: None, command: str, delete: str
 ) -> None:
-    factory = GitLFSRepositoryBackend.factory(
-        tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
-    )
+    remote, cache = tmp_path / "artifacts.git", tmp_path / "cache"
+    # Another process made the head, so the first read of it here runs a fetch.
+    writer = GitLFSRepositoryBackend("demo", remote, work_dir=tmp_path / "writer", cache_dir=cache)
+    head = writer.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
+    factory = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=cache)
     backend = factory("demo")
-    head = backend.register(root_tree(tmp_path / "root", {"rules.md": "old\n"}), metadata={})
     trained = root_tree(tmp_path / "trained", {"rules.md": "new\n"})
     clone = tmp_path / "work" / encoded_scenario("demo") / "repository"
     setting, service = ("uploadpack", "upload-pack") if command == "fetch" else ("receivepack", "receive-pack")
