@@ -18,6 +18,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.core.work.inference import ACTIVE, SERVING_KIND, SERVING_QUEUE, WITHDRAWAL, ScenarioModel
 from reef.inference.api.app import build_inference_app
+from reef.inference.api.service import KnownScenarios
 from reef.inference.contracts import EngineClients, FixedEngineClients, InferenceHandler
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.http import HttpInferenceHandler
@@ -251,6 +252,9 @@ def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path
                 response = await client.get(path, headers=HEADERS)
                 assert await response.json() == {
                     "artifact_id": "artifact-1",
+                    "requested_artifact_id": "artifact-1",
+                    "served_artifact_id": None,
+                    "generation": before.created_sequence,
                     "state": "pending",
                     "error": None,
                     "engine": None,
@@ -299,6 +303,9 @@ def test_startup_status_follows_work_and_a_retry_remains_starting(tmp_path: Path
                 # The plain HTTP handler cannot tell its engine's state.
                 assert await response.json() == {
                     "artifact_id": "artifact-1",
+                    "requested_artifact_id": "artifact-1",
+                    "served_artifact_id": "artifact-1",
+                    "generation": item.created_sequence,
                     "state": "ready",
                     "error": None,
                     "engine": None,
@@ -330,6 +337,9 @@ def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) 
                 status = await response.json()
                 assert status == {
                     "artifact_id": "artifact-1",
+                    "requested_artifact_id": "artifact-1",
+                    "served_artifact_id": None,
+                    "generation": coordination.serving_requests.current_request("math").created_sequence,
                     "state": "failed",
                     "error": "The inference engine did not start. Check the service logs.",
                     "engine": None,
@@ -341,9 +351,25 @@ def test_startup_failure_is_safe_and_withdrawal_is_not_starting(tmp_path: Path) 
                 assert response.status == 503
                 assert "Retry-After" not in response.headers
                 assert (await response.json())["error"]["type"] == "inference_start_failed"
-                coordination.serving_requests.request("math", WITHDRAWAL, control_lease_number=lease.number)
-                assert (await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)).status == 404
-                assert (await client.get("/reef/scenarios/unknown/inference/status", headers=HEADERS)).status == 404
+                withdrawal = coordination.serving_requests.request(
+                    "math", WITHDRAWAL, control_lease_number=lease.number
+                )
+                # A scenario that serves nothing is no missing scenario: the read answers its state.
+                response = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
+                assert response.status == 200
+                assert await response.json() == {
+                    "artifact_id": None,
+                    "requested_artifact_id": None,
+                    "served_artifact_id": None,
+                    "generation": withdrawal.created_sequence,
+                    "state": "not_serving",
+                    "error": None,
+                    "engine": None,
+                    "engine_detail": None,
+                    "engine_replicas": None,
+                    "startup": None,
+                }
+                # The model routes answer such a scenario as before.
                 response = await client.post("/v1/chat/completions", headers=HEADERS, json={"model": "any"})
                 assert response.status == 404
         finally:
@@ -417,6 +443,48 @@ def test_startup_status_does_not_guess_readiness_when_the_store_fails(tmp_path: 
     asyncio.run(check())
 
 
+class KnownMath(KnownScenarios):
+    """A deployment that holds the scenario ``math`` alone."""
+
+    def has(self, scenario: str) -> bool:
+        return scenario == "math"
+
+
+@pytest.mark.unit
+def test_an_unknown_scenario_is_not_found_and_a_known_one_without_a_request_is_not_serving(tmp_path: Path) -> None:
+    async def check() -> None:
+        coordination = memory_coordination()
+        storage = SQLiteScenarioStorage(tmp_path / "records")
+        app = build_inference_app(coordination, storage, Engines(), tokens=TOKEN, scenarios=KnownMath())
+        try:
+            async with TestClient(TestServer(app)) as client:
+                response = await client.get("/reef/scenarios/math/inference/status", headers=HEADERS)
+                assert response.status == 200
+                body = await response.json()
+                assert (body["state"], body["generation"], body["requested_artifact_id"]) == (
+                    "not_serving",
+                    None,
+                    None,
+                )
+
+                response = await client.get("/reef/scenarios/typo/inference/status", headers=HEADERS)
+                assert response.status == 404
+                assert (await response.json())["error"]["code"] == "scenario_not_found"
+
+                # A model call keeps the model routes' answer for both.
+                for scenario in ("math", "typo"):
+                    response = await client.post(
+                        "/v1/chat/completions", headers={**HEADERS, "x-reef-scenario": scenario}, json={"model": "m"}
+                    )
+                    assert response.status == 404
+                    assert await response.text() == f"scenario {scenario!r} has no inference startup request"
+        finally:
+            storage.close()
+            coordination.close()
+
+    asyncio.run(check())
+
+
 @pytest.mark.unit
 def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -> None:
     async def check() -> None:
@@ -441,6 +509,10 @@ def test_a_ready_old_route_does_not_make_its_replacement_ready(tmp_path: Path) -
                     prepare = {"phase": "prepare", "started_at": created_at, "ended_at": None, "detail": None}
                     assert await response.json() == {
                         "artifact_id": "artifact-2",
+                        "requested_artifact_id": "artifact-2",
+                        # The old route still serves its artifact while the new one starts.
+                        "served_artifact_id": "artifact-1",
+                        "generation": coordination.serving_requests.current_request("math").created_sequence,
                         "state": "pending",
                         "error": None,
                         "engine": None,

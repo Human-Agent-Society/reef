@@ -60,6 +60,7 @@ from reef.execution.workers import SERVICE_NAMES, ServiceWorkers
 from reef.inference.api.app import add_inference_routes, deployment_replica
 from reef.inference.api.routed import ReplicaRecords, add_replica_routing
 from reef.inference.api.served_models import ServedModelsCache
+from reef.inference.api.service import RegisteredScenarios
 from reef.observability.factory import build_record_observer
 from reef.storage.coordination.store import Coordination, instance_id
 from reef.storage.data.store import DataStore
@@ -123,6 +124,7 @@ class InferenceApp(ServiceApp):
                     inference_timeout_s=settings.inference_timeout_s,
                     for_codex=deployment_adapter(settings) == "codex",
                     connection_limit=settings.inference_connection_limit,
+                    scenarios=None if backends is None else RegisteredScenarios(backends),
                 ),
             )
             if settings.routing_manifest is not None:
