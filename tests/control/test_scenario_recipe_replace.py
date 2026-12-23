@@ -191,6 +191,14 @@ def test_a_recipe_left_by_an_interrupted_creation_is_not_the_recipe_of_the_next_
 
     dispatcher.storage.write_settings("code", ScenarioSettings(recipe=recipe))
     assert dispatcher.lifecycle.create_scenario("code")[0].recipe_setting is None
+    dispatcher.lifecycle.delete_scenario("code")
+
+    # JSON's true and 1 are equal in Python, and still two recipes.
+    left, given = ({"implementation": POLICY, "config": {"job_parameters": {"x": value}}} for value in (True, 1))
+    dispatcher.storage.write_settings("art", ScenarioSettings(recipe=left))
+    dispatcher.lifecycle.create_scenario("art", recipe=given)
+    kept = dispatcher.storage.read_settings("art").recipe
+    assert kept is not None and kept["config"]["job_parameters"]["x"] is not True
 
 
 def test_set_recipe_unloads_published_instance_when_scenario_reloaded_fails(held, monkeypatch) -> None:
