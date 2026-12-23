@@ -1237,10 +1237,11 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     # The trial never ran: the environment, not the tree, failed it.
     assert scored.score.is_failed and scored.failure is not None
     assert scored.failure.stage == "trial" and scored.failure.cause == "docker build failed"
-    # A verifier that ran and wrote nothing is the agent's loss: it scores through the scorer.
+    # A verifier that ran and wrote nothing gave no score: a 0 would judge the tree for the verifier's fault.
     wrote_nothing = TaskResult(exit_code=1, stdout="", stderr="", trajectory=(row(""),), residue=())
     scored = worker.score_result(wrote_nothing, "task one", MODELS)
-    assert scored.score == RolloutScore.scored(0.0) and scored.failure is not None and scored.failure.stage == "exit"
+    assert scored.score.is_failed and scored.failure is not None
+    assert scored.failure.stage == "verifier" and scored.failure.cause == "the verifier for 'task one' wrote no reward"
 
 
 def test_a_task_run_with_atif_steps_scores_by_its_verifier() -> None:

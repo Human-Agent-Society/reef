@@ -361,6 +361,21 @@ def test_a_rollout_whose_inference_service_failed_its_last_call_gets_no_score_an
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("reward", [None, float("nan"), float("inf")], ids=["none", "nan", "inf"])
+def test_a_trial_whose_verifier_gave_no_finite_reward_fails_as_a_failed_verifier_and_never_scores_0(tmp_path, reward):
+    # The agent called the model and the trial ended with no error, but the verifier wrote no finite reward.
+    lab = CallingLab(1, reward=reward)
+    with scripted_provider([ANSWER]) as (url, _):
+        queue, (value,), worker, _ = provider_rollouts(tmp_path, url, lab)
+        assert worker.run_once()
+    item = queue.read(EVALUATIONS_QUEUE, value.item_id())
+    rewards = {} if reward is None else {"reward": reward}
+    assert (item.state, item.attempt_count, item.result) == ("queued", 1, None)
+    assert item.error == f"ReefError: the verifier gave no finite reward: {rewards}"
+    assert item.metadata[FAILURE_CAUSE_METADATA] == {"attempt": 1, "cause": "verifier_failed"}
+
+
+@pytest.mark.unit
 def test_a_rate_limited_call_is_sent_again_in_the_same_sandbox_and_the_rollout_scores(tmp_path, monkeypatch):
     monkeypatch.setattr(artifact_endpoint, "RATE_LIMIT_FIRST_WAIT_SECONDS", 0.01)
     busy = (429, {"error": {"message": "No deployments available for selected model"}}, {"Retry-After": "0"})

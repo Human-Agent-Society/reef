@@ -103,7 +103,11 @@ def failed_attempt(error: Exception, attempt: int, cause: str) -> ItemAttemptFai
 def trial_result(
     attempt: int, runner: TaskRolloutRunner, result: TaskRollout, calls: RolloutCalls, exception_type: str | None
 ) -> RolloutResult:
-    """Score the trial or classify its failure for retry, deferral or permanent refusal."""
+    """Score the trial or classify its failure for retry, deferral or permanent refusal.
+
+    A trial that ended with no error and no reward gets no score: its verifier wrote no reward, or one that is not a
+    finite number. The attempt fails with the cause ``verifier_failed``, and never scores 0.
+    """
     if exception_type in SANDBOX_CAPACITY_ERRORS:
         raise ItemDeferredError(f"waiting for sandbox capacity: {result.error}")
     if exception_type in SANDBOX_REQUEST_ERRORS:
@@ -127,10 +131,11 @@ def trial_result(
         raise failed_attempt(ReefError(service_failure), attempt, "provider_unavailable")
     unscored = None
     if runner.policy_model is None:
-        # The agent calls no model, so no call can be missing. A trial without a reward did not reach the end of its
-        # verifier: the attempt fails with the reason, and the rollout is retried as any other failed attempt.
-        if result.reward is None:
-            unscored = ReefError(f"the trial gave no reward: {result.error or 'its verifier wrote none'}")
+        # The agent calls no model, so no call can be missing. A trial that failed with no reward did not reach the
+        # end of its verifier: the attempt fails with the reason, and the rollout is retried as any other failed
+        # attempt.
+        if result.reward is None and result.error:
+            unscored = ReefError(f"the trial gave no reward: {result.error}")
     elif not calls.answered:
         # A verifier can write a reward with no call, so that reward says nothing of the candidate's model. A
         # trial whose sandbox did not start makes no call either, so the attempt fails with the reason, and
@@ -140,6 +145,13 @@ def trial_result(
         if exception_type in TRIAL_EXCEPTION_CAUSES:
             raise failed_attempt(unscored, attempt, TRIAL_EXCEPTION_CAUSES[exception_type])
         raise unscored
+    # A trial that ended with no error ran its verifier. The runner gives no reward when the verifier wrote none or
+    # one that is not a finite number (``rollout_reward``). A score of 0 would then judge the candidate for a fault
+    # of the verifier, so the attempt fails with the cause of a failed verifier.
+    if result.reward is None and not result.error:
+        raise failed_attempt(
+            ReefError(f"the verifier gave no finite reward: {dict(result.rewards)}"), attempt, "verifier_failed"
+        )
     score = runner.rollout_score(result)
     if score.is_failed:
         # The rollout's item finishes with this score, so the item has no error; keep the reason in the result.

@@ -479,7 +479,8 @@ not need to read ``error``.
    * - ``sandbox_start_failed``
      - the sandbox service refused the sandbox request, or the sandbox did not start.
    * - ``verifier_failed``
-     - the verifier ran out of time or wrote no reward.
+     - the verifier ran out of time, wrote no reward, or wrote a reward that is not a finite number. Such a
+       rollout never scores 0.
    * - ``harness_error``
      - of any other failure. A rollout that an older Reef ended also has this cause.
 
