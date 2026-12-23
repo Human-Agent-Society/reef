@@ -101,7 +101,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
         ``ReefError`` when a later Reef wrote the tables."""
         if memory_name is not None and database is not None:
             raise ValueError("a database is in a file or in a named memory database, not both")
-        if memory_name is not None and not create:
+        if not create and (memory_name is not None or database is None or str(database) == ":memory:"):
             raise ValueError("create=False applies only to a file database")
         self._database = ":memory:" if database is None else str(database)
         if self._database != ":memory:" and create:
@@ -314,13 +314,12 @@ class SQLiteScenarioStorage(ScenarioStorage):
             if not database.exists():
                 return ScenarioSettings()
             try:
-                opened = SQLiteScenarioDatabase(database, create=False)
+                with closing(SQLiteScenarioDatabase(database, create=False)) as opened:
+                    return opened.read_settings()
             except OperationalError:
                 if not database.exists():
                     return ScenarioSettings()
                 raise
-            with closing(opened):
-                return opened.read_settings()
 
     def write_settings(self, scenario: str, settings: ScenarioSettings) -> None:
         with self._lock:

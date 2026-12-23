@@ -226,6 +226,43 @@ def test_read_settings_creates_no_database_when_file_is_archived_after_exists_ch
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("database", [None, ":memory:"])
+def test_sqlite_scenario_database_refuses_create_false_for_in_memory_database(database: str | None) -> None:
+    with pytest.raises(ValueError, match="create=False applies only to a file database"):
+        SQLiteScenarioDatabase(database, create=False)
+
+
+@pytest.mark.unit
+def test_read_settings_handles_operational_error_when_database_is_removed_during_read(
+    storages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, second = storages
+
+    def remove_then_fail(self: SQLiteScenarioDatabase) -> ScenarioSettings:
+        for path in second.state_paths("math"):
+            path.unlink(missing_ok=True)
+        raise OperationalError("SELECT 1", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(SQLiteScenarioDatabase, "read_settings", remove_then_fail)
+    assert second.read_settings("math") == ScenarioSettings()
+    assert not any(path.exists() for path in second.state_paths("math"))
+
+
+@pytest.mark.unit
+def test_read_settings_reraises_operational_error_when_database_still_exists(
+    storages, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage, _ = storages
+
+    def fail_read(self: SQLiteScenarioDatabase) -> ScenarioSettings:
+        raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(SQLiteScenarioDatabase, "read_settings", fail_read)
+    with pytest.raises(OperationalError, match="database is locked"):
+        storage.read_settings("math")
+
+
+@pytest.mark.unit
 def test_a_read_of_the_settings_makes_the_tables_of_a_new_file(storages) -> None:
     storage, _ = storages
     for file in storage.state_paths("math"):
