@@ -38,7 +38,9 @@ from reef.storage.data.tasks import GenerationState, TaskStoreError, TaskStoreRe
 from reef.storage.scenario.data_service import (
     DataServiceCredentials,
     DataServiceReads,
+    ServiceSampleListing,
     ServiceTaskReads,
+    ServiceTaskStoreReads,
     StaticDataServiceCredentials,
     read_json,
 )
@@ -759,8 +761,15 @@ def test_a_recipe_in_its_own_process_reads_its_task_store_through_the_data_servi
     ],
 )
 def test_a_data_service_url_that_could_expose_the_token_is_refused(url: str, error: str) -> None:
+    credentials = StaticDataServiceCredentials(TOKEN)
     with pytest.raises(ValueError, match=error):
-        DataServiceReads(url, StaticDataServiceCredentials(TOKEN))
+        DataServiceReads(url, credentials)
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskReads(url, credentials, "math")
+    with pytest.raises(ValueError, match=error):
+        ServiceTaskStoreReads(url, credentials, "math", "generated-tasks")
+    with pytest.raises(ValueError, match=error):
+        ServiceSampleListing(url, credentials, "math")
     with pytest.raises(ValueError, match=error):
         DataClient(url, token=TOKEN)
 

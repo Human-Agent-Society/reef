@@ -100,17 +100,18 @@ def read_json(
 class ServiceTaskStoreReads(TaskStoreReads):
     """The reads of the task store ``name`` of ``scenario``, which the data service at ``url`` answers.
 
-    Values: ``url`` is the data service's base URL without a trailing slash, ``credentials`` the source of each
-    read's bearer token, and ``scenario`` and ``name`` non-empty strings. Each read sends one request with the
+    Values: ``url`` is the data service's base URL without a trailing slash, with HTTPS unless its host is loopback
+    (``service_url``), ``credentials`` the source of each read's bearer token, and ``scenario`` and ``name`` non-empty
+    strings. Each read sends one request with the
     credential of ``scenario``; an answer other than 200, a request that fails, or a source that gives no credential
     raises ``TaskStoreError``.
     Purpose: ``ServiceTaskReads.open`` makes one.
     """
 
     def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str, name: str) -> None:
-        if not url or not scenario or not name:
-            raise ValueError("a task store read names the data service, the scenario and the store")
-        self.url = url.rstrip("/")
+        if not scenario or not name:
+            raise ValueError("a task store read names the scenario and the store")
+        self.url = service_url(url, "data.url")
         self.credentials = credentials
         self.scenario = scenario
         self.name = name
@@ -171,12 +172,15 @@ class ServiceTaskReads(TaskReads):
     """Opens the reads of the task stores of ``scenario`` that the data service at ``url`` answers, with the
     credentials of ``credentials``.
 
+    Values: as ``ServiceTaskStoreReads``, without ``name``.
     Purpose: ``DataServiceReads.task_reads`` makes one for the trainers of a scenario when the deployment names the
     data service (``data.url``).
     """
 
     def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
-        self.url = url
+        if not scenario:
+            raise ValueError("a task read names the scenario")
+        self.url = service_url(url, "data.url")
         self.credentials = credentials
         self.scenario = scenario
 
@@ -193,9 +197,9 @@ class ServiceSampleListing(SampleListing):
     """
 
     def __init__(self, url: str, credentials: DataServiceCredentials, scenario: str) -> None:
-        if not url or not scenario:
-            raise ValueError("a sample listing names the data service and the scenario")
-        self.url = url.rstrip("/")
+        if not scenario:
+            raise ValueError("a sample listing names the scenario")
+        self.url = service_url(url, "data.url")
         self.credentials = credentials
         self.scenario = scenario
 
