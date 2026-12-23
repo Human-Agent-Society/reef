@@ -17,6 +17,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
+from reef.core.errors import InternalError
 from reef.core.training_jobs import SavedCheckpoint
 from reef.core.trajectory.rendering import ChatTemplate, TokenizerChatTemplate, needs_rendering, rendered_job_data
 from reef.execution.executor.base import resolve
@@ -83,7 +84,7 @@ SERVING_DISPOSE_TIMEOUT_S = 120.0
 SERVING_LOCK_FILE = "reef-serving.lock"
 
 
-class WorkerReleaseError(RuntimeError):
+class WorkerReleaseError(InternalError, RuntimeError):
     """A failed start could not release the workers, the engines or the GPUs that it took, so they can still be in use.
 
     ``start_slime_runner`` raises it from the error of the release. The driver then exits with
