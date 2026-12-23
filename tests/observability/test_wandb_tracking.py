@@ -680,3 +680,60 @@ def test_blocking_init_on_one_scenario_does_not_block_another_and_skips_unchange
         run for run, call in zip(client.runs, client.init_calls, strict=True) if call["group"] == "pg/fast"
     )
     assert fast_run.config.updates == 0
+
+
+def test_a_namespace_write_that_waits_beside_a_train_from_never_reopens_the_finished_run() -> None:
+    import threading
+
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = _context()
+    scenario_logger = tracker.bind_scenario(
+        scenario=context.scenario,
+        recipe=context.recipe,
+        source_artifacts=context.source_artifacts,
+        run_segment=0,
+    )
+    picked = threading.Event()
+    release = threading.Event()
+    run_lock = tracker._run_lock
+
+    def pausing_run_lock(run_id: str):
+        # The namespace write has picked its run and waits before its run lock.
+        if threading.current_thread().name == "namespace" and not picked.is_set():
+            picked.set()
+            assert release.wait(timeout=5.0)
+        return run_lock(run_id)
+
+    tracker._run_lock = pausing_run_lock  # type: ignore[method-assign]
+    write = threading.Thread(
+        target=scenario_logger.log, args=({"records/unread_count": 1},), kwargs={"namespace": "operations"}
+    )
+    write.name = "namespace"
+    rotation = threading.Thread(
+        target=tracker.record_train_from,
+        args=(
+            TrainFromExperimentEvent(
+                scenario=context.scenario,
+                recipe=context.recipe,
+                commit_number=8,
+                run_segment=0,
+                start_artifacts=context.source_artifacts,
+            ),
+        ),
+    )
+    write.start()
+    try:
+        assert picked.wait(timeout=5.0)
+        rotation.start()
+        rotation.join(timeout=0.3)
+    finally:
+        release.set()
+        write.join(timeout=5.0)
+        rotation.join(timeout=5.0)
+    assert not write.is_alive() and not rotation.is_alive()
+    # The write went to the run it picked before that run finished; the next segment opened once and starts clean.
+    assert len(client.init_calls) == 2
+    first, second = client.runs
+    assert first.finished and [row["operations/records/unread_count"] for row, _ in first.logged] == [1]
+    assert not second.finished and second.logged == []
