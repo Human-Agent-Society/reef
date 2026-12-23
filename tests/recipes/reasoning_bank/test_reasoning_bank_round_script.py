@@ -888,11 +888,13 @@ def test_the_config_can_name_a_model_outside_reef(start: Any, model: ScriptedMod
 
 
 @pytest.mark.integration
-def test_active_alone_names_the_model_that_the_scenario_serves(start: Any) -> None:
-    rounds = start({"judge_model": "served"})
+def test_active_alone_names_the_model_that_the_scenario_serves(start: Any, model: ScriptedModel) -> None:
+    # An older config can hold an entry with the old name, which must not get the runs now.
+    rounds = start({"judge_model": "served", "models": {"served": {"url": model.url, "model": "big-model"}}})
     rounds.accept(recorded_call("i1", "one"))
     stderr = rounds.step().stderr
-    assert "models has no entry 'served'" in stderr and "active names the model that the scenario serves" in stderr
+    assert "served is no name of a model: active names the model that the scenario serves" in stderr
+    assert model.prompts == []
 
 
 @pytest.mark.integration

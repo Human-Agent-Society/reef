@@ -120,7 +120,13 @@ class ReefServer:
     """
 
     def __init__(self, url: str, token: str | None, timeout_s: float = 120.0) -> None:
-        if not url.lower().startswith(("http://", "https://")):
+        try:
+            parts = urllib.parse.urlsplit(url)
+            # Reading the port checks it.
+            usable = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+        except ValueError:
+            usable = False
+        if not usable:
             raise DeployConfigError(
                 f"the address of Reef is {url!r}: set --url or REEF_URL to an http or https URL, such as {DEFAULT_URL}"
             )

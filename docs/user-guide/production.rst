@@ -327,7 +327,8 @@ A missing source stops the whole scenario, not only its recipe: control does not
 not train, and requests that control must load it for answer 400 with ``no recipe source <sha256>``. After the start,
 ``preload_errors`` of ``GET /reef/status`` names each such scenario. Other scenarios are not affected. To repair the
 scenario without a restart, `upload the source again
-<../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__.
+<../reference/http-api-scenarios.rst#put-reef-recipe-sources-sha256>`__. Then send ``GET /reef/scenarios/{scenario}/recipe-runs``,
+which makes control load the scenario. The upload alone does not.
 
 Train
 -----

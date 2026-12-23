@@ -147,6 +147,9 @@ def model_of(reef: Reef, name: str, config: Mapping[str, Any]) -> Model:
         if reef.model_url is None:
             raise SystemExit("the scenario serves no model: name another one in models, judge_model and extract_model")
         return Model(reef.model_url, name, reef.model_token, str(config.get("served_api", "openai")))
+    if name == "served":
+        # The old name of active. An entry of models with this name would send the runs to another model in silence.
+        raise SystemExit("served is no name of a model: active names the model that the scenario serves")
     entry = (config.get("models") or {}).get(name)
     if not isinstance(entry, dict) or not entry.get("url") or not entry.get("model"):
         raise SystemExit(

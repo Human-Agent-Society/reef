@@ -199,9 +199,11 @@ def test_the_help_of_each_command_says_what_it_does_and_takes(command: str, caps
 def test_an_unusable_address_or_token_is_an_error_that_names_the_variable_and_no_token(monkeypatch, capsys) -> None:
     # The shell gives an empty --url for "$REEF_URL" when the variable is not set.
     monkeypatch.delenv("REEF_URL", raising=False)
-    with pytest.raises(SystemExit):
-        cli_main(["recipe", "status", "s", "--url", ""])
-    assert "the address of Reef is '': set --url or REEF_URL to an http or https URL" in capsys.readouterr().err
+    for url in ("", "reef.test:8900", "http://", "http://[::1", "http://reef.test:port"):
+        with pytest.raises(SystemExit):
+            cli_main(["recipe", "status", "s", "--url", url])
+        error = capsys.readouterr().err
+        assert f"the address of Reef is {url!r}: set --url or REEF_URL to an http or https URL" in error
     monkeypatch.setenv("REEF_TOKEN", "secret-value\n")
     with pytest.raises(SystemExit):
         cli_main(["recipe", "status", "s", "--url", "http://127.0.0.1:9"])
