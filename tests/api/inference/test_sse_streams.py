@@ -227,6 +227,17 @@ def test_sse_relay_aggregates_text_in_single_pass_and_stream_record_reuses_it() 
     asyncio.run(relay.finish())
     assert relay.aggregated_text == aggregate_sse_text(joined) == "partial"
     assert relay.error == INFERENCE_ABORT_ERROR
+    # The text ends at the first [DONE], even inside a joined frame.
+    after_done = (
+        'data: {"choices":[{"index":0,"delta":{"content":"A"}}]}\n'
+        "data: [DONE]\n"
+        'data: {"choices":[{"index":0,"delta":{"content":"B"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    relay = SSERelay("/v1/chat/completions", SinkResponse(), for_codex=False, captured_stream=False)  # type: ignore[arg-type]
+    asyncio.run(relay.feed(after_done.encode("utf-8")))
+    asyncio.run(relay.finish())
+    assert relay.aggregated_text == aggregate_sse_text(after_done) == "A"
 
     reused = stream_record(FakeStream(), b"not sse", complete=True, aggregated_text="precomputed")
     assert reused["message"] == {"role": "assistant", "content": "precomputed"}

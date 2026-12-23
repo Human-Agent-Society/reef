@@ -1736,12 +1736,19 @@ def test_standby_serving_worker_throttles_requeue_expired_and_skips_existing_due
         return original_append_many(items)
 
     monkeypatch.setattr(worker.queue, "append_many", tracked_append_many)
+    # The worker takes no item in these rounds, so the stop stays due and its queue item stays queued.
+    with monkeypatch.context() as no_take:
+        no_take.setattr(worker.queue, "take", lambda *args, **kwargs: None)
+        worker.run_once()
+        assert len(appends) == 1 and len(appends[0]) == 1
+        [stop_item] = appends[0]
+        assert control.coordination.served_models.due_stops(time.time()) == (ScheduledStop(served, 0.0),)
+        assert worker.queue.read(SERVING_QUEUE, stop_item.id) is not None
+        # Running again while the stop is still due skips append_many because read_items(..., payload=False) finds it.
+        appends.clear()
+        worker.run_once()
+        assert appends == []
     assert worker.run_once()
-    assert len(appends) == 1 and len(appends[0]) == 1
-    # Running again while the stop is still due skips append_many because read_items(..., payload=False) finds it.
-    appends.clear()
-    worker.run_once()
-    assert appends == []
 
     # A standby worker without ownership throttles requeue_expired() to once per 5 seconds.
     standby = ServingWorker(

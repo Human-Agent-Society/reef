@@ -526,7 +526,17 @@ def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> No
         with registry.lock_for(scenario):
             return original_desired(scenario)
 
+    second_tried = Event()
+    second_got_the_lock_at_once: list[bool] = []
+
     def publish_under_registry_lock() -> None:
+        # Try the registry lock without waiting first, so the test sees whether the first publish holds it.
+        with registry.lock_for("math", blocking=False) as acquired:
+            second_got_the_lock_at_once.append(acquired)
+            second_tried.set()
+            if acquired:
+                publisher.publish(registry.scenario, now=2.0)
+                return
         with registry.lock_for("math"):
             publisher.publish(registry.scenario, now=2.0)
 
@@ -537,6 +547,9 @@ def test_publish_under_registry_lock_matches_lock_order_without_deadlock() -> No
     first.start()
     assert entered_desired.wait(5.0)
     second.start()
+    assert second_tried.wait(5.0)
+    # The first publish took the registry lock before its scenario lock, so the second one waits for it.
+    assert second_got_the_lock_at_once == [False]
     release_desired.set()
     first.join(5.0)
     second.join(5.0)

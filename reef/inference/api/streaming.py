@@ -11,7 +11,7 @@ from aiohttp import web
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data, frame_payloads, stream_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR
-from reef.inference.chat_streaming import sse_failure
+from reef.inference.chat_streaming import is_error_event, payload_failure
 from reef.inference.contracts import InferenceStream
 
 UNSET_AGGREGATED_TEXT = object()
@@ -260,6 +260,7 @@ class SSERelay:
         self.stream_error: str | None = None
         self.text_parts: list[str] = []
         self.text_disqualified = False
+        self.text_done = False
 
     @property
     def aggregated_text(self) -> str | None:
@@ -328,19 +329,24 @@ class SSERelay:
                     continue
                 raise ValueError("the engine sent data after its terminal event")
             # A sender that leaves out the empty lines between events puts several payloads in one frame
-            # (``frame_payloads``); each one counts for the failure and the text, as ``stream_events`` reads them.
-            payloads = [parsed for part in frame_payloads(frame) if (parsed := parse_sse_payload(part)) is not None]
+            # (``frame_payloads``). Each one counts for the failure; the text stops at the first ``[DONE]``, as
+            # ``stream_events`` reads it. The frame's event line is read once.
             payload = parse_sse_payload(data)
-            failure = next(
-                (found for part in payloads if (found := sse_failure(frame, payload=part)) is not None),
-                sse_failure(frame, payload=None),
-            )
+            failure = "the provider reported a stream error" if is_error_event(frame) else None
+            for part in frame_payloads(frame):
+                if part == SSE_DONE:
+                    self.text_done = True
+                    continue
+                parsed = payload if part == data else parse_sse_payload(part)
+                if parsed is None:
+                    continue
+                failure = failure or payload_failure(parsed)
+                if not self.text_done:
+                    self.record_text_delta(parsed)
             if failure is not None:
                 self.error = self.error or failure
                 if failure != INFERENCE_ABORT_ERROR:
                     self.stream_error = self.stream_error or failure
-            for part in payloads:
-                self.record_text_delta(part)
             if self.for_codex:
                 frame = frame_for_codex_from_payload(frame, payload)
             if is_terminal_sse_payload(self.path, data, payload):

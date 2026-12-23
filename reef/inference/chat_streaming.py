@@ -25,7 +25,7 @@ def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UN
     which gives ``INFERENCE_ABORT_ERROR``. A frame without a JSON object reports none. The check needs no native
     capture, and a missing finish reason is not a failure.
     """
-    if any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines()):
+    if is_error_event(frame):
         return "the provider reported a stream error"
     if payload is UNSET_SSE_PAYLOAD:
         try:
@@ -34,6 +34,16 @@ def sse_failure(frame: bytes, *, payload: Mapping[str, Any] | object | None = UN
             return None
     else:
         parsed = payload
+    return payload_failure(parsed)
+
+
+def is_error_event(frame: bytes) -> bool:
+    """Whether the SSE ``frame`` names the ``error`` event in its ``event:`` line."""
+    return any(line.startswith(b"event:") and line[6:].strip() == b"error" for line in frame.splitlines())
+
+
+def payload_failure(parsed: object) -> str | None:
+    """The failure that one parsed SSE payload reports, as ``sse_failure`` reads it, without the frame's event line."""
     if not isinstance(parsed, Mapping):
         return None
     if inference_aborted(parsed):
