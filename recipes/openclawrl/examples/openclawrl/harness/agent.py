@@ -73,6 +73,9 @@ TURN_TIMEOUT_S = 600
 SHIM_PORT = 29101
 #: How often to ask the judge whether its reaction has landed.
 REACTION_POLL_S = 2.0
+#: How long the engines may take to serve the scenario, and how often to ask.
+SERVING_TIMEOUT_S = 1800
+SERVING_POLL_S = 2.0
 
 STATE_DIR = "/reef_eval/state"
 HERMES_HOME = f"{STATE_DIR}/hermes"
@@ -198,6 +201,7 @@ class HermesStreamAgent(BaseAgent):
         existing = (await self._exec(environment, f"cat {STATE_DIR}/scenario 2>/dev/null || true")).strip()
         if existing:
             await asyncio.to_thread(self._require_running_recipe, existing)
+            await self._wait_until_serving(existing)
             return existing
         minted = f"{SCENARIO_PREFIX}-{uuid.uuid4().hex[:12]}"
         # The inference routes serve only a scenario that exists: create it, and start the recipe on it, before hermes
@@ -206,7 +210,22 @@ class HermesStreamAgent(BaseAgent):
         await self._exec(
             environment, f"mkdir -p {STATE_DIR} && printf %s {shlex.quote(minted)} > {STATE_DIR}/scenario"
         )
+        await self._wait_until_serving(minted)
         return minted
+
+    async def _wait_until_serving(self, scenario: str) -> None:
+        """Return once the engines serve ``scenario``. They start after the scenario exists, and Reef refuses its
+        calls before: hermes could end its first session without a turn. ``TimeoutError`` after ``SERVING_TIMEOUT_S``.
+        """
+        client = ReefClient(self._reef_url, token=TOKEN)
+        deadline = time.monotonic() + SERVING_TIMEOUT_S
+        while True:
+            status = await asyncio.to_thread(client.get, f"/reef/scenarios/{scenario}/inference/status")
+            if status["state"] == "ready":
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"scenario {scenario!r} does not serve: {status}")
+            await asyncio.sleep(SERVING_POLL_S)
 
     def _start_recipe(self, scenario: str) -> None:
         """Create ``scenario`` and start the recipe directory on it. This environment has no Reef, so the command of

@@ -356,6 +356,17 @@ class TestHarness:
             recipe_cli.main(command[2:])
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+        serving = iter([{"state": "starting"}, {"state": "ready"}])
+        read = []
+
+        def get(client, path):
+            # Hermes makes no call before the engines serve the scenario.
+            assert not any("hermes chat" in command for command in environment.commands)
+            read.append(path)
+            return next(serving)
+
+        monkeypatch.setattr(agent_module, "SERVING_POLL_S", 0)
+        monkeypatch.setattr(agent_module.ReefClient, "get", get)
         monkeypatch.setattr(recipe_cli, "run_recipe", run_recipe)
         monkeypatch.setattr(agent_module.subprocess, "run", run_command)
         monkeypatch.setattr(agent, "_start_shim", lambda _scenario, session: (stamped.append(session), FakeShim())[1])
@@ -372,6 +383,7 @@ class TestHarness:
         config = {**json.loads((EXAMPLE / "config.json").read_text()), "prm_url": AGENT_ARGUMENTS["prm_url"]}
         recipe = REPO_ROOT / "recipes" / "openclawrl" / "recipe"
         assert started == [(AGENT_ARGUMENTS["reef_url"], scenario, recipe, AGENT_ARGUMENTS["model"], config)]
+        assert read == [f"/reef/scenarios/{scenario}/inference/status"] * 2
         # The recipe reads each key of the config.
         assert set(config) <= set(read_recipe_manifest(recipe).config)
         # One position, one tagged conversation: the processor correlates on
