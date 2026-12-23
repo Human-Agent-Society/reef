@@ -201,41 +201,48 @@ def test_the_tool_lists_are_what_a_session_offers_and_claude_replaces_every_argu
     assert "replaces every $ARGUMENTS in the file" in harness_facts("claude").command
 
 
-def test_the_dsh_tools_are_the_26_a_pinned_dsh_session_offers() -> None:
-    """dsh 0.1.2-alpha.5's standard preset offers these 26 tools (read from a recorded dsh session); a version
-    bump fails here, so someone checks the list again."""
+def test_the_dsh_tools_are_the_33_a_pinned_dsh_session_offers() -> None:
+    """dsh 0.3.0-rc.4's standard preset offers these 33 tools (read from a dsh web session on macOS), and web_search
+    with a DeepSeek key; a version bump fails here, so someone checks the list again."""
     offered = [
+        "apply_patch",
         "ask_user_question",
         "bash",
+        "cordis_inspect",
         "create_goal",
+        "cua_run_code",
         "edit",
-        "exit_plan_mode",
         "get_goal",
         "glob",
         "grep",
-        "interrupt_agent",
         "job_kill",
         "job_list",
         "job_output",
         "list_agents",
-        "ralph",
+        "list_subagent_models",
+        "plugin_manager",
+        "present",
         "read",
         "read_image",
+        "schedule_create",
+        "schedule_edit",
+        "schedule_list",
+        "schedule_view",
         "send_message",
         "skill",
         "subagent",
         "subagent_fork",
         "todo_write",
         "update_goal",
+        "wait_agent",
         "web_fetch",
-        "web_search",
         "workflow",
         "write",
     ]
     install = get_adapter("dsh").install
-    assert install is not None and install.version == "0.1.2-alpha.5"
+    assert install is not None and install.version == "0.3.0-rc.4"
     listed = set(re.findall(r"[a-z_]+", harness_facts("dsh").tools))
-    assert len(offered) == 26 and set(offered) <= listed
+    assert len(offered) == 33 and {*offered, "web_search"} <= listed
 
 
 def test_opencode_enters_a_mode_by_selecting_its_agent_and_leaves_it_through_agents_and_a_leave_turn() -> None:

@@ -46,7 +46,7 @@ def adapter_agent_kwargs(
         "version": install.version,
         "binary": descriptor.binary,
         "argv": list(descriptor.argv),
-        "env": headless_env(descriptor, Path(CONTAINER_ROOT)),
+        "env": {**headless_env(descriptor, Path(CONTAINER_ROOT)), **descriptor.container_env},
         "writable_paths": list(descriptor.writable_paths),
         "sessions": descriptor.trajectory_path,
         "trajectory_format": descriptor.trajectory_format,
