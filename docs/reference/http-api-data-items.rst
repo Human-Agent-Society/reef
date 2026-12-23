@@ -62,8 +62,16 @@ Lists the owner's items in sequence order.
    ``kind``, ``scenario`` : string
        Items of this kind; items that this scenario uses, directly or through a held set.
 
+   ``split`` : string
+       ``train`` or ``eval``: items that ``scenario`` uses in this split. It needs ``scenario``. A task that the
+       scenario uses in both splits is in both lists.
+
+   ``request_type`` : string
+       ``inference`` or ``report``: records of this request type. It needs ``kind=record``.
+
    ``benchmark``, ``trajectory_set``, ``id_prefix`` : string
-       Members of a set, or IDs with a prefix.
+       Members of a set, or IDs with a prefix. The ID of a record starts with the scenario that made it, so
+       ``kind=record&id_prefix=<scenario>/`` lists the records of one scenario.
 
    ``group_key``, ``group_value`` : string
        Items whose metadata value under ``group_key`` (1 to 64 letters, digits or ``_``) is the string
@@ -86,7 +94,8 @@ cursor for ``after`` or ``before``, null when the page is not full.
 .. container:: errors
 
    400
-       ``group_value`` without ``group_key``.
+       ``group_value`` without ``group_key``, ``split`` without ``scenario``, or ``request_type`` without
+       ``kind=record``.
 
 **Example:**
 
@@ -104,6 +113,45 @@ cursor for ``after`` or ``before``, null when the page is not full.
                   "metadata": {"kind": "task", "owner": "my-agent", "scenarios": {"my-agent": "train"}}}],
        "next": null}
 
+Count items
+~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/count``
+
+   **Served by:** `data <services.rst#data>`__
+
+Counts the owner's items in a filter. The count is the number of items that `List items`_ gives with the same
+filter, over all its pages. The count is exact, so for a large owner it costs about as much as a full listing.
+
+**Request:** JSON body with the filter parameters of `List items`_, each optional: ``kind``, ``scenario``,
+``split``, ``request_type``, ``benchmark``, ``trajectory_set``, ``id_prefix``, ``group_key`` and ``group_value``.
+Each value is a string; ``group_value`` can also be null, which means no string value. ``{}`` counts every item.
+
+**Response:** 200 with ``{owner, count}``.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       An unknown key, a value that is not a string, or a filter that `List items`_ refuses.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X POST "http://127.0.0.1:8900/reef/namespaces/my-agent/data/count" \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"kind": "task", "benchmark": "lite"}'
+
+   .. code:: json
+
+      {"owner": "my-agent", "count": 42}
+
 Read an item
 ~~~~~~~~~~~~
 
@@ -119,6 +167,49 @@ Reads one item. ``item_id`` can hold ``/``; an ID that ends in ``/archive`` or i
 **Request:** no body.
 
 **Response:** 200 with ``{owner, id, sequence, digest, metadata, content}``; ``content`` is null for a task.
+
+Read many items
+~~~~~~~~~~~~~~~
+
+.. container:: endpoint
+
+   ``POST /reef/namespaces/{owner}/data/read``
+
+   **Served by:** `data <services.rst#data>`__
+
+Reads the items with the given IDs in one request, and tells which IDs name no item of the owner.
+
+**Request:** JSON body ``{"ids": [...], "content": false}``. ``ids`` has 1 to 1000 distinct item IDs.
+``content`` is optional; ``true`` adds each item's content, null for a task.
+
+**Response:** 200 with ``{owner, items, missing}``. ``items`` has each found item, as in `List items`_, in the
+order of ``ids``. ``missing`` has the IDs that name no item of the owner, also in the order of ``ids``. Each ID is
+in exactly one of the two lists. An item of another owner, or a deleted item, is missing. A missing ID is not an
+error.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       No IDs, more than 1000 IDs, an ID that repeats or is not a non-empty string, or another key in the body.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS -X POST "http://127.0.0.1:8900/reef/namespaces/my-agent/data/read" \
+        -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
+        -d '{"ids": ["sum-391", "sum-400"]}'
+
+   .. code:: json
+
+      {"owner": "my-agent",
+       "items": [{"id": "sum-391", "sequence": 1, "digest": "9c1f...",
+                  "metadata": {"kind": "task", "owner": "my-agent", "scenarios": {"my-agent": "train"}}}],
+       "missing": ["sum-400"]}
 
 Change item metadata
 ~~~~~~~~~~~~~~~~~~~~
