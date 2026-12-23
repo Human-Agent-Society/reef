@@ -106,15 +106,15 @@ def test_an_owner_fence_is_not_wrapped_as_a_retryable_residency_error(engine, mo
 
 
 def test_eviction_is_oldest_unprotected_first_across_scenarios(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=3)
-    manager.activate("a", "a1", engine, files=FILES)  # order 0, becomes non-current after a2
-    manager.activate("b", "b1", engine, files=FILES)  # order 1, current for b
-    manager.activate("a", "a2", engine, files=FILES)  # order 2, current for a
-    # Full. Activating b2 must evict a1 (oldest unprotected), never b1 or a2.
+    manager = AdapterResidencyManager(capacity=4)
+    first = manager.activate("a", "a1", engine, files=FILES)
+    manager.activate("b", "b1", engine, files=FILES)
+    manager.activate("a", "a2", engine, files=FILES)
     manager.activate("b", "b2", engine, files=FILES)
-    assert engine.unloaded == [adapter_name("a", "a1")]
-    assert current(manager, "a") == "a2"
-    assert current(manager, "b") == "b2"
+    manager.activate("c", "c1", engine, files=FILES)
+
+    assert engine.unloaded == [first]
+    assert (current(manager, "a"), current(manager, "b"), current(manager, "c")) == ("a2", "b2", "c1")
     assert manager.status()["counters"]["evictions"] == 1
 
 
@@ -122,8 +122,13 @@ def test_capacity_exhaustion_fails_closed_when_every_slot_is_protected(engine: F
     manager = AdapterResidencyManager(capacity=2)
     manager.activate("a", "a1", engine, files=FILES)
     manager.activate("b", "b1", engine, files=FILES)
-    with pytest.raises(AdapterCapacityExhaustedError, match="exhausted"):
+    with pytest.raises(AdapterCapacityExhaustedError, match="exhausted") as raised:
         manager.activate("c", "c1", engine, files=FILES)
+    assert type(raised.value) is AdapterCapacityExhaustedError
+    message = str(raised.value)
+    assert "3 scenarios share this engine" in message
+    assert "at least 4 slots" in message
+    assert "--max-loaded-loras" in message
     assert engine.unloaded == []
     assert current(manager, "c") is None
     assert current(manager, "a") == "a1" and current(manager, "b") == "b1"
@@ -132,54 +137,52 @@ def test_capacity_exhaustion_fails_closed_when_every_slot_is_protected(engine: F
 
 def test_supersede_lets_a_paused_scenario_evict_its_own_current_revision(engine: FakeEngine) -> None:
     manager = AdapterResidencyManager(capacity=2)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("b", "b1", engine, files=FILES)
+    # The peer's adapter is the older one, so only its protection keeps it from being the victim.
+    peer = manager.activate("b", "b1", engine, files=FILES)
+    incumbent = manager.activate("a", "a1", engine, files=FILES)
     # Without supersede a's own current revision is protected like any other.
     with pytest.raises(AdapterCapacityExhaustedError):
         manager.activate("a", "a2", engine, files=FILES)
+
+    engine.fail_unload.add(incumbent)
+    with pytest.raises(AdapterEvictionFailedError, match="engine keeps") as raised:
+        manager.activate("a", "a2", engine, files=FILES, supersede=True)
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert engine.loaded == [peer, incumbent] and engine.unloaded == []
+    assert (current(manager, "a"), current(manager, "b")) == ("a1", "b1")
+
+    engine.fail_unload.clear()
     manager.activate("a", "a2", engine, files=FILES, supersede=True)
-    assert engine.unloaded == [adapter_name("a", "a1")]
+    assert engine.unloaded == [incumbent]
     assert current(manager, "a") == "a2" and current(manager, "b") == "b1"
     # A peer's current revision is still never the victim.
     with pytest.raises(AdapterCapacityExhaustedError):
         manager.activate("c", "c1", engine, files=FILES, supersede=True)
+    assert engine.unloaded == [incumbent]
+    assert (current(manager, "a"), current(manager, "b"), current(manager, "c")) == ("a2", "b1", None)
 
 
-def test_make_room_refuses_when_every_slot_is_protected(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=1)
+def test_failed_eviction_leaks_one_slot_and_reclaims_it_first_on_retry(engine: FakeEngine) -> None:
+    manager = AdapterResidencyManager(capacity=3)
     manager.activate("a", "a1", engine, files=FILES)
-    with pytest.raises(AdapterCapacityExhaustedError):
-        manager.make_room("b", engine, supersede=True)
-    assert engine.unloaded == [] and current(manager, "a") == "a1"
-
-
-def test_failed_unload_leaks_the_slot_visibly_and_is_retried_first(engine: FakeEngine) -> None:
-    manager = AdapterResidencyManager(capacity=2)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("a", "a2", engine, files=FILES)
-    engine.fail_unload.add(adapter_name("a", "a1"))
-    with pytest.raises(AdapterCapacityExhaustedError, match="leaked"):
-        manager.activate("a", "a3", engine, files=FILES)
+    leaked = manager.activate("b", "b1", engine, files=FILES)
+    manager.activate("b", "b2", engine, files=FILES)
+    engine.fail_unload.add(leaked)
+    with pytest.raises(AdapterEvictionFailedError, match="leaked slot") as raised:
+        manager.activate("b", "b3", engine, files=FILES)
+    assert f"engine keeps {leaked}" in str(raised.value)
+    assert isinstance(raised.value.__cause__, RuntimeError)
     status = manager.status()
-    assert status["leaked"] == 1 and status["resident"] == 2
+    assert status["leaked"] == 1 and status["resident"] == 3
     assert status["counters"]["unload_failures"] == 1
-    assert current(manager, "a") == "a2"
-    # Once the engine lets go, the leaked slot is reclaimed before any live one.
+    assert (current(manager, "a"), current(manager, "b")) == ("a1", "b2")
+
+    # Returning to the base model leaves the older a1 adapter eligible for eviction too.
+    manager.serve_base("a")
     engine.fail_unload.clear()
-    manager.activate("a", "a3", engine, files=FILES)
-    assert engine.unloaded == [adapter_name("a", "a1")]
+    manager.activate("b", "b3", engine, files=FILES)
+    assert engine.unloaded == [leaked]
     assert manager.status()["leaked"] == 0
-
-
-def test_a_failed_eviction_carries_the_engine_failure_as_its_cause(engine: FakeEngine) -> None:
-    # "Capacity exhausted" alone would hide the root event (e.g. a dead
-    # engine); the unload failure must ride along in the raised error.
-    manager = AdapterResidencyManager(capacity=1)
-    manager.activate("a", "a1", engine, files=FILES)
-    engine.fail_unload.add(adapter_name("a", "a1"))
-    with pytest.raises(AdapterCapacityExhaustedError, match="engine keeps") as excinfo:
-        manager.activate("a", "a2", engine, files=FILES, supersede=True)
-    assert isinstance(excinfo.value.__cause__, RuntimeError)
 
 
 def test_reactivating_the_resident_revision_is_idempotent(engine: FakeEngine) -> None:
@@ -316,36 +319,3 @@ def test_recent_actions_are_bounded(engine: FakeEngine) -> None:
         manager.activate("a", f"v{index}", engine, files=FILES)
     actions = manager.status()["recent_actions"]
     assert len(actions) == 32 and all(entry["action"] == "evicted" for entry in actions)
-
-
-def test_capacity_rejection_names_the_slot_count_the_engine_needs(engine: FakeEngine) -> None:
-    """#65: the operator cannot infer the fix from a list of adapter names."""
-    manager = AdapterResidencyManager(capacity=1)
-    manager.activate("a", "a1", engine, files=FILES)
-    with pytest.raises(AdapterCapacityExhaustedError) as raised:
-        manager.activate("b", "b1", engine, files=FILES)
-    message = str(raised.value)
-    assert "2 scenarios share this engine" in message
-    assert "at least 3 slots" in message
-    assert "--max-loaded-loras" in message
-    # Nothing was touched, so the claim the message makes is true.
-    assert engine.unloaded == []
-    assert current(manager, "a") == "a1"
-
-
-def test_a_refused_eviction_is_distinguishable_from_a_plain_rejection(engine: FakeEngine) -> None:
-    """Only one of the two means the engine may be wedged; callers branch on it."""
-    manager = AdapterResidencyManager(capacity=2)
-    manager.activate("a", "a1", engine, files=FILES)
-    manager.activate("a", "a2", engine, files=FILES)
-    engine.fail_unload.add(adapter_name("a", "a1"))
-    with pytest.raises(AdapterEvictionFailedError, match="engine keeps"):
-        manager.activate("b", "b1", engine, files=FILES)
-
-    # A plain rejection is the base class only, so `except AdapterEvictionFailedError`
-    # cannot swallow it and `except AdapterCapacityExhaustedError` still catches both.
-    full = AdapterResidencyManager(capacity=1)
-    full.activate("a", "a1", FakeEngine(), files=FILES)
-    with pytest.raises(AdapterCapacityExhaustedError) as raised:
-        full.activate("b", "b1", FakeEngine(), files=FILES)
-    assert not isinstance(raised.value, AdapterEvictionFailedError)
