@@ -27,7 +27,14 @@ from reef.storage.data.item_writes import (
     replaced_trajectory_digest,
 )
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, ScenarioArchivedError, StoredItem
-from reef.storage.data.metadata import check_item_id, declared_item_id, patched_metadata, record_link_scope
+from reef.storage.data.metadata import (
+    ListChange,
+    changed_lists,
+    check_item_id,
+    declared_item_id,
+    patched_metadata,
+    record_link_scope,
+)
 from reef.storage.data.segments import SegmentLine
 from reef.storage.data.sets import SET_KEYS, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
@@ -370,15 +377,19 @@ class ItemWrites:
     def update(self, owner: str, item_ids: Sequence[str], patch: Mapping[str, Any]) -> tuple[StoredItem, ...]:
         return self.patch_items(owner, item_ids, patch, lambda metadata: patch)
 
+    def update_lists(
+        self, owner: str, item_ids: Sequence[str], changes: Mapping[str, ListChange]
+    ) -> tuple[StoredItem, ...]:
+        if not changes:
+            raise ValueError("a change of lists names at least one key")
+        # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
+        # one of these sets.
+        named = {key: [*change.added, *change.removed] for key, change in changes.items()}
+        return self.patch_items(owner, item_ids, named, lambda metadata: changed_lists(metadata, changes))
+
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
         check_set_key(kind, name, None)
-        key = SET_KEYS[kind]
-        return self.patch_items(
-            owner,
-            item_ids,
-            {key: [name]},
-            lambda metadata: {key: list(dict.fromkeys((*metadata.get(key, ()), name)))},
-        )
+        return self.update_lists(owner, item_ids, {SET_KEYS[kind]: ListChange(added=(name,))})
 
     def patch_items(
         self,
@@ -392,6 +403,8 @@ class ItemWrites:
         locks the scenarios whose uses can change."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
+        if not unique_ids:
+            return ()
         with self.database.transaction() as connection:
             # A new use gets its sequence here, so that a reader's cursor of use sequences misses none (RFC #1219).
             scenarios = patch.get("scenarios") if isinstance(patch, Mapping) else None
