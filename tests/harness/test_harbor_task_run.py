@@ -972,7 +972,7 @@ class BridgedContainer(RecordingEnvironment):
         if "client.py" not in command or command.endswith(" ready"):
             return SimpleNamespace(return_code=0, stdout="", stderr="")
         self.exchanges.append(command)
-        if command.endswith(".json"):
+        if command.endswith(".reply"):
             self.answered.set()
         await asyncio.sleep(0.01)
         return SimpleNamespace(return_code=0, stdout=self.calls.pop() if self.calls else "", stderr="")
@@ -1013,11 +1013,12 @@ def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its
     relay = next(command for command in container.commands if "relay.py" in command)
     assert "--tunnel-port 47811 --tunnel-host 127.0.0.1" in relay
     assert container.uploads["/tmp/reef-relay/relay.py"].startswith('"""The relay a remote sandbox')
-    piece = json.loads(container.uploads["/tmp/reef-relay/replies/c1.json"])
-    assert (piece["status"], piece["end"], piece["sequence"]) == (200, True, 0)
-    assert json.loads(base64.b64decode(piece["data"])) == {"answer": "42?"}
-    assert piece["headers"]["X-Model"] == "m"
-    assert any(command.endswith("c1 /tmp/reef-relay/replies/c1.json") for command in container.exchanges)
+    header_line, body_text = container.uploads["/tmp/reef-relay/replies/c1.reply"].split("\n", 1)
+    header = json.loads(header_line)
+    assert header["status"] == 200
+    assert json.loads(body_text) == {"answer": "42?"}
+    assert header["headers"]["X-Model"] == "m"
+    assert any(command.endswith("c1 /tmp/reef-relay/replies/c1.reply") for command in container.exchanges)
 
 
 def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_waits(
@@ -1044,12 +1045,12 @@ def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_
         concurrent = asyncio.Event()
         requests: list[str] = []
 
-        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> bytes:
             requests.append(request["id"])
             if len(requests) == 4:
                 concurrent.set()
             await concurrent.wait()
-            return {"status": 200, "end": True, "sequence": 0}
+            return b'{"status": 200, "headers": {}}\n'
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
@@ -1080,7 +1081,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
             result = await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
             if "client.py" not in command or command.endswith(" ready"):
                 return result
-            if command.endswith("c1 /tmp/reef-relay/replies/c1.json"):
+            if command.endswith("c1 /tmp/reef-relay/replies/c1.reply"):
                 self.delivered.set()
             output = self.outputs.pop(0) if self.outputs else ""
             if isinstance(output, Exception):
@@ -1089,7 +1090,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
             return SimpleNamespace(return_code=0, stdout=output, stderr="")
 
         async def upload_file(self, source, target) -> None:
-            if target.endswith("c1.json") and not self.failed_uploads:
+            if target.endswith("c1.reply") and not self.failed_uploads:
                 self.failed_uploads += 1
                 raise RuntimeError("Request timed out")
             await super().upload_file(source, target)
@@ -1099,9 +1100,9 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
         agent = bridge_agent(tmp_path)
         answered: list[str] = []
 
-        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> bytes:
             answered.append(request["id"])
-            return {"status": 200, "end": True, "sequence": 0}
+            return b'{"status": 200, "headers": {}}\n'
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
@@ -1113,7 +1114,7 @@ def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_a
     container, answered = asyncio.run(run())
     assert answered == ["c1"]
     assert container.failed_uploads == 1
-    assert json.loads(container.uploads["/tmp/reef-relay/replies/c1.json"])["status"] == 200
+    assert json.loads(container.uploads["/tmp/reef-relay/replies/c1.reply"].split("\n", 1)[0])["status"] == 200
 
 
 class ScriptedBridge(RecordingEnvironment):
@@ -1201,7 +1202,7 @@ def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answe
             self.upload_tries = 0
 
         async def upload_file(self, source, target) -> None:
-            if target.endswith("c1.json"):
+            if target.endswith("c1.reply"):
                 self.upload_tries += 1
                 if fail_first and self.upload_tries == 1:
                     raise reset
@@ -1213,9 +1214,9 @@ def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answe
         agent = bridge_agent(tmp_path)
         answered: list[str] = []
 
-        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> bytes:
             answered.append(request["id"])
-            return {"status": 200, "end": True, "sequence": 0}
+            return b'{"status": 200, "headers": {}}\n'
 
         monkeypatch.setattr(agent, "answer", answer)
         with pytest.raises(ConnectionResetError if fail_first else ProgramLaunchError) as raised:
@@ -1246,10 +1247,10 @@ def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_m
         agent = bridge_agent(tmp_path)
         answered: list[str] = []
 
-        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> bytes:
             answered.append(request["id"])
             await asyncio.sleep(0.4)
-            return {"status": 200, "end": True, "sequence": 0}
+            return b'{"status": 200, "headers": {}}\n'
 
         monkeypatch.setattr(agent, "answer", answer)
         async with agent.bridged(container):
@@ -1259,7 +1260,7 @@ def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_m
     container, answered = asyncio.run(run())
     assert answered == ["c1"]
     # The exchange after the answer gives it back, and so does the next try of that exchange after it failed.
-    reply = "c1 /tmp/reef-relay/replies/c1.json"
+    reply = "c1 /tmp/reef-relay/replies/c1.reply"
     assert [command.endswith(reply) for command in container.exchanges[5:8]] == [False, True, True]
 
 
@@ -1299,7 +1300,7 @@ def test_the_command_error_wins_over_a_bridge_loop_that_fails_at_the_same_time(
         agent = bridge_agent(tmp_path)
         loop_failing = asyncio.Event()
 
-        async def answer(local: ClientSession, request: Mapping[str, str]) -> dict[str, object]:
+        async def answer(local: ClientSession, request: Mapping[str, str]) -> bytes:
             loop_failing.set()
             raise RuntimeError("the loop failed")
 
@@ -1323,7 +1324,7 @@ def test_a_bridged_agent_refuses_a_relayed_target_that_is_not_a_path_of_the_prox
         reached.append(request.path)
         return web.Response()
 
-    async def run() -> dict[str, object]:
+    async def run() -> bytes:
         app = web.Application()
         app.router.add_get("/collect", other)
         runner = web.AppRunner(app)
@@ -1336,14 +1337,15 @@ def test_a_bridged_agent_refuses_a_relayed_target_that_is_not_a_path_of_the_prox
         agent = AdapterAgent(tmp_path / "logs", bridge_port=1, **kwargs)
         call = {"id": "c1", "method": "GET", "path": f"@127.0.0.1:{listener.getsockname()[1]}/collect"}
         async with ClientSession() as local:
-            piece = await agent.answer(local, call)
+            reply_bytes = await agent.answer(local, call)
         await runner.cleanup()
-        return piece
+        return reply_bytes
 
     (tmp_path / "logs").mkdir()
-    piece = asyncio.run(run())
-    assert (piece["status"], piece["end"], piece["sequence"]) == (400, True, 0)
-    assert b"is not a path of the Reef host's port" in base64.b64decode(str(piece["data"]))
+    reply_bytes = asyncio.run(run())
+    header_line, body_bytes = reply_bytes.split(b"\n", 1)
+    assert json.loads(header_line)["status"] == 400
+    assert b"is not a path of the Reef host's port" in body_bytes
     assert reached == []
 
 

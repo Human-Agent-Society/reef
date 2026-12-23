@@ -4,9 +4,9 @@
 only; nothing in Reef imports it.
 
 - ``python bridge_client.py PORT SECRET_FILE ready`` exits 0 once the relay answers on its loopback ``PORT``.
-- ``python bridge_client.py PORT SECRET_FILE [REPLY_ID PIECE_FILE]`` first posts the JSON piece in ``PIECE_FILE`` as
-  the reply to ``REPLY_ID`` and removes the file, unless the file is gone. It then waits for the relay's next request
-  and prints it as JSON, or prints nothing when none came.
+- ``python bridge_client.py PORT SECRET_FILE [REPLY_ID REPLY_FILE]`` first posts the raw reply in ``REPLY_FILE`` (one
+  newline-terminated JSON header line followed by response body bytes) to ``REPLY_ID`` and removes the file, unless
+  the file is gone. It then waits for the relay's next request and prints it as JSON, or prints nothing when none came.
 """
 
 import sys
@@ -21,18 +21,18 @@ def main() -> None:
     if sys.argv[3:] == ["ready"]:
         urllib.request.urlopen(urllib.request.Request(f"{base}/ready", headers=headers), timeout=5).read()
         return
-    # A piece file that is gone was delivered by an earlier try of this exchange.
+    # A reply file that is gone was delivered by an earlier try of this exchange.
     if len(sys.argv) == 5 and Path(sys.argv[4]).exists():
         reply_id, piece = sys.argv[3], Path(sys.argv[4])
         request = urllib.request.Request(
             f"{base}/reply/{reply_id}",
             data=piece.read_bytes(),
-            headers={**headers, "Content-Type": "application/json"},
+            headers={**headers, "Content-Type": "application/octet-stream"},
         )
         try:
             urllib.request.urlopen(request, timeout=30).read()
         except urllib.error.HTTPError as error:
-            # 410: the caller stopped waiting, or an earlier try of this exchange delivered the piece.
+            # 410: the caller stopped waiting, or an earlier try of this exchange delivered the reply.
             if error.code != 410:
                 raise
         piece.unlink()

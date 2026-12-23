@@ -301,19 +301,22 @@ class BridgedAgent(BaseInstalledAgent):
             if request["id"] in taken:
                 continue
             taken.add(request["id"])
-            piece = await self.answer(local, request)
-            path = f"{RELAY_DIR}/replies/{request['id']}.json"
+            reply_bytes = await self.answer(local, request)
+            path = f"{RELAY_DIR}/replies/{request['id']}.reply"
             with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
-                staged = Path(staging) / "piece.json"
-                staged.write_text(json.dumps(piece), encoding="utf-8")
+                staged = Path(staging) / "reply.bin"
+                staged.write_bytes(reply_bytes)
                 upload = functools.partial(environment.upload_file, staged, path)
                 await retry_bridge(upload, "bridge answer upload", concurrent_polls)
             reply = f"{request['id']} {path}"
 
-    async def answer(self, local: aiohttp.ClientSession, request: Mapping[str, Any]) -> dict[str, Any]:
-        """The relay's one piece that answers ``request`` from this host's ``bridge_port``: the whole answer. A
-        request whose target is not a path of that port gets the status 400, and no request leaves this host
-        (``loopback_url``)."""
+    async def answer(self, local: aiohttp.ClientSession, request: Mapping[str, Any]) -> bytes:
+        """Return the raw reply bytes for ``request`` from this host's ``bridge_port``.
+
+        The frame contains one UTF-8 JSON header line (``{"status": ..., "headers": ...}\\n``) followed directly by
+        the raw response body bytes. A request whose target is not a path of that port gets status 400, and no
+        request leaves this host (``loopback_url``).
+        """
         headers = {
             name: value for name, value in (request.get("headers") or {}).items() if name.lower() not in HOP_BY_HOP
         }
@@ -323,14 +326,8 @@ class BridgedAgent(BaseInstalledAgent):
         try:
             url = loopback_url(self.bridge_port, request.get("path") or "/")
         except ValueError as refused:
-            data = str(refused).encode()
-            return {
-                "status": 400,
-                "headers": {"Content-Type": "text/plain"},
-                "data": base64.b64encode(data).decode(),
-                "end": True,
-                "sequence": 0,
-            }
+            header = json.dumps({"status": 400, "headers": {"Content-Type": "text/plain"}}).encode("utf-8")
+            return header + b"\n" + str(refused).encode("utf-8")
         try:
             async with local.request(
                 str(request.get("method") or "GET"),
@@ -340,16 +337,14 @@ class BridgedAgent(BaseInstalledAgent):
                 timeout=aiohttp.ClientTimeout(total=None, sock_read=3600),
             ) as response:
                 data = await response.read()
-                answer = {
-                    "status": response.status,
-                    "headers": {
-                        name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP
-                    },
+                response_headers = {
+                    name: value for name, value in response.headers.items() if name.lower() not in HOP_BY_HOP
                 }
+                header = json.dumps({"status": response.status, "headers": response_headers}).encode("utf-8")
         except (aiohttp.ClientError, TimeoutError) as exc:
             data = f"the Reef host did not answer: {exc}".encode()
-            answer = {"status": 502, "headers": {"Content-Type": "text/plain"}}
-        return {**answer, "data": base64.b64encode(data).decode(), "end": True, "sequence": 0}
+            header = json.dumps({"status": 502, "headers": {"Content-Type": "text/plain"}}).encode("utf-8")
+        return header + b"\n" + data
 
 
 class AdapterAgent(BridgedAgent):

@@ -6,8 +6,9 @@ Uploaded into the sandbox and started as root with the standard library only
 (the Reef gateway's own, so no URL is rewritten), and on ``0.0.0.0:<tunnel>``,
 which the provider exposes at a public address. The sandbox cannot reach the Reef host,
 so Reef reaches in: it polls ``GET /next`` for the next request a process
-made and answers it with ``POST /reply/<id>`` pieces, the first carrying the
-status and headers, the last ``end``. A request that Reef took but did not
+made and answers it with a single ``POST /reply/<id>`` whose body starts with
+a newline-terminated JSON header line (status and headers) followed by raw
+response body bytes. A request that Reef took but did not
 answer within ``REOFFER_SECONDS`` goes back to ``/next``: the exchange that took
 it can fail before Reef reads it, and Reef ignores a request that it already
 answers. The tunnel refuses a request without
@@ -27,7 +28,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,9 +37,14 @@ from pathlib import Path
 POLL_SECONDS = 20.0
 #: How long a process waits for Reef to answer before the relay gives up with 504.
 ANSWER_SECONDS = 3600.0
-#: How long a request that ``/next`` gave out can go without a reply piece before ``/next`` gives it out again.
+#: How long a request that ``/next`` gave out can go without a reply header before ``/next`` gives it out again.
 REOFFER_SECONDS = 60.0
+#: Maximum length in bytes of the newline-terminated JSON header frame on a reply.
+MAX_STREAM_HEADER_BYTES = 65536
+#: Maximum size in bytes accepted for a single HTTP chunk on a reply.
+MAX_STREAM_CHUNK_BYTES = 16 * 1024 * 1024
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
+HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
 
 
 def parse_content_length(headers: Mapping[str, str] | Message) -> int:
@@ -63,12 +69,21 @@ def parse_content_length(headers: Mapping[str, str] | Message) -> int:
 
 
 class Pending:
-    """The ID and ordered answer pieces of one request waiting for Reef."""
+    """The ID and ordered answer stream of one request waiting for Reef.
+
+    Values: ``id`` is a unique hex identifier; ``pieces`` receives one header dict
+    (``{"status": int, "headers": dict[str, str]}``), zero or more raw ``bytes`` body chunks, and one terminal dict
+    (``{"end": True}`` or ``{"end": True, "error": True}``); ``header_accepted`` is ``True`` once a reply's header
+    frame has been accepted so a later duplicate reply is rejected with ``410``.
+
+    Purpose: ``Relay.enqueue`` creates one per local request, ``Relay.tunnel_handler`` appends the reply stream, and
+    ``Relay.local_handler`` drains it until ``end`` is true or the local connection closes.
+    """
 
     def __init__(self) -> None:
         self.id = uuid.uuid4().hex
-        self.pieces: queue.Queue[dict] = queue.Queue()
-        self.sequence = 0
+        self.pieces: queue.Queue[dict[str, object] | bytes] = queue.Queue()
+        self.header_accepted = False
 
 
 class Relay:
@@ -148,29 +163,36 @@ class Relay:
                 first = None
                 try:
                     first = pending.pieces.get(timeout=ANSWER_SECONDS)
-                    status = int(first.get("status") or 502)
+                    if not isinstance(first, dict):
+                        self.close_connection = True
+                        return
+                    status_value = first.get("status")
+                    status = (
+                        status_value if isinstance(status_value, int) and not isinstance(status_value, bool) else 502
+                    )
                     self.send_response(status)
-                    for name, value in (first.get("headers") or {}).items():
-                        if name.lower() not in ("content-length", "transfer-encoding", "connection"):
-                            self.send_header(name, value)
+                    raw_headers = first.get("headers")
+                    if isinstance(raw_headers, dict):
+                        for name, value in raw_headers.items():
+                            if str(name).lower() not in ("content-length", "transfer-encoding", "connection"):
+                                self.send_header(str(name), str(value))
                     chunked = status not in (204, 304)
                     if chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    piece = first
                     while True:
-                        data = base64.b64decode(piece.get("data") or "")
-                        if data and chunked:
-                            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                            self.wfile.flush()
-                        if piece.get("end"):
+                        piece = pending.pieces.get(timeout=ANSWER_SECONDS)
+                        if isinstance(piece, bytes):
+                            if piece and chunked:
+                                self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                                self.wfile.flush()
+                        elif piece.get("end"):
                             if piece.get("error"):
                                 self.close_connection = True
                             elif chunked:
                                 self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
                             return
-                        piece = pending.pieces.get(timeout=ANSWER_SECONDS)
                 except (BrokenPipeError, ConnectionResetError, queue.Empty):
                     self.close_connection = True
                 finally:
@@ -203,6 +225,8 @@ class Relay:
                     self.send_response(status)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
@@ -212,9 +236,177 @@ class Relay:
 
             def allowed(self) -> bool:
                 if self.headers.get("x-relay-secret") != relay.secret:
+                    self.close_connection = True
                     self.answer(403)
                     return False
                 return True
+
+            def do_POST(self) -> None:
+                # Authenticate before reading any bytes from the request body.
+                if not self.allowed():
+                    return
+                if not self.path.startswith("/reply/"):
+                    self.close_connection = True
+                    self.answer(404)
+                    return
+                request_id = self.path[len("/reply/") :]
+                if not request_id:
+                    self.close_connection = True
+                    self.answer(404)
+                    return
+                transfer_encodings = self.headers.get_all("Transfer-Encoding") or []
+                content_lengths = self.headers.get_all("Content-Length") or []
+                if transfer_encodings and content_lengths:
+                    self.close_connection = True
+                    self.answer(400)
+                    return
+                if transfer_encodings:
+                    tokens = [
+                        token.strip().lower()
+                        for value in transfer_encodings
+                        for token in value.split(",")
+                        if token.strip()
+                    ]
+                    if tokens != ["chunked"]:
+                        self.close_connection = True
+                        self.answer(400)
+                        return
+                    use_chunked = True
+                    content_length = 0
+                else:
+                    try:
+                        content_length = parse_content_length(self.headers)
+                    except ValueError:
+                        self.close_connection = True
+                        self.answer(400)
+                        return
+                    use_chunked = False
+                with relay.lock:
+                    pending = relay.open.get(request_id)
+                    unavailable = pending is None or pending.header_accepted
+                if unavailable or pending is None:
+                    self.close_connection = True
+                    self.answer(410)
+                    return
+
+                def iter_chunked() -> Iterator[bytes]:
+                    while True:
+                        size_line = self.rfile.readline(MAX_STREAM_HEADER_BYTES + 2)
+                        if not size_line or not size_line.endswith(b"\r\n"):
+                            raise ValueError("incomplete chunk size line")
+                        raw_size = size_line[:-2].split(b";", 1)[0].strip(b" \t")
+                        if not raw_size or any(byte not in HEX_DIGITS for byte in raw_size):
+                            raise ValueError("invalid chunk size")
+                        chunk_size = int(raw_size, 16)
+                        if chunk_size > MAX_STREAM_CHUNK_BYTES:
+                            raise ValueError("chunk exceeds maximum size")
+                        if chunk_size == 0:
+                            while True:
+                                trailer = self.rfile.readline(MAX_STREAM_HEADER_BYTES + 2)
+                                if not trailer or not trailer.endswith(b"\r\n"):
+                                    raise ValueError("incomplete chunk trailer")
+                                if trailer == b"\r\n":
+                                    return
+                        remaining = chunk_size
+                        while remaining > 0:
+                            piece = self.rfile.read1(min(remaining, 65536))
+                            if not piece:
+                                raise ValueError("truncated chunk body")
+                            remaining -= len(piece)
+                            yield piece
+                        if self.rfile.read(2) != b"\r\n":
+                            raise ValueError("missing chunk terminator")
+
+                def iter_fixed(total: int) -> Iterator[bytes]:
+                    remaining = total
+                    while remaining > 0:
+                        piece = self.rfile.read1(min(remaining, 65536))
+                        if not piece:
+                            raise ValueError("truncated fixed-length body")
+                        remaining -= len(piece)
+                        yield piece
+
+                body_chunks = iter_chunked() if use_chunked else iter_fixed(content_length)
+                header_buffer = bytearray()
+                remainder = b""
+                header_piece: dict[str, object] | None = None
+                try:
+                    for raw_chunk in body_chunks:
+                        header_buffer.extend(raw_chunk)
+                        newline_index = header_buffer.find(b"\n")
+                        if newline_index != -1:
+                            if newline_index > MAX_STREAM_HEADER_BYTES:
+                                raise ValueError("stream header exceeds maximum size")
+                            header_line = bytes(header_buffer[:newline_index])
+                            remainder = bytes(header_buffer[newline_index + 1 :])
+                            break
+                        if len(header_buffer) > MAX_STREAM_HEADER_BYTES:
+                            raise ValueError("stream header exceeds maximum size")
+                    else:
+                        raise ValueError("stream ended before header frame")
+                    header_object = json.loads(header_line.decode("utf-8"))
+                    if not isinstance(header_object, dict):
+                        raise ValueError("stream header must be a JSON object")
+                    status_value = header_object.get("status")
+                    if (
+                        not isinstance(status_value, int)
+                        or isinstance(status_value, bool)
+                        or not 100 <= status_value <= 599
+                    ):
+                        raise ValueError("stream header status must be an HTTP status integer")
+                    raw_headers = header_object.get("headers")
+                    if raw_headers is None:
+                        response_headers: dict[str, str] = {}
+                    elif isinstance(raw_headers, dict) and all(
+                        isinstance(name, str) and isinstance(value, str) for name, value in raw_headers.items()
+                    ):
+                        response_headers = raw_headers
+                    else:
+                        raise ValueError("stream header headers must map strings to strings")
+                    header_piece = {"status": status_value, "headers": response_headers}
+                except (ValueError, UnicodeDecodeError, OSError):
+                    self.close_connection = True
+                    self.answer(400)
+                    return
+
+                with relay.lock:
+                    current = relay.open.get(request_id)
+                    if current is not pending or pending.header_accepted:
+                        self.close_connection = True
+                        self.answer(410)
+                        return
+                    pending.header_accepted = True
+                    pending.pieces.put(header_piece)
+                    relay.given.pop(request_id, None)
+                    relay.waiting.pop(request_id, None)
+                    if remainder:
+                        pending.pieces.put(remainder)
+
+                try:
+                    for raw_chunk in body_chunks:
+                        if not raw_chunk:
+                            continue
+                        with relay.lock:
+                            if relay.open.get(request_id) is not pending:
+                                self.close_connection = True
+                                self.answer(410)
+                                return
+                            pending.pieces.put(raw_chunk)
+                except (ValueError, OSError):
+                    with relay.lock:
+                        if relay.open.get(request_id) is pending:
+                            pending.pieces.put({"end": True, "error": True})
+                    self.close_connection = True
+                    self.answer(400)
+                    return
+
+                with relay.lock:
+                    if relay.open.get(request_id) is not pending:
+                        self.close_connection = True
+                        self.answer(410)
+                        return
+                    pending.pieces.put({"end": True})
+                self.answer(200)
 
             def do_GET(self) -> None:
                 if not self.allowed():
@@ -230,47 +422,6 @@ class Relay:
                     self.answer(204)
                     return
                 self.answer(200, json.dumps(request).encode())
-
-            def do_POST(self) -> None:
-                try:
-                    length = parse_content_length(self.headers)
-                except ValueError:
-                    self.close_connection = True
-                    self.answer(400)
-                    return
-                raw = self.rfile.read(length) if length else b""
-                if not self.allowed():
-                    return
-                if not self.path.startswith("/reply/"):
-                    self.answer(404)
-                    return
-                piece = json.loads(raw or b"{}")
-                sequence = piece.get("sequence")
-                if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0:
-                    self.answer(400)
-                    return
-                with relay.lock:
-                    request_id = self.path[len("/reply/") :]
-                    pending = relay.open.get(request_id)
-                    if pending is None:
-                        status = 410
-                    elif piece.get("error"):
-                        # An abort must arrive even if the last data piece's acknowledgements were all lost.
-                        pending.pieces.put(piece)
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                    elif sequence > pending.sequence:
-                        status = 409
-                    else:
-                        if sequence == pending.sequence:
-                            pending.pieces.put(piece)
-                            pending.sequence += 1
-                        # Reef answers the request, so it does not go out again.
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                self.answer(status)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass

@@ -22,6 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from reef.execution.sandbox import relay as relay_module
+from reef.execution.sandbox import remote as remote_module
 from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
 from reef.execution.sandbox.process import (
     ProcessOutcome,
@@ -376,39 +377,35 @@ def test_a_poller_that_leaves_before_its_answer_ends_the_poll_without_a_tracebac
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lost_acknowledgements", [1, 3])
-def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content(lost_acknowledgements: int) -> None:
+def test_a_lost_reply_acknowledgement_does_not_duplicate_stream_content() -> None:
     gateway = Gateway()
     relay = Relay("test-secret")
     handler = relay.tunnel_handler()
     lost: list[int] = []
+    reply_posts: list[str] = []
 
     class LoseAcknowledgement(handler):
         def answer(self, status: int, body: bytes = b"") -> None:
-            if self.path.startswith("/reply/") and status == 200 and len(lost) < lost_acknowledgements:
-                lost.append(status)
-                self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
-                return
+            if self.path.startswith("/reply/"):
+                reply_posts.append(self.path)
+                if status == 200 and not lost:
+                    lost.append(status)
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
             super().answer(status, body)
 
-    local_server = ThreadingHTTPServer(("127.0.0.1", 0), relay.local_handler())
-    tunnel_server = ThreadingHTTPServer(("127.0.0.1", 0), LoseAcknowledgement)
-    for server in (local_server, tunnel_server):
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(LoseAcknowledgement)
     pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=1)
     try:
         pump.start(timeout=10)
         gateway.release.set()
         request = post(f"http://127.0.0.1:{local_server.server_port}/stream", {})
         with urllib.request.urlopen(request, timeout=10) as response:
-            if lost_acknowledgements == 1:
-                assert response.read() == b"data: one\n\ndata: two\n\n"
-            else:
-                with pytest.raises(http.client.IncompleteRead):
-                    response.read()
-        assert len(lost) == lost_acknowledgements
+            assert response.read() == b"data: one\n\ndata: two\n\n"
+        assert len(lost) == 1
+        assert len(reply_posts) == 1
     finally:
         pump.stop()
         for server in (local_server, tunnel_server):
@@ -595,9 +592,19 @@ def test_a_relay_request_never_follows_a_redirect(redirected_path: str) -> None:
             if self.path.split("/")[1] != redirected_path or redirected:
                 return super().allowed()
             redirected.append(self.path)
+            if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                while True:
+                    size = int(self.rfile.readline().split(b";", 1)[0].strip(), 16)
+                    if size == 0:
+                        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                            pass
+                        break
+                    self.rfile.read(size + 2)
+            self.close_connection = True
             self.send_response(307)
             self.send_header("Location", f"http://127.0.0.1:{target.server_port}/collect")
             self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
             return False
 
@@ -902,3 +909,274 @@ def test_relay_rejects_invalid_content_length_with_400(target: str, header_lines
             server.server_close()
     status_line = response.split(b"\r\n", 1)[0]
     assert b" 400 " in status_line, f"unexpected response: {response!r}"
+
+
+@pytest.mark.unit
+def test_streaming_tunnel_uses_one_reply_post_for_sse_and_json() -> None:
+    sse_chunks = [f"data: chunk-{index:02d}\n\n".encode("ascii") for index in range(50)]
+    json_payload = json.dumps({"payload": "a" * 1024}).encode("utf-8")
+    reply_posts: list[tuple[str, str | None, str | None]] = []
+
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path == "/sse50":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in sse_chunks:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            elif self.path == "/json1k":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(json_payload)))
+                self.end_headers()
+                self.wfile.write(json_payload)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def log_message(self, *args) -> None:
+            pass
+
+    relay = Relay("test-secret")
+
+    class CountingTunnelHandler(relay.tunnel_handler()):
+        def allowed(self) -> bool:
+            if self.command == "POST" and self.path.startswith("/reply/"):
+                reply_posts.append(
+                    (
+                        self.path,
+                        self.headers.get("x-relay-stream"),
+                        self.headers.get("Transfer-Encoding"),
+                    )
+                )
+            return super().allowed()
+
+    upstream_server = serve(UpstreamHandler)
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(CountingTunnelHandler)
+    pump = TunnelPump(
+        f"http://127.0.0.1:{tunnel_server.server_port}",
+        "test-secret",
+        upstream_server.server_port,
+        pollers=1,
+    )
+    try:
+        pump.start(timeout=10)
+        with urllib.request.urlopen(
+            post(f"http://127.0.0.1:{local_server.server_port}/sse50", {}), timeout=10
+        ) as resp:
+            assert resp.read() == b"".join(sse_chunks)
+        assert len(reply_posts) == 1
+        assert reply_posts[0][1] is None
+        assert reply_posts[0][2] == "chunked"
+
+        with urllib.request.urlopen(
+            post(f"http://127.0.0.1:{local_server.server_port}/json1k", {}), timeout=10
+        ) as resp:
+            assert resp.read() == json_payload
+        assert len(reply_posts) == 2
+        assert reply_posts[1][0] != reply_posts[0][0]
+        assert reply_posts[1][1] is None
+        assert reply_posts[1][2] == "chunked"
+    finally:
+        pump.stop()
+        for server in (local_server, tunnel_server, upstream_server):
+            server.shutdown()
+            server.server_close()
+
+
+@pytest.mark.unit
+def test_content_length_raw_reply_delivers_binary_body_and_rejects_duplicate_reply() -> None:
+    relay = Relay("test-secret")
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(relay.tunnel_handler())
+    binary_body = b"\x00\xff\xfe\x80raw-bytes\nsecond-line"
+    result: list[tuple[int, str, bytes] | BaseException] = []
+
+    def call_local() -> None:
+        try:
+            with urllib.request.urlopen(
+                post(f"http://127.0.0.1:{local_server.server_port}/bin", {}), timeout=5
+            ) as resp:
+                result.append((resp.status, resp.headers["Content-Type"], resp.read()))
+        except BaseException as exc:
+            result.append(exc)
+
+    client = threading.Thread(target=call_local)
+    try:
+        client.start()
+        poll = urllib.request.Request(
+            f"http://127.0.0.1:{tunnel_server.server_port}/next", headers={"x-relay-secret": "test-secret"}
+        )
+        with urllib.request.urlopen(poll, timeout=5) as resp:
+            request_id = json.loads(resp.read())["id"]
+
+        header_line = json.dumps({"status": 200, "headers": {"Content-Type": "application/octet-stream"}}).encode(
+            "utf-8"
+        )
+        payload = header_line + b"\n" + binary_body
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{tunnel_server.server_port}/reply/{request_id}",
+            data=payload,
+            headers={"x-relay-secret": "test-secret", "Content-Type": "application/octet-stream"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            assert resp.status == 200
+
+        client.join(5)
+        assert result == [(200, "application/octet-stream", binary_body)]
+        with pytest.raises(urllib.error.HTTPError) as duplicate:
+            urllib.request.urlopen(request, timeout=5)
+        assert duplicate.value.code == 410
+    finally:
+        client.join(5)
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+
+
+@pytest.mark.unit
+def test_streaming_reply_rejects_unauthenticated_request_without_reading_body() -> None:
+    relay = Relay("test-secret")
+    tunnel_server = serve(relay.tunnel_handler())
+    try:
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            # Send headers only (no chunked body bytes) to confirm 403 does not wait to read the stream.
+            sock.sendall(
+                b"POST /reply/unauth HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"x-relay-secret: wrong\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+            )
+            response = sock.recv(4096)
+    finally:
+        tunnel_server.shutdown()
+        tunnel_server.server_close()
+    assert response.startswith(b"HTTP/1.1 403 ")
+    assert b"connection: close" in response.lower()
+
+
+@pytest.mark.unit
+def test_streaming_reply_handles_truncation_410_and_oversized_header() -> None:
+    relay = Relay("test-secret")
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(relay.tunnel_handler())
+    result: list[BaseException | bytes] = []
+
+    def call_local() -> None:
+        try:
+            with urllib.request.urlopen(
+                post(f"http://127.0.0.1:{local_server.server_port}/trunc", {}), timeout=5
+            ) as resp:
+                result.append(resp.read())
+        except BaseException as exc:
+            result.append(exc)
+
+    client = threading.Thread(target=call_local)
+    try:
+        # Unknown/cancelled ID gets 410 and Connection: close without reading the body.
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                b"POST /reply/missing HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"x-relay-secret: test-secret\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+            )
+            missing_response = sock.recv(4096)
+        assert missing_response.startswith(b"HTTP/1.1 410 ")
+        assert b"connection: close" in missing_response.lower()
+
+        client.start()
+        poll = urllib.request.Request(
+            f"http://127.0.0.1:{tunnel_server.server_port}/next", headers={"x-relay-secret": "test-secret"}
+        )
+        with urllib.request.urlopen(poll, timeout=5) as resp:
+            request_id = json.loads(resp.read())["id"]
+
+        # Oversized header line (> MAX_STREAM_HEADER_BYTES) is rejected with 400.
+        oversized = json.dumps({"status": 200, "headers": {"X-Pad": "x" * relay_module.MAX_STREAM_HEADER_BYTES}})
+        oversized_bytes = (oversized + "\n").encode("utf-8")
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"POST /reply/{request_id} HTTP/1.1\r\n".encode("ascii")
+                + b"Host: 127.0.0.1\r\n"
+                + b"x-relay-secret: test-secret\r\n"
+                + f"Content-Length: {len(oversized_bytes)}\r\n\r\n".encode("ascii")
+                + oversized_bytes
+            )
+            oversized_response = sock.recv(4096)
+        assert oversized_response.startswith(b"HTTP/1.1 400 ")
+
+        # Truncated chunked body after valid header delivers IncompleteRead to the sandbox client.
+        head_line = json.dumps({"status": 200, "headers": {"Content-Type": "text/event-stream"}}).encode("utf-8")
+        head_line += b"\n"
+        partial = b"data: partial\n\n"
+        with socket.create_connection(("127.0.0.1", tunnel_server.server_port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            sock.sendall(
+                f"POST /reply/{request_id} HTTP/1.1\r\n".encode("ascii")
+                + b"Host: 127.0.0.1\r\n"
+                + b"x-relay-secret: test-secret\r\n"
+                + b"Transfer-Encoding: chunked\r\n\r\n"
+                + b"%x\r\n%s\r\n" % (len(head_line), head_line)
+                + b"%x\r\n%s\r\n" % (len(partial), partial)
+            )
+            sock.shutdown(socket.SHUT_WR)
+            trunc_response = sock.recv(4096)
+        assert trunc_response.startswith(b"HTTP/1.1 400 ")
+        client.join(5)
+        assert len(result) == 1
+        assert isinstance(result[0], http.client.IncompleteRead)
+        assert result[0].partial == partial
+    finally:
+        client.join(5)
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+
+
+@pytest.mark.unit
+def test_tunnel_pump_bounds_taken_request_ids(monkeypatch) -> None:
+    monkeypatch.setattr(remote_module, "MAX_TAKEN_REQUESTS", 4)
+    gateway = Gateway()
+    relay = Relay("test-secret")
+    seen_ids: list[str] = []
+    original_enqueue = relay.enqueue
+
+    def tracking_enqueue(method: str, path: str, headers: dict[str, str], body: bytes):
+        pending = original_enqueue(method, path, headers, body)
+        seen_ids.append(pending.id)
+        return pending
+
+    monkeypatch.setattr(relay, "enqueue", tracking_enqueue)
+    local_server = serve(relay.local_handler())
+    tunnel_server = serve(relay.tunnel_handler())
+    pump = TunnelPump(f"http://127.0.0.1:{tunnel_server.server_port}", "test-secret", gateway.port, pollers=1)
+    try:
+        pump.start(timeout=10)
+        for index in range(10):
+            with urllib.request.urlopen(
+                post(f"http://127.0.0.1:{local_server.server_port}/echo", {"i": index}), timeout=10
+            ) as response:
+                assert response.status == 201
+                assert json.loads(response.read())["body"] == {"i": index}
+        assert list(pump.taken.keys()) == seen_ids[-4:]
+    finally:
+        pump.stop()
+        for server in (local_server, tunnel_server):
+            server.shutdown()
+            server.server_close()
+        gateway.close()
