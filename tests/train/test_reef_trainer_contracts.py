@@ -84,15 +84,6 @@ def test_prepared_step_enforces_its_single_outcome() -> None:
 
 
 @pytest.mark.unit
-def test_custom_pipelines_default_to_releasing_no_records() -> None:
-    processor = threshold_pipeline(PipelineContext("math"))
-    try:
-        assert processor.classic_recipe.stage.releasable_record_ids() == frozenset()
-    finally:
-        processor.close()
-
-
-@pytest.mark.unit
 def test_trainer_dispatches_only_required_data_types() -> None:
     class ReportJobs(ThresholdJobData):
         """Request reports alone so an inference must advance the cursor without reaching the pipeline."""

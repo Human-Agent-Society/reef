@@ -111,6 +111,9 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert "head_release_id" not in checkpoint.metrics
         assert checkpoint.path == checkpoint.artifact_path
         assert HarnessTree.read(Path(checkpoint.path)) == PI_SEED.apply(MARKER)
+        # The training worker records these parts with the checkpoint, and the activation rule reads them.
+        assert component.changed_parts(first.start, checkpoint) == {"rules"}
+        assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
         # The next job starts from the checkpoint and continues the state after this job.
         component.submit(job(component, "two", start=checkpoint.path, previous="one"))
         second = ended(component, "two")
@@ -120,23 +123,6 @@ def test_a_kept_tree_is_the_jobs_checkpoint_and_names_the_parts_it_changed(
         assert component.state_after("two")[0] == 2 and component.state_after(None)[0] == 0
     finally:
         component.close()
-
-
-@pytest.mark.unit
-def test_a_checkpoint_commit_names_the_parts_that_its_tree_changed_from_the_jobs_start(tmp_path: Path) -> None:
-    component = component_of(tmp_path, lambda workspace, services: MARKER)
-    component.start_jobs()
-    try:
-        component.submit(job(component, "one", start=seed_start(component, tmp_path)))
-        (checkpoint,) = ended(component, "one").checkpoints
-    finally:
-        component.close()
-    # The training worker asks the component for the parts and records them with the checkpoint; the activation
-    # rule reads them. The parts are those that changed from the job's own start: the job rewrote the rules of the
-    # seed tree.
-    assert component.changed_parts(seed_start(component, tmp_path), checkpoint) == {"rules"}
-    # From a start that holds the same tree, nothing changed.
-    assert component.changed_parts(checkpoint.path, checkpoint) == frozenset()
 
 
 @pytest.mark.unit

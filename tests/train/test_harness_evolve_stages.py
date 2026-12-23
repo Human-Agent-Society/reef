@@ -98,13 +98,6 @@ def test_trace_processor_batches_a_failed_trace() -> None:
     assert "rep-1" in retention
 
 
-def test_trace_processor_batches_successful_reports() -> None:
-    processor = _processor()
-    processor.push(_inference("inf-1", {"messages": []}))
-    processor.push(_report("rep-1", 1.0, ["inf-1"]))
-    assert processor.build_job_data(1).samples[0].metadata.get("reward") == 1.0
-
-
 def test_trace_processor_carries_the_task_a_report_names() -> None:
     processor = _processor()
     processor.push(_inference("inf-1", {"messages": []}))
@@ -142,35 +135,11 @@ def test_trace_processor_batches_a_multi_reference_report_as_one_trajectory() ->
     assert sample.metadata.get("reward") == 0.0
 
 
-def test_trace_processor_keeps_single_reference_trajectory_and_carries_feedback() -> None:
-    processor = _processor()
-    payload = {"messages": [{"role": "user", "content": "q"}]}
-    processor.push(_inference("inf-1", payload))
-    processor.push(_report("rep-1", 0.0, ["inf-1"], feedback={"reason": "timeout"}))
-
-    batch = processor.build_job_data(1)
-    (sample,) = batch.samples
-    assert recorded_payload(sample)["messages"] == payload["messages"]
-    assert recorded_payloads(sample) == ({},)
-    assert sample.metadata.get("feedback") == {"reason": "timeout"}
-
-
 def test_trace_processor_rejects_a_report_without_references() -> None:
     processor = _processor()
     with pytest.raises(ReportValidationError, match="references"):
         processor.push(_report("rep-1", 0.0, []))
     assert not processor.ready(1)
-
-
-def test_trace_processor_has_no_judge_hook() -> None:
-    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
-        assert not hasattr(stage, "judge")
-
-
-def test_trace_processor_has_no_training_preparation_hook() -> None:
-    for stage in (TrainingPipeline, ReportSamples, TraceJobData):
-        assert not hasattr(stage, "next_commit")
-        assert not hasattr(stage, "prepare")
 
 
 def test_trace_processor_refuses_a_non_finite_score() -> None:

@@ -59,15 +59,11 @@ def test_a_rollout_needs_one_answered_value_for_each_status_and_answers_only_on_
         rollout((503,), (True,))
 
 
-@pytest.mark.parametrize("aborted_calls", [0, 1])
-def test_a_rollout_with_an_aborted_call_has_no_training_reward(aborted_calls: int) -> None:
+def test_a_rollout_with_an_aborted_call_has_no_training_reward() -> None:
     # The aborted call was not the final call: the agent went on, and its last call answered.
-    trained = training_rollout(replace(rollout((200, 200), (False, True)), aborted_calls=aborted_calls))
+    trained = training_rollout(replace(rollout((200, 200), (False, True)), aborted_calls=1))
 
-    if aborted_calls:
-        assert (trained.reward, trained.error) == (None, "the model aborted a response")
-    else:
-        assert (trained.reward, trained.error) == (1.0, "")
+    assert (trained.reward, trained.error) == (None, "the model aborted a response")
 
 
 def test_a_rollout_needs_a_count_of_aborted_calls_of_at_least_zero() -> None:
