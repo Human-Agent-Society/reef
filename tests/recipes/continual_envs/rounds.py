@@ -366,6 +366,14 @@ class Rounds:
         job = self.progress().get("job")
         return None if job is None else [task_name(task) for task in job["tasks"]]
 
+    def run_state(self) -> tuple[str, str | None]:
+        """The state of the run, and why it ended."""
+        self.loop.step_scenario(SCENARIO)
+        with self.dispatcher.lifecycle.access.locked(SCENARIO) as current:
+            run = scenario_recipe_runs(current).read(self.run.run_id)
+        assert run is not None
+        return run.state, run.reason
+
     def serving(self) -> str:
         return self.dispatcher.lifecycle.registry.require(SCENARIO).serving_artifact_id()
 
