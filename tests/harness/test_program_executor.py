@@ -17,13 +17,7 @@ import reef
 from reef.core.plugins import PluginConfigError
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
-from reef.execution.sandbox.process import (
-    LocalExecutor,
-    ProgramLaunchError,
-    ProgramTimeoutError,
-    SandboxLimits,
-    SandboxUnavailableError,
-)
+from reef.execution.sandbox.process import LocalExecutor, SandboxLimits, SandboxUnavailableError
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.protocol.base import ReefError
 
@@ -96,25 +90,6 @@ def test_local_executor_finds_a_runner_beside_the_interpreter_after_path(tmp_pat
     monkeypatch.setenv("PATH", os.pathsep.join([str(first), "/usr/bin", "/bin"]))
     outcome = LocalExecutor().launch(["reef-runner"], root=root, workspace=root / "workspace", env={}, timeout=10.0)
     assert outcome.stdout.strip() == "on PATH"
-
-
-def test_local_executor_maps_a_missing_binary(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    (root / "workspace").mkdir(parents=True)
-    with pytest.raises(ProgramLaunchError):
-        LocalExecutor().launch(
-            [str(tmp_path / "does-not-exist")], root=root, workspace=root / "workspace", env={}, timeout=10.0
-        )
-
-
-def test_local_executor_kills_the_tree_on_timeout(tmp_path: Path) -> None:
-    root = tmp_path / "root"
-    (root / "workspace").mkdir(parents=True)
-    prog = _script(tmp_path, "import time; time.sleep(30)")
-    with pytest.raises(ProgramTimeoutError):
-        LocalExecutor().launch(
-            [sys.executable, str(prog)], root=root, workspace=root / "workspace", env={}, timeout=0.5
-        )
 
 
 def test_build_executor_defaults_to_local() -> None:

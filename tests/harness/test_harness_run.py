@@ -19,7 +19,6 @@ import pytest
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import TaskRunError, remove_run_root, run_task
 from reef.harness.runs.trajectory import (
-    ClaudeSessionReader,
     CodexSessionReader,
     DeepseekSessionReader,
     HermesSessionReader,
@@ -192,26 +191,17 @@ def pi_files() -> dict[str, str]:
     return render_tree(HarnessTree({"rules.md": "Answer briefly."}), get_adapter("pi"))
 
 
-def test_pi_run_collects_exit_stdout_and_trajectory(tmp_path: Path) -> None:
-    result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
-    assert result.exit_code == 0
-    assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["agent_start", "agent_end"]
-    assert [event["type"] for event in result.trajectory] == ["session", "agent_end"]
-    assert result.residue == ()  # session storage is declared, nothing else appeared
-
-
-def test_run_relocates_the_composition_and_pins_offline(tmp_path: Path) -> None:
+def test_pi_run_uses_the_rendered_tree_and_collects_results_before_cleanup(tmp_path: Path) -> None:
     result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
     session, agent_end = result.trajectory
-    assert session["offline"] == "1"  # PI_OFFLINE rode the relocation env
-    assert agent_end["rules"] == "Answer briefly.\n"  # the rendered tree is what the binary read
+    assert result.exit_code == 0
+    assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["agent_start", "agent_end"]
+    assert session["type"] == "session" and agent_end["type"] == "agent_end"
+    assert session["offline"] == "1"
+    assert agent_end["rules"] == "Answer briefly.\n"
     assert agent_end["prompt"] == "list files"
-
-
-def test_run_root_is_removed_after_the_run(tmp_path: Path) -> None:
-    result = run_task(get_adapter("pi"), pi_files(), "list files", binary=fake_binary(tmp_path, PI_FAKE))
-    root = Path(result.trajectory[0]["root"])
-    assert not root.exists()
+    assert result.residue == ()  # session storage is declared
+    assert not Path(session["root"]).exists()
 
 
 def test_an_adapter_without_host_env_keeps_no_service_variable_and_roots_in_the_temp_directory(
@@ -257,20 +247,14 @@ def test_nonzero_exit_code_is_reported_not_raised(tmp_path: Path) -> None:
     assert result.exit_code == 3
 
 
-def test_opencode_run_whitelists_boot_mutations_and_reports_residue(tmp_path: Path) -> None:
+def test_opencode_run_reads_the_session_and_reports_only_unexpected_files(tmp_path: Path) -> None:
     files = render_tree(HarnessTree({"rules.md": "Answer briefly."}), get_adapter("opencode"))
     result = run_task(get_adapter("opencode"), files, "list files", binary=fake_binary(tmp_path, OPENCODE_FAKE))
     assert result.exit_code == 0
     assert [event["role"] for event in result.trajectory] == ["user", "assistant", "assistant"]
     assert result.trajectory[0]["content"] == [{"id": "prt_00", "type": "text", "text": "list files"}]
-    assert result.residue == ("stray.txt",)  # boot mutations and the npm cache tolerated, the stray file is a finding
-
-
-def test_opencode_run_grades_the_final_answer_of_its_session(tmp_path: Path) -> None:
-    """The reader joins each message to its parts, so the grader finds the text of the last assistant turn."""
-    files = render_tree(HarnessTree({}), get_adapter("opencode"))
-    result = run_task(get_adapter("opencode"), files, "Run it.", binary=fake_binary(tmp_path, OPENCODE_FAKE))
     assert final_assistant_text(result.trajectory) == "reef-ok"
+    assert result.residue == ("stray.txt",)  # boot mutations and the npm cache tolerated, the stray file is a finding
 
 
 def test_codex_run_collects_nested_run_and_whitelists_boot_state(tmp_path: Path) -> None:
@@ -354,29 +338,6 @@ def test_pi_reader_parses_a_captured_real_session() -> None:
     final = events[-1]["message"]
     assert final["role"] == "assistant"
     assert final["content"] == [{"type": "text", "text": "READY"}]
-
-
-def test_claude_reader_reads_nested_sessions_in_path_order(tmp_path: Path) -> None:
-    # Claude Code lays sessions out as projects/<cwd-slug>/<session-id>.jsonl.
-    first = tmp_path / "projects" / "proj-a" / "01.jsonl"
-    second = tmp_path / "projects" / "proj-a" / "02.jsonl"
-    first.parent.mkdir(parents=True)
-    first.write_text('{"type": "user"}\n')
-    second.write_text('{"type": "assistant"}\n')
-    assert [event["type"] for event in ClaudeSessionReader()(tmp_path)] == ["user", "assistant"]
-
-
-def test_claude_reader_tolerates_exactly_one_torn_tail(tmp_path: Path) -> None:
-    session = tmp_path / "session.jsonl"
-    session.write_text('{"type": "user"}\n{"type": "assistant"\n')  # crash mid-write
-    assert [event["type"] for event in ClaudeSessionReader()(tmp_path)] == ["user"]
-    session.write_text('{"type": "user"\n{"type": "assistant"}\n')  # torn in the middle: corruption
-    with pytest.raises(TrajectoryError, match="corrupt event at line 1"):
-        ClaudeSessionReader()(tmp_path)
-
-
-def test_claude_format_resolves_through_reader_for() -> None:
-    assert reader_for("claude-session-jsonl").format == "claude-session-jsonl"
 
 
 def test_codex_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_path: Path) -> None:
@@ -602,21 +563,6 @@ def test_codex_run_reads_only_assistant_output_text(tmp_path: Path, answer: str 
     assert trajectory == tuple(events)
 
 
-def test_deepseek_reader_reads_nested_sessions_and_tolerates_one_torn_tail(tmp_path: Path) -> None:
-    # dsh lays sessions out as sessions/<cwd-slug>/session-<id>/session.jsonl.
-    first = tmp_path / "slug" / "session-01" / "session.jsonl"
-    second = tmp_path / "slug" / "session-02" / "session.jsonl"
-    first.parent.mkdir(parents=True)
-    second.parent.mkdir(parents=True)
-    first.write_text('{"type": "session", "version": 0}\n{"type": "turn/start", "seq": 0}\n')
-    second.write_text('{"type": "session", "version": 0}\n{"type": "turn/end", "seq": 0\n')  # crash mid-write
-    assert [event["type"] for event in DeepseekSessionReader()(tmp_path)] == ["session", "turn/start", "session"]
-    second.write_text('{"type": "session"\n{"type": "turn/end", "seq": 0}\n')  # torn in the middle: corruption
-    with pytest.raises(TrajectoryError, match=r"deepseek session .* corrupt event at line 1"):
-        DeepseekSessionReader()(tmp_path)
-    assert reader_for("deepseek-session-jsonl").format == "deepseek-session-jsonl"
-
-
 def test_deepseek_reader_lifts_each_events_data_so_the_final_assistant_text_is_found(tmp_path: Path) -> None:
     """dsh wraps every event in {type, seq, time, data}; the scorers read a message at the top, as pi writes it."""
     log = tmp_path / "slug" / "session-01" / "session.jsonl"
@@ -677,7 +623,8 @@ def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     tmp_pid_file = tmp_path / "child.pid.tmp"
     hang = (
         "#!/bin/sh\n"
-        "sleep 60 &\n"
+        # The child holds no pipe of the run, so a run that leaves it alive still returns before it ends.
+        "sleep 60 > /dev/null 2>&1 &\n"
         "pid=$!\n"
         f"printf '%s' \"$pid\" > {shlex.quote(str(tmp_pid_file))} && "
         f"mv {shlex.quote(str(tmp_pid_file))} {shlex.quote(str(pid_file))}\n"

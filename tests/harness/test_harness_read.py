@@ -61,6 +61,9 @@ def test_the_manifest_serves_the_artifact_rendered_or_as_its_source_tree(tmp_pat
         assert source["files"] == {"rules.md": "rule"} and source["artifact_id"] == rendered["artifact_id"]
         with pytest.raises(ValueError, match="form must be 'rendered', 'source' or 'client'"):
             harness_manifest(dispatcher, "delivery", form="tree")
+        with pytest.raises(ArtifactNotFoundError, match="unknown scenario 'unknown'"):
+            harness_manifest(dispatcher, "unknown")
+        assert not dispatcher.lifecycle.registry.directory.has("unknown")
 
 
 def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path, monkeypatch) -> None:
@@ -74,14 +77,6 @@ def test_current_files_rejects_a_weights_scenario_without_materializing(tmp_path
         )
         with pytest.raises(ArtifactNotFoundError, match="its recipe trains no harness"):
             harness_manifest(dispatcher, "delivery")
-
-
-def test_current_files_never_creates_a_scenario(tmp_path) -> None:
-    with (
-        closing(_dispatcher(tmp_path, recipe=Recipe(), live=pull_delivery("x"))) as dispatcher,
-        pytest.raises(ArtifactNotFoundError),
-    ):
-        harness_manifest(dispatcher, "unknown")
 
 
 def test_manifest_error_distinguishes_a_scenario_without_a_published_tree(tmp_path) -> None:
