@@ -113,6 +113,94 @@ def test_a_query_pages_by_sequence_and_a_task_item_reads_without_content(tmp_pat
     served(dispatcher, check)
 
 
+def test_a_batch_read_and_a_count_answer_for_one_owner(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, UploadRecipe())
+
+    async def check(client: TestClient) -> None:
+        response = await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
+        assert response.status == 201, await response.text()
+        base = "/reef/namespaces/acme/data"
+        await upload_trajectories(client, AUTH, "t1", "t2", scenario="math", base=base)
+        await upload_trajectories(client, AUTH, "t3", scenario=None, base=base)
+        await upload_trajectories(client, AUTH, "g1", scenario=None, base="/reef/namespaces/globex/data")
+
+        # A batch read gives the found items and the missing IDs, each in the order of the request. An item of
+        # another owner is missing.
+        read = await client.post(f"{base}/read", headers=AUTH, json={"ids": ["t3", "g1", "t1", "x"]})
+        assert read.status == 200, await read.text()
+        found = await read.json()
+        assert (found["owner"], found["missing"]) == ("acme", ["g1", "x"])
+        assert [item["id"] for item in found["items"]] == ["t3", "t1"]
+        assert all("content" not in item for item in found["items"])
+        with_content = await (
+            await client.post(f"{base}/read", headers=AUTH, json={"ids": ["t1"], "content": True})
+        ).json()
+        t1 = await (await client.get(f"{base}/t1", headers=AUTH)).json()
+        assert with_content["items"][0]["content"] == t1["content"] is not None
+        unknown = [f"x{index}" for index in range(1000)]
+        most = await (await client.post(f"{base}/read", headers=AUTH, json={"ids": unknown})).json()
+        assert (most["items"], most["missing"]) == ([], unknown)
+        for body in (
+            {"ids": []},
+            {"ids": [*unknown, "x1000"]},
+            {"ids": ["t1", "t2", "t1"]},
+            {"ids": ["t1", ""]},
+            {"ids": [1]},
+            {"ids": "t1"},
+            {"ids": ["t1"], "content": 1},
+            {"ids": ["t1"], "limit": 1},
+        ):
+            refused = await client.post(f"{base}/read", headers=AUTH, json=body)
+            assert refused.status == 400, body
+        assert (
+            "repeated: ['t1']"
+            in await (await client.post(f"{base}/read", headers=AUTH, json={"ids": ["t1", "t1"]})).text()
+        )
+
+        # A count is the length of the listing with the same filter, over all its pages.
+        async def count(owner: str, body: dict) -> int:
+            counted = await client.post(f"/reef/namespaces/{owner}/data/count", headers=AUTH, json=body)
+            assert counted.status == 200, await counted.text()
+            answer = await counted.json()
+            assert answer["owner"] == owner
+            return answer["count"]
+
+        for body, listed in [
+            ({"kind": "trajectory"}, ["t1", "t2", "t3"]),
+            ({"kind": "trajectory", "scenario": "math"}, ["t1", "t2"]),
+            ({"scenario": "math", "split": "train"}, ["t1", "t2"]),
+            ({"scenario": "math", "split": "eval"}, []),
+            ({"id_prefix": "t", "group_key": "set_id", "group_value": None}, ["t1", "t2", "t3"]),
+            ({"kind": "record", "request_type": "report"}, []),
+        ]:
+            query = "&".join(f"{key}={value}" for key, value in body.items() if value is not None)
+            page = await (await client.get(f"{base}?limit=1&{query}", headers=AUTH)).json()
+            ids = [item["id"] for item in page["items"]]
+            while page["next"] is not None:
+                page = await (await client.get(f"{base}?limit=1&after={page['next']}&{query}", headers=AUTH)).json()
+                ids += [item["id"] for item in page["items"]]
+            assert ids == listed, (body, ids)
+            assert await count("acme", body) == len(listed), body
+        # The scenario's artifact is an item of the owner too.
+        assert await count("acme", {}) == 4
+        assert await count("globex", {}) == 1
+        for body in (
+            {"kind": "dataset"},
+            {"kind": 1},
+            {"split": "train"},
+            {"scenario": "math", "split": "test"},
+            {"request_type": "report"},
+            {"group_value": "a"},
+            {"limit": 1},
+        ):
+            refused = await client.post(f"{base}/count", headers=AUTH, json=body)
+            assert refused.status == 400, body
+        for query in ("?split=train", "?scenario=math&split=test", "?request_type=report"):
+            assert (await client.get(base + query, headers=AUTH)).status == 400, query
+
+    served(dispatcher, check)
+
+
 def test_a_deleted_item_is_listed_restored_to_its_scenario_and_purged(tmp_path: Path) -> None:
     dispatcher = dispatcher_for(tmp_path, UploadRecipe())
 
