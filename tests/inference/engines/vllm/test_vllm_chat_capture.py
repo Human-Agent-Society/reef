@@ -383,16 +383,18 @@ def test_vllm_tool_call_parser_adapts_vllm_extraction(finish_reason: str) -> Non
 
 @pytest.mark.unit
 def test_vllm_facade_requires_a_tool_parser_for_tool_requests() -> None:
-    backend = VLLMInferenceHandler("http://unused", model_path="model", tokenizer=FakeTokenizer())
-    with pytest.raises(ValueError, match="tool_call_parser"):
-        backend._chat_call(
-            "/v1/chat/completions",
-            {
-                "model": "m",
-                "messages": [{"role": "user", "content": "x"}],
-                "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
-            },
-        )
+    async def run(base_url, received):
+        backend = VLLMInferenceHandler(base_url, model_path="model", tokenizer=FakeTokenizer())
+        payload = {
+            "model": "m",
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+        }
+        with pytest.raises(ValueError, match="tool_call_parser"):
+            await backend.inference(live_artifact(), "/v1/chat/completions", payload)
+        assert not received
+
+    asyncio.run(serve(generate_response(), run))
 
 
 @pytest.mark.unit

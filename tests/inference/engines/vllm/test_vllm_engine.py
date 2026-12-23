@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import subprocess
+import sys
+from contextlib import suppress
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from reef.inference.engines.vllm import engine as engine_module
+from reef.inference.engines.vllm import process as process_module
 from reef.inference.engines.vllm.config import VLLMSettings
 from reef.inference.engines.vllm.engine import ReefVLLMEngine
 
@@ -141,28 +148,48 @@ def test_weights_reload_and_adapters_report_vllm_answers(engine):
         engine.flush_cache()
 
 
-def test_server_process_stays_in_the_actor_session_and_shutdown_kills_the_tree(monkeypatch):
-    import subprocess
-    import sys
-
-    from reef.inference.engines.vllm import process as process_module
-
-    captured = {}
+def test_server_stays_in_the_actor_process_group_and_shutdown_kills_the_tree(monkeypatch):
+    commands = []
     real_popen = subprocess.Popen
+    child_script = (
+        "import json, os, time\n"
+        "print(json.dumps([os.getpid(), os.getenv('VLLM_SERVER_DEV_MODE'), os.getenv('CUDA_VISIBLE_DEVICES')]),"
+        " flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    server_script = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1]])"
 
-    def fake_popen(command, **kwargs):
-        captured.update(kwargs, command=command)
-        return real_popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    def launch_fixture(command, **options):
+        commands.append(command)
+        return real_popen([sys.executable, "-c", server_script, child_script], stdout=subprocess.PIPE, **options)
 
-    monkeypatch.setattr(process_module.subprocess, "Popen", fake_popen)
-    process = process_module.launch_server("model", ["--port", "1"], {"CUDA_VISIBLE_DEVICES": "3"})
-    assert captured["command"][1:5] == ["-m", "vllm.entrypoints.cli.main", "serve", "model"]
-    assert "start_new_session" not in captured
-    assert captured["env"]["VLLM_SERVER_DEV_MODE"] == "1" and captured["env"]["CUDA_VISIBLE_DEVICES"] == "3"
-    assert process.is_alive()
-    process.shutdown(timeout=5)
-    assert not process.is_alive()
-    process.shutdown()  # idempotent
+    with monkeypatch.context() as patches:
+        patches.setattr(process_module.subprocess, "Popen", launch_fixture)
+        process = process_module.launch_server("model", ["--port", "1"], {"CUDA_VISIBLE_DEVICES": "3"})
+    server = psutil.Process(process.pid)
+    output = process._process.stdout
+    child = None
+    try:
+        assert select.select([output], [], [], 30)[0], "the engine child did not become ready"
+        child_pid, dev_mode, cuda_devices = json.loads(output.readline())
+        child = psutil.Process(child_pid)
+        assert child.ppid() == process.pid
+        assert commands[0][1:5] == ["-m", "vllm.entrypoints.cli.main", "serve", "model"]
+        assert (dev_mode, cuda_devices) == ("1", "3")
+        # The deployment's process guard retires the server with the actor's group.
+        assert os.getpgid(process.pid) == os.getpgrp()
+        process.shutdown(timeout=1)
+        assert not process.is_alive()
+        # An orphan of the test's container may stay a zombie until its init reaps it.
+        with suppress(psutil.NoSuchProcess):
+            assert child.status() == psutil.STATUS_ZOMBIE
+        process.shutdown()  # idempotent
+    finally:
+        output.close()
+        for survivor in (child, server):
+            with suppress(psutil.NoSuchProcess):
+                if survivor is not None:
+                    survivor.kill()
 
 
 def test_init_launches_the_server_and_waits_for_its_health_route(monkeypatch):

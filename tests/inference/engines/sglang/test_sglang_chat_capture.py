@@ -274,7 +274,7 @@ def test_native_terminal_marker_does_not_hide_a_late_failure(failure) -> None:
         yield b'data: {"text":"answer"}\n\ndata: [DONE]\n\n'
         if failure == "transport":
             raise ClientPayloadError("truncated body")
-        yield b'data: {"error":{"message":"late failure"}}\n\n'
+        yield b'data: {"text":"unexpected continuation"}\n\n'
 
     async def run():
         with pytest.raises((ClientPayloadError, ValueError)):

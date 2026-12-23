@@ -448,11 +448,23 @@ def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypa
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
 
 
-@pytest.mark.parametrize("server_alive", [True, False])
-def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(monkeypatch, server_alive):
-    # The answer came from a server that is gone; the release-window check decides about a relaunch.
-    install_psutil(monkeypatch, [], server_alive=server_alive)
-    with pytest.raises(RuntimeError) as raised:
+@pytest.mark.parametrize(
+    ("server_alive", "listeners", "message"),
+    [
+        pytest.param(True, [], "nothing listens", id="no-listener"),
+        pytest.param(
+            False,
+            [("10.0.0.5", 18000, SERVER_PID, "LISTEN")],
+            "inference process exited",
+            id="exited-after-socket-read",
+        ),
+    ],
+)
+def test_server_owner_check_without_a_listener_or_server_is_an_engine_failure(
+    monkeypatch: pytest.MonkeyPatch, server_alive: bool, listeners: list[tuple[str, int, int, str]], message: str
+) -> None:
+    install_psutil(monkeypatch, listeners, server_alive=server_alive)
+    with pytest.raises(RuntimeError, match=message) as raised:
         check_server_owner("10.0.0.5", 18000, SERVER_PID)
     assert not isinstance(raised.value, PortConflictError)
 

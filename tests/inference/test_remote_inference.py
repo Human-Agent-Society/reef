@@ -1191,18 +1191,17 @@ def test_health_reports_busy_engines_as_healthy_while_they_load_weights(componen
     weights = tmp_path / "hf"
     weights.mkdir()
     (weights / "config.json").write_text("{}")
-    loading = threading.Thread(
-        target=backend.load_weight_files,
-        args=(WeightFiles(weights, "full"),),
-        kwargs={"adapter_name": None, "runtime_load_id": "inc:5"},
-    )
-    loading.start()
-    try:
-        service.check_health()  # answers while the load holds the control lock
-        assert events[-1] == "poll" and not [event for event in events if event[0] == "load"]
-    finally:
-        engines.release_load.set()
-        loading.join(timeout=30)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        loading = executor.submit(
+            backend.load_weight_files, WeightFiles(weights, "full"), adapter_name=None, runtime_load_id="inc:5"
+        )
+        try:
+            assert engines.entered_load.wait(5), "the weight load did not enter the engine"
+            executor.submit(service.check_health).result(timeout=5)
+            assert events[-1] == "poll" and not [event for event in events if event[0] == "load"]
+        finally:
+            engines.release_load.set()
+        loading.result(timeout=10)
     assert events[-1][:4] == ("load", "full", None, "inc:5")
 
 
