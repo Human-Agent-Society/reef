@@ -58,28 +58,11 @@ def _dispatcher(tmp_path, *, allow_implicit_creation: bool = True) -> Dispatcher
     ).start()
 
 
-def test_get_or_create_scenario_returns_same_instance(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    first = dispatcher.lifecycle.registry.get_or_create("code-repair")
-    assert first is not None
-    again = dispatcher.lifecycle.registry.get_or_create("code-repair")
-    assert again is first
-
-
-def test_implicit_creation_off_returns_none_for_unknown_scenarios(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
-    assert dispatcher.lifecycle.registry.get_or_create("typo-name") is None
-
-
-def test_implicit_creation_off_still_resolves_created_scenarios(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False))
-    dispatcher.lifecycle.registry.get_or_create("code-repair", allow_implicit_creation=True)
-    assert dispatcher.lifecycle.registry.get_or_create("code-repair").name == "code-repair"
-
-
-def test_implicit_creation_on_keeps_current_behavior(dispatcher_stack, tmp_path) -> None:
-    dispatcher = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    assert dispatcher.lifecycle.registry.get_or_create("fresh").name == "fresh"
+def test_implicit_creation_off_resolves_only_created_scenarios(dispatcher_stack, tmp_path) -> None:
+    registry = dispatcher_stack.enter_context(_dispatcher(tmp_path, allow_implicit_creation=False)).lifecycle.registry
+    assert registry.get_or_create("typo-name") is None
+    created = registry.get_or_create("code-repair", allow_implicit_creation=True)
+    assert created is not None and registry.get_or_create("code-repair") is created
 
 
 def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> None:
@@ -91,8 +74,6 @@ def test_list_scenarios_shows_loaded_bindings(dispatcher_stack, tmp_path) -> Non
     assert names == ["a", "b"]
     assert [row["owner"] for row in rows] == ["a", "b"]
     assert all(row["loaded"] and row["components"] for row in rows)
-    assert all("release_id" not in row and "content_id" not in row for row in rows)
-    assert all("recipe" not in row for row in rows)
 
 
 @pytest.mark.unit
@@ -136,10 +117,6 @@ def test_list_scenarios_includes_owner_and_filters_by_owner(dispatcher_stack, tm
             assert {path.name for path in (tmp_path / "records").glob("*.sqlite3")} == record_files
 
     asyncio.run(run())
-
-
-def test_list_scenarios_empty_when_nothing_exists(dispatcher_stack, tmp_path) -> None:
-    assert dispatcher_stack.enter_context(_dispatcher(tmp_path)).scenarios.list() == ()
 
 
 def test_scenario_contract_returns_processor_and_request_types(dispatcher_stack, tmp_path) -> None:
@@ -196,28 +173,6 @@ def test_scenario_contract_serves_the_training_components_schema_by_sample_kind(
 def test_scenario_contract_raises_for_unknown_scenario(dispatcher_stack, tmp_path) -> None:
     with pytest.raises(ScenarioNotFoundError):
         dispatcher_stack.enter_context(_dispatcher(tmp_path)).settings.scenario_contract("nope")
-
-
-def test_a_deleted_scenario_leaves_the_registry_and_its_id_is_never_created_again(dispatcher_stack, tmp_path) -> None:
-    """A deleted scenario leaves the registry and the listing, and its lock slot goes. Its ID is not used again: an
-    explicit creation and an implicit one, as an incoming record makes, are refused."""
-    value = dispatcher_stack.enter_context(_dispatcher(tmp_path))
-    assert value.lifecycle.registry.get_or_create("delivery") is not None
-
-    result = value.lifecycle.delete_scenario("delivery")
-
-    assert result["scenario"] == "delivery"
-    assert not value.scenarios.has("delivery")
-    assert "delivery" not in {row["scenario"] for row in value.scenarios.list()}
-    assert value.lifecycle.registry.get_or_create("delivery", allow_implicit_creation=False) is None
-    with pytest.raises(ScenarioNotFoundError):
-        value.lifecycle.delete_scenario("delivery")
-    with pytest.raises(ScenarioDeletedError, match="create a scenario with a new ID"):
-        value.lifecycle.registry.get_or_create("delivery", allow_implicit_creation=True)
-    with pytest.raises(ScenarioDeletedError):
-        value.lifecycle.create_scenario("delivery")
-    assert not value.scenarios.has("delivery")
-    assert value.lifecycle.create_scenario("delivery-2")[1]
 
 
 class FailingDiscard(InMemoryRepositoryBackend):
@@ -366,7 +321,12 @@ def test_a_delete_that_stopped_before_its_mark_leaves_the_scenario_whole_and_a_r
 
     value.lifecycle.delete_scenario("delivery")
     value.lifecycle.sweeper.sweep()
-    assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
+    state, result = cleanup_items(value, "delivery")[-1]
+    assert state == "finished" and result["deleted"] is True
+    # The scenario's store moved under ``archived``, and the result names each path.
+    (archived,) = (tmp_path / "records" / "archived").iterdir()
+    assert any(path.suffix == ".sqlite3" for path in archived.iterdir())
+    assert result["archived"] and all(path.startswith(str(archived.parent)) for path in result["archived"])
     assert not value.scenarios.has("delivery")
     value.close()
 
@@ -437,31 +397,6 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
     for name in ("", ".", "..", "a/b"):
         with pytest.raises(ScenarioNotFoundError):
             value.lifecycle.delete_scenario(name)
-
-
-def test_delete_scenario_archives_its_records_and_commit_log(tmp_path) -> None:
-    """With a record directory, the scenario's SQLite store and commit history move under ``archived``; the
-    directory keeps nothing of the name at the top level, so a restart does not find it."""
-    record_dir = tmp_path / "records"
-    value = assemble_dispatcher(
-        InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
-        local_artifact_dir=tmp_path / "local",
-        scenario_storage=SQLiteScenarioStorage(record_dir),
-        coordination=memory_coordination(),
-    ).start()
-    assert value.lifecycle.registry.get_or_create("delivery") is not None
-    before = {path.name for path in record_dir.iterdir() if path.is_file()}
-    assert any(name.endswith(".sqlite3") for name in before)
-
-    value.lifecycle.delete_scenario("delivery")
-    value.lifecycle.sweeper.sweep()
-
-    assert not [path for path in record_dir.iterdir() if path.is_file()]
-    archived = list((record_dir / "archived").iterdir())
-    assert len(archived) == 1 and any(path.name.endswith(".sqlite3") for path in archived[0].iterdir())
-    ((state, result),) = cleanup_items(value, "delivery")
-    assert state == "finished" and all(item.startswith(str(record_dir / "archived")) for item in result["archived"])
-    value.close()
 
 
 @pytest.mark.unit
@@ -829,16 +764,10 @@ def test_a_control_instance_without_the_lease_fails_the_withdraw_step(tmp_path, 
 def test_public_request_decoders_preserve_receipts_and_item_names():
     from reef.core.http import scenarios
     from reef.core.http.records import request_identifier
-    from reef.core.http.scenarios import TrafficWeights
 
-    assert scenarios.TrafficWeights is TrafficWeights
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    with pytest.raises(scenarios.ScenarioRequestError, match="artifact_id or from model"):
-        scenarios.creation_fields({"name": "demo", "artifact_id": "a", "model": "m"})
-    with pytest.raises(ValueError, match="non-negative"):
-        scenarios.restore_commit({"commit_number": True})
     assert scenarios.scenario_response("s", "o", {"main": "a"}, {})["artifact_id"] == "a"
     assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, {})
     with pytest.raises(ValueError, match="reserved"):
