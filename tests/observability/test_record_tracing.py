@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 from tests.support.artifact_versions import ImportingComponent, finished_jobs
@@ -11,6 +10,7 @@ from tests.support.conversations import conversation
 from tests.support.coordination import memory_coordination
 from tests.support.fixed_recipe import FixedRecipe
 from tests.support.policy_recipe import TestPolicyRecipe
+from tests.support.polling import wait_until
 from tests.support.records import report, token_inference
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
@@ -140,13 +140,12 @@ def test_enabled_tracing_builds_the_opentelemetry_observer() -> None:
 @pytest.mark.unit
 def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer, exporter = observer_and_exporter()
-    from reef.observability.open_telemetry import record_span_context
-
     item = AgentRecord.create(
         scenario="math",
         request_type=RequestType.INFERENCE,
         payload={
             "model": "qwen",
+            "system": "be brief",
             "messages": [{"role": "user", "content": "2+2?"}],
             "artifact_id": "artifact-3",
             "metadata": {"tags": ["eval", "smoke"]},
@@ -164,9 +163,9 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
     observer.record_accepted(item)
     span = finished_spans(observer, exporter)["chat qwen"]
 
-    expected = record_span_context("math", "i1")
-    assert span.context.trace_id == expected.trace_id
-    assert span.context.span_id == expected.span_id
+    # Literal IDs: a report that a later process or release records joins this trace.
+    assert span.context.trace_id == 0x62AB298D25D6F809E3C1DC678E10C866
+    assert span.context.span_id == 0x161FDF4BF6304C74
     assert span.parent is None
     assert span.kind.name == "CLIENT"
     assert span.start_time == span.end_time == 1_700_000_000_500_000_000
@@ -185,7 +184,7 @@ def test_inference_record_becomes_a_client_span_with_stable_ids() -> None:
         "gen_ai.usage.input_tokens": 7,
         "gen_ai.usage.output_tokens": 1,
         "gen_ai.response.finish_reasons": ("stop",),
-        "gen_ai.input.messages": '[{"content": "2+2?", "role": "user"}]',
+        "gen_ai.input.messages": '[{"content": "be brief", "role": "system"}, {"content": "2+2?", "role": "user"}]',
         "gen_ai.output.messages": '[{"content": "4", "role": "assistant"}]',
     }
 
@@ -267,41 +266,18 @@ def test_captured_usage_takes_precedence_over_stream_body() -> None:
 
 
 @pytest.mark.unit
-def test_spans_carry_the_exchange_and_feedback_text() -> None:
-    observer, exporter = observer_and_exporter()
-    observer.record_accepted(
-        token_inference(
-            "i1",
-            model="qwen",
-            system="be brief",
-            messages=[{"role": "user", "content": "hi"}],
-            response={"choices": [{"message": {"role": "assistant", "content": "hello"}}]},
-        )
-    )
-    observer.record_accepted(report("r1", "i1", feedback={"note": "good"}))
-    spans = finished_spans(observer, exporter)
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.input.messages"]) == [
-        {"role": "system", "content": "be brief"},
-        {"role": "user", "content": "hi"},
-    ]
-    assert json.loads(spans["chat qwen"].attributes["gen_ai.output.messages"]) == [
-        {"role": "assistant", "content": "hello"}
-    ]
-    assert json.loads(spans["feedback"].attributes["reef.feedback"]) == {"note": "good"}
-
-
-@pytest.mark.unit
 def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     observer, exporter = observer_and_exporter()
     from reef.observability.open_telemetry import record_span_context
 
-    observer.record_accepted(token_inference("i1", model="qwen"))
+    observer.record_accepted(token_inference("i1", model="qwen", messages=[{"role": "user", "content": "hi"}]))
     observer.record_accepted(token_inference("i2", model="qwen"))
     observer.record_accepted(report("r1", "i1", "i2", score=0.25, feedback="secret transcript"))
-    observer.record_accepted(report("r2"))
+    observer.record_accepted(report("r2", feedback={"note": "good"}))
     observer.close()
     spans = {span.attributes["reef.agent_record_id"]: span for span in exporter.get_finished_spans()}
 
+    assert json.loads(spans["i1"].attributes["gen_ai.input.messages"]) == [{"role": "user", "content": "hi"}]
     scored = spans["r1"]
     first = record_span_context("math", "i1")
     assert scored.name == "feedback"
@@ -316,6 +292,7 @@ def test_feedback_joins_the_first_referenced_trace_and_links_the_rest() -> None:
     unreferenced = spans["r2"]
     assert unreferenced.parent is None
     assert unreferenced.context.trace_id == record_span_context("math", "r2").trace_id
+    assert json.loads(unreferenced.attributes["reef.feedback"]) == {"note": "good"}
 
 
 @pytest.mark.unit
@@ -467,11 +444,7 @@ def test_dispatcher_traffic_reaches_the_observer_through_the_storage(tmp_path) -
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(token_inference("i1", artifact_id=served))
         dispatcher.records.accept_record(report("r1", "i1"))
-        for _ in range(5000):
-            if finished_jobs(dispatcher):
-                break
-            time.sleep(0.001)
-        assert finished_jobs(dispatcher) == 1
+        wait_until(lambda: finished_jobs(dispatcher) == 1, message="the job did not finish")
     finally:
         dispatcher.close()
 

@@ -340,6 +340,7 @@ def test_config_surface_is_generic_and_rejects_credentials() -> None:
         WandbSettings(enabled=True, mode="offline"),
         model=None,
         training_config={},
+        client=_StubClient(),
     ).correlation_metrics(_context())
     assert default_group["experiment/group"] == "math"
 
@@ -381,7 +382,9 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
         _event(commit_number=1, run_step=0),
         metrics={
             "train/loss": 0.25,
-            "train_steps": [{"train/loss": 0.5, "train/step": 0}, {"train/loss": 0.4, "train/step": 1}],
+            # Slime's own "train/step" is not monotonic when rollouts have varying step counts, so no row takes it.
+            "train/step": 76,
+            "train_steps": [{"train/loss": 0.5, "train/step": 76}, {"train/loss": 0.4, "train/step": 1}],
         },
     )
     second = dataclasses.replace(
@@ -400,6 +403,7 @@ def test_wandb_logs_every_optimizer_step_of_a_job_before_the_job_row() -> None:
     assert [row["step/step"] for row in step_rows] == [0, 1, 2, 3, 4]
     assert [row["step/loss"] for row in step_rows] == pytest.approx([0.5, 0.4, 0.3, 0.25, 0.22])
     assert [row["reef/commit_number"] for row in step_rows] == [1, 1, 2, 2, 2]
+    assert [row["train/step"] for row in job_rows] == [0, 1]
     assert rows.index(job_rows[0]) == 2 and rows.index(job_rows[1]) == 6
     assert "train_steps" not in job_rows[0] and "step/loss" not in job_rows[0]
     assert run.summary["reef/optimizer_steps"] == 5
@@ -420,28 +424,6 @@ def test_wandb_optimizer_step_counter_resumes_from_the_run_summary() -> None:
     step_rows = [m for m, _ in client.runs[0].logged if "step/step" in m]
     assert [row["step/step"] for row in step_rows] == [40]
     assert client.runs[0].summary["reef/optimizer_steps"] == 41
-
-
-@pytest.mark.unit
-def test_backend_train_step_in_metrics_never_overrides_the_run_step_axis() -> None:
-    # Slime drains its own "train/step" (rollout_id * num_steps_per_rollout +
-    # step_id) up with the job metrics; it is not monotonic when rollouts have
-    # varying step counts, so the job row must keep the context's run_step.
-    client = _StubClient()
-    tracker = _tracker(client)
-    event = dataclasses.replace(
-        _event(commit_number=3, run_step=2),
-        metrics={"train/loss": 0.2, "train/step": 76, "train_steps": [{"train/loss": 0.3, "train/step": 76}]},
-    )
-
-    tracker.record(event)
-
-    run = client.runs[0]
-    rows = [metrics for metrics, _ in run.logged]
-    job_row = next(row for row in rows if "train/loss" in row and "step/loss" not in row)
-    assert job_row["train/step"] == 2
-    step_row = next(row for row in rows if "step/loss" in row)
-    assert step_row["step/step"] == 0
 
 
 def test_operational_metrics_use_wall_time_without_advancing_the_training_axis() -> None:
