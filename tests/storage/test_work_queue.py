@@ -1501,6 +1501,27 @@ def test_the_log_of_each_attempt_reads_in_pages_and_goes_with_its_item(open_coor
     assert queue.logs.read("jobs", "a", 1) == ()
 
 
+@pytest.mark.unit
+def test_appending_existing_log_line_numbers_is_idempotent(open_coordination):
+    from reef.core.work.queue import WorkLogLine
+
+    queue = open_coordination().queue
+    queue.append(job("a"), now=0)
+    claim = queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    assert claim is not None
+    first = WorkLogLine(0, 1.0, "INFO", "reef.test", "line 0")
+    second = WorkLogLine(1, 2.0, "INFO", "reef.test", "line 1")
+    queue.logs.append("jobs", "a", 1, [first], created_sequence=claim.created_sequence)
+    queue.logs.append(
+        "jobs",
+        "a",
+        1,
+        [WorkLogLine(0, 9.0, "ERROR", "reef.test", "replacement"), second],
+        created_sequence=claim.created_sequence,
+    )
+    assert queue.logs.read("jobs", "a", 1) == (first, second)
+
+
 def test_a_producer_queues_a_final_item_again_and_it_gets_one_more_attempt(open_coordination):
     queue = open_coordination(max_attempts={"jobs": 1}).queue
     queue.append(job("a"), now=0)
