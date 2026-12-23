@@ -645,7 +645,8 @@ def test_tree_harness_agent_timeout_multiplier_scales_task_timeout(tmp_path: Pat
     assert scaled["override_timeout_sec"] == 3000.0
     assert cast(Mapping[str, object], scaled["kwargs"])["timeout_s"] == 3000.0
     scaled_lifetime = environment_config("e2b", task, scaled)["kwargs"]["sandbox_timeout_secs"]
-    task_lifetime = environment_config("e2b", task, {})["kwargs"]["sandbox_timeout_secs"]
+    unscaled = {"override_setup_timeout_sec": scaled["override_setup_timeout_sec"]}
+    task_lifetime = environment_config("e2b", task, unscaled)["kwargs"]["sandbox_timeout_secs"]
     assert isinstance(scaled_lifetime, int) and isinstance(task_lifetime, int)
     assert scaled_lifetime == task_lifetime + 1800
 
@@ -702,8 +703,9 @@ def test_rollout_worker_applies_agent_timeout_cap_with_task_directory(tmp_path: 
     env_override = cast(Mapping[str, object], recorded_overrides["environment"])
     env_kwargs = cast(Mapping[str, object], env_override["kwargs"])
     task_dir = tmp_path / "tasks" / capped_rollout.task_name
-    uncapped_timeout = environment_config("e2b", task_dir, {})["kwargs"]["sandbox_timeout_secs"]
-    expected_timeout = environment_config("e2b", task_dir, {"override_timeout_sec": 1200.0})["kwargs"][
+    setup_limit = {"override_setup_timeout_sec": recorded_agent["override_setup_timeout_sec"]}
+    uncapped_timeout = environment_config("e2b", task_dir, setup_limit)["kwargs"]["sandbox_timeout_secs"]
+    expected_timeout = environment_config("e2b", task_dir, {**setup_limit, "override_timeout_sec": 1200.0})["kwargs"][
         "sandbox_timeout_secs"
     ]
     assert env_kwargs["sandbox_timeout_secs"] == expected_timeout
