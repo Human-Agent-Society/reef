@@ -14,7 +14,7 @@ from reef.storage.data.items import ItemGroup
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ScenarioHold, ScenarioHolds, check_held, check_hold, held_sets
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, collection_benchmarks
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.tables import batches
+from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The name of the lock that serializes the writes of the holds of an owner, of its collections and of the benchmarks
 #: of its items. No scenario has this name.
@@ -265,14 +265,19 @@ class ItemSets(ScenarioHolds):
         if not wanted:
             return 0
         item_sets = self.database.item_sets_table
+        if len(wanted) <= IN_LIST_SIZE:
+            count_statement = select(func.count(item_sets.c.item_id.distinct())).where(
+                item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(wanted)
+            )
+            return int(connection.execute(count_statement).scalar_one())
         seen: set[str] = set()
         for chunk in batches(wanted):
-            statement = (
+            id_statement = (
                 select(item_sets.c.item_id)
                 .where(item_sets.c.owner == owner, item_sets.c.kind == "benchmark", item_sets.c.name.in_(chunk))
                 .distinct()
             )
-            seen.update(connection.execute(statement).scalars())
+            seen.update(connection.execute(id_statement).scalars())
         return len(seen)
 
     def hold(self, owner: str, scenario: str, kind: str, name: str, split: str) -> ScenarioHold:

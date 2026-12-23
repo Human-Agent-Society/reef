@@ -134,10 +134,12 @@ class TaskCollectionStore(ABC):
         """The collections of ``owner``, in name order."""
 
     @abstractmethod
-    def write(self, owner: str, collection: TaskCollection) -> None:
+    def write(self, owner: str, collection: TaskCollection, *, allow_new_benchmarks: bool = True) -> None:
         """Store ``collection``, in place of the collection of ``owner`` with its name if there is one.
 
         Raise ``ValueError`` when ``collection`` names a collection that ``owner`` does not store, or makes a cycle.
+        When ``allow_new_benchmarks`` is False, also raise ``ValueError`` under the write lock if the saved collection
+        expands any benchmark not already in the stored collection.
         In the same transaction, each scenario that holds ``collection`` or a collection above it
         (``containing_collections``) starts to use the tasks of each benchmark that it now holds, and stops the uses
         of each benchmark that it no longer holds (``ScenarioHolds``).

@@ -504,7 +504,7 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
 ) -> None:
     from reef.control import dispatcher_settings
     from reef.control.operations.collections import add_to_scenario
-    from reef.storage.data.task_collections import CollectionNotFoundError
+    from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection
 
     recipe = UploadRecipe()
     dispatcher = dispatcher_for(tmp_path, recipe)
@@ -519,20 +519,33 @@ def test_saving_a_collection_checks_train_task_capability_of_holders(
 
     async def check(client: TestClient) -> None:
         await client.post("/reef/scenarios", headers=AUTH, json={"name": "math", "owner": "acme"})
-        assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})).status == 200
+        assert (await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})).status == 200
         assert (await client.put(f"{held}/base", headers=AUTH, json={"split": "train"})).status == 200
-        # Refuse adding a new benchmark or saving existing benchmarks when the holding scenario cannot train
-        # imported tasks (a stale pre-read may already hold a benchmark removed concurrently).
+        # Refuse adding a new benchmark when the holding scenario cannot train imported tasks.
         monkeypatch.setattr(dispatcher_settings.DispatcherSettings, "check_use", refuse_train_tasks)
-        refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full"]})
+        refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite", "full", "extra"]})
         assert refused.status == 400
         assert "cannot train imported tasks" in await refused.text()
-        same_refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
-        assert same_refused.status == 400
-        assert "cannot train imported tasks" in await same_refused.text()
         current = await (await client.get(f"{stored}/base", headers=AUTH)).json()
-        assert current["benchmarks"] == ["lite"]
-        # Removing a benchmark still succeeds.
+        assert current["benchmarks"] == ["lite", "full"]
+        # Partial removal (leaving a non-empty collection) still succeeds.
+        partial = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
+        assert partial.status == 200, await partial.text()
+        assert (await partial.json())["benchmarks"] == ["lite"]
+        # A stale pre-read that still sees "lite" cannot re-add it under the write lock after a concurrent clear.
+        assert dispatcher.data.store is not None
+        original_read_all = dispatcher.data.store.task_collections.read_all
+        stale = (TaskCollection("base", benchmarks=("lite",)),)
+        dispatcher.data.store.task_collections.write("acme", TaskCollection("base", benchmarks=()))
+        monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", lambda owner: stale)
+        try:
+            stale_refused = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": ["lite"]})
+        finally:
+            monkeypatch.setattr(dispatcher.data.store.task_collections, "read_all", original_read_all)
+        assert stale_refused.status == 400
+        assert "cannot add benchmarks" in await stale_refused.text()
+        assert (await (await client.get(f"{stored}/base", headers=AUTH)).json())["benchmarks"] == []
+        # Clearing the collection still succeeds.
         removed = await client.put(f"{stored}/base", headers=AUTH, json={"benchmarks": []})
         assert removed.status == 200, await removed.text()
         # Eval-only holds still allow adding benchmarks.

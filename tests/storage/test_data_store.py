@@ -2544,13 +2544,26 @@ def test_the_holds_of_a_set_list_direct_holds_and_holds_through_a_collection(sto
 
 
 def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_tasks_once(store, tmp_path):
+    from reef.storage.sql.tables import IN_LIST_SIZE
+
     names = tuple(f"b{index:04d}" for index in range(1005))
     store.create("acme", [benchmark_task(tmp_path, "shared", names[0], names[-1])])
     store.task_collections.write("acme", TaskCollection("wide", benchmarks=names))
     expected = ScenarioHold("math", "collection", "wide", "eval", 1)
-    assert store.holds.hold("acme", "math", "collection", "wide", "eval") == expected
-    assert store.holds.of_scenario("acme", "math") == (expected,)
-    assert store.holds.holds_of_set("acme", "collection", "wide") == (expected,)
+    param_counts: list[int] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if isinstance(parameters, (tuple, list, dict)):
+            param_counts.append(len(parameters))
+
+    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record)
+    try:
+        assert store.holds.hold("acme", "math", "collection", "wide", "eval") == expected
+        assert store.holds.of_scenario("acme", "math") == (expected,)
+        assert store.holds.holds_of_set("acme", "collection", "wide") == (expected,)
+    finally:
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record)
+    assert param_counts and max(param_counts) <= IN_LIST_SIZE + 10
     assert store.holds.holds_of_set("acme", "benchmark", names[0]) == (
         ScenarioHold("math", "benchmark", names[0], "eval", 1, via="wide"),
     )

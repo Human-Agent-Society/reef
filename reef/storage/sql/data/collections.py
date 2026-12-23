@@ -36,7 +36,7 @@ class SQLTaskCollections(TaskCollectionStore):
         with self.database.transaction(read_only=True) as connection:
             return tuple(self.item_sets.collections_of(connection, owner).values())
 
-    def write(self, owner: str, collection: TaskCollection) -> None:
+    def write(self, owner: str, collection: TaskCollection, *, allow_new_benchmarks: bool = True) -> None:
         check_owner(owner)
         table = self.database.collections_table
         with self.database.transaction() as connection:
@@ -45,7 +45,16 @@ class SQLTaskCollections(TaskCollectionStore):
             stored = self.item_sets.collections_of(connection, owner)
             changed = {**stored, collection.name: collection}
             # A new cycle goes through this collection, so the check from it finds every one.
-            collection_benchmarks(changed, collection.name)
+            after_benchmarks = set(collection_benchmarks(changed, collection.name))
+            if not allow_new_benchmarks:
+                before_benchmarks = (
+                    set(collection_benchmarks(stored, collection.name)) if collection.name in stored else set()
+                )
+                if after_benchmarks - before_benchmarks:
+                    raise ValueError(
+                        f"collection {collection.name!r} cannot add benchmarks while a train holder refuses imported "
+                        "tasks"
+                    )
             names = containing_collections(changed, collection.name)
             holds = self.item_sets.holds_of(connection, owner, {"collection": names})
             scenarios = sorted({scenario for held in holds.values() for scenario, _ in held})

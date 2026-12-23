@@ -69,11 +69,13 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
     changed = {**existing, name: collection}
     # Validate missing child collections and cycles before checking the scenarios that hold this collection.
     after_benchmarks = set(collection_benchmarks(changed, name))
+    before_benchmarks = set(collection_benchmarks(existing, name)) if name in existing else set()
     affected_before = set(containing_collections(existing, name)) if name in existing else set()
     affected = set(containing_collections(changed, name))
     before_holders = store.holds.holders(owner, "collection", sorted(affected_before)) if affected_before else ()
-    # Always check train-held scenarios when the saved collection holds any benchmark, so a stale pre-read cannot
-    # skip the check after a concurrent removal.
+    # Genuine additions fail before writing. When no benchmark looks new, a refusing train holder disables new
+    # benchmarks under the write lock so removal-only edits succeed without allowing stale-snapshot additions.
+    allow_new_benchmarks = True
     if after_benchmarks:
         holders = store.holds.holders(owner, "collection", sorted(affected))
         train_uses = {
@@ -85,8 +87,14 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
             )
         }
         if train_uses:
-            check_uses(data, owner, train_uses)
-    store.task_collections.write(owner, collection)
+            if after_benchmarks - before_benchmarks:
+                check_uses(data, owner, train_uses)
+            else:
+                try:
+                    check_uses(data, owner, train_uses)
+                except ValueError:
+                    allow_new_benchmarks = False
+    store.task_collections.write(owner, collection, allow_new_benchmarks=allow_new_benchmarks)
     stored = {other.name: other for other in store.task_collections.read_all(owner)}
     after_holders = store.holds.holders(owner, "collection", containing_collections(stored, name))
     scenarios = sorted(set(before_holders) | set(after_holders))
