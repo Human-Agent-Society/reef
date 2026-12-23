@@ -57,10 +57,11 @@ class ScenarioLifecycle(ABC):
         progress of the commit history, so the records after it need a record selection again."""
 
     @abstractmethod
-    def scenario_committed(self, instance: Scenario) -> None:
+    def scenario_committed(self, instance: Scenario, *, publish_served: bool = True) -> None:
         """React to a commit of ``instance`` that can change what it serves: a training step, an activation, a
-        served or stopped artifact. The commit is durable already, so this does not raise. The caller holds the
-        scenario's lock."""
+        served or stopped artifact. When ``publish_served`` is false, the caller already published the scenario's
+        serving request. The commit is durable already, so this does not raise. The caller holds the scenario's
+        lock."""
 
     @abstractmethod
     def close_replaced(self, instance: Scenario) -> None:
