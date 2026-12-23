@@ -188,7 +188,7 @@ def test_a_refused_service_connection_closes_the_coordination_store_and_the_runt
     monkeypatch.setattr(assembly, failing_step, refuse)
 
     with pytest.raises(ValueError, match="the setting is refused"):
-        assembly.build_dispatcher(replace(settings(tmp_path), data_url="http://data"), environ={})
+        assembly.build_dispatcher(replace(settings(tmp_path), data_url="https://data"), environ={})
     assert closed == ["coordination"]
     assert deployment_runtime.shut_down
 
@@ -1096,6 +1096,18 @@ def test_a_control_dispatcher_refuses_a_lease_that_another_instance_holds(dispat
         dispatcher_stack.enter_context(
             assemble_dispatcher(scenario_storage=SQLiteScenarioStorage(), coordination=coordination).start()
         )
+
+
+@pytest.mark.unit
+def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://data.example:8080")
+    dispatcher = assembly.build_dispatcher(config, environ={}, components=frozenset({"data"}))
+    try:
+        assert dispatcher.live.data_service is None
+    finally:
+        dispatcher.close()
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(config, environ={}, components=frozenset({"control"}))
 
 
 @pytest.mark.unit
