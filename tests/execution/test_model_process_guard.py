@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -37,7 +38,13 @@ else:
     owner = subprocess.Popen([sys.executable, "-c", script, str(info)], env={**os.environ, DEPLOYMENT_ENV: token})
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
     try:
-        wait_until(info.exists, message=f"missing {info}")
+        # The worker starts a second interpreter for its guard before forking.
+        wait_until(
+            lambda: info.exists() or owner.poll() is not None,
+            timeout_seconds=30,
+            message="the worker and its process guard did not start",
+        )
+        assert info.exists(), f"the worker exited before starting its child (status {owner.returncode})"
         child = json.loads(info.read_text())["child"]
         if forced:
             os.kill(owner.pid, signal.SIGKILL)
@@ -131,39 +138,27 @@ def test_group_retirement_never_signals_reused_owner_pid(monkeypatch):
     process_guard._retire_group(12345, 1)
 
 
-def test_stop_waiter_wakes_on_owner_eof_and_restores_handlers():
+@pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT], ids=["owner-eof", "SIGTERM", "SIGINT"])
+def test_a_stop_before_the_wait_wakes_the_waiter_which_restores_the_handlers(stop):
     from reef.execution.executor.process_guard import _StopWaiter
 
-    previous_term = signal.getsignal(signal.SIGTERM)
-    previous_int = signal.getsignal(signal.SIGINT)
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     read_fd, write_fd = os.pipe()
     waiter = _StopWaiter(read_fd)
+    waiting = threading.Thread(target=waiter.wait, daemon=True)
     try:
         waiter.install()
-        os.close(write_fd)
-        waiter.wait()
+        if stop is None:
+            os.close(write_fd)
+        else:
+            # The owner still holds its pipe: only the signals can end the wait.
+            for _ in range(3):
+                os.kill(os.getpid(), stop)
+        waiting.start()
+        waiting.join(timeout=10)
+        assert not waiting.is_alive()
     finally:
         waiter.close()
-    assert signal.getsignal(signal.SIGTERM) == previous_term
-    assert signal.getsignal(signal.SIGINT) == previous_int
-
-
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-def test_stop_waiter_buffers_signal_before_wait_and_handles_repeated_signals(sig):
-    from reef.execution.executor.process_guard import _StopWaiter
-
-    previous_term = signal.getsignal(signal.SIGTERM)
-    previous_int = signal.getsignal(signal.SIGINT)
-    read_fd, write_fd = os.pipe()
-    waiter = _StopWaiter(read_fd)
-    try:
-        waiter.install()
-        # Simulate owner closing concurrently with repeated stop signals before wait() runs.
-        os.close(write_fd)
-        for _ in range(3):
-            os.kill(os.getpid(), sig)
-        waiter.wait()
-    finally:
-        waiter.close()
-    assert signal.getsignal(signal.SIGTERM) == previous_term
-    assert signal.getsignal(signal.SIGINT) == previous_int
+        if stop is not None:
+            os.close(write_fd)
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous

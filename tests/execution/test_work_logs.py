@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-import time
 from contextlib import closing
 
 import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
+from tests.support.polling import wait_until
 
 from reef.core.work.queue import MAX_LOG_LINES, NewWork
 from reef.execution import work_logs
@@ -68,6 +68,7 @@ def test_a_worker_keeps_the_lines_that_its_work_logs_in_each_attempt(queue, capl
 
 @pytest.mark.unit
 def test_an_attempt_keeps_at_most_the_line_limit_and_says_that_it_cut_the_log(queue, caplog, monkeypatch):
+    assert MAX_LOG_LINES == 2000
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 5)
     with caplog.at_level(logging.INFO, logger="reef"):
         assert LoggingWorker(queue, lines=9).run_once()
@@ -84,7 +85,6 @@ def test_a_worker_without_a_log_keeps_nothing(queue, caplog):
     with caplog.at_level(logging.INFO, logger="reef"):
         assert Quiet(queue).run_once()
     assert queue.logs.read("jobs", "a", 1) == ()
-    assert MAX_LOG_LINES == 2000
 
 
 class Judge(BackgroundJobRunner):
@@ -94,7 +94,7 @@ class Judge(BackgroundJobRunner):
         self.release = threading.Event()
 
     async def run(self, job):
-        await asyncio.to_thread(self.release.wait, 5)
+        await asyncio.to_thread(self.release.wait)
         logger.info("judged %s", job.receipt)
         return job
 
@@ -115,13 +115,41 @@ def test_a_background_job_logs_to_the_attempt_that_submitted_it_also_after_the_a
             assert Submitting(queue).run_once()
             assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit"]
             judge.release.set()
-            while not background.poll():
-                time.sleep(0.01)
+            wait_until(lambda: bool(background.poll()), message="background job did not finish")
             # The job ended after its attempt: the flusher writes its line to that attempt.
             work_logs.FLUSHER.flush()
     finally:
+        judge.release.set()
         background.close()
     assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["submit", "judged r1"]
+
+
+@pytest.fixture
+def item(queue):
+    """The attempt that a worker took; its log is empty."""
+    item = queue.take("jobs", "w", ["job"])
+    assert item is not None
+    return item
+
+
+@pytest.fixture
+def flusher(monkeypatch):
+    """The flusher that the module uses. It has a thread already, so it starts none: only the test flushes."""
+    flusher = work_logs.Flusher()
+    flusher.thread = threading.current_thread()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    return flusher
+
+
+def fail_first_append(monkeypatch, queue, error: Exception) -> None:
+    """Raise ``error`` from the next write of log lines; the writes after it reach the queue."""
+    real_append = queue.logs.append
+
+    def fail(*args, **kwargs):
+        monkeypatch.setattr(queue.logs, "append", real_append)
+        raise error
+
+    monkeypatch.setattr(queue.logs, "append", fail)
 
 
 def make_log_record(message: str) -> logging.LogRecord:
@@ -138,11 +166,7 @@ def make_log_record(message: str) -> logging.LogRecord:
         IntegrityError("INSERT INTO work_log ...", {}, Exception("duplicate")),
     ],
 )
-def test_attempt_log_drops_permanent_failure_after_one_log(queue, caplog, monkeypatch, error):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+def test_attempt_log_drops_permanent_failure_after_one_log(queue, item, flusher, caplog, monkeypatch, error):
     calls = 0
 
     def fail_append(*args, **kwargs):
@@ -156,11 +180,12 @@ def test_attempt_log_drops_permanent_failure_after_one_log(queue, caplog, monkey
     assert log in flusher.held
 
     with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
-        flusher.flush()
+        # The first flush is the log's own, as at the end of an attempt: the log must leave the flusher itself.
+        log.flush()
+        assert flusher.held == set()
         flusher.flush()
 
     assert calls == 1
-    assert flusher.held == set()
     assert log.pending == []
     assert len(caplog.records) == 1
     assert caplog.records[0].levelno == logging.WARNING
@@ -169,39 +194,23 @@ def test_attempt_log_drops_permanent_failure_after_one_log(queue, caplog, monkey
 
 
 @pytest.mark.unit
-def test_direct_flush_on_permanent_failure_removes_log_from_flusher(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
-    monkeypatch.setattr(
-        queue.logs, "append", lambda *args, **kwargs: (_ for _ in ()).throw(WorkLeaseLostError("lost"))
-    )
-    log = work_logs.AttemptLog(queue, item)
-    log.add(make_log_record("hello"))
-    assert log in flusher.held
-
-    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
-        log.flush()
-
-    assert flusher.held == set()
-    assert log.pending == []
-    assert len(caplog.records) == 1
-
-
-@pytest.mark.unit
-def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drops(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("INSERT INTO work_log ...", {}, Exception("database is locked")),
+        WorkConflictError("log batch skips a line"),
+    ],
+)
+def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drops(
+    queue, item, flusher, caplog, monkeypatch, error
+):
     clock = [100.0]
     monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
     calls: list[float] = []
 
     def fail_append(*args, **kwargs):
         calls.append(clock[0])
-        raise OperationalError("INSERT INTO work_log ...", {}, Exception("database is locked"))
+        raise error
 
     monkeypatch.setattr(queue.logs, "append", fail_append)
     log = work_logs.AttemptLog(queue, item)
@@ -232,6 +241,7 @@ def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drop
     assert len(calls) == work_logs.MAX_FLUSH_RETRIES + 1
     assert flusher.held == set()
     assert log.pending == []
+    assert log.count == 0
     assert log.retry_count == 0
     assert log.next_flush_at is None
     assert caplog.records[-1].levelno == logging.ERROR
@@ -239,24 +249,10 @@ def test_attempt_log_retries_transient_errors_with_exponential_backoff_then_drop
 
 
 @pytest.mark.unit
-def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, item, flusher, caplog, monkeypatch):
     clock = [50.0]
     monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
-    real_append = queue.logs.append
-    failures_remaining = 1
-
-    def flaky_append(*args, **kwargs):
-        nonlocal failures_remaining
-        if failures_remaining:
-            failures_remaining -= 1
-            raise OSError("temporary network error")
-        return real_append(*args, **kwargs)
-
-    monkeypatch.setattr(queue.logs, "append", flaky_append)
+    fail_first_append(monkeypatch, queue, OSError("temporary network error"))
     log = work_logs.AttemptLog(queue, item)
     log.add(make_log_record("first"))
 
@@ -275,24 +271,10 @@ def test_attempt_log_recovers_after_transient_error_and_resets_backoff(queue, ca
 
 
 @pytest.mark.unit
-def test_capture_log_final_flush_bypasses_backoff(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+def test_capture_log_final_flush_bypasses_backoff(queue, item, flusher, caplog, monkeypatch):
     clock = [200.0]
     monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
-    real_append = queue.logs.append
-    failures_remaining = 1
-
-    def flaky_append(*args, **kwargs):
-        nonlocal failures_remaining
-        if failures_remaining:
-            failures_remaining -= 1
-            raise OSError("temporary disconnect")
-        return real_append(*args, **kwargs)
-
-    monkeypatch.setattr(queue.logs, "append", flaky_append)
+    fail_first_append(monkeypatch, queue, OSError("temporary disconnect"))
     with caplog.at_level(logging.INFO, logger="reef"), work_logs.capture_log(queue, item):
         logger.info("final line")
         flusher.flush()
@@ -307,11 +289,7 @@ def test_capture_log_final_flush_bypasses_backoff(queue, caplog, monkeypatch):
 
 
 @pytest.mark.unit
-def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_count(queue, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_count(queue, item, flusher, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
     calls = 0
@@ -335,7 +313,7 @@ def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_cou
     assert entered.wait(timeout=5)
     second.start()
     # Second flush must block on flush_lock rather than seeing empty pending and resetting retry_count.
-    time.sleep(0.05)
+    second.join(timeout=0.05)
     assert second.is_alive()
     assert log.retry_count == work_logs.MAX_FLUSH_RETRIES
     release.set()
@@ -349,11 +327,9 @@ def test_concurrent_flush_waits_for_in_flight_upload_without_resetting_retry_cou
 
 
 @pytest.mark.unit
-def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored(
+    queue, item, flusher, caplog, monkeypatch
+):
     real_append = queue.logs.append
     real_read = queue.logs.read
 
@@ -447,11 +423,8 @@ def test_continuity_is_preserved_after_drop_when_batch_missing_or_already_stored
 
 
 @pytest.mark.unit
-def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, monkeypatch):
+def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, item, flusher, monkeypatch):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 4)
-    monkeypatch.setattr(work_logs.FLUSHER, "hold", lambda log: None)
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
     log = work_logs.AttemptLog(queue, item)
     for idx in range(6):
         log.add(make_log_record(f"line-{idx}"))
@@ -474,13 +447,8 @@ def test_rebase_pending_strips_trailing_cut_marker_before_renumbering(queue, mon
 
 @pytest.mark.unit
 @pytest.mark.parametrize("via_conflict", [False, True])
-def test_rebase_at_max_log_lines_writes_cut_marker(queue, monkeypatch, via_conflict):
+def test_rebase_at_max_log_lines_writes_cut_marker(queue, item, flusher, monkeypatch, via_conflict):
     monkeypatch.setattr(work_logs, "MAX_LOG_LINES", 2)
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(flusher, "hold", lambda log: None)
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
     queue.logs.append(
         "jobs",
         item.id,
@@ -494,17 +462,7 @@ def test_rebase_at_max_log_lines_writes_cut_marker(queue, monkeypatch, via_confl
     log = work_logs.AttemptLog(queue, item)
     log.add(make_log_record("line-2"))
     if via_conflict:
-        real_append = queue.logs.append
-        calls = 0
-
-        def conflict_once(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise WorkConflictError("row already committed")
-            return real_append(*args, **kwargs)
-
-        monkeypatch.setattr(queue.logs, "append", conflict_once)
+        fail_first_append(monkeypatch, queue, WorkConflictError("row already committed"))
     else:
         log.needs_resync = True
     log.flush(force=True)
@@ -515,38 +473,3 @@ def test_rebase_at_max_log_lines_writes_cut_marker(queue, monkeypatch, via_confl
         (2, "the log was cut after 2 lines"),
     ]
     assert log.count == 3
-
-
-@pytest.mark.unit
-def test_persistent_work_conflict_retries_with_backoff_then_drops(queue, caplog, monkeypatch):
-    item = queue.take("jobs", "w", ["job"])
-    assert item is not None
-    flusher = work_logs.Flusher()
-    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
-    clock = [300.0]
-    monkeypatch.setattr(work_logs.time, "monotonic", lambda: clock[0])
-    calls = 0
-
-    def always_conflict(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        raise WorkConflictError("log batch skips a line")
-
-    monkeypatch.setattr(queue.logs, "append", always_conflict)
-    log = work_logs.AttemptLog(queue, item)
-    log.add(make_log_record("stuck"))
-
-    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
-        flusher.flush()
-        for attempt in range(work_logs.MAX_FLUSH_RETRIES):
-            delay = min(work_logs.FLUSH_RETRY_MAX_SECONDS, work_logs.FLUSH_RETRY_BASE_SECONDS * (2**attempt))
-            clock[0] += delay
-            flusher.flush()
-
-    assert calls == work_logs.MAX_FLUSH_RETRIES + 1
-    assert flusher.held == set()
-    assert log.pending == []
-    assert log.count == 0
-    assert log.retry_count == 0
-    assert log.next_flush_at is None
-    assert caplog.records[-1].levelno == logging.ERROR

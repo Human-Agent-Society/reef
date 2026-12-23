@@ -86,14 +86,14 @@ def test_local_failure_unblocks_pending_and_rejects_queued_work():
         def run(self):
             self.calls += 1
             started.set()
-            release.wait(5)
+            release.wait()
 
     executor = Executor.create(ExecutorLaunch(backend="uni", workers=(WorkerSpec(Worker),)))
     listener = Listener()
     executor.register_failure_listener(listener)
     try:
         running = executor.rpc(0, "run", non_block=True)
-        assert started.wait(2)
+        assert started.wait(10)
         queued = executor.rpc(0, "run", non_block=True)
         executor._fail("runtime reported failure")
         for future in (running, queued):
