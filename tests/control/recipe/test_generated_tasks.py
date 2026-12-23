@@ -1079,11 +1079,11 @@ def test_a_cold_replay_holds_a_few_pages_of_call_bodies_and_keeps_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Keep twelve pages of calls plus their reports. Short pages limit the cost of tracing decoded bodies.
-    page_size, call_count = 64, 8
+    page_size, call_count = 32, 8
     session_count = 12 * page_size // call_count
     scenario_store, _ = scenario_session(tmp_path)
     for index in range(session_count):
-        calls = source_calls(f"s{index}", call_count, filler="x" * 2000)
+        calls = source_calls(f"s{index}", call_count, filler="x" * 5000)
         scenario_store.records.append_many([*calls, source_report(f"s{index}", calls)])
     all_bodies = decoded_bytes(scenario_store.records, "tasks")
     worker = DeferredGenerations()
