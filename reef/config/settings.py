@@ -24,6 +24,7 @@ from reef.control.recipe.host import RECIPE_HOSTS, RecipeHost
 from reef.control.recipe.sources import RECIPE_SOURCES, RecipeSources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.core.config import ConfigArgument, config_arguments, config_metadata, config_option
+from reef.core.http.origins import plain_http_hosts
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
 from reef.evaluation.service.trials import TrialObserver
 from reef.evaluation.service.worker import ON_STOP_CHOICES, check_finish_timeout
@@ -604,7 +605,16 @@ class ServiceSettings:
             "Base URL of the data service, where recipe code in control reads a scenario's stores, such as the task "
             "store of a generated-task trainer, so the reads load the data service, not control. Unset reads them "
             "in the control process. The reads send the first token of reef.tokens, so the URL must use HTTPS "
-            "unless its host is loopback."
+            "unless its host is loopback or in data.plain-http-hosts."
+        ),
+    )
+    data_plain_http_hosts: tuple[str, ...] = config_option(
+        (),
+        public_path=("data", "plain_http_hosts"),
+        help=(
+            "Exact hosts that data.url may name with plain HTTP, as a JSON/YAML list, with no scheme, port or "
+            "wildcard. The reads then send their token over the network in plain text, so name only a host inside a "
+            "private network that you trust. Empty allows loopback only."
         ),
     )
     #: Unset, or a ``DataServiceCredentials`` plugin: ``package.module:ClassName`` or module and config.
@@ -937,6 +947,8 @@ class ServiceSettings:
             raise ValueError(f"{setting_name('recipe_harbor')} must name the Harbor program")
         if self.data_url is not None and (not isinstance(self.data_url, str) or not self.data_url.strip()):
             raise ValueError(f"{setting_name('data_url')} must be a non-empty URL")
+        http_hosts = plain_http_hosts(self.data_plain_http_hosts, setting_name("data_plain_http_hosts"))
+        object.__setattr__(self, "data_plain_http_hosts", http_hosts)
         archive_bytes = self.max_task_archive_bytes
         if isinstance(archive_bytes, bool) or not isinstance(archive_bytes, int) or archive_bytes < 1:
             raise ValueError(f"{setting_name('max_task_archive_bytes')} must be a positive integer")

@@ -1111,6 +1111,29 @@ def test_non_control_services_start_with_a_non_loopback_http_data_url(tmp_path: 
 
 
 @pytest.mark.unit
+def test_control_starts_with_a_plain_http_data_url_only_for_a_host_that_the_deployment_names(tmp_path: Path) -> None:
+    config = replace(settings(tmp_path), data_url="http://cell-data.reef.svc:8080")
+    named = replace(config, data_plain_http_hosts=["cell-data.reef.svc"])
+    dispatcher = assembly.build_dispatcher(named, environ={}, components=frozenset({"control"}))
+    try:
+        reads = dispatcher.live.data_service
+        assert reads is not None and reads.url == "http://cell-data.reef.svc:8080"
+        assert reads.task_reads("math").open("generated-tasks").url == reads.sample_listing("math").url == reads.url
+    finally:
+        dispatcher.close()
+    other = replace(config, data_plain_http_hosts=["other-data.reef.svc"])
+    with pytest.raises(ValueError, match="requires HTTPS outside loopback"):
+        assembly.build_dispatcher(other, environ={}, components=frozenset({"control"}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("hosts", ["cell-data", ["*"], ["*.svc"], ["http://cell-data"], ["cell-data:80"], [""], [1]])
+def test_a_plain_http_host_is_exact(tmp_path: Path, hosts: object) -> None:
+    with pytest.raises(ValueError, match=r"data\.plain-http-hosts"):
+        replace(settings(tmp_path), data_plain_http_hosts=hosts)
+
+
+@pytest.mark.unit
 def test_a_lost_lease_stops_the_local_cycles_and_the_app_owner_ends_the_process(monkeypatch) -> None:
     dispatcher = assemble_dispatcher(
         scenario_storage=SQLiteScenarioStorage(), coordination=memory_coordination()

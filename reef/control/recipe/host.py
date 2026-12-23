@@ -2,7 +2,8 @@
 control's channel to it, and the hosts that start one.
 
 **Frames.** Each frame is one JSON object: four bytes of its length (big-endian), then its UTF-8 text. Control sends
-the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "source": ...}}``, and the recipe answers
+the first frame, ``{"start": {"stages": ..., "context": ..., "data_url": ..., "data_http_hosts":
+[...], "source": ...}}``, and the recipe answers
 ``{"result": {}}`` once it built its classes. ``source`` is null, or the base64 of the recipe source whose classes the
 stages name (``reef.control.recipe.sources``): the recipe unpacks it into a directory of its own and imports from
 there, after the installed packages, so a source cannot shadow one. Then control sends one request at a time, ``{"request": <kind>, ...}``, one for each method of
@@ -15,7 +16,8 @@ there, after the installed packages, so a source cannot shadow one. Then control
   ``{"trains": bool}``; ``close`` → ``{}``.
 
 While it handles a request, the recipe can send ``{"query": <method of ControlQueries>, "arguments": {...}}`` and
-gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, the recipe reads its scenario's
+gets ``{"answer": value}``, or ``{"error": {"type", "message"}}``. With a ``data_url``, which may use plain HTTP
+to a host of ``data_http_hosts``, the recipe reads its scenario's
 task stores and samples through that data service, and asks control for each credential: the query
 ``data_credential`` with ``scenario``, which control answers in any request. A request ends with ``{"result": {...}}``, or with
 ``{"failure": {"type", "message"}}`` when the recipe raised. While control answers a query, it can send the recipe
@@ -552,7 +554,11 @@ class RecipeServer:
             self.records = RemoteRecords(self.control)
             context = replace(context, records=self.records)
         if start.get("data_url") is not None:
-            reads = DataServiceReads(start["data_url"], ChannelCredentials(self.control))
+            reads = DataServiceReads(
+                start["data_url"],
+                ChannelCredentials(self.control),
+                http_hosts=frozenset(start.get("data_http_hosts", ())),
+            )
             context = with_service_reads(context, reads)
         stages = stages_from_json(start["stages"])
         self.recipe = ClassicRecipe.from_stages(stages, context)

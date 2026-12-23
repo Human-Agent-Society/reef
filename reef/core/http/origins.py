@@ -1,6 +1,7 @@
 """Pure validation of explicitly trusted browser origins and service URLs for configuration and HTTP adapters."""
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Set
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
@@ -15,13 +16,28 @@ def loopback_host(host: str) -> bool:
         return False
 
 
-def service_url(url: str, name: str) -> str:
+def plain_http_hosts(values: Iterable[str], name: str) -> tuple[str, ...]:
+    """``values``, the exact hosts of ``name`` to which a deployment sends a token over plain HTTP, without repeats.
+
+    Each is a lower-case DNS name or an IPv4 address, without a scheme, port, path or wildcard. Raise ``ValueError``
+    for any other value.
+    """
+    if isinstance(values, str) or not isinstance(values, Iterable):
+        raise ValueError(f"{name} must be a list of hosts")
+    hosts = tuple(values)
+    for host in hosts:
+        if not isinstance(host, str) or not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host):
+            raise ValueError(f"{name} must contain exact lower-case hosts without a scheme, port, path or wildcard")
+    return tuple(dict.fromkeys(hosts))
+
+
+def service_url(url: str, name: str, *, http_hosts: Set[str] = frozenset()) -> str:
     """``url`` without a trailing slash, when it is an HTTP(S) origin and literal base path that may carry a token.
 
     ``name`` names the URL in the error. The URL has a host, no credentials, query, fragment, escapes, spaces,
     control characters, empty or dot path segments, and no empty or zero port. It uses HTTPS unless its host is
-    loopback (``loopback_host``), so a bearer token never crosses the network in plain text. Raise ``ValueError``
-    for any other value.
+    loopback (``loopback_host``) or one of ``http_hosts``, so a bearer token crosses the network in plain text only to
+    a host that the deployment names. Raise ``ValueError`` for any other value.
     """
     if not isinstance(url, str) or not url:
         raise ValueError(f"{name} must be a non-empty URL")
@@ -39,7 +55,7 @@ def service_url(url: str, name: str) -> str:
         or any(segment in (".", "..") for segment in parsed.path.split("/"))
     ):
         raise ValueError(f"{name} must be an unambiguous HTTP(S) origin and literal base path")
-    if parsed.scheme == "http" and not loopback_host(parsed.hostname):
+    if parsed.scheme == "http" and not loopback_host(parsed.hostname) and parsed.hostname not in http_hosts:
         raise ValueError(f"{name} requires HTTPS outside loopback")
     return url.rstrip("/")
 
@@ -72,4 +88,4 @@ def console_origins(values: Iterable[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(origins))
 
 
-__all__ = ["console_origins", "loopback_host", "service_url"]
+__all__ = ["console_origins", "loopback_host", "plain_http_hosts", "service_url"]
