@@ -185,8 +185,8 @@ class WrittenJobData:
     """What one written job data directory holds: the header of the directory, which ``job.json`` stores.
 
     Values: ``key`` is its ``job_data_key``, 64 lowercase hexadecimal characters. ``sample_count`` is its number of
-    samples, a non-negative int and not a bool. ``kind`` is the kind of those samples, ``"trajectory"`` or
-    ``"task"``, or None when it has none.
+    samples, a non-negative int and not a bool, and is 0 exactly when ``kind`` is None. ``kind`` is the kind of those
+    samples, ``"trajectory"`` or ``"task"``, or None when it has none.
 
     Purpose: ``write_job_data_rows`` returns it, and ``JobDirectories.write`` reads it to make the
     ``JobDataRef`` of the directory. ``job_header`` reads it back from ``job.json``, and ``read_job_data`` takes the
@@ -204,6 +204,8 @@ class WrittenJobData:
             raise ValueError("WrittenJobData.sample_count must be a non-negative int")
         if self.kind is not None and self.kind not in SAMPLE_KINDS:
             raise ValueError("WrittenJobData.kind must be trajectory, task or None")
+        if (self.sample_count == 0) != (self.kind is None):
+            raise ValueError("WrittenJobData.sample_count is 0 exactly when its kind is None")
 
 
 def job_file(written: WrittenJobData) -> bytes:
@@ -450,15 +452,31 @@ def job_tasks(directory: Path) -> tuple[JobTask, ...]:
             try:
                 files = json.loads(line)["files"]
                 tasks.append(JobTask(TaskFiles(files["partition"], files["digest"]), files["name"]))
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} names no valid task: {exc!r}") from exc
     return tuple(tasks)
 
 
 def job_task_files(directory: Path) -> tuple[TaskFiles, ...]:
-    """The name in the task file store of each task of the job data directory ``directory``, in job order
-    (``job_tasks``)."""
-    return tuple(task.files for task in job_tasks(directory))
+    """The name in the task file store of each task of the job data directory ``directory``, in job order.
+
+    Reads only ``partition`` and ``digest`` from each line's ``files`` object, so store-backed reads still accept
+    existing task directory names that ``JobTask`` rejects (such as a POSIX name holding ``\\``). ``ValueError`` for
+    another format or for a line without valid ``partition`` and ``digest`` fields.
+    """
+    if job_header(directory).kind != "task":
+        return ()
+    found = []
+    with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
+        for number, line in enumerate(lines, start=1):
+            try:
+                files = json.loads(line)["files"]
+                found.append(TaskFiles(files["partition"], files["digest"]))
+            except (KeyError, TypeError, ValueError, RecursionError) as exc:
+                raise ValueError(
+                    f"{directory}/{SAMPLES_FILE} line {number} names no valid task files: {exc!r}"
+                ) from exc
+    return tuple(found)
 
 
 def verify_job_data(directory: Path) -> WrittenJobData:
@@ -478,7 +496,7 @@ def verify_job_data(directory: Path) -> WrittenJobData:
             sample_count += 1
             try:
                 entry = json.loads(line)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not JSON: {exc}") from exc
             if not isinstance(entry, dict):
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {sample_count} is not a JSON object")

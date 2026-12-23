@@ -120,6 +120,8 @@ HEADER = {"format": 2, "key": KEY, "sample_count": 1, "kind": "trajectory"}
         (json.dumps({**HEADER, "sample_count": True}), "sample_count must be a non-negative int"),
         (json.dumps({**HEADER, "sample_count": -1}), "sample_count must be a non-negative int"),
         (json.dumps({**HEADER, "kind": "image"}), "kind must be trajectory, task or None"),
+        (json.dumps({**HEADER, "sample_count": 1, "kind": None}), "0 exactly when its kind is None"),
+        (json.dumps({**HEADER, "sample_count": 0, "kind": "task"}), "0 exactly when its kind is None"),
     ],
 )
 def test_a_malformed_header_is_refused(tmp_path, text, message):
@@ -128,7 +130,17 @@ def test_a_malformed_header_is_refused(tmp_path, text, message):
     with pytest.raises(ValueError, match=message):
         job_header(tmp_path / "job")
     with pytest.raises(ValueError, match=message):
+        verify_job_data(tmp_path / "job")
+    with pytest.raises(ValueError, match=message):
         read_job_data(tmp_path / "job", ())
+
+
+def test_written_job_data_requires_zero_count_exactly_when_kind_is_none():
+    assert WrittenJobData(KEY, 0, None).kind is None
+    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
+        WrittenJobData(KEY, 1, None)
+    with pytest.raises(ValueError, match="0 exactly when its kind is None"):
+        WrittenJobData(KEY, 0, "task")
 
 
 def test_the_key_names_the_samples_and_the_digest_of_each_task_without_a_read_of_its_files(tmp_path):
@@ -356,3 +368,28 @@ def test_a_task_names_a_digest_of_the_task_file_store():
         JobTask(TaskFiles("one", "digest"), "add")
     with pytest.raises(TypeError, match="must be a TaskFiles"):
         JobTask(("one", "0" * 64), "add")
+
+
+def test_deeply_nested_sample_json_raises_value_error(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "add"))
+    job = tmp_path / "job"
+    write_job_data(JobData("s:data:1", (task,)), job)
+    depth = 100000
+    (job / SAMPLES_FILE).write_text("[" * depth + "]" * depth + "\n")
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 names no valid task: RecursionError"):
+        job_tasks(job)
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 names no valid task files: RecursionError"):
+        job_task_files(job)
+    with pytest.raises(ValueError, match=f"{SAMPLES_FILE} line 1 is not JSON"):
+        verify_job_data(job)
+
+
+def test_store_backed_reads_keep_existing_posix_task_names_with_backslashes(tmp_path):
+    task_files = LocalTaskFileStore(tmp_path / "task-files")
+    task = stored_task(task_files, "one", task_dir(tmp_path / "a", "a\\b"))
+    job = tmp_path / "job"
+    write_job_data(JobData("s:data:1", (task,)), job)
+    assert job_task_files(job) == (task.files,)
+    with pytest.raises(ValueError, match="line 1 names no valid task"):
+        job_tasks(job)
