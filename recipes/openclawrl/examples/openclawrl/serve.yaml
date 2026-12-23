@@ -1,18 +1,18 @@
 # OpenClaw-RL on reef — next-state binary reward, changes model weights.
 # OpenClawRL Compose owns PRM and user-simulation services independently.
-# Reef trains with Slime in the Reef server on a local Ray runtime.
-# The whole method is the cookbook's OpenClaw-RL recipe: its judging stage
+# Reef runs on the host and trains with Slime on a local Ray runtime.
+# The whole method is the cookbook's OpenClaw-RL recipe directory, recipes/openclawrl/recipe: each of its rounds
 # finds each turn's next turn from the harness's conversation-unique
 # x-reef-tag-session value (or x-reef-parent), with the message content as a fallback, and judges next
 # states through the independently deployed PRM endpoint. Clients use reef as their inference
 # endpoint; the example shim only injects Reef routing/correlation headers,
 # and there is no grader proxy.
 #
-# Ports sit in the 2xxxx range: --network host shares the namespace with
-# anything else on the host (e.g. another reef stack on 8900/30000), and
+# Ports sit in the 2xxxx range: Reef shares the host's network namespace with
+# anything else there (e.g. another reef stack on 8900/30000), and
 # Ray reserves 10002-19999 for worker ports.
 # Compose isolates PRM on GPU 1 and the Qwen3-32B user simulator on GPU 2.
-# Reef sees GPUs 3-7: Slime reserves 4 for Megatron (TP4) and 1 for rollout.
+# run.sh gives Reef GPUs 3-7: Slime reserves 4 for Megatron (TP4) and 1 for rollout.
 # Physical GPU 0 is left free. External Ray clusters must use a disjoint pool.
 #
 # Hyperparameters mirror the run that reproduced the paper's Table 3
@@ -25,18 +25,29 @@
 # chain never runs — declaring --advantage-estimator here would be inert and
 # would only mislead anyone debugging from the config.
 #
-# The recipe is in recipe.yaml beside this file: the stream harness mounts it on
-# each stream's scenario when it creates the scenario.
+# The stream harness runs the recipe directory on each stream's scenario when it
+# creates the scenario, with config.json beside this file.
+#
+# run.sh exports OPENCLAWRL_RUN_DIR, the absolute root of all state;
+# OPENCLAWRL_HOST_IP, this machine's IP; and REEF_TOKEN.
 #
 # Prerequisites:
-#   HF model directory at recipe.yaml's model (bridge mode loads HF weights
+#   HF directory of the scenario's model (bridge mode loads HF weights
 #   directly; no torch_dist conversion needed).
 
 reef:
   ready-timeout: 3600
+  run-dir: ${OPENCLAWRL_RUN_DIR}/run
   host: 0.0.0.0
   port: 28900
   tokens: ["${REEF_TOKEN}"]                 # run.sh mints one per run
+  # Reef keeps the uploaded recipe directory here (reef recipe run uploads it).
+  recipe-sources:
+    module: reef.plugins.recipe_host:DirectorySources
+    config:
+      path: ${OPENCLAWRL_RUN_DIR}/recipe-sources
+  # Each round of the recipe runs in a Docker container on this host, and reaches Reef at this machine's IP.
+  recipe-api-url: http://${OPENCLAWRL_HOST_IP}:28900
 inference:
   num-gpus: "1"
   tensor-parallel-size: "1"
@@ -68,7 +79,7 @@ training:
   # RUNNING marker (observed live as "operator recovery required").
   timeout-s: 7200
   config:
-    checkpoint_dir: /var/lib/reef/checkpoints
+    checkpoint_dir: ${OPENCLAWRL_RUN_DIR}/checkpoints
     checkpoint_retention:
       max_storage_fraction: 0.80
       min_free_space_fraction: 0.10
@@ -111,10 +122,10 @@ training:
     group-query-attention: true
     qk-layernorm: true
 storage:
-  artifact-repository: /var/lib/reef/artifacts.git
-  artifact-work-dir: /var/lib/reef/artifact-work
-  artifact-cache-dir: /var/lib/reef/artifact-cache
-  agent-record-dir: /var/lib/reef/agent-record
+  artifact-repository: ${OPENCLAWRL_RUN_DIR}/artifacts.git
+  artifact-work-dir: ${OPENCLAWRL_RUN_DIR}/artifact-work
+  artifact-cache-dir: ${OPENCLAWRL_RUN_DIR}/artifact-cache
+  agent-record-dir: ${OPENCLAWRL_RUN_DIR}/agent-record
 
 execution:
   training: ray
@@ -129,5 +140,5 @@ observability:
     # name_prefix: openclawrl
     tags: []
     mode: online                       # online, offline, or disabled
-    directory: /var/lib/reef/wandb
+    directory: ${OPENCLAWRL_RUN_DIR}/wandb
     upload_checkpoints: false

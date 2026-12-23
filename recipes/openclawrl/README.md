@@ -3,13 +3,13 @@
 OpenClaw-RL ([arXiv:2603.10165](https://arxiv.org/abs/2603.10165)) trains an agent from its normal use, while it
 serves. A judge model reads the user's next message as feedback on the agent's last reply: a follow-up that moves on
 accepts it, a complaint rejects it. The agent learns what its users want without a task that checks each attempt.
-The recipe is a recipe directory, `recipe/`, and also the recipe class `OpenClawRLRecipe`, which the example mounts.
+The recipe is a recipe directory, `recipe/`, which the example runs, and also the recipe class `OpenClawRLRecipe`.
 
 - **You will:** run 72 GSM8K homework sessions of a Hermes agent with a simulated student, and train the agent on the
   student's reactions.
 - **You need:**
-  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst), as the image
-    `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
+  - The Slime GPU environment of [Train model weights](../../docs/user-guide/evolve-your-model.rst) for Reef, which
+    runs on the host, and its image for the other models: `docker build -f docker/Dockerfile.reef -t reef-openclawrl .`.
   - A judge model on an SGLang server. Reef does not start it; the example's `docker-compose.yaml` does.
   - Docker and `uv` on the host.
   - Seven GPUs for the example: four train, and one each for the policy, the judge and the simulated student.
@@ -40,10 +40,9 @@ reef recipe run openclawrl-hw recipes/openclawrl/recipe --model ~/models/Qwen3-4
   --config @openclawrl-config.json
 ```
 
-`openclawrl-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options, such as the
-`options` of the example's `recipe.yaml`: `{"prm_url": "http://prm.example.internal:23001", "job_parameters":
-{"algorithm_options": {...}, "options": {"global-batch-size": "16", ...}}}`. Keep `algorithm_options` in
-`job_parameters` when you replace it.
+`openclawrl-config.json` holds the keys of the recipe's `config` to replace, and Slime's job options: the example's
+[`config.json`](examples/openclawrl/config.json) with the PRM's URL, `"prm_url": "http://prm.example.internal:23001"`.
+Keep `algorithm_options` in `job_parameters` when you replace it.
 
 Each round reads the model calls after the last one that it read, and finds the turn that each call follows: the turn
 that the call names in `x-reef-parent`, else the newest turn of its `x-reef-tag-session` session, else the turn whose
@@ -53,12 +52,10 @@ with its reward and teacher candidates. When `job_samples` judged turns of the s
 the built-in `openclawrl` objective on them. The next round proposes the trained artifact, and the recipe, which has
 no tests, serves it. A round reads for at most `judge_budget_s`; without enough judged turns, it waits for more calls.
 
-The example still mounts its recipe file with `reef scenario mount`; its move to `reef recipe run` needs a GPU run.
-
 ## What it trains
 
 The served model's weights, while the model serves. The agent uses Reef as its inference endpoint and sends no
-report. The samples class rebuilds sessions from the recorded traffic.
+report. The recipe rebuilds sessions from the recorded traffic.
 
 A judge model (the PRM) scores each turn by
 its next state, and also writes hindsight hints. Each job trains the Slime backend's built-in `openclawrl` algorithm,
@@ -94,7 +91,7 @@ Recipe directory (`recipe/recipe.yml`, `config`; `--config` of `reef recipe run`
   `src.timeout_sec` (7200).
 - `job_samples` (16): the judged turns of one job, equal to Slime's `global-batch-size`.
 - `max_artifact_lag` (0): a turn of an older version than the serving one does not train.
-- `job_parameters`: the parameters of each job: `algorithm_options` (the example's `recipe.algorithm`) and, on
+- `job_parameters`: the parameters of each job: `algorithm_options` and, on
   Slime, `options`.
 
 Recipe file (`recipe.yaml`, [mounted on a scenario](../../docs/user-guide/recipes/recipe-file.rst#mount-a-recipe-on-a-scenario)):
@@ -145,7 +142,7 @@ openclawrl/
 ```
 
 The tests are in [`tests/recipes/openclawrl/`](../../tests/recipes/openclawrl/).
-`test_openclawrl_round_script.py` checks that a round trains the turns that the example's recipe file trains, with the
+`test_openclawrl_round_script.py` checks that a round trains the turns that the recipe class trains, with the
 same PRM requests. The tests of the `openclawrl`
 algorithm's worker functions are in
 [`tests/slime_backend/test_openclawrl_worker.py`](../../tests/slime_backend/test_openclawrl_worker.py).
