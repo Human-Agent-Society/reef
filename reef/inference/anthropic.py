@@ -11,6 +11,8 @@ from typing import Any
 
 from reef_client.provider_protocol import usage_of
 
+from reef.inference.contracts import EngineAnswerError
+
 #: Provider fields forwarded unchanged to native engines.
 NATIVE_REQUEST_KEYS = ("lora_path", "rid", "sglang_sampling_params", "vllm_sampling_params")
 #: Reef's extension of Anthropic Messages: the request fields that ask for the sampled tokens' log probabilities and
@@ -272,16 +274,16 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         content.append({"type": "text", "text": text})
     for call in message.get("tool_calls") or []:
         if not isinstance(call, Mapping) or not isinstance(call.get("function"), Mapping):
-            raise ValueError("internal assistant tool call is malformed")
+            raise EngineAnswerError("internal assistant tool call is malformed")
         function = call["function"]
         arguments = function.get("arguments", "{}")
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except json.JSONDecodeError as exc:
-                raise ValueError("sampled tool-call arguments are not valid JSON") from exc
+                raise EngineAnswerError("sampled tool-call arguments are not valid JSON") from exc
         if not isinstance(arguments, Mapping):
-            raise ValueError("sampled tool-call arguments must decode to an object")
+            raise EngineAnswerError("sampled tool-call arguments must decode to an object")
         content.append(
             {
                 "type": "tool_use",
